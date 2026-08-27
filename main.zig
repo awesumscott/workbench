@@ -20,17 +20,43 @@ const std = @import("std");
 const Io = std.Io;
 const rx = @import("rx.zig");
 
-pub const Op = enum { replace, insert_after, insert_before, delete, append, regex };
+pub const Op = enum { replace, insert_after, insert_before, delete, append, regex, replace_between };
 
-/// One edit against one file. `count` is the REQUIRED number of matches: the run fails unless the
-/// anchor matches exactly this many times. Default 1. `count = 0` is not "any" — it is a genuine
-/// assertion that the anchor is absent, which makes an idempotence check expressible.
+/// One edit against one file (or, with `glob` set, against every file the glob discovers — see
+/// `glob`'s doc comment). `count` is the REQUIRED number of matches: the run fails unless the anchor
+/// matches exactly this many times. Default 1. `count = 0` is not "any" — it is a genuine assertion
+/// that the anchor is absent, which makes an idempotence check expressible.
 pub const Edit = struct {
-    file: []const u8,
+    /// Target file. Exactly one of `file` / `glob` is set on the plan JSON an agent writes; `glob`
+    /// is expanded into one concrete `Edit` per matched file (with `file` filled in and `glob`
+    /// cleared) BEFORE validation runs — see `glob`'s doc comment for why that makes `count`
+    /// per-file automatically, with no separate code path.
+    file: []const u8 = "",
+    /// A file-discovery glob in place of a literal `file` (docs/design/process/enixedit.md's
+    /// `--glob`). Supports `*` within one path segment and `**` matching zero or more whole
+    /// segments (so it crosses directories); no `?`, no classes, no brace expansion — the same
+    /// evidence-minimal-subset stance as the regex op. RULING: `count` is enforced PER FILE, not
+    /// aggregated. Expansion turns one glob-edit into N ordinary file-edits sharing the same
+    /// op/find/until/replace/count, and the EXISTING whole-plan atomicity (one edit's count wrong
+    /// fails everything, nothing written) then makes per-file strictness fall out for free — an
+    /// aggregate count would let a zero-match file hide behind a two-match file, which is exactly
+    /// the silent-wrong `count` exists to prevent. A glob matching zero files is itself a refusal
+    /// (the "silently doing nothing" failure class), never a silent no-op.
+    glob: []const u8 = "",
     op: Op = .replace,
-    /// Literal anchor text, or a pattern when `op == .regex`. Ignored by `.append`.
+    /// Literal anchor text, or a pattern when `op == .regex`, or the START anchor when
+    /// `op == .replace_between`. Ignored by `.append`.
     find: []const u8 = "",
-    /// Replacement / inserted / appended text. Empty for `.delete`.
+    /// The END anchor, used only when `op == .replace_between` (docs/design/process/enixedit.md's
+    /// `replace_between`). RULING: the end anchor is searched FORWARD FROM the start anchor and
+    /// paired with the NEAREST following match — nesting-naive, not "first start .. last end". The
+    /// rejected shape silently swallows everything between two regions as if it were one, which is
+    /// exactly the over-broad rewrite this tool exists to refuse; see `regionsOf`'s doc comment.
+    until: []const u8 = "",
+    /// Replacement / inserted / appended text. Empty for `.delete`. For `op == .replace_between`
+    /// this replaces ONLY the interior between the two anchors — both anchors themselves are left
+    /// byte-identical in the output, so a caller can chain regions (the end anchor of one region can
+    /// be the start anchor text of the next).
     replace: []const u8 = "",
     count: usize = 1,
 };
@@ -60,7 +86,8 @@ pub fn countOccurrences(hay: []const u8, needle: []const u8) usize {
 }
 
 /// How many times this edit's anchor matches `src`. `.append` has no anchor, so its count is
-/// definitionally 1.
+/// definitionally 1. `.replace_between`'s count is the number of (start, end) REGIONS `regionsOf`
+/// finds, not a byte-anchor count.
 pub fn matchCount(gpa: std.mem.Allocator, src: []const u8, e: Edit) !usize {
     return switch (e.op) {
         .append => 1,
@@ -69,8 +96,47 @@ pub fn matchCount(gpa: std.mem.Allocator, src: []const u8, e: Edit) !usize {
             defer re.deinit(gpa);
             break :blk rx.count(re, src);
         },
+        .replace_between => blk: {
+            var regions = try regionsOf(gpa, src, e.find, e.until);
+            defer regions.deinit(gpa);
+            break :blk regions.items.len;
+        },
         else => countOccurrences(src, e.find),
     };
+}
+
+// ---- replace_between: paired-anchor regions ------------------------------------------------------
+
+pub const Region = struct { start: usize, s_end: usize, e_start: usize, e_end: usize };
+
+/// Every (start, end) region of `find .. until` in `src`, RULED nesting-naive: scan left to right,
+/// pair each `find` match with the NEAREST following `until` match, then resume scanning immediately
+/// after that `until` for the next region.
+///
+/// This is the deliberate alternative to "first `find` .. LAST `until`", which was rejected because
+/// it silently treats N separate regions as one giant region spanning everything between the first
+/// start and the last end — swallowing the content BETWEEN regions, which is exactly the over-broad
+/// silent rewrite this whole tool exists to refuse. Nesting-naive means a `find` match that falls
+/// INSIDE an already-open region is not treated as a separate region — this op serves the corpus's
+/// "scan lines, rewrite the block between two headings" shape, not bracket-matching, and a state
+/// machine for the latter is deliberately out of scope (enixedit.md "Not built, and why").
+///
+/// A `find` match with no `until` anywhere after it is simply not counted — that surfaces as an
+/// ordinary `count` mismatch (a REFUSAL) rather than a distinct error, the same policy as every other
+/// anchor in this file. An empty `find` or `until` matches nothing, same policy as `countOccurrences`.
+pub fn regionsOf(gpa: std.mem.Allocator, src: []const u8, find: []const u8, until: []const u8) !std.ArrayList(Region) {
+    var out: std.ArrayList(Region) = .empty;
+    errdefer out.deinit(gpa);
+    if (find.len == 0 or until.len == 0) return out;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, src, i, find)) |s| {
+        const s_end = s + find.len;
+        const e_start = std.mem.indexOfPos(u8, src, s_end, until) orelse break;
+        const e_end = e_start + until.len;
+        try out.append(gpa, .{ .start = s, .s_end = s_end, .e_start = e_start, .e_end = e_end });
+        i = e_end;
+    }
+    return out;
 }
 
 /// Apply one edit to `src`, returning freshly-allocated content. Caller frees. Assumes the count has
@@ -83,6 +149,20 @@ pub fn applyToBuf(gpa: std.mem.Allocator, src: []const u8, e: Edit) ![]u8 {
     if (e.op == .append) {
         try out.appendSlice(gpa, src);
         try out.appendSlice(gpa, e.replace);
+        return out.toOwnedSlice(gpa);
+    }
+    if (e.op == .replace_between) {
+        var regions = try regionsOf(gpa, src, e.find, e.until);
+        defer regions.deinit(gpa);
+        var i: usize = 0;
+        for (regions.items) |r| {
+            // Both anchors are copied through byte-identical; only the interior is replaced.
+            try out.appendSlice(gpa, src[i..r.s_end]);
+            try out.appendSlice(gpa, e.replace);
+            try out.appendSlice(gpa, src[r.e_start..r.e_end]);
+            i = r.e_end;
+        }
+        try out.appendSlice(gpa, src[i..]);
         return out.toOwnedSlice(gpa);
     }
     if (e.op == .regex) {
@@ -118,7 +198,7 @@ pub fn applyToBuf(gpa: std.mem.Allocator, src: []const u8, e: Edit) ![]u8 {
                 try out.appendSlice(gpa, e.replace);
                 try out.appendSlice(gpa, e.find);
             },
-            .append, .regex => unreachable, // handled above
+            .append, .regex, .replace_between => unreachable, // handled above
         }
         i = at + e.find.len;
     }
@@ -256,6 +336,132 @@ pub fn resolveHunk(gpa: std.mem.Allocator, src: []const u8, h: Hunk, keep: Keep,
     return out.toOwnedSlice(gpa);
 }
 
+// ---- glob discovery (docs/design/process/enixedit.md's --glob) ----------------------------------
+//
+// Deliberately small, the same evidence-minimal stance as the regex subset: `*` matches any run
+// (zero or more) of bytes WITHIN one `/`-separated path segment; `**` as a whole segment matches
+// zero or more whole segments, so it is the only way to cross a directory boundary. No `?`, no `[...]`
+// classes, no brace expansion — none of the 9 corpus glob-discovery cases needed them.
+
+fn globSegMatch(pat: []const u8, s: []const u8) bool {
+    // Classic two-pointer wildcard match: on a mismatch, back up to the most recent `*` and retry
+    // one byte further into `s`. `star_pi`/`star_si` are that saved backtrack point.
+    var pi: usize = 0;
+    var si: usize = 0;
+    var star_pi: ?usize = null;
+    var star_si: usize = 0;
+    while (si < s.len) {
+        if (pi < pat.len and pat[pi] == '*') {
+            star_pi = pi;
+            star_si = si;
+            pi += 1;
+        } else if (pi < pat.len and pat[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pat.len and pat[pi] == '*') pi += 1;
+    return pi == pat.len;
+}
+
+/// `**` matches zero or more WHOLE path segments — the only construct that crosses a `/`. Every
+/// other segment is matched in isolation by `globSegMatch`, so `*` never crosses a directory
+/// boundary by accident.
+fn globMatch(pat_segs: []const []const u8, path_segs: []const []const u8) bool {
+    if (pat_segs.len == 0) return path_segs.len == 0;
+    if (std.mem.eql(u8, pat_segs[0], "**")) {
+        if (globMatch(pat_segs[1..], path_segs)) return true;
+        if (path_segs.len == 0) return false;
+        return globMatch(pat_segs, path_segs[1..]);
+    }
+    if (path_segs.len == 0) return false;
+    if (!globSegMatch(pat_segs[0], path_segs[0])) return false;
+    return globMatch(pat_segs[1..], path_segs[1..]);
+}
+
+fn splitSegs(gpa: std.mem.Allocator, s: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue; // tolerate a leading "./", a trailing "/", or "//"
+        try out.append(gpa, seg);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Every regular file under `dir`, `/`-normalized relative path, matching `pattern`. Sorted so a
+/// glob-edit's expansion order — and therefore its reported outcomes — is deterministic across runs,
+/// since `Walker`'s own order is documented undefined.
+pub fn globFiles(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, pattern: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    const pat_segs = try splitSegs(gpa, pattern);
+
+    var root = try dir.openDir(io, ".", .{ .iterate = true });
+    defer root.close(io);
+    var walker = try root.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |ent| {
+        if (ent.kind != .file) continue;
+        const norm = try gpa.dupe(u8, ent.path);
+        for (norm) |*c| {
+            if (c.* == '\\') c.* = '/';
+        }
+        const path_segs = try splitSegs(gpa, norm);
+        if (globMatch(pat_segs, path_segs)) try out.append(gpa, norm);
+    }
+    std.mem.sort([]const u8, out.items, {}, lessThan);
+    return out.toOwnedSlice(gpa);
+}
+
+pub const GlobExpansion = struct {
+    /// The plan with every glob-edit replaced by one concrete file-edit per match, in sorted order.
+    edits: std.ArrayList(Edit),
+    /// Glob patterns that matched zero files — each one is its own refusal (see `Edit.glob`'s doc
+    /// comment): a typo'd or over-narrow pattern must never silently vanish into a plan that "did
+    /// nothing" for it while other edits succeed.
+    empty: std.ArrayList([]const u8),
+};
+
+/// Expand every `glob`-bearing edit into N concrete file-edits BEFORE validation, so `validate`
+/// and `applyToBuf` need no glob-awareness at all: per-file `count` strictness and whole-plan
+/// atomicity fall out of the EXISTING one-edit-per-file machinery for free.
+pub fn expandGlobs(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, plan: Plan) !GlobExpansion {
+    var edits: std.ArrayList(Edit) = .empty;
+    errdefer edits.deinit(gpa);
+    var empty: std.ArrayList([]const u8) = .empty;
+    errdefer empty.deinit(gpa);
+    for (plan.edits) |e| {
+        if (e.glob.len == 0) {
+            try edits.append(gpa, e);
+            continue;
+        }
+        const files = try globFiles(io, gpa, dir, e.glob);
+        if (files.len == 0) {
+            try empty.append(gpa, e.glob);
+            continue;
+        }
+        for (files) |f| {
+            var ne = e;
+            ne.file = f;
+            ne.glob = "";
+            try edits.append(gpa, ne);
+        }
+    }
+    return .{ .edits = edits, .empty = empty };
+}
+
 // ---- help ---------------------------------------------------------------------------------------
 
 const VerbHelp = struct { verb: []const u8, text: []const u8 };
@@ -276,24 +482,37 @@ pub const verb_help = [_]VerbHelp{
     \\
     \\  {"edits":[{"file":"src/x.zig","op":"replace","find":"old","replace":"new","count":1}]}
     \\
-    \\  op     replace | insert_after | insert_before | delete | append | regex   (default replace)
+    \\  op     replace | insert_after | insert_before | delete | append | regex | replace_between
+    \\         (default replace)
     \\  count  REQUIRED number of matches (default 1). An assertion, not a limit: any other number
-    \\         fails the whole run. count:0 asserts ABSENCE -- an idempotence check.
+    \\         fails the whole run. count:0 asserts ABSENCE -- an idempotence check. For
+    \\         replace_between it counts REGIONS (see `enixedit help replace_between`), and for a
+    \\         glob-edit it is enforced PER FILE (see below), not summed across the set.
+    \\  glob   in place of `file`: discovers the file set instead of naming it (see below). Exactly
+    \\         one of file/glob per edit.
     \\
     \\Write the plan with the Write tool, never a heredoc; the content then never touches the shell.
     \\
     \\  enixedit apply --plan /tmp/p.json --dry-run
+    \\
+    \\--glob (docs/design/process/enixedit.md): `{"glob":"docs/**/*.md","find":"old","replace":"new"}`
+    \\expands into one concrete file-edit per match (`*` within a path segment, `**` across segments)
+    \\BEFORE validation, so every existing guarantee applies unchanged: `count` is required PER FILE
+    \\-- one matched file with the wrong count fails the WHOLE run, same as any other edit -- and a
+    \\glob matching ZERO files is its own refusal, never a silent no-op.
     },
     .{ .verb = "replace", .text =
-    \\enixedit replace --file <f> --find <s> --to <s> [--count N] [--dry-run]
+    \\enixedit replace --file <f>|--glob <g> --find <s> --to <s> [--count N] [--dry-run]
     \\
     \\Sugar for a one-edit plan. It desugars into the SAME strict path, so it cannot be used to skip
     \\validation: an anchor matching a number of times other than --count fails and writes nothing.
+    \\With --glob, --count is enforced PER FILE across every match (see `enixedit help apply`).
     \\
     \\  enixedit replace --file build.zig --find old_name --to new_name --count 3
+    \\  enixedit replace --glob "src/**/*.zig" --find old_name --to new_name --count 1
     },
     .{ .verb = "regex", .text =
-    \\enixedit regex --file <f> --find <pattern> --to <s> [--count N] [--dry-run]
+    \\enixedit regex --file <f>|--glob <g> --find <pattern> --to <s> [--count N] [--dry-run]
     \\
     \\Regex replace over a whole file. SUPPORTED: literals, . [...] (ranges, ^ negation), * + ?,
     \\anchors ^ $, escapes \d \D \w \W \s \S.
@@ -305,8 +524,29 @@ pub const verb_help = [_]VerbHelp{
     \\
     \\  enixedit regex --file x.zig --find f[0-9]+ --to bar --count 2
     },
+    .{ .verb = "replace_between", .text =
+    \\enixedit replace_between --file <f>|--glob <g> --find <start> --until <end> --to <s>
+    \\                          [--count N] [--dry-run]
+    \\
+    \\Replace the INTERIOR of every region between a start anchor (--find) and an end anchor
+    \\(--until). Both anchors are left byte-identical in the output -- only what is BETWEEN them is
+    \\replaced. --count asserts the number of REGIONS found, not a byte-anchor count.
+    \\
+    \\PAIRING RULE, the load-bearing design choice: scanned left to right, each --find match is paired
+    \\with the NEAREST following --until match, and scanning then resumes immediately AFTER that
+    \\--until for the next region. This is NOT "first --find .. last --until" -- that shape would
+    \\silently treat N separate regions as one giant region, swallowing everything BETWEEN them,
+    \\which is exactly the over-broad silent rewrite this tool exists to refuse. It is also
+    \\deliberately nesting-naive: a --find match already inside an open region is not a region of its
+    \\own -- this op serves "rewrite the block between two headings", not bracket-matching.
+    \\
+    \\A --find with no --until anywhere after it is simply not counted (surfaces as an ordinary
+    \\count mismatch, i.e. a refusal, not a distinct error).
+    \\
+    \\  enixedit replace_between --file docs/CHANGELOG.md --find "## 2026-08-20" --until "## 2026-08-19" --to "- item\n" --count 1
+    },
     .{ .verb = "append", .text =
-    \\enixedit append --file <f> --to <s> [--dry-run]
+    \\enixedit append --file <f>|--glob <g> --to <s> [--dry-run]
     \\
     \\Append text to the end of a file. There is no anchor, so --count does not apply.
     \\
@@ -335,22 +575,24 @@ pub const verb_help = [_]VerbHelp{
     },
 };
 
-pub const verbs = [_][]const u8{ "apply", "replace", "regex", "append", "conflict" };
+pub const verbs = [_][]const u8{ "apply", "replace", "regex", "replace_between", "append", "conflict" };
 
 const usage =
     \\enixedit — strict bulk edits (docs/design/process/enixedit.md)
     \\
-    \\  enixedit apply    --plan <plan.json> [--dry-run]
-    \\  enixedit replace  --file <f> --find <s> --to <s> [--count N]
-    \\  enixedit regex    --file <f> --find <pat> --to <s> [--count N]
-    \\  enixedit append   --file <f> --to <s>
+    \\  enixedit apply            --plan <plan.json> [--dry-run]
+    \\  enixedit replace          --file <f>|--glob <g> --find <s> --to <s> [--count N]
+    \\  enixedit regex            --file <f>|--glob <g> --find <pat> --to <s> [--count N]
+    \\  enixedit replace_between  --file <f>|--glob <g> --find <s> --until <s> --to <s> [--count N]
+    \\  enixedit append           --file <f>|--glob <g> --to <s>
     \\  enixedit conflict list|resolve --file <f> ...
     \\
     \\  enixedit help [<verb>]      every verb also takes --help
     \\
     \\STRICT BY DESIGN: `count` is an ASSERTION, not a limit. An anchor matching any other number of
     \\times fails the WHOLE run and writes nothing. count:0 asserts absence (an idempotence check).
-    \\Nothing is written unless every edit validates.
+    \\Nothing is written unless every edit validates. --glob discovers the file set instead of naming
+    \\it; count is then enforced PER FILE, and a glob matching zero files is its own refusal.
 ;
 
 fn helpFor(verb: []const u8) ?[]const u8 {
@@ -443,7 +685,9 @@ pub fn main(init: std.process.Init) !void {
     var flip = false;
     var plan_path: ?[]const u8 = null;
     var f_file: ?[]const u8 = null;
+    var f_glob: ?[]const u8 = null;
     var f_find: ?[]const u8 = null;
+    var f_until: ?[]const u8 = null;
     var f_to: []const u8 = "";
     var f_count: ?usize = null;
     var f_hunk: ?usize = null;
@@ -463,9 +707,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--file") and i + 1 < argv.len) {
             i += 1;
             f_file = argv[i];
+        } else if (std.mem.eql(u8, a, "--glob") and i + 1 < argv.len) {
+            i += 1;
+            f_glob = argv[i];
         } else if (std.mem.eql(u8, a, "--find") and i + 1 < argv.len) {
             i += 1;
             f_find = argv[i];
+        } else if (std.mem.eql(u8, a, "--until") and i + 1 < argv.len) {
+            i += 1;
+            f_until = argv[i];
         } else if (std.mem.eql(u8, a, "--to") and i + 1 < argv.len) {
             i += 1;
             f_to = argv[i];
@@ -617,25 +867,39 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         };
         plan = parsed.value;
-    } else if (std.mem.eql(u8, verb, "replace") or std.mem.eql(u8, verb, "regex") or std.mem.eql(u8, verb, "append")) {
-        const file = f_file orelse {
-            const m = try std.fmt.bufPrint(&line, "enixedit {s}: --file is required (try: enixedit {s} --help)\n", .{ verb, verb });
+    } else if (std.mem.eql(u8, verb, "replace") or std.mem.eql(u8, verb, "regex") or std.mem.eql(u8, verb, "append") or std.mem.eql(u8, verb, "replace_between")) {
+        if (f_file != null and f_glob != null) {
+            const m = try std.fmt.bufPrint(&line, "enixedit {s}: --file and --glob are mutually exclusive\n", .{verb});
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
-        };
+        }
+        if (f_file == null and f_glob == null) {
+            const m = try std.fmt.bufPrint(&line, "enixedit {s}: --file or --glob is required (try: enixedit {s} --help)\n", .{ verb, verb });
+            try err_out.writeAll(m);
+            try err_out.flush();
+            std.process.exit(2);
+        }
         const is_append = std.mem.eql(u8, verb, "append");
+        const is_between = std.mem.eql(u8, verb, "replace_between");
         if (!is_append and f_find == null) {
             const m = try std.fmt.bufPrint(&line, "enixedit {s}: --find is required\n", .{verb});
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
         }
+        if (is_between and f_until == null) {
+            try err_out.writeAll("enixedit replace_between: --until is required (try: enixedit replace_between --help)\n");
+            try err_out.flush();
+            std.process.exit(2);
+        }
         const one = try gpa.alloc(Edit, 1);
         one[0] = .{
-            .file = file,
-            .op = if (is_append) .append else if (std.mem.eql(u8, verb, "regex")) .regex else .replace,
+            .file = f_file orelse "",
+            .glob = f_glob orelse "",
+            .op = if (is_append) .append else if (is_between) .replace_between else if (std.mem.eql(u8, verb, "regex")) .regex else .replace,
             .find = f_find orelse "",
+            .until = f_until orelse "",
             .replace = f_to,
             .count = if (is_append) 1 else (f_count orelse 1),
         };
@@ -651,12 +915,40 @@ pub fn main(init: std.process.Init) !void {
         try err_out.flush();
         std.process.exit(2);
     }
+    for (plan.edits) |e| {
+        if (e.file.len != 0 and e.glob.len != 0) {
+            try err_out.writeAll("enixedit: an edit cannot set both `file` and `glob`\n");
+            try err_out.flush();
+            std.process.exit(2);
+        }
+        if (e.file.len == 0 and e.glob.len == 0) {
+            try err_out.writeAll("enixedit: every edit needs `file` or `glob`\n");
+            try err_out.flush();
+            std.process.exit(2);
+        }
+    }
 
-    const outcomes = try gpa.alloc(Outcome, plan.edits.len);
-    const all_ok = try validate(io, gpa, cwd, plan, outcomes);
+    // Glob expansion runs BEFORE validation: every glob-edit becomes N ordinary file-edits, so
+    // validate()/applyToBuf() need no glob-awareness and per-file `count` strictness + whole-plan
+    // atomicity fall out of the existing one-edit-per-file machinery unchanged.
+    const expansion = try expandGlobs(io, gpa, cwd, plan);
+    const expanded: Plan = .{ .edits = expansion.edits.items };
 
     var report: std.ArrayList(u8) = .empty;
-    var nfail: usize = 0;
+    var nfail: usize = expansion.empty.items.len;
+    for (expansion.empty.items) |pat| {
+        const t = try std.fmt.bufPrint(&line, "  FAIL {s}  (glob matched no files)\n", .{pat});
+        try report.appendSlice(gpa, t);
+    }
+
+    var outcomes: []Outcome = &.{};
+    var validate_ok = true;
+    if (expanded.edits.len != 0) {
+        outcomes = try gpa.alloc(Outcome, expanded.edits.len);
+        validate_ok = try validate(io, gpa, cwd, expanded, outcomes);
+    }
+    const all_ok = expansion.empty.items.len == 0 and validate_ok;
+
     for (outcomes) |o| {
         if (!o.ok) nfail += 1;
         const t = if (o.note.len != 0)
@@ -678,14 +970,14 @@ pub fn main(init: std.process.Init) !void {
         try out.writeAll(report.items);
         return;
     }
-    for (plan.edits) |e| {
+    for (expanded.edits) |e| {
         const src = try cwd.readFileAlloc(io, e.file, gpa, .limited(64 << 20));
         defer gpa.free(src);
         const next = try applyToBuf(gpa, src, e);
         defer gpa.free(next);
         try cwd.writeFile(io, .{ .sub_path = e.file, .data = next });
     }
-    const done = try std.fmt.bufPrint(&line, "enixedit: applied {d} edit(s).\n", .{plan.edits.len});
+    const done = try std.fmt.bufPrint(&line, "enixedit: applied {d} edit(s).\n", .{expanded.edits.len});
     try report.appendSlice(gpa, done);
     try out.writeAll(report.items);
 }
@@ -850,4 +1142,157 @@ test "plan JSON parses with op and count defaulted" {
     defer parsed.deinit();
     try testing.expectEqual(Op.replace, parsed.value.edits[0].op);
     try testing.expectEqual(@as(usize, 1), parsed.value.edits[0].count);
+}
+
+// ---- replace_between: the load-bearing nesting-naive-nearest-end ruling ---------------------------
+
+test "regionsOf: TWO regions in one file -- nearest-following-end pairing, NOT first-start..last-end" {
+    // This is the test the design ruling stands or falls on. The rejected shape ("first --find ..
+    // last --until") would report ONE region spanning the whole string, silently swallowing
+    // "END\nmid\nSTART\n" as if it were interior. The correct shape reports TWO independent regions
+    // and leaves the "mid" section between them completely alone.
+    const gpa = testing.allocator;
+    const src = "pre\nSTART\none\nEND\nmid\nSTART\ntwo\nEND\npost\n";
+    var regions = try regionsOf(gpa, src, "START", "END");
+    defer regions.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), regions.items.len);
+    try testing.expectEqualStrings("\none\n", src[regions.items[0].s_end..regions.items[0].e_start]);
+    try testing.expectEqualStrings("\ntwo\n", src[regions.items[1].s_end..regions.items[1].e_start]);
+}
+
+test "applyToBuf .replace_between: both regions rewritten independently; anchors AND the gap between regions survive byte-identical" {
+    const gpa = testing.allocator;
+    const src = "pre\nSTART\none\nEND\nmid\nSTART\ntwo\nEND\npost\n";
+    const e: Edit = .{ .file = "x", .op = .replace_between, .find = "START", .until = "END", .replace = "X", .count = 2 };
+    try testing.expectEqual(@as(usize, 2), try matchCount(gpa, src, e));
+    const got = try applyToBuf(gpa, src, e);
+    defer gpa.free(got);
+    // "mid" -- the gap BETWEEN the two regions -- is untouched. The wrong "first..last" algorithm
+    // would have collapsed everything from the first START through the last END into a single "X".
+    try testing.expectEqualStrings("pre\nSTARTXEND\nmid\nSTARTXEND\npost\n", got);
+}
+
+test "regionsOf: a start with no following end is simply not counted (surfaces as a count mismatch, not a special error)" {
+    const gpa = testing.allocator;
+    var regions = try regionsOf(gpa, "STARTfoo", "START", "END");
+    defer regions.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), regions.items.len);
+}
+
+test "regionsOf: an empty find or until matches nothing, same policy as countOccurrences" {
+    const gpa = testing.allocator;
+    var a = try regionsOf(gpa, "STARTxEND", "", "END");
+    defer a.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), a.items.len);
+    var b = try regionsOf(gpa, "STARTxEND", "START", "");
+    defer b.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), b.items.len);
+}
+
+test "validate .replace_between: count is a REGION count, and count:0 asserts absence" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "STARTxENDySTARTzEND" });
+    var out: [1]Outcome = undefined;
+    try testing.expect(try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 2 }} }, &out));
+    try testing.expect(!try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 1 }} }, &out));
+    try testing.expect(try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "NOPE", .until = "END", .count = 0 }} }, &out));
+}
+
+// ---- --glob: file discovery, and its per-file count ruling ----------------------------------------
+
+test "globMatch: * stays within one path segment; ** crosses directories (and matches zero segments)" {
+    const gpa = testing.allocator;
+    {
+        const pat = try splitSegs(gpa, "src/*.zig");
+        defer gpa.free(pat);
+        const a = try splitSegs(gpa, "src/main.zig");
+        defer gpa.free(a);
+        try testing.expect(globMatch(pat, a));
+        const b = try splitSegs(gpa, "src/sub/main.zig");
+        defer gpa.free(b);
+        try testing.expect(!globMatch(pat, b)); // * does not cross a directory boundary
+    }
+    {
+        const pat = try splitSegs(gpa, "src/**/*.zig");
+        defer gpa.free(pat);
+        const a = try splitSegs(gpa, "src/main.zig");
+        defer gpa.free(a);
+        try testing.expect(globMatch(pat, a)); // ** matches ZERO segments too
+        const b = try splitSegs(gpa, "src/a/b/c.zig");
+        defer gpa.free(b);
+        try testing.expect(globMatch(pat, b));
+        const c = try splitSegs(gpa, "docs/x.zig");
+        defer gpa.free(c);
+        try testing.expect(!globMatch(pat, c));
+    }
+}
+
+test "globFiles: discovers matches under cwd, ** crossing directories, sorted deterministically" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/b.zig", .data = "2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "3" });
+
+    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig");
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqualStrings("a.zig", files[0]);
+    try testing.expectEqualStrings("sub/b.zig", files[1]);
+}
+
+test "expandGlobs + validate: count is enforced PER FILE -- one matched file with the wrong count refuses the WHOLE plan" {
+    // The rejected alternative (aggregate count across the matched set) would let a.txt's TWO matches
+    // and b.txt's ONE match average out to something that could pass; per-file strictness means
+    // a.txt alone is enough to fail everything, which is the same "one bad edit condemns the whole
+    // plan" atomicity every other op in this file already has.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "x" });
+
+    const plan: Plan = .{ .edits = &.{.{ .glob = "*.txt", .find = "x", .replace = "y", .count = 1 }} };
+    const expansion = try expandGlobs(io, gpa, tmp.dir, plan);
+    try testing.expectEqual(@as(usize, 0), expansion.empty.items.len);
+    try testing.expectEqual(@as(usize, 2), expansion.edits.items.len);
+
+    var out: [2]Outcome = undefined;
+    const ok = try validate(io, gpa, tmp.dir, .{ .edits = expansion.edits.items }, &out);
+    try testing.expect(!ok);
+    var saw_fail_a = false;
+    for (out) |o| {
+        if (std.mem.eql(u8, o.file, "a.txt")) {
+            try testing.expect(!o.ok);
+            try testing.expectEqual(@as(usize, 2), o.matches);
+            saw_fail_a = true;
+        }
+    }
+    try testing.expect(saw_fail_a);
+}
+
+test "expandGlobs: a glob matching zero files is its own refusal, never a silent no-op" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x" });
+
+    const plan: Plan = .{ .edits = &.{.{ .glob = "*.md", .find = "x", .replace = "y" }} };
+    const expansion = try expandGlobs(io, gpa, tmp.dir, plan);
+    try testing.expectEqual(@as(usize, 1), expansion.empty.items.len);
+    try testing.expectEqualStrings("*.md", expansion.empty.items[0]);
+    try testing.expectEqual(@as(usize, 0), expansion.edits.items.len);
 }
