@@ -140,8 +140,11 @@ pub fn regionsOf(gpa: std.mem.Allocator, src: []const u8, find: []const u8, unti
 }
 
 /// Apply one edit to `src`, returning freshly-allocated content. Caller frees. Assumes the count has
-/// ALREADY been verified — the check is separated from the mutation so the whole plan can be
-/// validated before ANY file is touched (a failed run leaves the tree byte-identical).
+/// ALREADY been verified against `src` specifically — `validate` calls this only once its own
+/// `matchCount` check on the SAME buffer it is about to fold has already passed. Nothing this
+/// buffer feeds ever reaches disk until the whole plan has validated (a failed run leaves the tree
+/// byte-identical) — see `validate`'s doc comment for how N edits on the SAME file chain through
+/// this function in sequence rather than each reading a stale on-disk snapshot.
 pub fn applyToBuf(gpa: std.mem.Allocator, src: []const u8, e: Edit) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -206,22 +209,57 @@ pub fn applyToBuf(gpa: std.mem.Allocator, src: []const u8, e: Edit) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// Validate EVERY edit's anchor count against its file before any write. This is the whole safety
-/// story: a plan wrong in its sixth edit never half-applies its first five.
-pub fn validate(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !bool {
+/// One file's content, as folded from every edit in the plan that targeted it. Returned by
+/// `validate` (see `ValidateResult`); the caller frees `.data`.
+pub const FileResult = struct { file: []const u8, data: []u8 };
+
+pub const ValidateResult = struct {
+    ok: bool,
+    /// Final content for every distinct file the plan touched, one entry per file, in first-seen
+    /// order. Only meaningful — and the only thing `main` ever writes to disk — when `ok`. The
+    /// caller frees each `.data` and then `files.deinit(gpa)`.
+    files: std.ArrayList(FileResult),
+};
+
+/// Validate EVERY edit's anchor count, folding each into a PER-FILE in-memory buffer chained in
+/// plan order, before any file is written. This is the whole safety story, now including N edits
+/// against the SAME file: a plan wrong in its sixth edit never half-applies its first five, AND a
+/// second edit that targets a file an earlier edit already touched — a literal duplicate `file` in
+/// the plan, or two `--glob`s whose matched sets overlap — is asserted against what the EARLIER
+/// edit actually produced, never against a stale independent read of the same on-disk snapshot.
+///
+/// 01M125V5V: the old shape read every edit's file fresh from disk during validation, and applied
+/// each edit in a LATER separate pass that re-read from disk again. Two edits on the same file both
+/// validated against the identical original content, so a plan asserting count:1 twice (e.g. "foo"
+/// -> "bar", then "bar" -> "baz") passed validation on BOTH edits against the untouched file and
+/// then silently rewrote every "bar" -- not just the one the second edit's count asserted -- because
+/// the apply pass's read of edit 2 saw edit 1's own output already on disk.
+///
+/// The fix makes same-file chaining a well-defined, SUPPORTED feature rather than merely "does not
+/// corrupt": edit 2's `count` is checked against edit 1's OUTPUT, so an agent can legitimately
+/// insert a marker in one edit and act relative to it in the next, within one atomic plan, and a
+/// count that is only correct against the STALE original (the concrete 01M125V5V failure) is now a
+/// clean whole-plan refusal instead of a half-apply.
+pub fn validate(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !ValidateResult {
     std.debug.assert(out.len >= plan.edits.len);
+    var bufs: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    defer bufs.deinit(gpa);
     var all_ok = true;
+
     for (plan.edits, 0..) |e, idx| {
-        const src = dir.readFileAlloc(io, e.file, gpa, .limited(64 << 20)) catch |err| switch (err) {
-            error.FileNotFound => {
-                out[idx] = .{ .file = e.file, .matches = 0, .required = e.count, .ok = false, .note = "file not found" };
-                all_ok = false;
-                continue;
-            },
-            else => return err,
+        const cur: []const u8 = bufs.get(e.file) orelse got: {
+            const loaded = dir.readFileAlloc(io, e.file, gpa, .limited(64 << 20)) catch |err| {
+                if (err == error.FileNotFound) {
+                    out[idx] = .{ .file = e.file, .matches = 0, .required = e.count, .ok = false, .note = "file not found" };
+                    all_ok = false;
+                    continue;
+                }
+                return err;
+            };
+            try bufs.put(gpa, e.file, loaded);
+            break :got loaded;
         };
-        defer gpa.free(src);
-        const n = matchCount(gpa, src, e) catch |err| {
+        const n = matchCount(gpa, cur, e) catch |err| {
             out[idx] = .{
                 .file = e.file,
                 .matches = 0,
@@ -236,10 +274,22 @@ pub fn validate(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, plan: Plan, out: []
             continue;
         };
         const ok = (n == e.count);
-        if (!ok) all_ok = false;
         out[idx] = .{ .file = e.file, .matches = n, .required = e.count, .ok = ok };
+        if (!ok) {
+            all_ok = false;
+            continue; // a non-matching edit never folds in; this file's buffer is left as-is
+        }
+        const next = try applyToBuf(gpa, cur, e);
+        gpa.free(cur);
+        try bufs.put(gpa, e.file, next);
     }
-    return all_ok;
+
+    var files: std.ArrayList(FileResult) = .empty;
+    errdefer files.deinit(gpa);
+    for (bufs.keys(), bufs.values()) |k, v| {
+        try files.append(gpa, .{ .file = k, .data = v });
+    }
+    return .{ .ok = all_ok, .files = files };
 }
 
 // ---- merge-conflict hunks -----------------------------------------------------------------------
@@ -400,9 +450,46 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// Every regular file under `dir`, `/`-normalized relative path, matching `pattern`. Sorted so a
+/// Directories a glob discovery walk NEVER descends into, regardless of pattern: git internals, the
+/// build cache/output, and the fan-out worktree/scratch dirs — exactly the set `.gitignore` already
+/// excludes for "looks like the source tree, isn't" reasons (01M125V5Z). `.claude/worktrees` alone
+/// can hold 10+ full checkouts of this same repo during a live fan-out wave; a leading-`**` pattern
+/// (`**/*.zig`) is natural to type and would otherwise walk into every one of them, and the per-file
+/// `count` assertion matches identically in each, so they would all get EDITED.
+///
+/// Deliberately NOT "skip every dot-directory": `.claude/skills/`, `.claude/settings.local.json` etc.
+/// are tracked, legitimate glob-edit targets (only `worktrees/`, `tmp-agent/` and `gate-preserved/`
+/// under `.claude/` are excluded, matching `.gitignore` exactly), so a blanket dot-dir rule would be
+/// WRONG, not just imprecise — it would silently make `.claude/skills/**/*.md` match nothing.
+///
+/// No opt-out flag: nothing in this list is ever a legitimate glob-edit target (a build artifact, a
+/// VCS internal, or another agent's live, possibly-mid-edit worktree), and `--file` still reaches
+/// any individual path inside one directly if a caller genuinely needs to. A permissive escape hatch
+/// on a strictness tool is exactly the kind of addition this tool exists to avoid absent a
+/// demonstrated need, and no corpus case has ever needed one.
+const excluded_dirs = [_][]const u8{
+    ".git",
+    ".zig-cache",
+    "zig-out",
+    ".claude/worktrees",
+    ".claude/tmp-agent",
+    ".claude/gate-preserved",
+};
+
+fn isExcludedDir(path: []const u8) bool {
+    var buf: [64]u8 = undefined;
+    if (path.len > buf.len) return false; // no excluded_dirs entry is this long; can't match
+    for (path, 0..) |c, i| buf[i] = if (c == '\\') '/' else c;
+    const norm = buf[0..path.len];
+    for (excluded_dirs) |p| if (std.mem.eql(u8, norm, p)) return true;
+    return false;
+}
+
+/// Every regular file under `dir`, `/`-normalized relative path, matching `pattern`, PRUNING
+/// `excluded_dirs` — the walk never descends into them at all (not a post-hoc filter), which is what
+/// also fixes the secondary "walks the whole `.zig-cache` on every glob-edit" slowness. Sorted so a
 /// glob-edit's expansion order — and therefore its reported outcomes — is deterministic across runs,
-/// since `Walker`'s own order is documented undefined.
+/// since the walker's own order is documented undefined.
 pub fn globFiles(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, pattern: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
@@ -410,9 +497,13 @@ pub fn globFiles(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, pattern: []const u
 
     var root = try dir.openDir(io, ".", .{ .iterate = true });
     defer root.close(io);
-    var walker = try root.walk(gpa);
+    var walker = try root.walkSelectively(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |ent| {
+        if (ent.kind == .directory) {
+            if (!isExcludedDir(ent.path)) try walker.enter(io, ent);
+            continue;
+        }
         if (ent.kind != .file) continue;
         const norm = try gpa.dupe(u8, ent.path);
         for (norm) |*c| {
@@ -436,7 +527,11 @@ pub const GlobExpansion = struct {
 
 /// Expand every `glob`-bearing edit into N concrete file-edits BEFORE validation, so `validate`
 /// and `applyToBuf` need no glob-awareness at all: per-file `count` strictness and whole-plan
-/// atomicity fall out of the EXISTING one-edit-per-file machinery for free.
+/// atomicity fall out of the EXISTING one-edit-per-file machinery for free. Deliberately no dedup
+/// here for overlapping globs (or a literal duplicate `file`): `validate` chains every edit
+/// targeting the same file against the PRECEDING one's output (01M125V5V), so two expanded edits
+/// sharing a `file` are already handled correctly downstream -- a dedup pass here would be a second,
+/// redundant place to keep that guarantee in sync.
 pub fn expandGlobs(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, plan: Plan) !GlobExpansion {
     var edits: std.ArrayList(Edit) = .empty;
     errdefer edits.deinit(gpa);
@@ -477,8 +572,14 @@ pub const verb_help = [_]VerbHelp{
     .{ .verb = "apply", .text =
     \\enixedit apply --plan <plan.json> [--dry-run]
     \\
-    \\Apply a JSON plan atomically. EVERY edit is validated before ANY file is written, so a plan that
-    \\is wrong in its sixth edit never half-applies its first five.
+    \\Apply a JSON plan atomically. EVERY edit is validated -- and, for edits sharing a file, chained
+    \\against each other's OUTPUT in plan order -- before ANY file is written, so a plan that is wrong
+    \\in its sixth edit never half-applies its first five, and two edits on the SAME file (a literal
+    \\duplicate `file`, or two `--glob`s whose matched sets overlap) can never validate against a
+    \\stale snapshot and then silently double-apply on disk. This is a VALIDATION guarantee, not an
+    \\I/O one: each surviving file is written exactly once, but a disk write failing partway through
+    \\that final pass (out of space, permissions) can still leave some files written and others not --
+    \\there is no cross-file filesystem transaction to fall back on.
     \\
     \\  {"edits":[{"file":"src/x.zig","op":"replace","find":"old","replace":"new","count":1}]}
     \\
@@ -487,7 +588,9 @@ pub const verb_help = [_]VerbHelp{
     \\  count  REQUIRED number of matches (default 1). An assertion, not a limit: any other number
     \\         fails the whole run. count:0 asserts ABSENCE -- an idempotence check. For
     \\         replace_between it counts REGIONS (see `enixedit help replace_between`), and for a
-    \\         glob-edit it is enforced PER FILE (see below), not summed across the set.
+    \\         glob-edit it is enforced PER FILE (see below), not summed across the set. When TWO
+    \\         edits target the same file, the second's count is checked against the FIRST's output,
+    \\         not the original file -- chaining is a supported feature, not just a non-crash.
     \\  glob   in place of `file`: discovers the file set instead of naming it (see below). Exactly
     \\         one of file/glob per edit.
     \\
@@ -499,7 +602,9 @@ pub const verb_help = [_]VerbHelp{
     \\expands into one concrete file-edit per match (`*` within a path segment, `**` across segments)
     \\BEFORE validation, so every existing guarantee applies unchanged: `count` is required PER FILE
     \\-- one matched file with the wrong count fails the WHOLE run, same as any other edit -- and a
-    \\glob matching ZERO files is its own refusal, never a silent no-op.
+    \\glob matching ZERO files is its own refusal, never a silent no-op. The walk NEVER descends into
+    \\`.git`, `.zig-cache`, `zig-out`, or `.claude/worktrees|tmp-agent|gate-preserved` -- a leading
+    \\`**` cannot reach another agent's live worktree or a build artifact, no opt-out.
     },
     .{ .verb = "replace", .text =
     \\enixedit replace --file <f>|--glob <g> --find <s> --to <s> [--count N] [--dry-run]
@@ -942,12 +1047,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var outcomes: []Outcome = &.{};
-    var validate_ok = true;
+    var vres: ValidateResult = .{ .ok = true, .files = .empty };
     if (expanded.edits.len != 0) {
         outcomes = try gpa.alloc(Outcome, expanded.edits.len);
-        validate_ok = try validate(io, gpa, cwd, expanded, outcomes);
+        vres = try validate(io, gpa, cwd, expanded, outcomes);
     }
-    const all_ok = expansion.empty.items.len == 0 and validate_ok;
+    const all_ok = expansion.empty.items.len == 0 and vres.ok;
 
     for (outcomes) |o| {
         if (!o.ok) nfail += 1;
@@ -970,14 +1075,13 @@ pub fn main(init: std.process.Init) !void {
         try out.writeAll(report.items);
         return;
     }
-    for (expanded.edits) |e| {
-        const src = try cwd.readFileAlloc(io, e.file, gpa, .limited(64 << 20));
-        defer gpa.free(src);
-        const next = try applyToBuf(gpa, src, e);
-        defer gpa.free(next);
-        try cwd.writeFile(io, .{ .sub_path = e.file, .data = next });
+    // ONE write per distinct FILE (not per edit): `vres.files` already holds each file's content
+    // with every edit that targeted it folded in, in order, by `validate` -- there is no separate
+    // read-modify-write pass here to re-diverge from what was validated (01M125V5V).
+    for (vres.files.items) |fr| {
+        try cwd.writeFile(io, .{ .sub_path = fr.file, .data = fr.data });
     }
-    const done = try std.fmt.bufPrint(&line, "enixedit: applied {d} edit(s).\n", .{expanded.edits.len});
+    const done = try std.fmt.bufPrint(&line, "enixedit: applied {d} edit(s) across {d} file(s).\n", .{ expanded.edits.len, vres.files.items.len });
     try report.appendSlice(gpa, done);
     try out.writeAll(report.items);
 }
@@ -985,6 +1089,18 @@ pub fn main(init: std.process.Init) !void {
 // ---- tests --------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+/// Test helper: run `validate`, free every returned buffer immediately, and hand back just the
+/// bool. Most `validate` tests below only care about `.ok` plus the `out` outcomes array they
+/// already pass in; this keeps those assertions one-line even though `validate` now also returns
+/// owned per-file buffers (needed by the tests that DO inspect final content -- see the
+/// same-file-chaining tests, which call `validate` directly instead).
+fn validOk(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !bool {
+    var r = try validate(io, gpa, dir, plan, out);
+    for (r.files.items) |f| gpa.free(f.data);
+    r.files.deinit(gpa);
+    return r.ok;
+}
 
 test "every verb has a --help entry (structural, not aspirational)" {
     // trk's lesson: agents type `<tool> <verb> --help` reflexively, and a verb without an entry
@@ -1050,11 +1166,11 @@ test "validate: wrong match count is refused in BOTH directions; count:0 asserts
     var out: [1]Outcome = undefined;
     // TOO MANY, then TOO FEW -- verifying only one direction leaves the silent-no-op half unproven,
     // and the two failures are opposites.
-    try testing.expect(!try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "x", .count = 1 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "x", .count = 1 }} }, &out));
     try testing.expectEqual(@as(usize, 3), out[0].matches);
-    try testing.expect(!try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "zzz", .count = 1 }} }, &out));
-    try testing.expect(try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "x", .count = 3 }} }, &out));
-    try testing.expect(try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "gone", .count = 0 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "zzz", .count = 1 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "x", .count = 3 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "gone", .count = 0 }} }, &out));
 }
 
 test "validate: an unsupported regex is a FAILED edit with a reason, never a guess" {
@@ -1064,7 +1180,7 @@ test "validate: an unsupported regex is a FAILED edit with a reason, never a gue
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "abab" });
     var out: [1]Outcome = undefined;
-    try testing.expect(!try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .regex, .find = "(ab)+", .count = 1 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .regex, .find = "(ab)+", .count = 1 }} }, &out));
     try testing.expect(std.mem.indexOf(u8, out[0].note, "unsupported") != null);
 }
 
@@ -1078,7 +1194,7 @@ test "validate is WHOLE-PLAN: one bad edit condemns the run so nothing half-appl
     var out: [2]Outcome = undefined;
     // A good LEADING edit must not buy a partial apply -- that atomicity is what separates this from
     // the inline Python it replaces, where edit 1 lands and edit 2 throws.
-    try testing.expect(!try validate(io, gpa, tmp.dir, .{ .edits = &.{
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{
         .{ .file = "a.txt", .find = "alpha", .count = 1 },
         .{ .file = "b.txt", .find = "MISSING", .count = 1 },
     } }, &out));
@@ -1087,6 +1203,68 @@ test "validate is WHOLE-PLAN: one bad edit condemns the run so nothing half-appl
     const still = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(1024));
     defer gpa.free(still);
     try testing.expectEqualStrings("alpha", still);
+}
+
+// ---- 01M125V5V: two edits on the SAME FILE chain in-memory instead of half-applying -------------
+
+test "validate: 01M125V5V's concrete half-apply plan is now a clean REFUSAL, and NOTHING is written" {
+    // The exact failure from the defect: a.txt = "foo bar", edit 1 replaces "foo"->"bar"
+    // (count:1, correct against the ORIGINAL), edit 2 asserts "bar"->"baz" count:1. Under the
+    // old shape both edits validated against the untouched original (each seeing exactly one match)
+    // and then edit 2's own apply pass re-read edit 1's already-written "bar bar" and rewrote BOTH
+    // "bar"s to "baz" -- a plan that asserted a single-site edit produced two. Chained correctly,
+    // edit 2 is checked against edit 1's OUTPUT ("bar bar" has TWO "bar"s), so count:1 is genuinely
+    // wrong and the whole plan must refuse -- not guess, not half-apply.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo bar" });
+    var out: [2]Outcome = undefined;
+    var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 },
+        .{ .file = "a.txt", .find = "bar", .replace = "baz", .count = 1 },
+    } }, &out);
+    defer {
+        for (res.files.items) |f| gpa.free(f.data);
+        res.files.deinit(gpa);
+    }
+    try testing.expect(!res.ok);
+    try testing.expect(out[0].ok); // edit 1 alone is a genuine match against the original
+    try testing.expect(!out[1].ok);
+    // Load-bearing: matches=2, not 1 -- proof edit 2 was checked against edit 1's OWN OUTPUT
+    // ("bar bar"), not a fresh independent read of the untouched disk file (the old, broken shape).
+    try testing.expectEqual(@as(usize, 2), out[1].matches);
+    // `validate` never writes; assert the file on disk is BYTE-IDENTICAL to before the run, not
+    // merely that the run reported failure.
+    const still = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(1024));
+    defer gpa.free(still);
+    try testing.expectEqualStrings("foo bar", still);
+}
+
+test "validate: two edits on the SAME FILE chain correctly and succeed when count is asserted against the evolving buffer" {
+    // The healthy case the fix must NOT break: same-file chaining is a supported feature, not merely
+    // "does not corrupt". Edit 2 correctly asserts count:2 against what edit 1 actually produces.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo bar" });
+    var out: [2]Outcome = undefined;
+    var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 },
+        .{ .file = "a.txt", .find = "bar", .replace = "baz", .count = 2 },
+    } }, &out);
+    defer {
+        for (res.files.items) |f| gpa.free(f.data);
+        res.files.deinit(gpa);
+    }
+    try testing.expect(res.ok);
+    try testing.expect(out[0].ok);
+    try testing.expect(out[1].ok);
+    try testing.expectEqual(@as(usize, 1), res.files.items.len);
+    try testing.expectEqualStrings("a.txt", res.files.items[0].file);
+    try testing.expectEqualStrings("baz baz", res.files.items[0].data);
 }
 
 const CONFLICT = "top\n<<<<<<< HEAD\nmine\n=======\nyours\n>>>>>>> branch\nbottom\n";
@@ -1196,9 +1374,9 @@ test "validate .replace_between: count is a REGION count, and count:0 asserts ab
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "STARTxENDySTARTzEND" });
     var out: [1]Outcome = undefined;
-    try testing.expect(try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 2 }} }, &out));
-    try testing.expect(!try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 1 }} }, &out));
-    try testing.expect(try validate(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "NOPE", .until = "END", .count = 0 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 2 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 1 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "NOPE", .until = "END", .count = 0 }} }, &out));
 }
 
 // ---- --glob: file discovery, and its per-file count ruling ----------------------------------------
@@ -1248,6 +1426,59 @@ test "globFiles: discovers matches under cwd, ** crossing directories, sorted de
     try testing.expectEqualStrings("sub/b.zig", files[1]);
 }
 
+test "globFiles: 01M125V5Z -- a leading ** NEVER reaches .claude/worktrees, .zig-cache or zig-out, but DOES reach a legitimate dot-dir child like .claude/skills" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Stand-in for a live fan-out wave: a whole second checkout of this same repo nested under
+    // .claude/worktrees, plus the other two excluded dirs and a build artifact tree.
+    try tmp.dir.createDirPath(io, ".claude/worktrees/agent-1/tools/enixedit");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/worktrees/agent-1/tools/enixedit/main.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, ".claude/tmp-agent");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/tmp-agent/scratch.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, ".claude/gate-preserved");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/gate-preserved/evidence.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, ".zig-cache/o");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/o/x.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, "zig-out/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/y.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, ".git/objects");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/objects/z.zig", .data = "1" });
+
+    // A real, TRACKED dot-dir an agent legitimately glob-edits (skill authoring), which a blanket
+    // "skip every dot-dir" rule would have wrongly excluded too.
+    try tmp.dir.createDirPath(io, ".claude/skills");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/skills/foo.zig", .data = "1" });
+
+    // The ordinary source tree, which must still be found.
+    try tmp.dir.writeFile(io, .{ .sub_path = "real.zig", .data = "1" });
+
+    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig");
+    for (files) |f| {
+        try testing.expect(!std.mem.startsWith(u8, f, ".claude/worktrees/"));
+        try testing.expect(!std.mem.startsWith(u8, f, ".claude/tmp-agent/"));
+        try testing.expect(!std.mem.startsWith(u8, f, ".claude/gate-preserved/"));
+        try testing.expect(!std.mem.startsWith(u8, f, ".zig-cache/"));
+        try testing.expect(!std.mem.startsWith(u8, f, "zig-out/"));
+        try testing.expect(!std.mem.startsWith(u8, f, ".git/"));
+    }
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqualStrings(".claude/skills/foo.zig", files[0]);
+    try testing.expectEqualStrings("real.zig", files[1]);
+}
+
+test "isExcludedDir: exact-path match only -- a directory merely PREFIXED by an excluded name is not excluded" {
+    try testing.expect(isExcludedDir(".git"));
+    try testing.expect(isExcludedDir(".claude/worktrees"));
+    try testing.expect(!isExcludedDir(".claude"));
+    try testing.expect(!isExcludedDir(".claude/skills"));
+    try testing.expect(!isExcludedDir("zig-out-old")); // name PREFIX, not the real dir
+}
+
 test "expandGlobs + validate: count is enforced PER FILE -- one matched file with the wrong count refuses the WHOLE plan" {
     // The rejected alternative (aggregate count across the matched set) would let a.txt's TWO matches
     // and b.txt's ONE match average out to something that could pass; per-file strictness means
@@ -1268,7 +1499,7 @@ test "expandGlobs + validate: count is enforced PER FILE -- one matched file wit
     try testing.expectEqual(@as(usize, 2), expansion.edits.items.len);
 
     var out: [2]Outcome = undefined;
-    const ok = try validate(io, gpa, tmp.dir, .{ .edits = expansion.edits.items }, &out);
+    const ok = try validOk(io, gpa, tmp.dir, .{ .edits = expansion.edits.items }, &out);
     try testing.expect(!ok);
     var saw_fail_a = false;
     for (out) |o| {
