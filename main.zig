@@ -187,13 +187,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--count") and i + 1 < argv.len) {
             i += 1;
             f_count = std.fmt.parseInt(usize, argv[i], 10) catch {
-                try err_out.writeAll("enixedit: --count must be a non-negative integer\n"); try err_out.flush();
+                try err_out.writeAll("enixedit: --count must be a non-negative integer\n");
+                try err_out.flush();
                 std.process.exit(2);
             };
         } else {
             var buf: [256]u8 = undefined;
             const m = try std.fmt.bufPrint(&buf, "enixedit: unknown argument '{s}'\n", .{a});
-            try err_out.writeAll(m); try err_out.flush();
+            try err_out.writeAll(m);
+            try err_out.flush();
             std.process.exit(2);
         }
     }
@@ -203,19 +205,22 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, verb, "apply")) {
         const p = plan_path orelse {
-            try err_out.writeAll("enixedit apply: --plan <file.json> is required\n"); try err_out.flush();
+            try err_out.writeAll("enixedit apply: --plan <file.json> is required\n");
+            try err_out.flush();
             std.process.exit(2);
         };
         const text = cwd.readFileAlloc(io, p, gpa, .limited(16 << 20)) catch {
             var buf: [512]u8 = undefined;
             const m = try std.fmt.bufPrint(&buf, "enixedit: cannot read plan '{s}'\n", .{p});
-            try err_out.writeAll(m); try err_out.flush();
+            try err_out.writeAll(m);
+            try err_out.flush();
             std.process.exit(2);
         };
         const parsed = std.json.parseFromSlice(Plan, gpa, text, .{}) catch |err| {
             var buf: [512]u8 = undefined;
             const m = try std.fmt.bufPrint(&buf, "enixedit: plan '{s}' is not valid JSON ({s})\n", .{ p, @errorName(err) });
-            try err_out.writeAll(m); try err_out.flush();
+            try err_out.writeAll(m);
+            try err_out.flush();
             std.process.exit(2);
         };
         plan = parsed.value;
@@ -223,23 +228,27 @@ pub fn main(init: std.process.Init) !void {
         // Sugar: desugars to a one-edit plan so there is exactly ONE execution path, and the strict
         // validation below cannot be bypassed by taking the "simple" route.
         const file = f_file orelse {
-            try err_out.writeAll("enixedit replace: --file is required\n"); try err_out.flush();
+            try err_out.writeAll("enixedit replace: --file is required\n");
+            try err_out.flush();
             std.process.exit(2);
         };
         const find = f_find orelse {
-            try err_out.writeAll("enixedit replace: --find is required\n"); try err_out.flush();
+            try err_out.writeAll("enixedit replace: --find is required\n");
+            try err_out.flush();
             std.process.exit(2);
         };
         const one = try gpa.alloc(Edit, 1);
         one[0] = .{ .file = file, .op = .replace, .find = find, .replace = f_to, .count = f_count };
         plan = .{ .edits = one };
     } else {
-        try err_out.writeAll(usage ++ "\n"); try err_out.flush();
+        try err_out.writeAll(usage ++ "\n");
+        try err_out.flush();
         std.process.exit(2);
     }
 
     if (plan.edits.len == 0) {
-        try err_out.writeAll("enixedit: plan contains no edits\n"); try err_out.flush();
+        try err_out.writeAll("enixedit: plan contains no edits\n");
+        try err_out.flush();
         std.process.exit(2);
     }
 
@@ -260,13 +269,15 @@ pub fn main(init: std.process.Init) !void {
     if (!all_ok) {
         const t = try std.fmt.bufPrint(&line, "enixedit: REFUSED — {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail});
         try report.appendSlice(gpa, t);
-        try err_out.writeAll(report.items); try err_out.flush();
+        try err_out.writeAll(report.items);
+        try err_out.flush();
         std.process.exit(1);
     }
 
     if (dry_run) {
         try report.appendSlice(gpa, "enixedit: DRY RUN — all edits validated; nothing written.\n");
-        try out.writeAll(report.items); try out.flush();
+        try out.writeAll(report.items);
+        try out.flush();
         return;
     }
 
@@ -281,7 +292,8 @@ pub fn main(init: std.process.Init) !void {
     }
     const done = try std.fmt.bufPrint(&line, "enixedit: applied {d} edit(s).\n", .{plan.edits.len});
     try report.appendSlice(gpa, done);
-    try out.writeAll(report.items); try out.flush();
+    try out.writeAll(report.items);
+    try out.flush();
 }
 
 // ---- tests --------------------------------------------------------------------------------------
