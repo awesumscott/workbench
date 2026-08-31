@@ -476,12 +476,66 @@ const excluded_dirs = [_][]const u8{
     ".claude/gate-preserved",
 };
 
+/// One `/`- or `\`-separated path segment at a time, skipping empty ones so a leading `./`, a
+/// trailing `/`, a `//`, and a Windows-shaped `annex\prism\zig-out` all iterate identically.
+const SegIter = struct {
+    rest: []const u8,
+
+    fn isSep(c: u8) bool {
+        return c == '/' or c == '\\';
+    }
+
+    /// Advance `rest` to the start of the next segment; false when the path is exhausted.
+    fn seek(self: *SegIter) bool {
+        while (self.rest.len > 0 and isSep(self.rest[0])) self.rest = self.rest[1..];
+        return self.rest.len > 0;
+    }
+
+    fn next(self: *SegIter) ?[]const u8 {
+        if (!self.seek()) return null;
+        var i: usize = 0;
+        while (i < self.rest.len and !isSep(self.rest[i])) i += 1;
+        defer self.rest = self.rest[i..];
+        return self.rest[0..i];
+    }
+};
+
+/// Does `pat`'s segment sequence match `path`'s segments starting at segment `0`?
+fn matchesSegsAt(path: []const u8, pat: []const u8) bool {
+    var pi: SegIter = .{ .rest = pat };
+    var si: SegIter = .{ .rest = path };
+    while (pi.next()) |ps| {
+        const ss = si.next() orelse return false;
+        if (!std.mem.eql(u8, ps, ss)) return false;
+    }
+    return true;
+}
+
+/// Is this directory one the walk must never enter?
+///
+/// Matching is SEGMENT-ALIGNED, never substring: `zig-out-old` and `my-zig-out` are ordinary source
+/// directories and stay walkable. Two shapes, mirroring `.gitignore`'s own rule exactly (which is
+/// what the list is transcribed from):
+///
+///   * a BARE name (`.git`, `.zig-cache`, `zig-out`) matches at ANY depth — `.gitignore`'s `zig-out/`
+///     is likewise unanchored. This is 01M16AP06: the original matcher compared the whole relative
+///     path with `mem.eql`, so exclusion was root-anchored and `annex/prism/zig-out` —
+///     `annex/prism` is a sub-project with its own build outputs — was walked and writable by a `**`
+///     glob-edit. A write into a build tree silently rewrites generated artifacts; a write into
+///     `.zig-cache` corrupts content-addressed state the compiler trusts to decide what to rebuild.
+///   * a '/'-BEARING entry (`.claude/worktrees`) stays ROOT-ANCHORED, because a `.gitignore` pattern
+///     containing a slash is anchored to the file's directory. Nothing is lost: the only way a
+///     nested `.claude/worktrees` exists is inside another checkout, which is itself under the
+///     root-level `.claude/worktrees` and therefore already pruned before the walk gets there.
 fn isExcludedDir(path: []const u8) bool {
-    var buf: [64]u8 = undefined;
-    if (path.len > buf.len) return false; // no excluded_dirs entry is this long; can't match
-    for (path, 0..) |c, i| buf[i] = if (c == '\\') '/' else c;
-    const norm = buf[0..path.len];
-    for (excluded_dirs) |p| if (std.mem.eql(u8, norm, p)) return true;
+    for (excluded_dirs) |p| {
+        if (std.mem.indexOfScalar(u8, p, '/') != null) {
+            if (matchesSegsAt(path, p)) return true;
+            continue;
+        }
+        var it: SegIter = .{ .rest = path };
+        while (it.next()) |seg| if (std.mem.eql(u8, seg, p)) return true;
+    }
     return false;
 }
 
@@ -1471,12 +1525,73 @@ test "globFiles: 01M125V5Z -- a leading ** NEVER reaches .claude/worktrees, .zig
     try testing.expectEqualStrings("real.zig", files[1]);
 }
 
-test "isExcludedDir: exact-path match only -- a directory merely PREFIXED by an excluded name is not excluded" {
+test "isExcludedDir: segment-aligned match only -- a directory merely PREFIXED by an excluded name is not excluded" {
     try testing.expect(isExcludedDir(".git"));
     try testing.expect(isExcludedDir(".claude/worktrees"));
     try testing.expect(!isExcludedDir(".claude"));
     try testing.expect(!isExcludedDir(".claude/skills"));
     try testing.expect(!isExcludedDir("zig-out-old")); // name PREFIX, not the real dir
+}
+
+test "isExcludedDir: 01M16AP06 -- a bare name is DEPTH-INDEPENDENT, a multi-segment entry stays root-anchored (gitignore parity)" {
+    // EXCLUDES: the nested build dirs the root-anchored matcher walked straight into.
+    try testing.expect(isExcludedDir("annex/prism/zig-out"));
+    try testing.expect(isExcludedDir("annex/prism/.zig-cache"));
+    try testing.expect(isExcludedDir("annex/prism/.git"));
+    try testing.expect(isExcludedDir("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/zig-out")); // past the old 64-byte cap
+    try testing.expect(isExcludedDir("zig-out/bin")); // an excluded name as an ANCESTOR, not just the leaf
+    try testing.expect(isExcludedDir("annex\\prism\\zig-out")); // backslashes normalize the same as at root
+
+    // INCLUDES: ordinary source dirs, including ones whose names merely resemble an excluded entry,
+    // at the SAME nesting depth. Without these the exclusion could be "return true" and still pass.
+    try testing.expect(!isExcludedDir("annex/prism/src"));
+    try testing.expect(!isExcludedDir("annex/prism/zig-out-old")); // segment PREFIX
+    try testing.expect(!isExcludedDir("annex/prism/my-zig-out")); // segment SUFFIX
+    try testing.expect(!isExcludedDir("annex/zig-outer/prism"));
+    try testing.expect(!isExcludedDir("annex/prism/.zig-cache-notes"));
+
+    // A '/'-bearing entry keeps .gitignore's own rule: `.claude/worktrees/` is anchored to the repo
+    // root, so a `.claude/worktrees` appearing INSIDE some other directory is not it.
+    try testing.expect(!isExcludedDir("annex/prism/.claude/worktrees"));
+    try testing.expect(!isExcludedDir("worktrees"));
+}
+
+test "globFiles: 01M16AP06 -- a leading ** never reaches a NESTED zig-out/.zig-cache (annex/prism), but still reaches nested source and lookalike dirs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // The in-tree instance: annex/prism is a sub-project with its OWN build outputs. Under the
+    // root-anchored matcher every file below was discovered and therefore glob-EDITABLE.
+    try tmp.dir.createDirPath(io, "annex/prism/zig-out/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annex/prism/zig-out/bin/gen.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, "annex/prism/.zig-cache/o/deadbeef");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annex/prism/.zig-cache/o/deadbeef/cached.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, "annex/prism/.git/objects");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annex/prism/.git/objects/obj.zig", .data = "1" });
+
+    // The OTHER direction: nested source, and two lookalikes whose names only PREFIX/SUFFIX an
+    // excluded name. A matcher that excluded by substring — or by "any dot-dir" — would eat these.
+    try tmp.dir.createDirPath(io, "annex/prism/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annex/prism/src/prism.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, "annex/prism/zig-out-old");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annex/prism/zig-out-old/keep.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, "annex/prism/.zig-cache-notes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "annex/prism/.zig-cache-notes/keep.zig", .data = "1" });
+
+    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig");
+    for (files) |f| {
+        try testing.expect(std.mem.indexOf(u8, f, "/zig-out/") == null);
+        try testing.expect(std.mem.indexOf(u8, f, "/.zig-cache/") == null);
+        try testing.expect(std.mem.indexOf(u8, f, "/.git/") == null);
+    }
+    try testing.expectEqual(@as(usize, 3), files.len);
+    try testing.expectEqualStrings("annex/prism/.zig-cache-notes/keep.zig", files[0]);
+    try testing.expectEqualStrings("annex/prism/src/prism.zig", files[1]);
+    try testing.expectEqualStrings("annex/prism/zig-out-old/keep.zig", files[2]);
 }
 
 test "expandGlobs + validate: count is enforced PER FILE -- one matched file with the wrong count refuses the WHOLE plan" {
