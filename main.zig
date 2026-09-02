@@ -801,12 +801,27 @@ pub fn main(init: std.process.Init) !void {
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
 
+    // STREAMING, not the default positional `writer()` — the same load-bearing choice enixdeploy's
+    // `main` documents at length (01M1G7F9K, measured 2026-09-02; enixnet-zig's `sink.zig` carries
+    // the full argument). `Io.File.writer()` writes POSITIONALLY: each writer owns a `pos` starting
+    // at 0 and issues `pwrite`. On a TTY or a pipe that silently degrades to streaming, so the bug
+    // is invisible; under `> log 2>&1` both fds are ONE regular file and `out` and `err_out` each
+    // overwrite the other from offset 0. Constructing them once does not help — the collision is
+    // BETWEEN the two writers.
+    //
+    // enixedit measures clean today only because no single invocation puts bytes on both streams
+    // (the report goes to `err_out` and exits, or to `out` and returns) and every failure is an
+    // explicit message plus `std.process.exit`, so no `error:` return trace ever reaches fd 2.
+    // Both are accidents of the current control flow, not invariants: one warning printed beside a
+    // report, or one `try` propagating out of `main`, reproduces 01M1G7F9K with no test that would
+    // notice. Streaming removes the trap rather than documenting it, and costs nothing here —
+    // single-threaded diagnostics, never the concurrent positional writes positional mode exists for.
     var out_buf: [4096]u8 = undefined;
-    var out_w = Io.File.stdout().writer(io, &out_buf);
+    var out_w = Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &out_w.interface;
     defer out.flush() catch {};
     var err_buf: [4096]u8 = undefined;
-    var err_w = Io.File.stderr().writer(io, &err_buf);
+    var err_w = Io.File.stderr().writerStreaming(io, &err_buf);
     const err_out = &err_w.interface;
     defer err_out.flush() catch {};
 
