@@ -10,6 +10,7 @@ const std = @import("std");
 const Io = std.Io;
 const edt = @import("edt");
 const edit = edt.edit;
+const config = @import("config");
 
 const usage =
     \\edt — strict bulk edits (docs/design.md)
@@ -67,6 +68,88 @@ fn renderApply(gpa: std.mem.Allocator, out: *Io.Writer, err_out: *Io.Writer, lin
     const done = try std.fmt.bufPrint(line, "edt: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len });
     try report.appendSlice(gpa, done);
     try out.writeAll(report.items);
+}
+
+// ---- `.workbench.json` `edt.exclude` discovery (docs/server.md "Config") ------------------------
+//
+// The hard cutover off edt's own pre-unification `.edt-exclude.json` (Enix 01M2JMMNH, built with
+// 01M2HQBYF part 2): the CLI now reads project excludes the same way the MCP `edt_*` tools do
+// (`edt_tools.zig`'s `configExcludes`) -- walk up from the call's own root to the first enclosing
+// work tree top (`config.findWorkTreeTop`),
+// read `.workbench.json` there strictly (`config.loadProjectConfig`), and rebase its raw
+// `edt.exclude` entries onto the call's root (`config.rebaseExcludesForRoot`).
+//
+// The CLI's "root" is implicit (it has no `--root` flag; every path is relative to the process cwd),
+// so it is derived here: the process cwd ordinarily, or -- when the call names exactly one target
+// via a bare `--file` (never `--glob`, which discovers its own file set FROM cwd) -- that file's own
+// directory. This matters even for a verb that never consults excludes at all (`--file` edits do
+// not walk a directory tree), because config discovery is strict on every read: a malformed
+// `.workbench.json` anywhere up from the CALL'S root is a hard error, so which tree gets discovered
+// changes which config file's well-formedness is on the hook.
+
+/// The call's own root per the rule above: `single_file`'s directory when set, else `cwd_abs`.
+/// `cwd_abs` and the returned path are both absolute, `gpa`-owned (arena in this CLI, so never
+/// freed individually).
+fn resolveCallRoot(gpa: std.mem.Allocator, cwd_abs: []const u8, single_file: ?[]const u8) ![]const u8 {
+    const target = single_file orelse return cwd_abs;
+    const abs_file = if (std.fs.path.isAbsolute(target))
+        try gpa.dupe(u8, target)
+    else
+        try std.fs.path.resolve(gpa, &.{ cwd_abs, target });
+    return std.fs.path.dirname(abs_file) orelse cwd_abs;
+}
+
+/// `loadExtraExcludesOutcome`'s result: `ok` (possibly empty) excludes; `refused` for a malformed
+/// `.workbench.json` (docs/server.md "strict on every read" -- the CLI's exit-1 REFUSED class,
+/// exactly like a count mismatch); `failed` for anything else (an I/O error resolving the work tree
+/// or reading the file, or an allocation failure) -- the CLI's ordinary exit-2 usage-class failure.
+/// Split from the exit-driving wrapper below purely so this decision logic is unit-testable without
+/// a live `std.process.exit` call.
+const ExcludeLoadOutcome = union(enum) {
+    ok: []const []const u8,
+    refused: []const u8,
+    failed: []const u8,
+};
+
+/// Computes `call_root_abs`'s effective `edt.exclude` list per the module doc comment above, never
+/// calling `std.process.exit` itself. No work tree found, or a work tree with no `.workbench.json`,
+/// is not an error -- `ok` with an empty list, meaning "no project excludes beyond the built-in set".
+fn loadExtraExcludesOutcome(io: Io, gpa: std.mem.Allocator, call_root_abs: []const u8) !ExcludeLoadOutcome {
+    const tree_top = config.findWorkTreeTop(io, gpa, call_root_abs) catch |e| {
+        return .{ .failed = try std.fmt.allocPrint(gpa, "cannot resolve work tree for '{s}': {s}", .{ call_root_abs, @errorName(e) }) };
+    } orelse return .{ .ok = &[_][]const u8{} };
+
+    const result = config.loadProjectConfig(io, gpa, tree_top) catch |e| {
+        return .{ .failed = try std.fmt.allocPrint(gpa, "cannot read '{s}{c}{s}': {s}", .{ tree_top, std.fs.path.sep, config.project_config_filename, @errorName(e) }) };
+    };
+    const cfg = switch (result) {
+        .ok => |c| c,
+        .invalid => |p| return .{ .refused = try std.fmt.allocPrint(gpa, "config {s} (key '{s}'): {s}", .{ p.file, p.key, p.detail }) },
+    };
+    const rebased = config.rebaseExcludesForRoot(gpa, cfg.edt_exclude, tree_top, call_root_abs) catch |e| {
+        return .{ .failed = try std.fmt.allocPrint(gpa, "cannot rebase excludes: {s}", .{@errorName(e)}) };
+    };
+    return .{ .ok = rebased };
+}
+
+/// The CLI-facing wrapper: prints `loadExtraExcludesOutcome`'s refusal/failure and exits exactly
+/// like every other CLI error path (`refused` -> REFUSED, stderr, exit 1; `failed` -> exit 2).
+fn loadExtraExcludes(io: Io, gpa: std.mem.Allocator, err_out: *Io.Writer, call_root_abs: []const u8) ![]const []const u8 {
+    return switch (try loadExtraExcludesOutcome(io, gpa, call_root_abs)) {
+        .ok => |ex| ex,
+        .refused => |msg| {
+            const m = try std.fmt.allocPrint(gpa, "edt: REFUSED -- {s}\n", .{msg});
+            try err_out.writeAll(m);
+            try err_out.flush();
+            std.process.exit(1);
+        },
+        .failed => |msg| {
+            const m = try std.fmt.allocPrint(gpa, "edt: {s}\n", .{msg});
+            try err_out.writeAll(m);
+            try err_out.flush();
+            std.process.exit(2);
+        },
+    };
 }
 
 // ---- driver -------------------------------------------------------------------------------------
@@ -202,11 +285,21 @@ pub fn main(init: std.process.Init) !void {
     const cwd = Io.Dir.cwd();
     var line: [2048]u8 = undefined;
 
-    // Project-specific glob-excludes (01M2GMJN0): read once per invocation from the CWD a caller
-    // runs `edt` in -- ordinarily the repo root, since that's where every glob-edit is already
-    // relative to. Absent file -> empty, meaning "no project excludes beyond the built-in
-    // .git/.zig-cache/zig-out set", not an error.
-    const extra_excludes = edit.loadExcludeConfig(io, gpa, cwd) catch &[_][]const u8{};
+    // Project-specific glob-excludes (01M2GMJN0; `.workbench.json`'s unified `edt.exclude`,
+    // 01M2JMMNH/01M2HQBYF): the call's root is `f_file`'s own directory when a single `--file` names
+    // the call's one target (never alongside `--glob`), else the process cwd -- see the discovery
+    // helpers above.
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_abs_raw = cwd.realPath(io, &cwd_buf) catch |err| {
+        const m = try std.fmt.bufPrint(&line, "edt: cannot resolve the current directory: {s}\n", .{@errorName(err)});
+        try err_out.writeAll(m);
+        try err_out.flush();
+        std.process.exit(2);
+    };
+    const cwd_abs = try gpa.dupe(u8, cwd_abs_raw);
+    const single_file = if (f_glob == null) f_file else null;
+    const call_root_abs = try resolveCallRoot(gpa, cwd_abs, single_file);
+    const extra_excludes = try loadExtraExcludes(io, gpa, err_out, call_root_abs);
 
     if (std.mem.eql(u8, verb, "conflict")) {
         const file = f_file orelse {
@@ -417,6 +510,112 @@ test "wantsHelp finds the flag anywhere in the args" {
     try std.testing.expect(wantsHelp(&.{ "--file", "x", "--help" }));
     try std.testing.expect(wantsHelp(&.{"-h"}));
     try std.testing.expect(!wantsHelp(&.{ "--file", "x" }));
+}
+
+// ---- `.workbench.json` `edt.exclude` discovery (the hard cutover, 01M2JMMNH/01M2HQBYF) ----------
+
+const testing = std.testing;
+
+fn realTmpPath(gpa: std.mem.Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    return gpa.dupe(u8, buf[0..n]);
+}
+
+test "loadExtraExcludesOutcome: the CLI honours a .workbench.json exclude" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"edt\":{\"exclude\":[\"excluded_dir\"]}}" });
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const outcome = try loadExtraExcludesOutcome(io, arena_state.allocator(), root);
+    try testing.expect(outcome == .ok);
+    try testing.expectEqual(@as(usize, 1), outcome.ok.len);
+    try testing.expectEqualStrings("excluded_dir", outcome.ok[0]);
+}
+
+test "loadExtraExcludesOutcome: a LONE .edt-exclude.json is NOT honoured -- proves the cutover" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    // ONLY the legacy file, naming the exact pre-unification filename -- no `.workbench.json` at all.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".edt-exclude.json", .data = "{\"exclude\":[\"excluded_dir\"]}" });
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const outcome = try loadExtraExcludesOutcome(io, arena_state.allocator(), root);
+    try testing.expect(outcome == .ok);
+    try testing.expectEqual(@as(usize, 0), outcome.ok.len);
+}
+
+test "loadExtraExcludesOutcome: a malformed .workbench.json is refused, naming the file and key" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"edt\":{\"exclude\":5}}" });
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const outcome = try loadExtraExcludesOutcome(io, arena_state.allocator(), root);
+    try testing.expect(outcome == .refused);
+    try testing.expect(std.mem.indexOf(u8, outcome.refused, ".workbench.json") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.refused, "edt.exclude") != null);
+}
+
+test "resolveCallRoot + loadExtraExcludesOutcome: anchoring is rebased for a subdirectory call" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDirPath(io, ".claude");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"edt\":{\"exclude\":[\".claude/worktrees\"]}}" });
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const gp = arena_state.allocator();
+
+    // A --glob call rooted at `.claude` (single_file = null: the call root falls back to cwd, which
+    // this test sets to the subdirectory directly, mirroring a caller invoking `edt` from there).
+    const sub_root = try std.fs.path.join(gp, &.{ root, ".claude" });
+    const outcome = try loadExtraExcludesOutcome(io, gp, sub_root);
+    try testing.expect(outcome == .ok);
+    try testing.expectEqual(@as(usize, 1), outcome.ok.len);
+    // Rebased onto the subdirectory root: ".claude/worktrees" (anchored at the tree top) becomes the
+    // subdirectory-relative "worktrees", per config.rebaseExcludesForRoot's own rule.
+    try testing.expectEqualStrings("worktrees", outcome.ok[0]);
+}
+
+test "resolveCallRoot: a single --file's own directory is the call root, not cwd" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const gp = arena_state.allocator();
+
+    const cwd_abs = "/repo";
+    // A relative --file under a subdirectory: the call root is that subdirectory, joined onto cwd.
+    const root1 = try resolveCallRoot(gp, cwd_abs, "sub/dir/file.zig");
+    try testing.expectEqualStrings("/repo/sub/dir", root1);
+
+    // No --file (a --glob or --plan call): the call root is cwd itself.
+    const root2 = try resolveCallRoot(gp, cwd_abs, null);
+    try testing.expectEqualStrings(cwd_abs, root2);
 }
 
 // The `edit`/`rx` test-reachability forcer moved to `edt.zig` (the library's own module root) as
