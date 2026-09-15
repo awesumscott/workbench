@@ -1,4 +1,4 @@
-//! A deliberately SMALL regex matcher for enixedit's `regex` op.
+//! A deliberately SMALL regex matcher for edt's `regex` op.
 //!
 //! WHY A SUBSET AND NOT A REAL ENGINE (measured 2026-08-26 over 14,446 real Bash calls): of 104
 //! regex-using edits in the corpus -- 67 `sed -i` plus 37 python `re.sub` bodies -- only **5** use a
@@ -13,7 +13,7 @@
 //!
 //! WHAT IS REFUSED, LOUDLY: `(`, `)`, `|`, `{`, and backreferences. A pattern using them is an ERROR,
 //! never a silent mis-parse -- if the engine quietly treated `(ab)+` as a literal paren the caller
-//! would get a confidently wrong edit, which is precisely the failure enixedit exists to prevent.
+//! would get a confidently wrong edit, which is precisely the failure edt exists to prevent.
 //! Refusing is also what keeps the subset honest: nobody can believe they have more engine than
 //! they do.
 
@@ -247,7 +247,7 @@ const testing = std.testing;
 test "compile REFUSES groups and alternation rather than mis-parsing them" {
     const gpa = testing.allocator;
     // The load-bearing refusal: silently treating `(` as a literal would hand back a confidently
-    // wrong edit, which is the whole failure class enixedit exists to prevent.
+    // wrong edit, which is the whole failure class edt exists to prevent.
     try testing.expectError(Error.UnsupportedPattern, compile(gpa, "(ab)+"));
     try testing.expectError(Error.UnsupportedPattern, compile(gpa, "a|b"));
     try testing.expectError(Error.UnsupportedPattern, compile(gpa, "a{2,3}"));

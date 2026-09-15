@@ -1,5 +1,5 @@
-//! enixedit's verb logic, as an importable module -- the bulk edits `Edit` structurally cannot do
-//! (docs/design/process/enixedit.md, tracker 01M0ZT0WJ). `main.zig` is a thin CLI shell over this
+//! edt's verb logic, as an importable module -- the bulk edits `Edit` structurally cannot do
+//! (docs/design.md, tracker 01M0ZT0WJ). `main.zig` is a thin CLI shell over this
 //! file: argv parsing, calling into the functions below, and rendering their typed results/errors as
 //! today's stdout/stderr text and exit codes. This split exists FOR a consumer that is not the CLI --
 //! the cross-project core MCP server (01M2G69M9) -- so every verb here takes typed inputs and returns
@@ -11,7 +11,7 @@
 //! shell, no quoting and no heredoc, and 543 of the 721 measured shell-routed edits were exactly that
 //! shape. Building a CLI for them would institutionalise the detour instead of removing it.
 //!
-//! TRANSPORT RULING (enixedit.md): only a file, or an fd the shell did not populate from text, gets
+//! TRANSPORT RULING (docs/design.md): only a file, or an fd the shell did not populate from text, gets
 //! bytes past the shell untouched. So: single-line args for the simple verbs, a JSON plan for the
 //! compound case, and NO heredoc path at all. The simple verbs desugar to a one-edit plan so there is
 //! exactly one execution path.
@@ -40,7 +40,7 @@ pub const Edit = struct {
     /// cleared) BEFORE validation runs -- see `glob`'s doc comment for why that makes `count`
     /// per-file automatically, with no separate code path.
     file: []const u8 = "",
-    /// A file-discovery glob in place of a literal `file` (docs/design/process/enixedit.md's
+    /// A file-discovery glob in place of a literal `file` (docs/design.md's
     /// `--glob`). Supports `*` within one path segment and `**` matching zero or more whole
     /// segments (so it crosses directories); no `?`, no classes, no brace expansion -- the same
     /// evidence-minimal-subset stance as the regex op. RULING: `count` is enforced PER FILE, not
@@ -55,7 +55,7 @@ pub const Edit = struct {
     /// Literal anchor text, or a pattern when `op == .regex`, or the START anchor when
     /// `op == .replace_between`. Ignored by `.append`.
     find: []const u8 = "",
-    /// The END anchor, used only when `op == .replace_between` (docs/design/process/enixedit.md's
+    /// The END anchor, used only when `op == .replace_between` (docs/design.md's
     /// `replace_between`). RULING: the end anchor is searched FORWARD FROM the start anchor and
     /// paired with the NEAREST following match -- nesting-naive, not "first start .. last end". The
     /// rejected shape silently swallows everything between two regions as if it were one, which is
@@ -127,7 +127,7 @@ pub const Region = struct { start: usize, s_end: usize, e_start: usize, e_end: u
 /// silent rewrite this whole tool exists to refuse. Nesting-naive means a `find` match that falls
 /// INSIDE an already-open region is not treated as a separate region -- this op serves the corpus's
 /// "scan lines, rewrite the block between two headings" shape, not bracket-matching, and a state
-/// machine for the latter is deliberately out of scope (enixedit.md "Not built, and why").
+/// machine for the latter is deliberately out of scope (docs/design.md "Not built, and why").
 ///
 /// A `find` match with no `until` anywhere after it is simply not counted -- that surfaces as an
 /// ordinary `count` mismatch (a REFUSAL) rather than a distinct error, the same policy as every other
@@ -329,7 +329,13 @@ pub const ApplyError = error{
     NoEdits,
 } || EditTargetError;
 
-pub const ApplyOptions = struct { dry_run: bool = false };
+pub const ApplyOptions = struct {
+    dry_run: bool = false,
+    /// Project-specific glob-exclude patterns, unioned with `default_excluded_dirs` for every
+    /// `--glob` edit in this call -- ordinarily the result of `loadExcludeConfig`. Empty (the
+    /// default) means "no project config", not "no excludes": `default_excluded_dirs` always applies.
+    extra_excludes: []const []const u8 = &.{},
+};
 
 /// A glob pattern (from the ORIGINAL, unexpanded plan) that matched zero files -- its own refusal,
 /// never a silent no-op (see `Edit.glob`'s doc comment).
@@ -377,7 +383,7 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
     // Glob expansion runs BEFORE validation: every glob-edit becomes N ordinary file-edits, so
     // validate()/applyToBuf() need no glob-awareness and per-file `count` strictness + whole-plan
     // atomicity fall out of the existing one-edit-per-file machinery unchanged.
-    var expansion = try expandGlobs(io, gpa, dir, plan);
+    var expansion = try expandGlobs(io, gpa, dir, plan, opts.extra_excludes);
     // Only the ArrayList SPINES are freed here, never the strings the `Edit`s/patterns point to:
     // a glob-matched `.file` is `globFiles`-allocated and stays referenced from `outcomes`/
     // `files_written` in the result below, so freeing the string itself would leave those dangling.
@@ -449,6 +455,8 @@ pub const SimpleEditArgs = struct {
     /// passed here (there is no anchor to assert a count against).
     count: ?usize = null,
     dry_run: bool = false,
+    /// See `ApplyOptions.extra_excludes` -- threaded through to the `apply` call this desugars into.
+    extra_excludes: []const []const u8 = &.{},
 };
 
 pub const SimpleEditError = error{
@@ -483,7 +491,7 @@ pub fn simpleEdit(io: Io, gpa: Allocator, dir: Io.Dir, args: SimpleEditArgs) !Ap
         .glob => |g| edit.glob = g,
     }
     const one = [_]Edit{edit};
-    return apply(io, gpa, dir, .{ .edits = &one }, .{ .dry_run = args.dry_run });
+    return apply(io, gpa, dir, .{ .edits = &one }, .{ .dry_run = args.dry_run, .extra_excludes = args.extra_excludes });
 }
 
 // ---- merge-conflict hunks -----------------------------------------------------------------------
@@ -708,7 +716,7 @@ pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolv
     return .{ .resolved = .{ .file = args.file, .hunk = hn, .keep = keep, .flipped = args.flip, .remaining = remaining, .dry_run = args.dry_run } };
 }
 
-// ---- glob discovery (docs/design/process/enixedit.md's --glob) ----------------------------------
+// ---- glob discovery (docs/design.md's --glob) ----------------------------------------------------
 //
 // Deliberately small, the same evidence-minimal stance as the regex subset: `*` matches any run
 // (zero or more) of bytes WITHIN one `/`-separated path segment; `**` as a whole segment matches
@@ -784,21 +792,55 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 /// under `.claude/` are excluded, matching `.gitignore` exactly), so a blanket dot-dir rule would be
 /// WRONG, not just imprecise -- it would silently make `.claude/skills/**/*.md` match nothing.
 ///
-/// No opt-out flag: nothing in this list is ever a legitimate glob-edit target (a build artifact, a
-/// VCS internal, or another agent's live, possibly-mid-edit worktree), and `--file` still reaches
-/// any individual path inside one directly if a caller genuinely needs to. A permissive escape hatch
-/// on a strictness tool is exactly the kind of addition this tool exists to avoid absent a
-/// demonstrated need. Whether this list should become project config rather than a fixed constant is
-/// a decision left to the extraction task (01M2GMJN0), not this split -- isolated as one named
-/// constant here so that later decision is a one-line change.
-const excluded_dirs = [_][]const u8{
+/// No opt-out flag: nothing in this list is ever a legitimate glob-edit target (a build artifact or
+/// a VCS internal), and `--file` still reaches any individual path inside one directly if a caller
+/// genuinely needs to. A permissive escape hatch on a strictness tool is exactly the kind of addition
+/// this tool exists to avoid absent a demonstrated need.
+///
+/// GENERIC vs. PROJECT-SPECIFIC (01M2GMJN0, the extraction out of Enix): only the VCS/build-cache
+/// names that are true of essentially every repo are built in here. A caller-shaped set (an agent
+/// harness's own worktree/scratch dirs, say) is NOT this tool's business to hardcode -- it belongs in
+/// the project config `loadExcludeConfig` reads, unioned with this list at glob time. Enix's own
+/// entries (`.claude/worktrees`, `.claude/tmp-agent`, `.claude/gate-preserved`) moved there in the
+/// same commit that removed them from here.
+pub const default_excluded_dirs = [_][]const u8{
     ".git",
     ".zig-cache",
     "zig-out",
-    ".claude/worktrees",
-    ".claude/tmp-agent",
-    ".claude/gate-preserved",
 };
+
+/// The project config file `loadExcludeConfig` looks for, in the directory `--glob` runs against
+/// (ordinarily the repo root a caller invokes `edt` from -- this module does no upward directory
+/// walk of its own; a caller wanting trk's `.tracker/`-style ancestor search composes that itself
+/// before calling in). JSON, matching the format `apply --plan` already parses with
+/// `std.json.parseFromSlice` -- the simplest format this tool already has a parser for, so the
+/// config path adds no new dependency or bespoke syntax.
+pub const exclude_config_filename = ".edt-exclude.json";
+
+/// The on-disk shape of `exclude_config_filename`: `{"exclude": ["<pattern>", ...]}`, where each
+/// pattern uses the exact bare-vs-slash matching rule `isExcludedDir` already applies to
+/// `default_excluded_dirs` (a bare name is depth-independent; a `/`-bearing entry is root-anchored).
+pub const ExcludeFile = struct { exclude: []const []const u8 = &.{} };
+
+/// Read `exclude_config_filename` from `dir` and return its `exclude` list as a caller-owned slice
+/// (each string `gpa`-duped so the result outlives the parse arena); an absent file is not an error
+/// -- it returns an empty slice, meaning "no project-specific excludes", which is the correct
+/// behaviour both for a repo that has no config yet and for one that deliberately wants none beyond
+/// `default_excluded_dirs`. A malformed config (bad JSON, wrong shape) IS an error: a config that
+/// exists but cannot be read must never be silently treated as "no excludes", which would be the
+/// silent-wrong-answer failure class this whole tool exists to refuse.
+pub fn loadExcludeConfig(io: Io, gpa: Allocator, dir: Io.Dir) ![]const []const u8 {
+    const text = dir.readFileAlloc(io, exclude_config_filename, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer gpa.free(text);
+    const parsed = try std.json.parseFromSlice(ExcludeFile, gpa, text, .{});
+    defer parsed.deinit();
+    const out = try gpa.alloc([]const u8, parsed.value.exclude.len);
+    for (parsed.value.exclude, 0..) |p, i| out[i] = try gpa.dupe(u8, p);
+    return out;
+}
 
 /// One `/`- or `\`-separated path segment at a time, skipping empty ones so a leading `./`, a
 /// trailing `/`, a `//`, and a Windows-shaped `annex\prism\zig-out` all iterate identically.
@@ -847,12 +889,25 @@ fn matchesSegsAt(path: []const u8, pat: []const u8) bool {
 ///     `annex/prism` is a sub-project with its own build outputs -- was walked and writable by a `**`
 ///     glob-edit. A write into a build tree silently rewrites generated artifacts; a write into
 ///     `.zig-cache` corrupts content-addressed state the compiler trusts to decide what to rebuild.
-///   * a '/'-BEARING entry (`.claude/worktrees`) stays ROOT-ANCHORED, because a `.gitignore` pattern
-///     containing a slash is anchored to the file's directory. Nothing is lost: the only way a
-///     nested `.claude/worktrees` exists is inside another checkout, which is itself under the
-///     root-level `.claude/worktrees` and therefore already pruned before the walk gets there.
-fn isExcludedDir(path: []const u8) bool {
-    for (excluded_dirs) |p| {
+///   * a '/'-BEARING entry (a project config's `.claude/worktrees`, say) stays ROOT-ANCHORED, because
+///     a `.gitignore` pattern containing a slash is anchored to the file's directory. Nothing is lost:
+///     the only way a nested instance of such an entry exists is inside another checkout, which is
+///     itself under the root-level entry and therefore already pruned before the walk gets there.
+///
+/// `extra` is the caller-supplied union partner -- `default_excluded_dirs` plus whatever
+/// `loadExcludeConfig` read from the project's config file (empty when there is none), checked with
+/// the exact same bare-vs-slash matching rule so a project entry is indistinguishable from a built-in
+/// one once loaded.
+fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
+    for (default_excluded_dirs) |p| {
+        if (std.mem.indexOfScalar(u8, p, '/') != null) {
+            if (matchesSegsAt(path, p)) return true;
+            continue;
+        }
+        var it: SegIter = .{ .rest = path };
+        while (it.next()) |seg| if (std.mem.eql(u8, seg, p)) return true;
+    }
+    for (extra) |p| {
         if (std.mem.indexOfScalar(u8, p, '/') != null) {
             if (matchesSegsAt(path, p)) return true;
             continue;
@@ -868,7 +923,7 @@ fn isExcludedDir(path: []const u8) bool {
 /// also fixes the secondary "walks the whole `.zig-cache` on every glob-edit" slowness. Sorted so a
 /// glob-edit's expansion order -- and therefore its reported outcomes -- is deterministic across runs,
 /// since the walker's own order is documented undefined.
-pub fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8) ![]const []const u8 {
+pub fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8, extra_excludes: []const []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
     const pat_segs = try splitSegs(gpa, pattern);
@@ -879,7 +934,7 @@ pub fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8) ![]co
     defer walker.deinit();
     while (try walker.next(io)) |ent| {
         if (ent.kind == .directory) {
-            if (!isExcludedDir(ent.path)) try walker.enter(io, ent);
+            if (!isExcludedDir(ent.path, extra_excludes)) try walker.enter(io, ent);
             continue;
         }
         if (ent.kind != .file) continue;
@@ -910,7 +965,7 @@ pub const GlobExpansion = struct {
 /// targeting the same file against the PRECEDING one's output (01M125V5V), so two expanded edits
 /// sharing a `file` are already handled correctly downstream -- a dedup pass here would be a second,
 /// redundant place to keep that guarantee in sync.
-pub fn expandGlobs(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan) !GlobExpansion {
+pub fn expandGlobs(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, extra_excludes: []const []const u8) !GlobExpansion {
     var edits: std.ArrayList(Edit) = .empty;
     errdefer edits.deinit(gpa);
     var empty: std.ArrayList([]const u8) = .empty;
@@ -920,7 +975,7 @@ pub fn expandGlobs(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan) !GlobExpansi
             try edits.append(gpa, e);
             continue;
         }
-        const files = try globFiles(io, gpa, dir, e.glob);
+        const files = try globFiles(io, gpa, dir, e.glob, extra_excludes);
         if (files.len == 0) {
             try empty.append(gpa, e.glob);
             continue;
@@ -951,7 +1006,7 @@ pub const VerbSpec = struct {
     /// One-line summary -- for a future MCP tool listing, not shown by the CLI today.
     summary: []const u8,
     params: []const Param,
-    /// Full text `enixedit help <verb>` / `enixedit <verb> --help` print verbatim.
+    /// Full text `edt help <verb>` / `edt <verb> --help` print verbatim.
     help: []const u8,
 };
 
@@ -963,11 +1018,11 @@ pub const verb_table = [_]VerbSpec{
         .name = "apply",
         .summary = "Apply a JSON plan of edits atomically; nothing is written unless every edit's anchor count matches exactly.",
         .params = &.{
-            .{ .name = "plan", .kind = .string, .required = true, .summary = "Path to a plan.json (see `enixedit help apply`)." },
+            .{ .name = "plan", .kind = .string, .required = true, .summary = "Path to a plan.json (see `edt help apply`)." },
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate every edit without writing anything." },
         },
         .help =
-        \\enixedit apply --plan <plan.json> [--dry-run]
+        \\edt apply --plan <plan.json> [--dry-run]
         \\
         \\Apply a JSON plan atomically. EVERY edit is validated -- and, for edits sharing a file, chained
         \\against each other's OUTPUT in plan order -- before ANY file is written, so a plan that is wrong
@@ -984,7 +1039,7 @@ pub const verb_table = [_]VerbSpec{
         \\         (default replace)
         \\  count  REQUIRED number of matches (default 1). An assertion, not a limit: any other number
         \\         fails the whole run. count:0 asserts ABSENCE -- an idempotence check. For
-        \\         replace_between it counts REGIONS (see `enixedit help replace_between`), and for a
+        \\         replace_between it counts REGIONS (see `edt help replace_between`), and for a
         \\         glob-edit it is enforced PER FILE (see below), not summed across the set. When TWO
         \\         edits target the same file, the second's count is checked against the FIRST's output,
         \\         not the original file -- chaining is a supported feature, not just a non-crash.
@@ -993,9 +1048,9 @@ pub const verb_table = [_]VerbSpec{
         \\
         \\Write the plan with the Write tool, never a heredoc; the content then never touches the shell.
         \\
-        \\  enixedit apply --plan /tmp/p.json --dry-run
+        \\  edt apply --plan /tmp/p.json --dry-run
         \\
-        \\--glob (docs/design/process/enixedit.md): `{"glob":"docs/**/*.md","find":"old","replace":"new"}`
+        \\--glob (docs/design.md): `{"glob":"docs/**/*.md","find":"old","replace":"new"}`
         \\expands into one concrete file-edit per match (`*` within a path segment, `**` across segments)
         \\BEFORE validation, so every existing guarantee applies unchanged: `count` is required PER FILE
         \\-- one matched file with the wrong count fails the WHOLE run, same as any other edit -- and a
@@ -1016,14 +1071,14 @@ pub const verb_table = [_]VerbSpec{
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing." },
         },
         .help =
-        \\enixedit replace --file <f>|--glob <g> --find <s> --to <s> [--count N] [--dry-run]
+        \\edt replace --file <f>|--glob <g> --find <s> --to <s> [--count N] [--dry-run]
         \\
         \\Sugar for a one-edit plan. It desugars into the SAME strict path, so it cannot be used to skip
         \\validation: an anchor matching a number of times other than --count fails and writes nothing.
-        \\With --glob, --count is enforced PER FILE across every match (see `enixedit help apply`).
+        \\With --glob, --count is enforced PER FILE across every match (see `edt help apply`).
         \\
-        \\  enixedit replace --file build.zig --find old_name --to new_name --count 3
-        \\  enixedit replace --glob "src/**/*.zig" --find old_name --to new_name --count 1
+        \\  edt replace --file build.zig --find old_name --to new_name --count 3
+        \\  edt replace --glob "src/**/*.zig" --find old_name --to new_name --count 1
         ,
     },
     .{
@@ -1038,7 +1093,7 @@ pub const verb_table = [_]VerbSpec{
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing." },
         },
         .help =
-        \\enixedit regex --file <f>|--glob <g> --find <pattern> --to <s> [--count N] [--dry-run]
+        \\edt regex --file <f>|--glob <g> --find <pattern> --to <s> [--count N] [--dry-run]
         \\
         \\Regex replace over a whole file. SUPPORTED: literals, . [...] (ranges, ^ negation), * + ?,
         \\anchors ^ $, escapes \d \D \w \W \s \S.
@@ -1048,7 +1103,7 @@ pub const verb_table = [_]VerbSpec{
         \\backreference -- groups buy ~5% of the need at most of an engine's complexity. A pattern using
         \\them is an ERROR, because a silently mis-parsed pattern is a confidently wrong edit.
         \\
-        \\  enixedit regex --file x.zig --find f[0-9]+ --to bar --count 2
+        \\  edt regex --file x.zig --find f[0-9]+ --to bar --count 2
         ,
     },
     .{
@@ -1064,7 +1119,7 @@ pub const verb_table = [_]VerbSpec{
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing." },
         },
         .help =
-        \\enixedit replace_between --file <f>|--glob <g> --find <start> --until <end> --to <s>
+        \\edt replace_between --file <f>|--glob <g> --find <start> --until <end> --to <s>
         \\                          [--count N] [--dry-run]
         \\
         \\Replace the INTERIOR of every region between a start anchor (--find) and an end anchor
@@ -1082,7 +1137,7 @@ pub const verb_table = [_]VerbSpec{
         \\A --find with no --until anywhere after it is simply not counted (surfaces as an ordinary
         \\count mismatch, i.e. a refusal, not a distinct error).
         \\
-        \\  enixedit replace_between --file docs/CHANGELOG.md --find "## 2026-08-20" --until "## 2026-08-19" --to "- item\n" --count 1
+        \\  edt replace_between --file docs/CHANGELOG.md --find "## 2026-08-20" --until "## 2026-08-19" --to "- item\n" --count 1
         ,
     },
     .{
@@ -1095,11 +1150,11 @@ pub const verb_table = [_]VerbSpec{
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing." },
         },
         .help =
-        \\enixedit append --file <f>|--glob <g> --to <s> [--dry-run]
+        \\edt append --file <f>|--glob <g> --to <s> [--dry-run]
         \\
         \\Append text to the end of a file. There is no anchor, so --count does not apply.
         \\
-        \\  enixedit append --file docs/NOTES.md --to "a trailing line"
+        \\  edt append --file docs/NOTES.md --to "a trailing line"
         ,
     },
     .{
@@ -1115,8 +1170,8 @@ pub const verb_table = [_]VerbSpec{
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing (resolve only)." },
         },
         .help =
-        \\enixedit conflict list    --file <f>
-        \\enixedit conflict resolve --file <f> --hunk N --keep head|incoming|both [--flip] [--count M]
+        \\edt conflict list    --file <f>
+        \\edt conflict resolve --file <f> --hunk N --keep head|incoming|both [--flip] [--count M]
         \\
         \\Per-hunk merge-conflict resolution -- which git's CLI does not offer (--ours/--theirs are
         \\WHOLE-FILE). `list` prints each hunk's index, byte span and a preview of both sides. `resolve`
@@ -1132,8 +1187,8 @@ pub const verb_table = [_]VerbSpec{
         \\hand-written resolver in this repo's history dropped one side across the WHOLE file, which is
         \\silently wrong the moment two hunks need different answers.
         \\
-        \\  enixedit conflict list --file Makefile
-        \\  enixedit conflict resolve --file Makefile --hunk 0 --keep both --flip
+        \\  edt conflict list --file Makefile
+        \\  edt conflict resolve --file Makefile --hunk 0 --keep both --flip
         ,
     },
 };
@@ -1173,7 +1228,7 @@ test "every verb has a --help entry (structural, not aspirational)" {
     // table is now the ONLY place a verb is declared, so there is nothing left to fall out of sync.
     for (verb_table) |v| {
         try testing.expect(v.help.len > 80); // a stub is not help
-        try testing.expect(std.mem.indexOf(u8, v.help, "enixedit ") != null); // carries a synopsis
+        try testing.expect(std.mem.indexOf(u8, v.help, "edt ") != null); // carries a synopsis
         try testing.expect(v.summary.len > 0);
         try testing.expect(helpFor(v.name) != null);
     }
@@ -1480,13 +1535,13 @@ test "globFiles: discovers matches under cwd, ** crossing directories, sorted de
     try tmp.dir.writeFile(io, .{ .sub_path = "sub/b.zig", .data = "2" });
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "3" });
 
-    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig");
+    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &.{});
     try testing.expectEqual(@as(usize, 2), files.len);
     try testing.expectEqualStrings("a.zig", files[0]);
     try testing.expectEqualStrings("sub/b.zig", files[1]);
 }
 
-test "globFiles: 01M125V5Z -- a leading ** NEVER reaches .claude/worktrees, .zig-cache or zig-out, but DOES reach a legitimate dot-dir child like .claude/skills" {
+test "globFiles: 01M125V5Z -- a leading ** NEVER reaches .zig-cache or zig-out by default, but DOES reach a legitimate dot-dir child like .claude/skills" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -1494,14 +1549,6 @@ test "globFiles: 01M125V5Z -- a leading ** NEVER reaches .claude/worktrees, .zig
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    // Stand-in for a live fan-out wave: a whole second checkout of this same repo nested under
-    // .claude/worktrees, plus the other two excluded dirs and a build artifact tree.
-    try tmp.dir.createDirPath(io, ".claude/worktrees/agent-1/tools/enixedit");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/worktrees/agent-1/tools/enixedit/main.zig", .data = "1" });
-    try tmp.dir.createDirPath(io, ".claude/tmp-agent");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/tmp-agent/scratch.zig", .data = "1" });
-    try tmp.dir.createDirPath(io, ".claude/gate-preserved");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/gate-preserved/evidence.zig", .data = "1" });
     try tmp.dir.createDirPath(io, ".zig-cache/o");
     try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/o/x.zig", .data = "1" });
     try tmp.dir.createDirPath(io, "zig-out/bin");
@@ -1517,11 +1564,8 @@ test "globFiles: 01M125V5Z -- a leading ** NEVER reaches .claude/worktrees, .zig
     // The ordinary source tree, which must still be found.
     try tmp.dir.writeFile(io, .{ .sub_path = "real.zig", .data = "1" });
 
-    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig");
+    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &.{});
     for (files) |f| {
-        try testing.expect(!std.mem.startsWith(u8, f, ".claude/worktrees/"));
-        try testing.expect(!std.mem.startsWith(u8, f, ".claude/tmp-agent/"));
-        try testing.expect(!std.mem.startsWith(u8, f, ".claude/gate-preserved/"));
         try testing.expect(!std.mem.startsWith(u8, f, ".zig-cache/"));
         try testing.expect(!std.mem.startsWith(u8, f, "zig-out/"));
         try testing.expect(!std.mem.startsWith(u8, f, ".git/"));
@@ -1531,35 +1575,114 @@ test "globFiles: 01M125V5Z -- a leading ** NEVER reaches .claude/worktrees, .zig
     try testing.expectEqualStrings("real.zig", files[1]);
 }
 
+test "globFiles: 01M2GMJN0 -- a project's extra_excludes (e.g. an agent harness's own worktree/scratch dirs) is skipped ONLY when supplied, never by default" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Stand-in for a live fan-out wave: a whole second checkout of this same repo nested under
+    // .claude/worktrees, plus two more harness-shaped scratch dirs -- exactly the set that moved
+    // out of this tool's built-in defaults and into project config on extraction (01M2GMJN0).
+    try tmp.dir.createDirPath(io, ".claude/worktrees/agent-1/tools/edt");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/worktrees/agent-1/tools/edt/main.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, ".claude/tmp-agent");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/tmp-agent/scratch.zig", .data = "1" });
+    try tmp.dir.createDirPath(io, ".claude/gate-preserved");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/gate-preserved/evidence.zig", .data = "1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real.zig", .data = "1" });
+
+    const extra = [_][]const u8{ ".claude/worktrees", ".claude/tmp-agent", ".claude/gate-preserved" };
+
+    // DIRECTION 1: with no extra_excludes (a repo with no config file), all three are ordinary,
+    // walkable, glob-editable source -- the built-in default set no longer knows about them.
+    {
+        const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &.{});
+        try testing.expectEqual(@as(usize, 4), files.len);
+    }
+    // DIRECTION 2: with the project's extra_excludes supplied (what loadExcludeConfig returns when
+    // the config file is present), all three are pruned and only the real source file remains.
+    {
+        const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &extra);
+        try testing.expectEqual(@as(usize, 1), files.len);
+        try testing.expectEqualStrings("real.zig", files[0]);
+    }
+}
+
+test "loadExcludeConfig: absent file -> empty (no project excludes), never an error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const got = try loadExcludeConfig(io, gpa, tmp.dir);
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, 0), got.len);
+}
+
+test "loadExcludeConfig: present file -> parses the exclude list" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = exclude_config_filename,
+        .data =
+        \\{"exclude": [".claude/worktrees", ".claude/tmp-agent", ".claude/gate-preserved"]}
+        ,
+    });
+    const got = try loadExcludeConfig(io, gpa, tmp.dir);
+    defer {
+        for (got) |p| gpa.free(p);
+        gpa.free(got);
+    }
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expectEqualStrings(".claude/worktrees", got[0]);
+    try testing.expectEqualStrings(".claude/tmp-agent", got[1]);
+    try testing.expectEqualStrings(".claude/gate-preserved", got[2]);
+}
+
 test "isExcludedDir: segment-aligned match only -- a directory merely PREFIXED by an excluded name is not excluded" {
-    try testing.expect(isExcludedDir(".git"));
-    try testing.expect(isExcludedDir(".claude/worktrees"));
-    try testing.expect(!isExcludedDir(".claude"));
-    try testing.expect(!isExcludedDir(".claude/skills"));
-    try testing.expect(!isExcludedDir("zig-out-old")); // name PREFIX, not the real dir
+    try testing.expect(isExcludedDir(".git", &.{}));
+    try testing.expect(!isExcludedDir(".claude", &.{}));
+    try testing.expect(!isExcludedDir(".claude/skills", &.{}));
+    try testing.expect(!isExcludedDir("zig-out-old", &.{})); // name PREFIX, not the real dir
+}
+
+test "isExcludedDir: extra excludes use the SAME bare-vs-slash rule as the built-in defaults" {
+    const extra = [_][]const u8{ ".claude/worktrees", "node_modules" };
+    // Not excluded at all without the extra list.
+    try testing.expect(!isExcludedDir(".claude/worktrees", &.{}));
+    try testing.expect(!isExcludedDir("node_modules", &.{}));
+    // Excluded once supplied -- a slash-bearing entry stays root-anchored, a bare one is
+    // depth-independent, exactly like a default entry.
+    try testing.expect(isExcludedDir(".claude/worktrees", &extra));
+    try testing.expect(!isExcludedDir("annex/.claude/worktrees", &extra));
+    try testing.expect(isExcludedDir("node_modules", &extra));
+    try testing.expect(isExcludedDir("annex/prism/node_modules", &extra));
+    // Built-in defaults still apply alongside an extra list -- the two sets union, neither shadows
+    // the other.
+    try testing.expect(isExcludedDir(".git", &extra));
 }
 
 test "isExcludedDir: 01M16AP06 -- a bare name is DEPTH-INDEPENDENT, a multi-segment entry stays root-anchored (gitignore parity)" {
     // EXCLUDES: the nested build dirs the root-anchored matcher walked straight into.
-    try testing.expect(isExcludedDir("annex/prism/zig-out"));
-    try testing.expect(isExcludedDir("annex/prism/.zig-cache"));
-    try testing.expect(isExcludedDir("annex/prism/.git"));
-    try testing.expect(isExcludedDir("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/zig-out")); // past the old 64-byte cap
-    try testing.expect(isExcludedDir("zig-out/bin")); // an excluded name as an ANCESTOR, not just the leaf
-    try testing.expect(isExcludedDir("annex\\prism\\zig-out")); // backslashes normalize the same as at root
+    try testing.expect(isExcludedDir("annex/prism/zig-out", &.{}));
+    try testing.expect(isExcludedDir("annex/prism/.zig-cache", &.{}));
+    try testing.expect(isExcludedDir("annex/prism/.git", &.{}));
+    try testing.expect(isExcludedDir("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/zig-out", &.{})); // past the old 64-byte cap
+    try testing.expect(isExcludedDir("zig-out/bin", &.{})); // an excluded name as an ANCESTOR, not just the leaf
+    try testing.expect(isExcludedDir("annex\\prism\\zig-out", &.{})); // backslashes normalize the same as at root
 
     // INCLUDES: ordinary source dirs, including ones whose names merely resemble an excluded entry,
     // at the SAME nesting depth. Without these the exclusion could be "return true" and still pass.
-    try testing.expect(!isExcludedDir("annex/prism/src"));
-    try testing.expect(!isExcludedDir("annex/prism/zig-out-old")); // segment PREFIX
-    try testing.expect(!isExcludedDir("annex/prism/my-zig-out")); // segment SUFFIX
-    try testing.expect(!isExcludedDir("annex/zig-outer/prism"));
-    try testing.expect(!isExcludedDir("annex/prism/.zig-cache-notes"));
-
-    // A '/'-bearing entry keeps .gitignore's own rule: `.claude/worktrees/` is anchored to the repo
-    // root, so a `.claude/worktrees` appearing INSIDE some other directory is not it.
-    try testing.expect(!isExcludedDir("annex/prism/.claude/worktrees"));
-    try testing.expect(!isExcludedDir("worktrees"));
+    try testing.expect(!isExcludedDir("annex/prism/src", &.{}));
+    try testing.expect(!isExcludedDir("annex/prism/zig-out-old", &.{})); // segment PREFIX
+    try testing.expect(!isExcludedDir("annex/prism/my-zig-out", &.{})); // segment SUFFIX
+    try testing.expect(!isExcludedDir("annex/zig-outer/prism", &.{}));
+    try testing.expect(!isExcludedDir("annex/prism/.zig-cache-notes", &.{}));
+    try testing.expect(!isExcludedDir("worktrees", &.{}));
 }
 
 test "globFiles: 01M16AP06 -- a leading ** never reaches a NESTED zig-out/.zig-cache (annex/prism), but still reaches nested source and lookalike dirs" {
@@ -1588,7 +1711,7 @@ test "globFiles: 01M16AP06 -- a leading ** never reaches a NESTED zig-out/.zig-c
     try tmp.dir.createDirPath(io, "annex/prism/.zig-cache-notes");
     try tmp.dir.writeFile(io, .{ .sub_path = "annex/prism/.zig-cache-notes/keep.zig", .data = "1" });
 
-    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig");
+    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &.{});
     for (files) |f| {
         try testing.expect(std.mem.indexOf(u8, f, "/zig-out/") == null);
         try testing.expect(std.mem.indexOf(u8, f, "/.zig-cache/") == null);
@@ -1615,7 +1738,7 @@ test "expandGlobs + validate: count is enforced PER FILE -- one matched file wit
     try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "x" });
 
     const plan: Plan = .{ .edits = &.{.{ .glob = "*.txt", .find = "x", .replace = "y", .count = 1 }} };
-    const expansion = try expandGlobs(io, gpa, tmp.dir, plan);
+    const expansion = try expandGlobs(io, gpa, tmp.dir, plan, &.{});
     try testing.expectEqual(@as(usize, 0), expansion.empty.items.len);
     try testing.expectEqual(@as(usize, 2), expansion.edits.items.len);
 
@@ -1643,7 +1766,7 @@ test "expandGlobs: a glob matching zero files is its own refusal, never a silent
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x" });
 
     const plan: Plan = .{ .edits = &.{.{ .glob = "*.md", .find = "x", .replace = "y" }} };
-    const expansion = try expandGlobs(io, gpa, tmp.dir, plan);
+    const expansion = try expandGlobs(io, gpa, tmp.dir, plan, &.{});
     try testing.expectEqual(@as(usize, 1), expansion.empty.items.len);
     try testing.expectEqualStrings("*.md", expansion.empty.items[0]);
     try testing.expectEqual(@as(usize, 0), expansion.edits.items.len);

@@ -1,26 +1,27 @@
-//! enixedit -- CLI entry point. Thin shell over `edit.zig`, which owns every verb's logic, the
+//! edt -- CLI entry point. Thin shell over `edit.zig`, which owns every verb's logic, the
 //! strictness contract, and the verb table `--help`/dispatch below read from (see edit.zig's own doc
 //! comment for the full design rationale -- scope, transport ruling, why strictness is the product;
-//! docs/design/process/enixedit.md, tracker 01M0ZT0WJ). This file does exactly three things: parse
+//! docs/design.md, tracker 01M0ZT0WJ). This file does exactly three things: parse
 //! argv into the typed inputs `edit.zig`'s functions expect, call them, and render their typed
 //! results/errors as today's stdout/stderr text and exit codes -- nothing here decides what a valid
 //! plan is or whether an anchor count matched.
 
 const std = @import("std");
 const Io = std.Io;
-const edit = @import("edit.zig");
+const edt = @import("edt");
+const edit = edt.edit;
 
 const usage =
-    \\enixedit — strict bulk edits (docs/design/process/enixedit.md)
+    \\edt — strict bulk edits (docs/design.md)
     \\
-    \\  enixedit apply            --plan <plan.json> [--dry-run]
-    \\  enixedit replace          --file <f>|--glob <g> --find <s> --to <s> [--count N]
-    \\  enixedit regex            --file <f>|--glob <g> --find <pat> --to <s> [--count N]
-    \\  enixedit replace_between  --file <f>|--glob <g> --find <s> --until <s> --to <s> [--count N]
-    \\  enixedit append           --file <f>|--glob <g> --to <s>
-    \\  enixedit conflict list|resolve --file <f> ...
+    \\  edt apply            --plan <plan.json> [--dry-run]
+    \\  edt replace          --file <f>|--glob <g> --find <s> --to <s> [--count N]
+    \\  edt regex            --file <f>|--glob <g> --find <pat> --to <s> [--count N]
+    \\  edt replace_between  --file <f>|--glob <g> --find <s> --until <s> --to <s> [--count N]
+    \\  edt append           --file <f>|--glob <g> --to <s>
+    \\  edt conflict list|resolve --file <f> ...
     \\
-    \\  enixedit help [<verb>]      every verb also takes --help
+    \\  edt help [<verb>]      every verb also takes --help
     \\
     \\STRICT BY DESIGN: `count` is an ASSERTION, not a limit. An anchor matching any other number of
     \\times fails the WHOLE run and writes nothing. count:0 asserts absence (an idempotence check).
@@ -52,18 +53,18 @@ fn renderApply(gpa: std.mem.Allocator, out: *Io.Writer, err_out: *Io.Writer, lin
         try report.appendSlice(gpa, t);
     }
     if (!res.ok) {
-        const t = try std.fmt.bufPrint(line, "enixedit: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail});
+        const t = try std.fmt.bufPrint(line, "edt: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail});
         try report.appendSlice(gpa, t);
         try err_out.writeAll(report.items);
         try err_out.flush();
         std.process.exit(1);
     }
     if (res.dry_run) {
-        try report.appendSlice(gpa, "enixedit: DRY RUN -- all edits validated; nothing written.\n");
+        try report.appendSlice(gpa, "edt: DRY RUN -- all edits validated; nothing written.\n");
         try out.writeAll(report.items);
         return;
     }
-    const done = try std.fmt.bufPrint(line, "enixedit: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len });
+    const done = try std.fmt.bufPrint(line, "edt: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len });
     try report.appendSlice(gpa, done);
     try out.writeAll(report.items);
 }
@@ -163,14 +164,14 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--count") and i + 1 < argv.len) {
             i += 1;
             f_count = std.fmt.parseInt(usize, argv[i], 10) catch {
-                try err_out.writeAll("enixedit: --count must be a non-negative integer\n");
+                try err_out.writeAll("edt: --count must be a non-negative integer\n");
                 try err_out.flush();
                 std.process.exit(2);
             };
         } else if (std.mem.eql(u8, a, "--hunk") and i + 1 < argv.len) {
             i += 1;
             f_hunk = std.fmt.parseInt(usize, argv[i], 10) catch {
-                try err_out.writeAll("enixedit: --hunk must be a non-negative integer\n");
+                try err_out.writeAll("edt: --hunk must be a non-negative integer\n");
                 try err_out.flush();
                 std.process.exit(2);
             };
@@ -183,7 +184,7 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, argv[i], "both")) {
                 f_keep = .both;
             } else {
-                try err_out.writeAll("enixedit: --keep must be head, incoming or both\n");
+                try err_out.writeAll("edt: --keep must be head, incoming or both\n");
                 try err_out.flush();
                 std.process.exit(2);
             }
@@ -191,7 +192,7 @@ pub fn main(init: std.process.Init) !void {
             sub = a;
         } else {
             var buf: [256]u8 = undefined;
-            const m = try std.fmt.bufPrint(&buf, "enixedit: unknown argument '{s}' (try: enixedit {s} --help)\n", .{ a, verb });
+            const m = try std.fmt.bufPrint(&buf, "edt: unknown argument '{s}' (try: edt {s} --help)\n", .{ a, verb });
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
@@ -201,9 +202,15 @@ pub fn main(init: std.process.Init) !void {
     const cwd = Io.Dir.cwd();
     var line: [2048]u8 = undefined;
 
+    // Project-specific glob-excludes (01M2GMJN0): read once per invocation from the CWD a caller
+    // runs `edt` in -- ordinarily the repo root, since that's where every glob-edit is already
+    // relative to. Absent file -> empty, meaning "no project excludes beyond the built-in
+    // .git/.zig-cache/zig-out set", not an error.
+    const extra_excludes = edit.loadExcludeConfig(io, gpa, cwd) catch &[_][]const u8{};
+
     if (std.mem.eql(u8, verb, "conflict")) {
         const file = f_file orelse {
-            try err_out.writeAll("enixedit conflict: --file is required (try: enixedit conflict --help)\n");
+            try err_out.writeAll("edt conflict: --file is required (try: edt conflict --help)\n");
             try err_out.flush();
             std.process.exit(2);
         };
@@ -212,13 +219,13 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, sub_v, "list")) {
             const res = edit.conflictList(io, gpa, cwd, file) catch |err| switch (err) {
                 error.CannotRead => {
-                    const m = try std.fmt.bufPrint(&line, "enixedit: cannot read '{s}'\n", .{file});
+                    const m = try std.fmt.bufPrint(&line, "edt: cannot read '{s}'\n", .{file});
                     try err_out.writeAll(m);
                     try err_out.flush();
                     std.process.exit(2);
                 },
                 error.Unbalanced, error.Nested => {
-                    const m = try std.fmt.bufPrint(&line, "enixedit: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
+                    const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
                     try err_out.writeAll(m);
                     try err_out.flush();
                     std.process.exit(1);
@@ -236,7 +243,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         if (!std.mem.eql(u8, sub_v, "resolve")) {
-            try err_out.writeAll("enixedit conflict: subcommand must be `list` or `resolve`\n");
+            try err_out.writeAll("edt conflict: subcommand must be `list` or `resolve`\n");
             try err_out.flush();
             std.process.exit(2);
         }
@@ -250,29 +257,29 @@ pub fn main(init: std.process.Init) !void {
             .dry_run = dry_run,
         }) catch |err| switch (err) {
             error.CannotRead => {
-                const m = try std.fmt.bufPrint(&line, "enixedit: cannot read '{s}'\n", .{file});
+                const m = try std.fmt.bufPrint(&line, "edt: cannot read '{s}'\n", .{file});
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.Unbalanced, error.Nested => {
-                const m = try std.fmt.bufPrint(&line, "enixedit: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
+                const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(1);
             },
             error.KeepRequired => {
-                try err_out.writeAll("enixedit conflict resolve: --keep head|incoming|both is required\n");
+                try err_out.writeAll("edt conflict resolve: --keep head|incoming|both is required\n");
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.FlipRequiresKeepBoth => {
-                try err_out.writeAll("enixedit: --flip only applies to --keep both (it selects which side comes FIRST)\n");
+                try err_out.writeAll("edt: --flip only applies to --keep both (it selects which side comes FIRST)\n");
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.HunkRequired => {
-                try err_out.writeAll("enixedit conflict resolve: --hunk N is required (see `conflict list`)\n");
+                try err_out.writeAll("edt conflict resolve: --hunk N is required (see `conflict list`)\n");
                 try err_out.flush();
                 std.process.exit(2);
             },
@@ -280,13 +287,13 @@ pub fn main(init: std.process.Init) !void {
         };
         switch (res) {
             .count_mismatch => |cm| {
-                const m = try std.fmt.bufPrint(&line, "enixedit: REFUSED -- '{s}' has {d} conflict(s), --count asserted {d}; nothing written.\n", .{ cm.file, cm.found, cm.wanted });
+                const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- '{s}' has {d} conflict(s), --count asserted {d}; nothing written.\n", .{ cm.file, cm.found, cm.wanted });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(1);
             },
             .hunk_out_of_range => |ho| {
-                const m = try std.fmt.bufPrint(&line, "enixedit: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.\n", .{ ho.file, ho.found, ho.requested });
+                const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.\n", .{ ho.file, ho.found, ho.requested });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(1);
@@ -305,42 +312,42 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (flip) {
-        try err_out.writeAll("enixedit: --flip only applies to `conflict resolve --keep both`\n");
+        try err_out.writeAll("edt: --flip only applies to `conflict resolve --keep both`\n");
         try err_out.flush();
         std.process.exit(2);
     }
 
     if (std.mem.eql(u8, verb, "apply")) {
         const p = plan_path orelse {
-            try err_out.writeAll("enixedit apply: --plan <file.json> is required\n");
+            try err_out.writeAll("edt apply: --plan <file.json> is required\n");
             try err_out.flush();
             std.process.exit(2);
         };
         const text = cwd.readFileAlloc(io, p, gpa, .limited(16 << 20)) catch {
-            const m = try std.fmt.bufPrint(&line, "enixedit: cannot read plan '{s}'\n", .{p});
+            const m = try std.fmt.bufPrint(&line, "edt: cannot read plan '{s}'\n", .{p});
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
         };
         const parsed = std.json.parseFromSlice(edit.Plan, gpa, text, .{}) catch |err| {
-            const m = try std.fmt.bufPrint(&line, "enixedit: plan '{s}' is not valid JSON ({s})\n", .{ p, @errorName(err) });
+            const m = try std.fmt.bufPrint(&line, "edt: plan '{s}' is not valid JSON ({s})\n", .{ p, @errorName(err) });
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
         };
-        const res = edit.apply(io, gpa, cwd, parsed.value, .{ .dry_run = dry_run }) catch |err| switch (err) {
+        const res = edit.apply(io, gpa, cwd, parsed.value, .{ .dry_run = dry_run, .extra_excludes = extra_excludes }) catch |err| switch (err) {
             error.NoEdits => {
-                try err_out.writeAll("enixedit: plan contains no edits\n");
+                try err_out.writeAll("edt: plan contains no edits\n");
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.BothTargets => {
-                try err_out.writeAll("enixedit: an edit cannot set both `file` and `glob`\n");
+                try err_out.writeAll("edt: an edit cannot set both `file` and `glob`\n");
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.MissingTarget => {
-                try err_out.writeAll("enixedit: every edit needs `file` or `glob`\n");
+                try err_out.writeAll("edt: every edit needs `file` or `glob`\n");
                 try err_out.flush();
                 std.process.exit(2);
             },
@@ -368,27 +375,28 @@ pub fn main(init: std.process.Init) !void {
             .replace = f_to,
             .count = f_count,
             .dry_run = dry_run,
+            .extra_excludes = extra_excludes,
         }) catch |err| switch (err) {
             error.BothTargets => {
-                const m = try std.fmt.bufPrint(&line, "enixedit {s}: --file and --glob are mutually exclusive\n", .{verb});
+                const m = try std.fmt.bufPrint(&line, "edt {s}: --file and --glob are mutually exclusive\n", .{verb});
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.MissingTarget => {
-                const m = try std.fmt.bufPrint(&line, "enixedit {s}: --file or --glob is required (try: enixedit {s} --help)\n", .{ verb, verb });
+                const m = try std.fmt.bufPrint(&line, "edt {s}: --file or --glob is required (try: edt {s} --help)\n", .{ verb, verb });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.MissingFind => {
-                const m = try std.fmt.bufPrint(&line, "enixedit {s}: --find is required\n", .{verb});
+                const m = try std.fmt.bufPrint(&line, "edt {s}: --find is required\n", .{verb});
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.MissingUntil => {
-                try err_out.writeAll("enixedit replace_between: --until is required (try: enixedit replace_between --help)\n");
+                try err_out.writeAll("edt replace_between: --until is required (try: edt replace_between --help)\n");
                 try err_out.flush();
                 std.process.exit(2);
             },
@@ -411,13 +419,7 @@ test "wantsHelp finds the flag anywhere in the args" {
     try std.testing.expect(!wantsHelp(&.{ "--file", "x" }));
 }
 
-// `edit`'s own `test` blocks (and, transitively via ITS `test` blocks referencing `rx`, `rx.zig`'s)
-// are only collected into this test binary when something in a TEST-reachable path references the
-// file -- a plain call from `main()` (ordinary, non-test code) does not propagate that. Before the
-// split, `main.zig`'s own test blocks called straight into what is now `edit.zig`'s logic, which is
-// what pulled `rx.zig`'s tests in too; splitting the logic out silently dropped that path. This line
-// restores it explicitly rather than leaving 39 tests uncollected while `zig build enixedit-test`
-// still reports green.
-test {
-    std.testing.refAllDecls(edit);
-}
+// The `edit`/`rx` test-reachability forcer moved to `edt.zig` (the library's own module root) as
+// part of the extraction (01M2GMJN0) -- `zig build test` runs a dedicated test artifact rooted at
+// `edt.zig`, so main.zig no longer needs its own copy. See edt.zig's `test { refAllDecls(edit); }`
+// for the mechanism and why it is needed at all.
