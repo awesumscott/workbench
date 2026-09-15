@@ -23,3 +23,17 @@
 - Behaviour otherwise byte-identical to pre-extraction `enixedit`: verified across 7 real invocations
   (correct-count replace, wrong-count refusal, dry-run, `help apply`, `conflict list`, `conflict
   resolve`, an unknown verb) with only the tool name and its design-doc citation differing.
+- **`runs` -- the generic run substrate, built as a package module beside `edt`** (Enix tracker
+  `01M2J0F25`, branch `runs-module`; `docs/server.md`, "Long runs"): a process shim (`runs_shim.zig`)
+  that is its own run's parent and holds a `flock` on the run directory for liveness (never a pid); an
+  on-disk run record (`runs_record.zig`) with `run.json`, an append-only `events.jsonl` (monotonic
+  `seq`), and an atomically-written `exit.json`; the `list`/`status`/`log`/`wait` read shapes
+  (`runs_read.zig`); and a loopback WebSocket feed (`runs_feed.zig`, std's own `std/http/Server.zig`
+  WebSocket support) that replays from any `seq` cursor and reports a run finished only by its
+  terminal event frame, never a socket close. Record root and repository key are parameters
+  throughout -- no Enix path or assumption anywhere. Deliberately not built: MCP tools, and a
+  supervisor process (Enix's `enix-mcp supervise` links `runs` for that). Test count: 53 (45
+  pre-existing `edt`/`main` tests, unchanged, + 8 new: exit-0, non-zero exit, a killed shim leaving
+  the lock free and reporting `crashed` with no `exit.json`, `run_wait`'s cursor and timeout
+  behaviour, `run_log` tailing by byte offset, and the feed's replay/reconnect protocol driven by a
+  raw-socket WebSocket test client), all passing (`zig build test`).

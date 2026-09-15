@@ -397,17 +397,71 @@ at the bound, and a supervisor's whole reason to exist (`enix-mcp.md`, "Runs") i
 outlive the server instance that started it. The Windows executables that are long-lived by nature (the
 enixnet serve) are a project's runs, started by that project's server.
 
-**The run substrate is generic, and generic code belongs here.** Of `enix-mcp.md`'s supervisor design,
-these parts contain nothing Enix-specific: the shim that parents one run in its own process group and
-writes `exit.json`; the run-record directory format; liveness as a held `flock`; the append-only
-`events.jsonl` with a monotonic `seq`; cursor replay; the loopback WebSocket feed and its terminal-frame
-rule; the lock-guarded on-demand supervisor start and idle exit; and the `run_list`/`run_status`/`run_wait`
-/`run_log` read shapes. By the split ruling that sends everything generic to the cross-project core, they
-are workbench's `runs` module, parameterized by record root and repository key, and built on `proc`. What
-stays in Enix is what only Enix has: deriving gate frames from `gate-report.tsv` and `gate-check.sh` lines,
-admitting boot runs one per host, the serve's stop sentinel, and the supervisor process itself
-(`enix-mcp supervise`), which links `runs`. The next project with a long-lived process links the same
-module instead of re-deriving flock liveness and cursor replay. The Enix-side consequences are 01M2HQBYF.
+**The run substrate is generic, and generic code belongs here. Built** (Enix tracker `01M2J0F25`,
+branch `runs-module`): `src/runs.zig` and its four files, exported as the `runs` module beside `edt` in
+`build.zig`, std-only, with no Enix path or assumption anywhere -- the record root and the repository
+key are parameters on every call.
+
+- **`runs_record.zig`** -- the on-disk run record's shape and `start`. A run lives at
+  `<root>/<repo_key>/<run_id>/run.json` (immutable: argv, cwd, an env-name *summary* -- the KEYS a
+  caller's `env` set, never values, since a run record is read back with no particular trust
+  relationship to whatever secrets might be in an environment -- `created_ms`, `repo_key`,
+  `format_version`), `events.jsonl`, `exit.json`, a reserved `result.json` slot for a consumer's own
+  structured result, `lock`, and `logs/{stdout,stderr}.log`. `start(allocator, io, .{root, repo_key,
+  argv, cwd, env, shim_exe, shim_prefix_args})` creates that directory, writes `run.json`, and spawns
+  `shim_exe shim_prefix_args... <dir>` DETACHED in its own process group (`.pgid = 0`), returning
+  `{run_id, dir, pid}` as soon as the shim process exists -- it does not wait for the shim to acquire
+  its lock or for the run to finish. A raw, detached `std.Thread` reaps the shim process so it can
+  never zombie; the run's true outcome is `exit.json` and the lock, written and released by the shim
+  itself, never this reaper's wait.
+- **`runs_shim.zig`** -- `runMain(allocator, io, run_dir)`, what a host binary's `run` mode calls (Enix:
+  `enix-mcp run <dir>`). This process IS the run's own parent for its whole life: it takes an exclusive
+  `flock` on `<run-dir>/lock` before anything else and holds it until the run's command exits and
+  `exit.json` is written atomically (temp file + `File.Atomic.link`, `std.Io.Dir.createFileAtomic`).
+  **Liveness is the held lock, never a pid** -- a lock is released by the kernel the instant its
+  holding process dies for any reason, so "is this run alive" is "can another process take this lock
+  right now", with no `/proc` start-time comparison and no pid-reuse hazard. The run's command is
+  spawned with stdout/stderr redirected straight to the log files by the OS at spawn time
+  (`SpawnOptions.StdIo.file`), not a manual pipe-and-pump loop. Two events are appended to
+  `events.jsonl` per run: `started`, then exactly one terminal event (`exited` / `signalled` /
+  `unknown` / `spawn_failed`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
+  exit_code, signal}`, `kind` a Zig enum (`runs.Kind`) rather than a string, which sidesteps the
+  string-lifetime hazard of the JSON parser's default `.alloc_if_needed` (a short-lived read buffer
+  freed out from under an unparsed string reference) rather than requiring every caller to remember
+  `.alloc_always`.
+- **`runs_read.zig`** -- `list(allocator, io, root, repo_key)`, `status(...)`, `log(...,
+  stream: .stdout|.stderr, from, max_bytes)`, `wait(..., after_seq, wait_s)`. State is derived, never
+  stored: `exit.json` present -> `.exited`; absent and the lock is free (a non-blocking `tryLock`
+  probe, immediately released) -> `.crashed`; absent and the lock is held -> `.running`. `wait` polls
+  `events.jsonl` on a short fixed interval (50 ms) up to `wait_s` and returns the events with
+  `seq > after_seq`, or `timed_out: true` with none.
+- **`runs_feed.zig`** -- `FeedServer.start(allocator, io, root, repo_key)` binds an ephemeral loopback
+  port and serves `GET /runs/<run_id>/feed?after=<seq>` as a WebSocket
+  (`std.http.Server.Request.upgradeRequested` / `respondWebSocket` / `WebSocket.writeMessage`, Zig
+  0.16's own `std/http/Server.zig`, the same API `std.Build.WebServer` uses for `zig build --webui`,
+  so nothing here hand-rolls WebSocket framing). On connect it replays every event with `seq > after`
+  from `events.jsonl`, then polls for new ones the same way `wait` does. **Only a terminal frame means
+  the run is finished**; the server then closes the socket with code 1000. A reconnect whose cursor is
+  already at or past the terminal event gets no frames and an immediate close, rather than a poll that
+  can never find anything new -- the one case a close needs no terminal frame of its own, because the
+  cursor already covers one. Any OTHER close carries no such meaning, and replay from any cursor is
+  idempotent, so a re-arm after a lost socket (a `ws` watch's 30-minute lifetime, 01M2HJC49) loses
+  nothing.
+
+**Deliberately NOT built here, because it is Enix-specific or a future consumer's own concern**:
+deriving gate frames from `gate-report.tsv`/`gate-check.sh` lines, admitting boot runs one per host,
+the serve's stop sentinel, and the supervisor PROCESS itself (`enix-mcp supervise`) -- including its
+own lock-guarded on-demand start and idle exit, which is that process's lifecycle policy, not a
+primitive `runs` hands it. `runs` gives a supervisor the flock primitive and the record format it
+needs to build that policy on top; it does not build the policy. The next project with a long-lived
+process links the same module instead of re-deriving flock liveness and cursor replay. The Enix-side
+consequences are 01M2HQBYF.
+
+**Not built on `proc`.** This section originally described `runs` as built on workbench's own `proc`
+module (argv spawn, wait, kill); `proc` does not exist yet in this repository (only `edt` does), so
+`runs` is, for now, self-contained std-only Zig (`std.process.spawn`, `std.Io.File.lock`, `std.Io.net`)
+with no dependency on it. When `proc` lands, `runs_record.zig`'s spawn call and `runs_shim.zig`'s
+child-process management are the code that should move onto it rather than duplicate it.
 
 The measured push facts (Monitor accepts `ws://127.0.0.1`; a `ws` watch lives 30 minutes, 01M2GTT47 and
 01M2HJC49) bind `runs`'s consumers, not workbench's own tools, which never hand back a feed.

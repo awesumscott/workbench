@@ -54,4 +54,42 @@ pub fn build(b: *std.Build) void {
     });
     const main_test = b.addTest(.{ .root_module = main_test_mod });
     test_step.dependOn(&b.addRunArtifact(main_test).step);
+
+    // `runs` -- the generic run substrate (docs/server.md, "Long runs"): a process shim that is its
+    // own run's parent, an on-disk run record with flock-based liveness, and a cursor-replayable
+    // event log served over a loopback WebSocket. Std-only; the record root and repo key are always
+    // caller parameters, so this module carries no project-specific path.
+    const runs = b.addModule("runs", .{
+        .root_source_file = b.path("src/runs.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // Test-only fixture: `runs-test-shim run <dir>` -> `runs.runMain`. Not installed, not part of
+    // the exported package -- the shim is a library function; giving it a process is a HOST
+    // binary's job. This exists only so the crash-detection and exit-code tests can exercise
+    // `runMain` as a real, separate, killable OS process (see runs_test_shim_main.zig).
+    const runs_test_shim_mod = b.createModule(.{
+        .root_source_file = b.path("src/runs_test_shim_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "runs", .module = runs }},
+    });
+    const runs_test_shim_exe = b.addExecutable(.{ .name = "runs-test-shim", .root_module = runs_test_shim_mod });
+
+    // Threads the fixture's built path into the test build as `build_options.test_shim_path`. The
+    // test root (runs_test.zig) is a SEPARATE module from the exported `runs` module precisely so
+    // that attaching build_options here never makes constructing "runs" for a real consumer depend
+    // on first building this test-only executable.
+    const runs_test_opts = b.addOptions();
+    runs_test_opts.addOptionPath("test_shim_path", runs_test_shim_exe.getEmittedBin());
+
+    const runs_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/runs_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "build_options", .module = runs_test_opts.createModule() }},
+    });
+    const runs_test = b.addTest(.{ .root_module = runs_test_mod });
+    test_step.dependOn(&b.addRunArtifact(runs_test).step);
 }
