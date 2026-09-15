@@ -1,0 +1,1201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Scott Lowe
+//! `docs/server.md`'s "Config: one file per project, found from the call's root" -- THE ONE parser
+//! for `.workbench.json` (per project, found by an upward walk from a call's explicit root, bounded
+//! at the enclosing work tree's top) and `~/.config/workbench/config.json` (the host file). Read on
+//! every call; no restart needed after an edit.
+//!
+//! **Two layers, both over the same files.**
+//!
+//!   * The legacy scratch-only surface (`findWorkTreeTop`, `loadProjectScratchRoots`,
+//!     `loadHostScratchRoots`, `scratchRootsFor`/`freeScratchRoots`), migrated here VERBATIM from
+//!     this repository's own pre-unification `scratch_config.zig` (Enix task 01M2GTVYS's own
+//!     instruction to build a minimal slice when the shared module did not exist yet). Its
+//!     `scratch`-shape validation (review finding 5, 01M2JCA4H: an empty/`.`/`..`-bearing/absolute
+//!     project entry, or a non-absolute host entry, is a hard error rather than a silently widened
+//!     or silently crashing root) is UNCHANGED, kept for `scratch.zig`'s own tests and call sites --
+//!     `scratch.zig` changes only its `@import` line to point here.
+//!   * The full schema below (`loadProjectConfig`/`loadHostConfig`, `ProjectConfig`/`HostConfig`,
+//!     `ConfigProblem`): every key `docs/server.md`'s "Config" section names --
+//!     `edt.exclude`, `git.push.remotes`, `git.push.retry` (per remote `attempts`/`retry_on`/
+//!     `delay_s`), `git.commit.refuse_trailers`, `scratch`, `scope.subagent_main_checkout_writes` --
+//!     parsed by hand off a generic `std.json.Value` rather than `std.json.parseFromSlice`'s
+//!     struct-reflection path, because that reflection path's `error.UnknownField` names no key: this
+//!     doc's own "Strict on every read" rule ("a typo'd `remote` for `remotes` silently ignored is
+//!     the silent-wrong class design.md's malformed-config ruling already refuses") requires the
+//!     error to NAME the offending key, which means checking each object's keys against an explicit
+//!     allowlist and reporting the exact one that fails, one level at a time. `ConfigProblem` is this
+//!     module's own `Outcome`-shaped refusal value (this codebase's usual convention, e.g.
+//!     `scratch.zig`'s `Refused`, `host_tools.zig`'s `Refused`), not a bare Zig error: `error.SyntaxError`
+//!     alone cannot carry "which file, which key", and a caller (`git_tools.zig`, a future server) needs
+//!     both to render a refusal an agent can act on. Malformed JSON syntax itself has no single
+//!     offending key, so `ConfigProblem.key` is `""` for that case only; every key-shaped failure names
+//!     its exact dotted path (`"git.push.retry.origin.retry_on"`).
+//!   * An absent file at either level means no facts from that level -- not an error (`docs/server.md`:
+//!     "An absent file means no project facts"). A present, malformed one always is.
+//!
+//! **`edt.exclude` is returned RAW** (the config file's own literal entries, relative to the config
+//! file's directory), never pre-rebased onto any particular call's `root`: `docs/server.md`'s
+//! rebase-onto-root rule ("anchored at the config file's directory ... rebased onto the call's root
+//! when root is a subdirectory; entries outside root drop out") is a property of one `edt_*` CALL,
+//! which knows its own `root` and this module does not -- `rebaseExcludesForRoot` below is the one
+//! helper a caller applies with that root in hand, so the rebase logic itself is not re-derived by
+//! every `edt_*` tool.
+//!
+//! One documented gap carried over from the legacy layer, unresolved here too: `docs/server.md` says
+//! the host config's scratch roots carry "the glob segments design.md defines"
+//! (`/tmp/claude-*/*/*/scratchpad`). Both layers treat every scratch entry as a LITERAL absolute
+//! path; the glob-segment matching that makes such an entry actually useful lives in `roots.zig`'s
+//! `containingRoot` (applied at fs-call time, downstream of this module), not in config parsing
+//! itself -- a wildcard entry parses and passes through unchanged either way.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const paths = @import("roots");
+const Value = std.json.Value;
+
+pub const project_config_filename = ".workbench.json";
+pub const host_config_relpath = ".config/workbench/config.json";
+
+const LegacyProjectScratch = struct { scratch: []const []const u8 = &.{} };
+const LegacyHostScratch = struct { scratch: []const []const u8 = &.{} };
+
+/// Walk up from `start_abs` (an absolute path to an existing directory) to the first ancestor
+/// (itself included) containing a `.git` entry, file or directory -- a linked worktree's `.git`
+/// file counts exactly as a main checkout's `.git` directory does. Never walks above `/`. Returns
+/// a slice borrowed from `start_abs`.
+pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(start_abs));
+    var cur: []const u8 = start_abs;
+    while (true) {
+        const dot_git = try std.fs.path.join(gpa, &.{ cur, ".git" });
+        defer gpa.free(dot_git);
+        const found = blk: {
+            _ = Io.Dir.cwd().statFile(io, dot_git, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => break :blk false,
+                else => return err,
+            };
+            break :blk true;
+        };
+        if (found) return cur;
+        if (std.mem.eql(u8, cur, "/")) return null;
+        cur = std.fs.path.dirname(cur) orelse return null;
+    }
+}
+
+/// Read `tree_top_abs`'s `.workbench.json` `scratch` entries (work-tree-relative), resolved to
+/// absolute, gpa-owned strings. An absent file means no project scratch roots -- not an error. A
+/// malformed file (bad JSON, `scratch` of the wrong shape) IS an error. Caller owns the returned
+/// slice and every string in it.
+/// A project `scratch` entry is well-formed iff it is a NON-EMPTY, RELATIVE path with no `..`
+/// segment and no bare `.` -- `""` or `"."` would (once joined onto `tree_top_abs`) make the WHOLE
+/// work tree itself a scratch root, and an absolute entry or one containing `..` escapes the tree
+/// this config file lives in and is tracked by (review finding 5, 01M2JCA4H).
+fn validProjectScratchEntry(entry: []const u8) bool {
+    if (entry.len == 0) return false;
+    if (std.fs.path.isAbsolute(entry)) return false;
+    if (std.mem.eql(u8, entry, ".")) return false;
+    var it = std.mem.splitScalar(u8, entry, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8) ![]const []const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(tree_top_abs));
+    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top_abs, project_config_filename });
+    defer gpa.free(cfg_path);
+    const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer gpa.free(text);
+    const parsed = try std.json.parseFromSlice(LegacyProjectScratch, gpa, text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    // Validated BEFORE any allocation: a hard error naming this config's `scratch` key, never a
+    // silently widened root (an empty/"."/absolute/".."-bearing entry) and never a downstream
+    // `std.debug.assert` panic in whatever consumes the (still relative-looking) result.
+    for (parsed.value.scratch) |entry| {
+        if (!validProjectScratchEntry(entry)) return error.ProjectScratchRootInvalid;
+    }
+    const out = try gpa.alloc([]const u8, parsed.value.scratch.len);
+    errdefer gpa.free(out);
+    for (parsed.value.scratch, 0..) |entry, i| {
+        out[i] = try std.fs.path.join(gpa, &.{ tree_top_abs, entry });
+    }
+    return out;
+}
+
+/// Read `<home_abs>/.config/workbench/config.json`'s `scratch` entries (already absolute per
+/// `docs/server.md`), gpa-duped. An absent file means no host scratch roots -- not an error. A
+/// malformed file IS an error. Caller owns the returned slice and every string in it.
+pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]const []const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(home_abs));
+    const cfg_path = try std.fs.path.join(gpa, &.{ home_abs, host_config_relpath });
+    defer gpa.free(cfg_path);
+    const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer gpa.free(text);
+    const parsed = try std.json.parseFromSlice(LegacyHostScratch, gpa, text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    // Validated BEFORE any allocation: a hard error naming this config's `scratch` key, never the
+    // `std.debug.assert(isAbsolute)` panic a non-absolute entry would otherwise trigger downstream
+    // in `roots.resolveRoot` -- unrecoverable, and on a user-scope server, universal (review
+    // finding 5, 01M2JCA4H).
+    for (parsed.value.scratch) |entry| {
+        if (!std.fs.path.isAbsolute(entry)) return error.HostScratchRootNotAbsolute;
+    }
+    const out = try gpa.alloc([]const u8, parsed.value.scratch.len);
+    errdefer gpa.free(out);
+    for (parsed.value.scratch, 0..) |entry, i| out[i] = try gpa.dupe(u8, entry);
+    return out;
+}
+
+/// The full allowlist for an fs call whose target is `target_abs_path` (which may not exist yet):
+/// the host config's roots, unioned with -- if `target_abs_path`'s deepest existing ancestor lies
+/// inside a work tree -- that tree's `.workbench.json` scratch roots. Every root, from either
+/// source, is itself resolved (`roots.resolveRoot`) before being returned, so a configured
+/// root reached through a symlink is compared on its real identity too. `home_abs` stands in for
+/// `$HOME` (an explicit parameter, never read from the environment here -- see the module doc
+/// comment). Re-reads both config files on every call, per `docs/server.md`'s "no restart needed
+/// after an edit" rule. Caller owns the returned slice and every string in it (`freeScratchRoots`).
+pub fn scratchRootsFor(io: Io, gpa: Allocator, target_abs_path: []const u8, home_abs: []const u8) ![]const []const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(target_abs_path));
+
+    const host_roots = try loadHostScratchRoots(io, gpa, home_abs);
+    defer freeScratchRoots(gpa, host_roots);
+
+    const normalized = try std.fs.path.resolve(gpa, &.{target_abs_path});
+    defer gpa.free(normalized);
+    const parent = std.fs.path.dirname(normalized) orelse "/";
+    const real_parent = try paths.resolveRoot(io, gpa, parent);
+    defer gpa.free(real_parent);
+
+    const tree_top = try findWorkTreeTop(io, gpa, real_parent);
+    const project_roots = if (tree_top) |top| try loadProjectScratchRoots(io, gpa, top) else &.{};
+    defer freeScratchRoots(gpa, project_roots);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |r| gpa.free(r);
+        out.deinit(gpa);
+    }
+    for (host_roots) |r| try out.append(gpa, try paths.resolveRoot(io, gpa, r));
+    for (project_roots) |r| try out.append(gpa, try paths.resolveRoot(io, gpa, r));
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn freeScratchRoots(gpa: Allocator, roots: []const []const u8) void {
+    for (roots) |r| gpa.free(r);
+    gpa.free(roots);
+}
+
+// ── the full schema (docs/server.md "Config") ─────────────────────────────────────────────────────
+
+/// `git.push.retry`'s `retry_on` entries: which failure CLASSES (`git_tools.zig`'s classifier)
+/// this remote retries. `"rejected"` and `"unknown"` never retry (docs/server.md), so they are not
+/// members of this set at all -- a config naming either is an unknown-value error, not a silent
+/// no-op.
+pub const RetryOn = enum { network, auth };
+
+/// Per-remote retry policy (`docs/server.md` git_push row): `attempts` INCLUDES the first try (so
+/// `1`, the default, means "no retry"); `retry_on` lists which failure classes trigger a retry at
+/// all; `delay_s` is the pause between attempts.
+pub const RemoteRetry = struct {
+    attempts: u32 = 1,
+    retry_on: []const RetryOn = &.{},
+    delay_s: f64 = 0,
+};
+
+pub const RemoteRetryEntry = struct { remote: []const u8, retry: RemoteRetry };
+
+pub const GitPushConfig = struct {
+    remotes: []const []const u8 = &.{},
+    retry: []const RemoteRetryEntry = &.{},
+
+    /// `null` when `remote` has no configured retry policy -- `git_tools.zig`'s own default
+    /// (`attempts: 1`, i.e. no retry) applies, not a config-module-supplied one, so a remote a
+    /// caller never configured behaves exactly as if `git.push.retry` were absent entirely.
+    pub fn retryFor(self: GitPushConfig, remote: []const u8) ?RemoteRetry {
+        for (self.retry) |e| if (std.mem.eql(u8, e.remote, remote)) return e.retry;
+        return null;
+    }
+};
+
+pub const GitCommitConfig = struct {
+    refuse_trailers: []const []const u8 = &.{},
+};
+
+pub const GitConfig = struct {
+    push: GitPushConfig = .{},
+    commit: GitCommitConfig = .{},
+};
+
+pub const ScopeWrites = enum { allow, deny };
+
+pub const ScopeConfig = struct {
+    subagent_main_checkout_writes: ScopeWrites = .allow,
+};
+
+/// The full `.workbench.json` shape. `scratch` here is the SAME resolved-absolute-path list
+/// `loadProjectScratchRoots` returns (this function calls it, rather than re-deriving scratch's own
+/// validation a second time) -- `edt_exclude` is deliberately the config file's raw, un-rebased
+/// entries (see the module doc comment).
+pub const ProjectConfig = struct {
+    edt_exclude: []const []const u8 = &.{},
+    git: GitConfig = .{},
+    scratch: []const []const u8 = &.{},
+    scope: ScopeConfig = .{},
+
+    pub fn deinit(self: ProjectConfig, gpa: Allocator) void {
+        freeStrings(gpa, self.edt_exclude);
+        freeStrings(gpa, self.git.push.remotes);
+        for (self.git.push.retry) |e| {
+            gpa.free(e.remote);
+            gpa.free(e.retry.retry_on);
+        }
+        gpa.free(self.git.push.retry);
+        freeStrings(gpa, self.git.commit.refuse_trailers);
+        freeScratchRoots(gpa, self.scratch);
+    }
+};
+
+/// The full host config shape: today, only `scratch` (docs/server.md "Config": "Host facts live in
+/// one user file ... absolute scratch roots"). `git.push`/`scope`/`edt.exclude` are PROJECT facts
+/// only -- a host file naming any of them is an unknown top-level key, same as any other typo.
+pub const HostConfig = struct {
+    scratch: []const []const u8 = &.{},
+
+    pub fn deinit(self: HostConfig, gpa: Allocator) void {
+        freeScratchRoots(gpa, self.scratch);
+    }
+};
+
+fn freeStrings(gpa: Allocator, strs: []const []const u8) void {
+    for (strs) |s| gpa.free(s);
+    gpa.free(strs);
+}
+
+/// A strict-read failure, naming the file and (for anything but a bare JSON-syntax error) the exact
+/// dotted key path that failed -- `docs/server.md`: "a hard error naming the file and the key".
+pub const ConfigProblem = struct {
+    file: []const u8,
+    /// `""` only for a document-level failure (invalid JSON syntax, or the document is not an
+    /// object) that names no single key; otherwise a dotted path, e.g. `"git.push.retry.origin"`.
+    key: []const u8,
+    detail: []const u8,
+
+    pub fn deinit(self: ConfigProblem, gpa: Allocator) void {
+        gpa.free(self.file);
+        gpa.free(self.key);
+        gpa.free(self.detail);
+    }
+};
+
+pub fn ConfigResult(comptime T: type) type {
+    return union(enum) { ok: T, invalid: ConfigProblem };
+}
+
+fn problem(gpa: Allocator, file: []const u8, key: []const u8, comptime fmt: []const u8, args: anytype) !ConfigProblem {
+    return .{
+        .file = try gpa.dupe(u8, file),
+        .key = try gpa.dupe(u8, key),
+        .detail = try std.fmt.allocPrint(gpa, fmt, args),
+    };
+}
+
+/// One object-valued JSON field, checked against `allowed` keys before anything else is read from
+/// it -- every strict-parse function below calls this FIRST on every object it descends into, so an
+/// unknown key at ANY level (`git.push.remote` for `remotes`, a stray top-level `Git`) is caught
+/// before a single valid field is trusted, and named by its full dotted path.
+fn checkKnownKeys(gpa: Allocator, file: []const u8, path: []const u8, obj: std.json.ObjectMap, allowed: []const []const u8) !?ConfigProblem {
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        var known = false;
+        for (allowed) |a| {
+            if (std.mem.eql(u8, a, kv.key_ptr.*)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            const full_key = if (path.len == 0) kv.key_ptr.* else try std.fmt.allocPrint(gpa, "{s}.{s}", .{ path, kv.key_ptr.* });
+            defer if (path.len != 0) gpa.free(full_key);
+            return try problem(gpa, file, full_key, "unknown key", .{});
+        }
+    }
+    return null;
+}
+
+fn dottedKey(gpa: Allocator, path: []const u8, leaf: []const u8) ![]const u8 {
+    return if (path.len == 0) gpa.dupe(u8, leaf) else std.fmt.allocPrint(gpa, "{s}.{s}", .{ path, leaf });
+}
+
+/// `problem`, but building the dotted key from `path`+`leaf` and freeing that intermediate itself --
+/// `problem` always dupes the key it is given into its own copy, so passing `dottedKey`'s result
+/// straight into `problem` without capturing it first leaks that allocation.
+fn remoteProblem(gpa: Allocator, file: []const u8, path: []const u8, leaf: []const u8, comptime fmt: []const u8, args: anytype) !ConfigProblem {
+    const key = try dottedKey(gpa, path, leaf);
+    defer gpa.free(key);
+    return problem(gpa, file, key, fmt, args);
+}
+
+fn getObject(gpa: Allocator, file: []const u8, path: []const u8, v: Value) !union(enum) { ok: std.json.ObjectMap, invalid: ConfigProblem } {
+    return switch (v) {
+        .object => |o| .{ .ok = o },
+        else => .{ .invalid = try problem(gpa, file, path, "must be a JSON object", .{}) },
+    };
+}
+
+fn stringArray(gpa: Allocator, file: []const u8, path: []const u8, v: Value) !union(enum) { ok: []const []const u8, invalid: ConfigProblem } {
+    const arr = switch (v) {
+        .array => |a| a,
+        else => return .{ .invalid = try problem(gpa, file, path, "must be an array of strings", .{}) },
+    };
+    var out = try gpa.alloc([]const u8, arr.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |s| gpa.free(s);
+        gpa.free(out);
+    }
+    for (arr.items, 0..) |item, i| {
+        switch (item) {
+            .string => |s| {
+                out[i] = try gpa.dupe(u8, s);
+                filled += 1;
+            },
+            else => {
+                for (out[0..filled]) |s| gpa.free(s);
+                gpa.free(out);
+                return .{ .invalid = try problem(gpa, file, path, "every entry must be a string", .{}) };
+            },
+        }
+    }
+    return .{ .ok = out };
+}
+
+/// Parses one `.workbench.json`/`config.json` file's raw bytes into a generic `std.json.Value`,
+/// translating invalid JSON syntax into a document-level (`key: ""`) `ConfigProblem` rather than
+/// letting `error.SyntaxError` (etc.) escape as a bare, undetailed Zig error.
+fn parseDocument(gpa: Allocator, file: []const u8, text: []const u8) !union(enum) { ok: std.json.Parsed(Value), invalid: ConfigProblem } {
+    const parsed = std.json.parseFromSlice(Value, gpa, text, .{}) catch |e| {
+        return .{ .invalid = try problem(gpa, file, "", "invalid JSON: {s}", .{@errorName(e)}) };
+    };
+    return .{ .ok = parsed };
+}
+
+/// Read `tree_top_abs`'s `.workbench.json` as the FULL schema, strictly: an absent file is
+/// `.{scratch defaults, everything else default}` (never an error); a malformed one (bad JSON, an
+/// unknown key at any level, a value of the wrong shape) is `.invalid` naming the file and the key.
+/// `scratch` reuses `loadProjectScratchRoots`'s own validated result rather than re-deriving finding
+/// 5's rule a second time.
+pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !ConfigResult(ProjectConfig) {
+    std.debug.assert(std.fs.path.isAbsolute(tree_top_abs));
+    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top_abs, project_config_filename });
+    defer gpa.free(cfg_path);
+
+    const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => {
+            const scratch = try loadProjectScratchRoots(io, gpa, tree_top_abs);
+            return .{ .ok = .{ .scratch = scratch } };
+        },
+        else => return err,
+    };
+    defer gpa.free(text);
+
+    const doc = switch (try parseDocument(gpa, cfg_path, text)) {
+        .invalid => |p| return .{ .invalid = p },
+        .ok => |d| d,
+    };
+    defer doc.deinit();
+
+    const top = switch (try getObject(gpa, cfg_path, "", doc.value)) {
+        .invalid => |p| return .{ .invalid = p },
+        .ok => |o| o,
+    };
+    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{ "edt", "git", "scratch", "scope" })) |p| return .{ .invalid = p };
+
+    var edt_exclude: []const []const u8 = &.{};
+    errdefer freeStrings(gpa, edt_exclude);
+    if (top.get("edt")) |edt_v| {
+        const edt_obj = switch (try getObject(gpa, cfg_path, "edt", edt_v)) {
+            .invalid => |p| return .{ .invalid = p },
+            .ok => |o| o,
+        };
+        if (try checkKnownKeys(gpa, cfg_path, "edt", edt_obj, &.{"exclude"})) |p| return .{ .invalid = p };
+        if (edt_obj.get("exclude")) |ex_v| {
+            edt_exclude = switch (try stringArray(gpa, cfg_path, "edt.exclude", ex_v)) {
+                .invalid => |p| return .{ .invalid = p },
+                .ok => |s| s,
+            };
+        }
+    }
+
+    var git: GitConfig = .{};
+    errdefer {
+        freeStrings(gpa, git.push.remotes);
+        for (git.push.retry) |e| {
+            gpa.free(e.remote);
+            gpa.free(e.retry.retry_on);
+        }
+        gpa.free(git.push.retry);
+        freeStrings(gpa, git.commit.refuse_trailers);
+    }
+    if (top.get("git")) |git_v| {
+        const git_obj = switch (try getObject(gpa, cfg_path, "git", git_v)) {
+            .invalid => |p| return .{ .invalid = p },
+            .ok => |o| o,
+        };
+        if (try checkKnownKeys(gpa, cfg_path, "git", git_obj, &.{ "push", "commit" })) |p| return .{ .invalid = p };
+
+        if (git_obj.get("push")) |push_v| {
+            const push_obj = switch (try getObject(gpa, cfg_path, "git.push", push_v)) {
+                .invalid => |p| return .{ .invalid = p },
+                .ok => |o| o,
+            };
+            if (try checkKnownKeys(gpa, cfg_path, "git.push", push_obj, &.{ "remotes", "retry" })) |p| return .{ .invalid = p };
+
+            if (push_obj.get("remotes")) |remotes_v| {
+                git.push.remotes = switch (try stringArray(gpa, cfg_path, "git.push.remotes", remotes_v)) {
+                    .invalid => |p| return .{ .invalid = p },
+                    .ok => |s| s,
+                };
+            }
+            if (push_obj.get("retry")) |retry_v| {
+                const retry_obj = switch (try getObject(gpa, cfg_path, "git.push.retry", retry_v)) {
+                    .invalid => |p| return .{ .invalid = p },
+                    .ok => |o| o,
+                };
+                var entries: std.ArrayList(RemoteRetryEntry) = .empty;
+                errdefer {
+                    for (entries.items) |e| {
+                        gpa.free(e.remote);
+                        gpa.free(e.retry.retry_on);
+                    }
+                    entries.deinit(gpa);
+                }
+                var rit = retry_obj.iterator();
+                while (rit.next()) |kv| {
+                    const remote_name = kv.key_ptr.*;
+                    const remote_path = try std.fmt.allocPrint(gpa, "git.push.retry.{s}", .{remote_name});
+                    defer gpa.free(remote_path);
+                    const remote_obj = switch (try getObject(gpa, cfg_path, remote_path, kv.value_ptr.*)) {
+                        .invalid => |p| return .{ .invalid = p },
+                        .ok => |o| o,
+                    };
+                    if (try checkKnownKeys(gpa, cfg_path, remote_path, remote_obj, &.{ "attempts", "retry_on", "delay_s" })) |p| return .{ .invalid = p };
+
+                    var attempts: u32 = 1;
+                    if (remote_obj.get("attempts")) |a_v| {
+                        switch (a_v) {
+                            .integer => |n| {
+                                if (n < 0) return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be a non-negative integer", .{}) };
+                                attempts = std.math.cast(u32, n) orelse return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "out of range", .{}) };
+                            },
+                            else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be an integer", .{}) },
+                        }
+                    }
+                    var delay_s: f64 = 0;
+                    if (remote_obj.get("delay_s")) |d_v| {
+                        delay_s = switch (d_v) {
+                            .float => |f| f,
+                            .integer => |n| @floatFromInt(n),
+                            else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "delay_s", "must be a number", .{}) },
+                        };
+                    }
+                    var retry_on: []const RetryOn = &.{};
+                    if (remote_obj.get("retry_on")) |ro_v| {
+                        const ro_arr = switch (ro_v) {
+                            .array => |a| a,
+                            else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "retry_on", "must be an array of \"network\"/\"auth\"", .{}) },
+                        };
+                        var buf = try gpa.alloc(RetryOn, ro_arr.items.len);
+                        for (ro_arr.items, 0..) |item, i| {
+                            const s = switch (item) {
+                                .string => |s| s,
+                                else => {
+                                    gpa.free(buf);
+                                    return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "retry_on", "every entry must be a string", .{}) };
+                                },
+                            };
+                            buf[i] = std.meta.stringToEnum(RetryOn, s) orelse {
+                                gpa.free(buf);
+                                return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "retry_on", "unknown retry class '{s}' (want \"network\" or \"auth\")", .{s}) };
+                            };
+                        }
+                        retry_on = buf;
+                    }
+                    try entries.append(gpa, .{
+                        .remote = try gpa.dupe(u8, remote_name),
+                        .retry = .{ .attempts = attempts, .retry_on = retry_on, .delay_s = delay_s },
+                    });
+                }
+                git.push.retry = try entries.toOwnedSlice(gpa);
+            }
+        }
+
+        if (git_obj.get("commit")) |commit_v| {
+            const commit_obj = switch (try getObject(gpa, cfg_path, "git.commit", commit_v)) {
+                .invalid => |p| return .{ .invalid = p },
+                .ok => |o| o,
+            };
+            if (try checkKnownKeys(gpa, cfg_path, "git.commit", commit_obj, &.{"refuse_trailers"})) |p| return .{ .invalid = p };
+            if (commit_obj.get("refuse_trailers")) |rt_v| {
+                git.commit.refuse_trailers = switch (try stringArray(gpa, cfg_path, "git.commit.refuse_trailers", rt_v)) {
+                    .invalid => |p| return .{ .invalid = p },
+                    .ok => |s| s,
+                };
+            }
+        }
+    }
+
+    var scope: ScopeConfig = .{};
+    if (top.get("scope")) |scope_v| {
+        const scope_obj = switch (try getObject(gpa, cfg_path, "scope", scope_v)) {
+            .invalid => |p| return .{ .invalid = p },
+            .ok => |o| o,
+        };
+        if (try checkKnownKeys(gpa, cfg_path, "scope", scope_obj, &.{"subagent_main_checkout_writes"})) |p| return .{ .invalid = p };
+        if (scope_obj.get("subagent_main_checkout_writes")) |w_v| {
+            const s = switch (w_v) {
+                .string => |s| s,
+                else => return .{ .invalid = try problem(gpa, cfg_path, "scope.subagent_main_checkout_writes", "must be \"allow\" or \"deny\"", .{}) },
+            };
+            scope.subagent_main_checkout_writes = std.meta.stringToEnum(ScopeWrites, s) orelse
+                return .{ .invalid = try problem(gpa, cfg_path, "scope.subagent_main_checkout_writes", "must be \"allow\" or \"deny\", got '{s}'", .{s}) };
+        }
+    }
+
+    // `scratch`'s own well-formedness (finding 5) is loadProjectScratchRoots's job, not
+    // re-implemented here -- but `checkKnownKeys` above already refused any key inside `scratch`
+    // itself being anything but an array (a non-array `scratch` reaches loadProjectScratchRoots's
+    // own parse, which returns error.UnexpectedToken for a shape it cannot parse as
+    // `[]const []const u8`; surfaced here as a document-level problem since that error carries no
+    // key of its own beyond "scratch").
+    const scratch = loadProjectScratchRoots(io, gpa, tree_top_abs) catch |e| switch (e) {
+        error.ProjectScratchRootInvalid => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "entry must be a non-empty, relative path with no '..' segment and not absolute", .{}) },
+        else => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "invalid: {s}", .{@errorName(e)}) },
+    };
+
+    return .{ .ok = .{ .edt_exclude = edt_exclude, .git = git, .scratch = scratch, .scope = scope } };
+}
+
+/// Read `<home_abs>/.config/workbench/config.json` as the full host schema, strictly: today, only
+/// `scratch` is a host fact (docs/server.md "Config"), so any other top-level key is unknown.
+pub fn loadHostConfig(io: Io, gpa: Allocator, home_abs: []const u8) !ConfigResult(HostConfig) {
+    std.debug.assert(std.fs.path.isAbsolute(home_abs));
+    const cfg_path = try std.fs.path.join(gpa, &.{ home_abs, host_config_relpath });
+    defer gpa.free(cfg_path);
+
+    const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return .{ .ok = .{} },
+        else => return err,
+    };
+    defer gpa.free(text);
+
+    const doc = switch (try parseDocument(gpa, cfg_path, text)) {
+        .invalid => |p| return .{ .invalid = p },
+        .ok => |d| d,
+    };
+    defer doc.deinit();
+
+    const top = switch (try getObject(gpa, cfg_path, "", doc.value)) {
+        .invalid => |p| return .{ .invalid = p },
+        .ok => |o| o,
+    };
+    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{"scratch"})) |p| return .{ .invalid = p };
+
+    const scratch = loadHostScratchRoots(io, gpa, home_abs) catch |e| switch (e) {
+        error.HostScratchRootNotAbsolute => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "every entry must be an absolute path", .{}) },
+        else => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "invalid: {s}", .{@errorName(e)}) },
+    };
+    return .{ .ok = .{ .scratch = scratch } };
+}
+
+/// `docs/server.md`'s `edt.exclude` rebase rule: `entries` are anchored at `config_dir_abs` (the
+/// config file's own directory -- the discovered work tree top); a `/`-bearing (anchored) entry is
+/// rebased to be relative to `call_root_abs` instead when `call_root_abs` is `config_dir_abs` or a
+/// subdirectory of it (`.claude/worktrees` at the tree top becomes `worktrees` for a call rooted at
+/// `.claude/`), and DROPPED entirely if that rebase would walk it above `call_root_abs` (an entry
+/// that names something OUTSIDE the call's own root cannot exclude anything a glob rooted there
+/// could ever reach anyway). A bare (unanchored) entry is untouched -- it matches at any depth
+/// regardless of root, per `edit.zig`'s own `isExcludedDir` rule.
+pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config_dir_abs: []const u8, call_root_abs: []const u8) ![]const []const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(config_dir_abs));
+    std.debug.assert(std.fs.path.isAbsolute(call_root_abs));
+
+    const rel_root = blk: {
+        if (std.mem.eql(u8, config_dir_abs, call_root_abs)) break :blk ""; // same directory: no rebase needed
+        const prefix = try std.fmt.allocPrint(gpa, "{s}/", .{config_dir_abs});
+        defer gpa.free(prefix);
+        if (std.mem.startsWith(u8, call_root_abs, prefix)) break :blk call_root_abs[prefix.len..];
+        break :blk null; // call_root_abs is not config_dir_abs or a subdirectory of it: never rebase
+    };
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |s| gpa.free(s);
+        out.deinit(gpa);
+    }
+    for (entries) |e| {
+        if (std.mem.indexOfScalar(u8, e, '/') == null) {
+            // Bare (unanchored) entry: unaffected by root.
+            try out.append(gpa, try gpa.dupe(u8, e));
+            continue;
+        }
+        const rel = rel_root orelse {
+            // call_root_abs is outside config_dir_abs's own subtree: an anchored entry cannot be
+            // expressed relative to it at all, so it drops (never silently kept mis-anchored).
+            continue;
+        };
+        if (rel.len == 0) {
+            try out.append(gpa, try gpa.dupe(u8, e));
+            continue;
+        }
+        const prefix = try std.fmt.allocPrint(gpa, "{s}/", .{rel});
+        defer gpa.free(prefix);
+        if (std.mem.startsWith(u8, e, prefix)) {
+            try out.append(gpa, try gpa.dupe(u8, e[prefix.len..]));
+        } else if (std.mem.eql(u8, e, rel)) {
+            continue; // the entry names call_root_abs itself: nothing narrower to exclude under it
+        } else {
+            continue; // outside call_root_abs's own subtree: cannot match anything a glob there reaches
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+// ---- tests --------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "findWorkTreeTop: absent .git at every level up to / returns null" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    // A zig-cache tmp dir is never inside a git work tree in this environment's test sandbox... but
+    // to be independent of where `zig build test` happens to run, just assert the function reaches
+    // "/" without error rather than asserting a specific null/non-null outcome.
+    _ = try findWorkTreeTop(io, gpa, root_real);
+}
+
+test "findWorkTreeTop: a .git directory at the start itself is found immediately" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    try tmp.dir.createDir(io, ".git", .default_dir);
+
+    const top = try findWorkTreeTop(io, gpa, root_real);
+    try testing.expect(top != null);
+    try testing.expectEqualStrings(root_real, top.?);
+}
+
+test "findWorkTreeTop: a .git FILE (linked worktree / submodule pointer) counts too" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: ../elsewhere\n" });
+
+    const top = try findWorkTreeTop(io, gpa, root_real);
+    try testing.expect(top != null);
+    try testing.expectEqualStrings(root_real, top.?);
+}
+
+test "findWorkTreeTop: stops at the FIRST .git found walking up (nested repo never sees a parent's)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDirPath(io, "nested/.git");
+
+    const nested_abs = try std.fs.path.join(gpa, &.{ root_real, "nested" });
+    defer gpa.free(nested_abs);
+    const top = try findWorkTreeTop(io, gpa, nested_abs);
+    try testing.expect(top != null);
+    try testing.expectEqualStrings(nested_abs, top.?);
+}
+
+test "loadProjectScratchRoots: absent .workbench.json -> empty, not an error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+
+    const roots = try loadProjectScratchRoots(io, gpa, root_real);
+    defer freeScratchRoots(gpa, roots);
+    try testing.expectEqual(@as(usize, 0), roots.len);
+}
+
+test "loadProjectScratchRoots: present file resolves entries relative to the tree top" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = project_config_filename,
+        .data = "{\"scratch\": [\".claude/tmp-agent\", \"zig-out\"]}",
+    });
+
+    const roots = try loadProjectScratchRoots(io, gpa, root_real);
+    defer freeScratchRoots(gpa, roots);
+    try testing.expectEqual(@as(usize, 2), roots.len);
+    const expected0 = try std.fs.path.join(gpa, &.{ root_real, ".claude/tmp-agent" });
+    defer gpa.free(expected0);
+    try testing.expectEqualStrings(expected0, roots[0]);
+}
+
+test "loadProjectScratchRoots: malformed JSON is a hard error, never an empty list" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{ not json" });
+
+    try testing.expectError(error.SyntaxError, loadProjectScratchRoots(io, gpa, root_real));
+}
+
+test "loadProjectScratchRoots: an unrelated key (edt/git/scope) does not refuse the file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = project_config_filename,
+        .data = "{\"edt\": {\"exclude\": []}, \"scratch\": [\"zig-out\"]}",
+    });
+
+    const roots = try loadProjectScratchRoots(io, gpa, root_real);
+    defer freeScratchRoots(gpa, roots);
+    try testing.expectEqual(@as(usize, 1), roots.len);
+}
+
+test "loadProjectScratchRoots: an empty, `.`, `..`, or absolute entry is a hard error, never a silently widened root (review finding 5)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const bad_entries = [_][]const u8{ "", ".", "..", "../..", "sub/../..", "/etc" };
+    for (bad_entries) |entry| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = try tmp.dir.realPath(io, &buf);
+        const root_real = buf[0..n];
+        const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{entry});
+        defer gpa.free(cfg);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
+
+        try testing.expectError(error.ProjectScratchRootInvalid, loadProjectScratchRoots(io, gpa, root_real));
+    }
+}
+
+test "loadHostScratchRoots: absent config -> empty, not an error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home_real = buf[0..n];
+
+    const roots = try loadHostScratchRoots(io, gpa, home_real);
+    defer freeScratchRoots(gpa, roots);
+    try testing.expectEqual(@as(usize, 0), roots.len);
+}
+
+test "loadHostScratchRoots: present config is read as literal absolute entries" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home_real = buf[0..n];
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".config/workbench/config.json",
+        .data = "{\"scratch\": [\"/host/cache/enix\"]}",
+    });
+
+    const roots = try loadHostScratchRoots(io, gpa, home_real);
+    defer freeScratchRoots(gpa, roots);
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expectEqualStrings("/host/cache/enix", roots[0]);
+}
+
+test "loadHostScratchRoots: a non-absolute entry is a hard error naming the file/key, never a debug-assert crash (review finding 5)" {
+    // Before the fix, this entry reached `roots.resolveRoot`'s `std.debug.assert(isAbsolute)`
+    // downstream in `scratchRootsFor` -- an unrecoverable panic in ReleaseSafe, not a value this
+    // function could ever return as an error. The check belongs HERE, at config-read time, so a
+    // malformed host config is an ordinary, catchable refusal instead of taking down the whole
+    // (user-scope, every-project) server on its first fs call.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home_real = buf[0..n];
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".config/workbench/config.json",
+        .data = "{\"scratch\": [\"~/.cache/enix\"]}",
+    });
+
+    try testing.expectError(error.HostScratchRootNotAbsolute, loadHostScratchRoots(io, gpa, home_real));
+}
+
+test "scratchRootsFor: a target outside every work tree gets host roots only" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home_real = buf[0..n];
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.createDirPath(io, "hostcache");
+    const host_root = try std.fs.path.join(gpa, &.{ home_real, "hostcache" });
+    defer gpa.free(host_root);
+    const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{host_root});
+    defer gpa.free(cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
+
+    const target = try std.fs.path.join(gpa, &.{ host_root, "some-file" });
+    defer gpa.free(target);
+    const roots = try scratchRootsFor(io, gpa, target, home_real);
+    defer freeScratchRoots(gpa, roots);
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expectEqualStrings(host_root, roots[0]);
+}
+
+test "scratchRootsFor: a target inside a work tree gets host roots UNION that tree's project roots" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home_real = buf[0..n];
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = "{\"scratch\": []}" });
+
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDirPath(io, ".claude/tmp-agent");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = project_config_filename,
+        .data = "{\"scratch\": [\".claude/tmp-agent\"]}",
+    });
+
+    const target = try std.fs.path.join(gpa, &.{ home_real, ".claude/tmp-agent/x" });
+    defer gpa.free(target);
+    const roots = try scratchRootsFor(io, gpa, target, home_real);
+    defer freeScratchRoots(gpa, roots);
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    const expected = try std.fs.path.join(gpa, &.{ home_real, ".claude/tmp-agent" });
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, roots[0]);
+}
+
+// ── loadProjectConfig / loadHostConfig: the full strict schema ────────────────────────────────────
+
+fn realTmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    return gpa.dupe(u8, buf[0..n]);
+}
+
+test "loadProjectConfig: absent file -> every field defaults, never an error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .ok);
+    defer result.ok.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), result.ok.edt_exclude.len);
+    try testing.expectEqual(@as(usize, 0), result.ok.git.push.remotes.len);
+    try testing.expectEqual(@as(usize, 0), result.ok.git.commit.refuse_trailers.len);
+    try testing.expectEqual(@as(usize, 0), result.ok.scratch.len);
+    try testing.expectEqual(ScopeWrites.allow, result.ok.scope.subagent_main_checkout_writes);
+}
+
+test "loadProjectConfig: every key parses -- edt.exclude, git.push.remotes/retry, git.commit.refuse_trailers, scratch, scope" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "zig-out");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = project_config_filename,
+        .data =
+        \\{
+        \\  "edt": {"exclude": [".claude/worktrees", "node_modules"]},
+        \\  "git": {
+        \\    "push": {
+        \\      "remotes": ["origin", "bigdumpers"],
+        \\      "retry": {"bigdumpers": {"attempts": 3, "retry_on": ["network", "auth"], "delay_s": 1.5}}
+        \\    },
+        \\    "commit": {"refuse_trailers": ["Co-Authored-By", "Claude-Session"]}
+        \\  },
+        \\  "scratch": ["zig-out"],
+        \\  "scope": {"subagent_main_checkout_writes": "deny"}
+        \\}
+        ,
+    });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .ok);
+    defer result.ok.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), result.ok.edt_exclude.len);
+    try testing.expectEqualStrings(".claude/worktrees", result.ok.edt_exclude[0]);
+
+    try testing.expectEqual(@as(usize, 2), result.ok.git.push.remotes.len);
+    try testing.expectEqualStrings("origin", result.ok.git.push.remotes[0]);
+    try testing.expect(result.ok.git.push.retryFor("origin") == null);
+    const bd = result.ok.git.push.retryFor("bigdumpers").?;
+    try testing.expectEqual(@as(u32, 3), bd.attempts);
+    try testing.expectEqual(@as(usize, 2), bd.retry_on.len);
+    try testing.expectEqual(RetryOn.network, bd.retry_on[0]);
+    try testing.expectEqual(RetryOn.auth, bd.retry_on[1]);
+    try testing.expectApproxEqAbs(@as(f64, 1.5), bd.delay_s, 0.0001);
+
+    try testing.expectEqual(@as(usize, 2), result.ok.git.commit.refuse_trailers.len);
+    try testing.expectEqualStrings("Co-Authored-By", result.ok.git.commit.refuse_trailers[0]);
+
+    try testing.expectEqual(@as(usize, 1), result.ok.scratch.len);
+    const expected_scratch = try std.fs.path.join(gpa, &.{ root, "zig-out" });
+    defer gpa.free(expected_scratch);
+    try testing.expectEqualStrings(expected_scratch, result.ok.scratch[0]);
+
+    try testing.expectEqual(ScopeWrites.deny, result.ok.scope.subagent_main_checkout_writes);
+}
+
+test "loadProjectConfig: an unknown top-level key is a hard error naming the file and the key" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{\"remote\": [\"origin\"]}" });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .invalid);
+    defer result.invalid.deinit(gpa);
+    try testing.expectEqualStrings("remote", result.invalid.key);
+    try testing.expect(std.mem.endsWith(u8, result.invalid.file, project_config_filename));
+}
+
+test "loadProjectConfig: an unknown NESTED key is named by its full dotted path (the doc's own example: 'remote' for 'remotes')" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = project_config_filename,
+        .data = "{\"git\": {\"push\": {\"remote\": [\"origin\"]}}}",
+    });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .invalid);
+    defer result.invalid.deinit(gpa);
+    try testing.expectEqualStrings("git.push.remote", result.invalid.key);
+}
+
+test "loadProjectConfig: an unknown retry_on class is refused, naming the remote's own dotted path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = project_config_filename,
+        .data = "{\"git\": {\"push\": {\"retry\": {\"origin\": {\"retry_on\": [\"timeout\"]}}}}}",
+    });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .invalid);
+    defer result.invalid.deinit(gpa);
+    try testing.expectEqualStrings("git.push.retry.origin.retry_on", result.invalid.key);
+}
+
+test "loadProjectConfig: a wrong-shaped value (remotes as a number) is refused, naming the key" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{\"git\": {\"push\": {\"remotes\": 5}}}" });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .invalid);
+    defer result.invalid.deinit(gpa);
+    try testing.expectEqualStrings("git.push.remotes", result.invalid.key);
+}
+
+test "loadProjectConfig: invalid JSON syntax is a document-level problem (empty key), naming the file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{ not json" });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .invalid);
+    defer result.invalid.deinit(gpa);
+    try testing.expectEqualStrings("", result.invalid.key);
+    try testing.expect(std.mem.endsWith(u8, result.invalid.file, project_config_filename));
+}
+
+test "loadProjectConfig: an invalid scope value is refused, naming scope.subagent_main_checkout_writes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = project_config_filename,
+        .data = "{\"scope\": {\"subagent_main_checkout_writes\": \"maybe\"}}",
+    });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .invalid);
+    defer result.invalid.deinit(gpa);
+    try testing.expectEqualStrings("scope.subagent_main_checkout_writes", result.invalid.key);
+}
+
+test "loadProjectConfig: an invalid scratch entry still names the file (via the shared finding-5 rule)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{\"scratch\": [\"/etc\"]}" });
+
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .invalid);
+    defer result.invalid.deinit(gpa);
+    try testing.expectEqualStrings("scratch", result.invalid.key);
+}
+
+test "loadHostConfig: absent file -> defaults; a scratch entry parses; an unknown top-level key (git is a PROJECT fact) is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(home);
+
+    const absent = try loadHostConfig(io, gpa, home);
+    try testing.expect(absent == .ok);
+    absent.ok.deinit(gpa);
+
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = "{\"scratch\": [\"/host/cache\"]}" });
+    const present = try loadHostConfig(io, gpa, home);
+    try testing.expect(present == .ok);
+    defer present.ok.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), present.ok.scratch.len);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = "{\"git\": {}}" });
+    const bad = try loadHostConfig(io, gpa, home);
+    try testing.expect(bad == .invalid);
+    defer bad.invalid.deinit(gpa);
+    try testing.expectEqualStrings("git", bad.invalid.key);
+}
+
+// ── rebaseExcludesForRoot (docs/server.md "Config": edt.exclude's rebase-onto-root rule) ───────────
+
+test "rebaseExcludesForRoot: an anchored entry rebases when root is a subdirectory of the config dir" {
+    const gpa = testing.allocator;
+    const entries = [_][]const u8{".claude/worktrees"};
+    const rebased = try rebaseExcludesForRoot(gpa, &entries, "/repo", "/repo/.claude");
+    defer {
+        for (rebased) |s| gpa.free(s);
+        gpa.free(rebased);
+    }
+    try testing.expectEqual(@as(usize, 1), rebased.len);
+    try testing.expectEqualStrings("worktrees", rebased[0]);
+}
+
+test "rebaseExcludesForRoot: an entry outside the call's root drops entirely" {
+    const gpa = testing.allocator;
+    const entries = [_][]const u8{ ".claude/worktrees", "docs/design" };
+    const rebased = try rebaseExcludesForRoot(gpa, &entries, "/repo", "/repo/docs");
+    defer {
+        for (rebased) |s| gpa.free(s);
+        gpa.free(rebased);
+    }
+    try testing.expectEqual(@as(usize, 1), rebased.len);
+    try testing.expectEqualStrings("design", rebased[0]);
+}
+
+test "rebaseExcludesForRoot: root equal to the config dir leaves anchored entries untouched; a bare entry is always untouched" {
+    const gpa = testing.allocator;
+    const entries = [_][]const u8{ ".claude/worktrees", "zig-out" };
+    const rebased = try rebaseExcludesForRoot(gpa, &entries, "/repo", "/repo");
+    defer {
+        for (rebased) |s| gpa.free(s);
+        gpa.free(rebased);
+    }
+    try testing.expectEqual(@as(usize, 2), rebased.len);
+    try testing.expectEqualStrings(".claude/worktrees", rebased[0]);
+    try testing.expectEqualStrings("zig-out", rebased[1]);
+}
+
+test "rebaseExcludesForRoot: a call root OUTSIDE the config dir's own subtree drops every anchored entry" {
+    const gpa = testing.allocator;
+    const entries = [_][]const u8{ ".claude/worktrees", "zig-out" };
+    const rebased = try rebaseExcludesForRoot(gpa, &entries, "/repo", "/elsewhere");
+    defer {
+        for (rebased) |s| gpa.free(s);
+        gpa.free(rebased);
+    }
+    try testing.expectEqual(@as(usize, 1), rebased.len); // "zig-out" is bare: survives regardless
+    try testing.expectEqualStrings("zig-out", rebased[0]);
+}

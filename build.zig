@@ -129,11 +129,33 @@ pub fn build(b: *std.Build) void {
     const proc_test = b.addTest(.{ .root_module = proc });
     test_step.dependOn(&b.addRunArtifact(proc_test).step);
 
+    // `config` -- docs/server.md's "Config: one file per project, found from the call's root": THE
+    // ONE parser for `.workbench.json` and `~/.config/workbench/config.json` (Enix 01M2G69M9).
+    // Migrated from the scratch-fs lane's own pre-unification `scratch_config.zig` (01M2GTVYS) plus
+    // the full schema (`edt.exclude`, `git.push.*`, `git.commit.refuse_trailers`,
+    // `scope.subagent_main_checkout_writes`) that doc always called for. A proper `b.addModule` (not
+    // a relative sibling file) because it now has TWO consumers -- `scratch` and `git_tools` -- and a
+    // relative import would recompile and re-run its tests once per importer (the same
+    // per-importer-duplication `roots`'s own module doc comment already avoids for `paths`).
+    // Imports `roots` for `resolveRoot` (the legacy scratch-roots path).
+    const config = b.addModule("config", .{
+        .root_source_file = b.path("src/config.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "roots", .module = roots },
+        },
+    });
+    const config_test = b.addTest(.{ .root_module = config });
+    test_step.dependOn(&b.addRunArtifact(config_test).step);
+
     // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
     // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a
     // parameter) supplies. Imports `roots` for the explicit-root containment primitives (moved
     // there from this family's own scratch_paths.zig, 01M2JCA4H; no local copy) -- `edt` is no
     // longer a direct dependency, since `roots` is the one that now needs it for `globSegMatch`.
+    // Also imports `config` (01M2G69M9: scratch.zig's own `scratch_config.zig` migrated into the
+    // unified `config` module; scratch.zig changed only its `@import` line to point here).
     // NOT `b.addModule`: docs/server.md's package table exports `mcp`, `roots`, `proc`, `runs` and
     // `edt` to a second server, but names the git/fs/wait/host-read tool IMPLEMENTATIONS -- this
     // family among them -- as workbench's own and explicitly not exported, so `scratch` is a
@@ -144,6 +166,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "roots", .module = roots },
+            .{ .name = "config", .module = config },
         },
     });
     const scratch_test = b.addTest(.{ .root_module = scratch });
@@ -182,4 +205,25 @@ pub fn build(b: *std.Build) void {
     });
     const wait_tools_test = b.addTest(.{ .root_module = wait_tools });
     test_step.dependOn(&b.addRunArtifact(wait_tools_test).step);
+
+    // `git_tools` -- the `git` tool family (docs/server.md, "Tool families -> git"; Enix
+    // 01M2G69M9): every read and write in that section's tables, run as `git` by argv with cwd at a
+    // validated root and the section's fixed environment. Imports `roots` for the linked-worktree
+    // two-way check (reused for root validation) and `config` for `git.push.remotes`/`retry` and
+    // `git.commit.refuse_trailers`. NOT `b.addModule`, for the same reason `scratch` is not: git
+    // tool implementations are workbench's own per docs/server.md's package table, not exported to a
+    // second server. Not wired into an MCP server yet -- 01M2G69M9 tracks registering it once the
+    // server binary exists.
+    const git_tools = b.createModule(.{
+        .root_source_file = b.path("src/git_tools.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mcp", .module = mcp },
+            .{ .name = "roots", .module = roots },
+            .{ .name = "config", .module = config },
+        },
+    });
+    const git_tools_test = b.addTest(.{ .root_module = git_tools });
+    test_step.dependOn(&b.addRunArtifact(git_tools_test).step);
 }
