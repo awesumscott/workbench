@@ -1632,6 +1632,47 @@ fn renameReportingExdev(from_abs: []const u8, to_abs: []const u8, noreplace: boo
     return error.RenameAcrossMountPoints;
 }
 
+test "installReplacing: a failed install keeps the old `to` (set aside, then renamed back); a good install replaces it and leaves no tombstone (review-2 A29)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const to = try std.fs.path.join(gpa, &.{ env.root_a, "dst" });
+    defer gpa.free(to);
+    try Io.Dir.createDirAbsolute(io, to, .default_dir);
+    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    defer gpa.free(old_file);
+    try writeSmall(io, old_file, "old");
+
+    // A staged copy that does not exist makes the install rename fail: the stand-in for any failure
+    // between setting the old `to` aside and the new one landing. Deleting `to` first (the pre-fix
+    // order) loses old.txt here.
+    const missing_staged = try std.fs.path.join(gpa, &.{ env.root_a, "never-staged" });
+    defer gpa.free(missing_staged);
+    try testing.expectError(error.SourceNotFound, installReplacing(io, gpa, missing_staged, to));
+    const old_body = try readSmall(io, gpa, old_file);
+    defer gpa.free(old_body);
+    try testing.expectEqualStrings("old", old_body);
+    try expectNoStagingDebris(io, env.root_a);
+
+    // Paired positive: a real staged copy replaces `to` and no tombstone survives.
+    const staged = try std.fs.path.join(gpa, &.{ env.root_a, "staged" });
+    defer gpa.free(staged);
+    try Io.Dir.createDirAbsolute(io, staged, .default_dir);
+    const staged_file = try std.fs.path.join(gpa, &.{ staged, "new.txt" });
+    defer gpa.free(staged_file);
+    try writeSmall(io, staged_file, "new");
+    try installReplacing(io, gpa, staged, to);
+    const new_file = try std.fs.path.join(gpa, &.{ to, "new.txt" });
+    defer gpa.free(new_file);
+    const new_body = try readSmall(io, gpa, new_file);
+    defer gpa.free(new_body);
+    try testing.expectEqualStrings("new", new_body);
+    try testing.expect(!try existsNoFollow(io, old_file));
+    try expectNoStagingDebris(io, env.root_a);
+}
+
 test "fs_mv: a failed cross-device overwrite keeps the old `to` and the source, and leaves no staged debris (review-2 A29)" {
     const gpa = testing.allocator;
     const io = testing.io;
