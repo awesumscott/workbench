@@ -308,8 +308,9 @@ applies the root rule to every `file` and `glob` and loads `edt.exclude` into `A
 
 #### git
 
-Git runs as `git` by argv, in its own process group, with cwd at the validated root and a fixed
-environment: `GIT_LITERAL_PATHSPECS=1` (a `*` in a path is a character), `GIT_TERMINAL_PROMPT=0` and SSH
+Git runs as `git` by argv, in its own process group, with cwd at the validated root and the server's own
+environment (`PATH`, `HOME`, `SSH_AUTH_SOCK`, credential-helper configuration) plus fixed keys:
+`GIT_LITERAL_PATHSPECS=1` (a `*` in a path is a character), `GIT_TERMINAL_PROMPT=0` and SSH
 batch mode (a credential prompt fails at once instead of holding the call), `LC_ALL=C` (stderr
 classification is stable), and `GIT_OPTIONAL_LOCKS=0` on reads (a status never takes the index lock a
 concurrent write needs). Every inherited variable that relocates the repository, work tree, index,
