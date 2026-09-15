@@ -92,4 +92,16 @@ pub fn build(b: *std.Build) void {
     });
     const runs_test = b.addTest(.{ .root_module = runs_test_mod });
     test_step.dependOn(&b.addRunArtifact(runs_test).step);
+
+    // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
+    // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a
+    // parameter) supplies. Std-only; the minimal config-discovery slice it needs (scratch_config.zig)
+    // lives here too, pending the shared config module docs/server.md describes.
+    const scratch = b.addModule("scratch", .{
+        .root_source_file = b.path("src/scratch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const scratch_test = b.addTest(.{ .root_module = scratch });
+    test_step.dependOn(&b.addRunArtifact(scratch_test).step);
 }
