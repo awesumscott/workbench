@@ -306,13 +306,22 @@ push, history rewriting) is not refused per call; it has no tool.
 - **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
   to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
   bytes (the `pkill -x` bite), and never a substring or pattern. `argv_contains` exists on the list verb
-  only, where a match cannot kill anything.
+  only, where a match cannot kill anything. **A WSL interop (Windows) process's `exe` resolves to `/init`**
+  (the binfmt_misc interpreter registered for an `MZ` header), and its `argv` is `[/init,
+  <full-path>.exe, <full-path>.exe, ...]`, so both `exe` and `argv[0]` read "init" -- corrected
+  2026-09-15 (Opus review finding 6, measured live against a real interop process): when `exe`'s
+  basename is "init", the name is `argv[1]`'s basename instead, with a trailing `" (deleted)"` (an
+  ordinary replaced-binary marker, unrelated to interop) stripped from whichever path wins either way.
 - **`count` is an assertion**, as in `edt`: a `name` kill that matches a different number of processes
   signals none of them and returns the matches. Killing a sibling lane's build by a name that also matches
   your own is expressible only by asserting the larger count on purpose.
-- **Refused for every caller:** pid 1; the server's own pid and every ancestor of it (the session's Claude
-  Code process among them, which relocates the old shell self-kill to the session itself); a process of
-  another uid; a `start_time` that does not match the pid's.
+- **Refused for every caller:** pid <= 1 (pid 1 itself, but also `-1`, which signals every process the
+  caller owns, and `0`, which signals the caller's own process group -- corrected 2026-09-15, Opus review
+  finding 3); the server's own pid and every ancestor of it (the session's Claude Code process among them,
+  which relocates the old shell self-kill to the session itself); a process of another uid; a `start_time`
+  that does not match the pid's. These are applied by the primitive itself (`proc.checkKillable`), not
+  left to each consuming server, so a bare pid cannot be signalled without re-verifying identity through
+  the same pidfd the signal is delivered on (Opus review findings 11/12).
 - **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
   reads that would otherwise argue for a generic command tool have a home.
 

@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Scott Lowe
-//! Process primitives docs/server.md ("Long runs" module table) assigns to `proc`: argv spawn with
-//! explicit env and cwd, wait with a deadline, kill by pid or EXACT binary name (never a free-text
-//! pattern) with a count assertion, a process-table read, and the Windows-exe launcher (WSLENV
-//! composition, path translation, the interpreter refusal).
+//! Process primitives docs/server.md ("The protocol loop, and the package it ships in", module
+//! table) assigns to `proc`: argv spawn with explicit env and cwd, wait with a deadline, kill by
+//! pid or EXACT binary name (never a free-text pattern) with a count assertion, a process-table
+//! read, and the Windows-exe launcher (WSLENV composition, path translation, the interpreter
+//! refusal).
 //!
-//! This module is the PRIMITIVE layer only. The fuller safety policy a server puts around it --
-//! refusing to kill pid 1, the server's own ancestors, or another uid's process; asserting a
-//! caller-supplied `count` against a name match; the scope class that makes a kill orchestrator-only
-//! -- is that server's job (workbench's own `process_kill` tool, or a consuming server's own rule),
-//! not this module's: a generic primitive that already encoded one server's policy would be the
-//! wrong primitive for the next one. What this module refuses unconditionally is refusing pid 1 and
-//! refusing a pattern-shaped name outright (never a free-text pattern is the primitive's own
-//! contract, not a policy choice a caller could reasonably want to opt out of).
+//! **Revised policy split (Opus review of 6b62f6f..75cdbde, findings 11/12).** This module
+//! originally left every "every-caller" refusal -- pid 1, the server's own ancestors, another
+//! uid's process, a `count`/`start_time` mismatch -- to the server wrapping it, on the theory that
+//! a primitive baking in one server's policy is the wrong primitive for the next one. That theory
+//! is still right for a scope CLASS (orchestrator-only vs subagent-callable is genuinely a server
+//! concern), but it was wrong for these specific refusals: a consumer holding only a bare `Pid`
+//! cannot re-verify identity/uid/ancestry without a second, independently-racing `/proc` scan, so
+//! `killByName` previously reported `signalled: true` for a pid that had already exited, been
+//! reused, or belonged to another uid entirely (finding 11). These refusals are now IN the
+//! primitive (`checkKillable`, applied by `killPidChecked` and `killByName`), which also signals
+//! through `pidfd_send_signal` on an fd opened at (or right before) the check, not a bare
+//! `kill(pid, ...)` by number, so the pid cannot be reused out from under the check. What remains
+//! genuinely a caller's own policy: `isPatternShaped`'s refusal (never a free-text pattern is the
+//! primitive's own contract), and the scope class (orchestrator-only vs subagent) that decides WHO
+//! may call any of this at all.
 
 const std = @import("std");
 const Io = std.Io;
@@ -67,39 +75,36 @@ pub const WaitOutcome = union(enum) {
     timed_out,
 };
 
-const WaitSelectUnion = union(enum) {
-    term: std.process.Child.WaitError!std.process.Child.Term,
-    timed_out: void,
-};
-
-fn selectWait(child: *std.process.Child, io: Io) std.process.Child.WaitError!std.process.Child.Term {
-    return child.wait(io);
-}
-
-fn selectSleep(io: Io, dur: Io.Clock.Duration) void {
-    dur.sleep(io) catch {};
-}
-
 /// Blocks until `child` exits or `timeout` passes, whichever comes first. `timeout.none` waits
-/// unbounded (a plain `child.wait`). A bounded wait races the real wait against a timer using
-/// `Io.Select`; `child.wait`'s own error set includes `Io.Cancelable` precisely so that racing it
-/// like this can cleanly interrupt the loser without leaving the winning task blocked.
+/// unbounded (a plain `child.wait`).
+///
+/// **Rebuilt on a pidfd, never on a cancelled `child.wait` (Opus review finding 2, BUG).** The
+/// original shape raced a real `child.wait(io)` against a timer via `Io.Select`, on the theory
+/// that `child.wait`'s `Io.Cancelable` error existed so cancelling the loser was safe. Measured
+/// against Zig 0.16's `Threaded` `Io` implementation: `childWaitPosix` runs
+/// `defer childCleanupPosix(child)` even when the wait is cancelled, which sets `child.id = null`
+/// and closes the child's stdio WITHOUT reaping it -- so every timeout left the child a zombie,
+/// unwaitable (`child.wait` again asserts `child.id != null`, a ReleaseSafe panic) and unkillable
+/// (`child.kill` early-returns on a null id). This version never cancels a blocking wait at all:
+/// it opens a pidfd on `child.id` and polls IT with the deadline (the same primitive `wait_tools`'
+/// `process_exits` condition uses), so a timeout leaves `child` completely untouched -- `child.id`
+/// still set, still waitable, still killable -- and only calls the real `child.wait(io)` once the
+/// pidfd has confirmed the child is already dead (which reaps it near-instantly, never blocking on
+/// the deadline again).
 pub fn waitDeadline(child: *std.process.Child, io: Io, timeout: Io.Timeout) !WaitOutcome {
-    const dur = timeout.toDurationFromNow(io) orelse return .{ .term = try child.wait(io) };
+    if (timeout.toDurationFromNow(io) == null) return .{ .term = try child.wait(io) }; // .none: unbounded
 
-    var buf: [2]WaitSelectUnion = undefined;
-    var sel = Io.Select(WaitSelectUnion).init(io, &buf);
-    sel.concurrent(.term, selectWait, .{ child, io }) catch {
+    const pid = child.id orelse return .{ .term = try child.wait(io) }; // already reaped; let wait() say so
+    const fd = openPidfd(pid) catch |e| switch (e) {
+        error.NoSuchProcess => return .{ .term = try child.wait(io) }, // already exited: wait() reaps it now
+        else => return e,
+    };
+    defer _ = linux.close(fd);
+
+    if (try pollPidfdOnce(fd, timeoutMs(io, timeout))) {
         return .{ .term = try child.wait(io) };
-    };
-    sel.concurrent(.timed_out, selectSleep, .{ io, dur }) catch {};
-
-    const first = try sel.await();
-    _ = sel.cancelDiscard();
-    return switch (first) {
-        .term => |t| .{ .term = try t },
-        .timed_out => .timed_out,
-    };
+    }
+    return .timed_out;
 }
 
 // ── kill by pid or exact name ─────────────────────────────────────────────────────────────────
@@ -114,18 +119,64 @@ fn signalNumber(s: Signal) std.posix.SIG {
     };
 }
 
-pub const KillByNameResult = struct {
-    matched: []Pid,
-    signalled: bool,
-};
-
 pub const Pid = std.posix.pid_t;
 
-/// Refuses pid 1 outright; everything else is signalled unconditionally (no uid/ancestor
-/// protection here -- that policy belongs to the server wrapping this primitive).
-pub fn killPid(pid: Pid, signal: Signal) error{RefusedInit}!void {
-    if (pid == 1) return error.RefusedInit;
+/// Refuses pid <= 1 (finding 3: pid -1 signals every process the caller owns via `kill(2)`'s
+/// negative-pid broadcast form, and pid 0 signals the caller's own process group -- the SERVER's
+/// group, since this always runs as this process). Everything else is signalled unconditionally,
+/// by bare pid number -- no uid/ancestor/reuse protection here; that is `checkKillable`'s job,
+/// applied by `killPidChecked` and `killByName` below. Kept as a low-level, unchecked primitive
+/// (used directly by this module's own test fixtures) precisely because it does NOT reverify
+/// identity -- a caller wanting a safe kill uses `killPidChecked`.
+pub fn killPid(pid: Pid, signal: Signal) error{RefusedPidRange}!void {
+    if (pid <= 1) return error.RefusedPidRange;
     std.posix.kill(pid, signalNumber(signal)) catch {};
+}
+
+/// The "every caller" refusals docs/server.md lists for `process_kill` -- pid <= 1; the server's
+/// own pid or any ancestor of it; a process of another uid; an optional `start_time` that does not
+/// match -- applied HERE (finding 12) rather than left to each consumer, which could otherwise only
+/// re-check with a second, independently-racing `/proc` scan.
+pub const KillRefusal = error{
+    RefusedPidRange,
+    RefusedSelfOrAncestor,
+    RefusedOtherUid,
+    RefusedStartTimeMismatch,
+    RefusedNoSuchProcess,
+};
+
+fn checkKillable(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64) (KillRefusal || Allocator.Error)!void {
+    if (pid <= 1) return error.RefusedPidRange;
+    const ancestors = try selfAndAncestors(gpa, io);
+    defer gpa.free(ancestors);
+    for (ancestors) |a| if (a == pid) return error.RefusedSelfOrAncestor;
+
+    const id = identity(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
+    if (id.uid != selfUid()) return error.RefusedOtherUid;
+
+    if (want_start_time) |want| {
+        const actual = startTime(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
+        if (actual != want) return error.RefusedStartTimeMismatch;
+    }
+}
+
+pub const KillPidCheckedResult = struct { exited: bool };
+
+/// Applies `checkKillable`, then signals `pid` through a pidfd opened right after the check
+/// succeeds -- `pidfd_send_signal`, never a bare `kill(pid, ...)` by number -- so the fd, not the
+/// pid number, is what the signal actually reaches: a reuse of `pid` after the check but before an
+/// unchecked `kill()` call would hit the WRONG process; a pidfd opened from the same successful
+/// check cannot be redirected that way. Waits up to `grace` for the pidfd to become readable
+/// (the process has exited) before returning.
+pub fn killPidChecked(gpa: Allocator, io: Io, pid: Pid, signal: Signal, want_start_time: ?u64, grace: Io.Timeout) !KillPidCheckedResult {
+    try checkKillable(gpa, io, pid, want_start_time);
+    const fd = openPidfd(pid) catch |e| switch (e) {
+        error.NoSuchProcess => return error.RefusedNoSuchProcess,
+        else => return e,
+    };
+    defer _ = linux.close(fd);
+    _ = std.posix.errno(linux.pidfd_send_signal(fd, signalNumber(signal), null, 0));
+    return .{ .exited = try pollPidfdOnce(fd, timeoutMs(io, grace)) };
 }
 
 /// True if `name` is not a plain exact basename -- contains a glob/regex metacharacter, a path
@@ -141,11 +192,30 @@ pub fn isPatternShaped(name: []const u8) bool {
     return false;
 }
 
-/// Finds every live process whose resolved `/proc/<pid>/exe` basename (falling back to `argv[0]`'s
-/// basename when the link cannot be read) equals `name` EXACTLY, then signals all of them only if
-/// there are exactly `count` -- a mismatch signals none and returns what it found, so a name that
-/// also matches a sibling process is expressible only by asserting the larger count on purpose.
-pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal: Signal) !KillByNameResult {
+pub const KillByNameOutcome = union(enum) {
+    /// `matched.len != count`: nothing was signalled.
+    count_mismatch,
+    /// One of `matched` failed `checkKillable`: NOTHING was signalled, atomically -- a partial
+    /// kill across a mixed-eligibility match set would leave the caller unable to tell which part
+    /// of `count` actually happened.
+    refused: struct { pid: Pid, reason: KillRefusal },
+    signalled: struct { signalled: []Pid, exited: []Pid, still_running: []Pid },
+};
+
+pub const KillByNameResult = struct {
+    /// Every exact-name match at list time, regardless of `outcome` -- "a mismatch changes
+    /// nothing and says what it found" (docs/server.md Invariants) applies to every refusal here,
+    /// not only a bare count mismatch.
+    matched: []Pid,
+    outcome: KillByNameOutcome,
+};
+
+/// Finds every live process whose name (`ProcessInfo.name()`) equals `name` EXACTLY, checks that
+/// there are exactly `count` of them (a mismatch signals none and returns what it found), then --
+/// per finding 11/12 -- pre-checks EVERY match against `checkKillable` before signalling any of
+/// them (atomic all-or-nothing), and signals through `pidfd_send_signal` on a freshly opened pidfd
+/// per pid, never a bare `kill(pid, ...)` that a reused pid number could misdirect.
+pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal: Signal, grace: Io.Timeout) !KillByNameResult {
     if (isPatternShaped(name)) return error.PatternShapedName;
 
     var matched: std.ArrayList(Pid) = .empty;
@@ -158,10 +228,46 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
     }
 
     if (matched.items.len != count) {
-        return .{ .matched = try matched.toOwnedSlice(gpa), .signalled = false };
+        return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .count_mismatch };
     }
-    for (matched.items) |pid| killPid(pid, signal) catch {};
-    return .{ .matched = try matched.toOwnedSlice(gpa), .signalled = true };
+
+    for (matched.items) |pid| {
+        checkKillable(gpa, io, pid, null) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.RefusedPidRange, error.RefusedSelfOrAncestor, error.RefusedOtherUid, error.RefusedNoSuchProcess => {
+                return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .{ .refused = .{ .pid = pid, .reason = @errorCast(e) } } };
+            },
+            error.RefusedStartTimeMismatch => unreachable, // never passed a start_time above
+        };
+    }
+
+    var signalled: std.ArrayList(Pid) = .empty;
+    errdefer signalled.deinit(gpa);
+    var exited: std.ArrayList(Pid) = .empty;
+    errdefer exited.deinit(gpa);
+    var still: std.ArrayList(Pid) = .empty;
+    errdefer still.deinit(gpa);
+
+    for (matched.items) |pid| {
+        const fd = openPidfd(pid) catch continue; // vanished between the check above and now: skip, not fatal
+        defer _ = linux.close(fd);
+        _ = std.posix.errno(linux.pidfd_send_signal(fd, signalNumber(signal), null, 0));
+        try signalled.append(gpa, pid);
+        if (try pollPidfdOnce(fd, timeoutMs(io, grace))) {
+            try exited.append(gpa, pid);
+        } else {
+            try still.append(gpa, pid);
+        }
+    }
+
+    return .{
+        .matched = try matched.toOwnedSlice(gpa),
+        .outcome = .{ .signalled = .{
+            .signalled = try signalled.toOwnedSlice(gpa),
+            .exited = try exited.toOwnedSlice(gpa),
+            .still_running = try still.toOwnedSlice(gpa),
+        } },
+    };
 }
 
 // ── the process table read ────────────────────────────────────────────────────────────────────
@@ -191,12 +297,36 @@ pub const ProcessInfo = struct {
     /// The executable's resolved basename, falling back to `argv[0]`'s basename, then `comm` --
     /// the same name `killByName` matches on and `process_list` reports (docs/server.md "Process
     /// and host reads": "A name is the executable's basename, matched exactly ... never `comm`").
+    ///
+    /// **A WSL interop (Windows) process's real name is `argv[1]`, not `exe` or `argv[0]`**
+    /// (Opus review finding 6, measured live 2026-09-15 against `PING.EXE`: `readlink
+    /// /proc/<pid>/exe` -> `/init`, the binfmt_misc interpreter registered for a `MZ` header, and
+    /// `cmdline` -> `["/init", "/mnt/c/Windows/System32/PING.EXE", "/mnt/c/Windows/System32/PING.EXE",
+    /// "-n", "8", "127.0.0.1"]`). Without this, `killByName("enixnet.exe", 1)` can never match
+    /// (both `exe` and `argv[0]` read "init") and `killByName("init", n)` would instead match pid 1
+    /// and the interop launcher. Detected by `exe`'s basename being exactly "init" with an
+    /// `argv[1]` present; docs/server.md's own "resolved `/proc/<pid>/exe`" sentence is corrected
+    /// alongside this fix. `stripDeleted` handles the unrelated but adjacent case of an ordinary
+    /// (non-interop) binary replaced on disk while running, where the kernel appends
+    /// `" (deleted)"` to the link target.
     pub fn name(self: ProcessInfo) []const u8 {
-        if (self.exe) |e| return std.fs.path.basename(e);
-        if (self.argv.len != 0) return std.fs.path.basename(self.argv[0]);
+        if (self.exe) |e| {
+            const base = std.fs.path.basename(stripDeleted(e));
+            if (std.mem.eql(u8, base, "init") and self.argv.len >= 2) {
+                return std.fs.path.basename(stripDeleted(self.argv[1]));
+            }
+            return base;
+        }
+        if (self.argv.len != 0) return std.fs.path.basename(stripDeleted(self.argv[0]));
         return self.comm;
     }
 };
+
+fn stripDeleted(s: []const u8) []const u8 {
+    const suffix = " (deleted)";
+    if (std.mem.endsWith(u8, s, suffix)) return s[0 .. s.len - suffix.len];
+    return s;
+}
 
 /// Frees a `listProcesses` result. Exported: `listProcesses` is `pub`, so whoever calls it (this
 /// module's own `killByName`, or a consumer like `host_tools`' `process_list`/`process_kill`) needs
@@ -701,7 +831,7 @@ test "isPatternShaped refuses glob/path/regex-shaped names and accepts a plain b
 test "killByName refuses a pattern-shaped name before ever touching /proc" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const res = killByName(gpa, io, "sleep*", 1, .term);
+    const res = killByName(gpa, io, "sleep*", 1, .term, .none);
     try testing.expectError(error.PatternShapedName, res);
 }
 
@@ -714,14 +844,71 @@ test "killByName: a name matching a different count than asserted signals nothin
 
     // "sleep" matches at least our own child; asserting a deliberately wrong count (0) must
     // signal nothing and report what it actually found.
-    const res = try killByName(gpa, io, "sleep", 0, .term);
+    const res = try killByName(gpa, io, "sleep", 0, .term, .none);
     defer gpa.free(res.matched);
-    try testing.expect(!res.signalled);
+    try testing.expect(res.outcome == .count_mismatch);
     try testing.expect(res.matched.len >= 1);
 
     // The child is still alive: a short non-blocking-shaped wait times out rather than reporting exit.
     const w = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
     try testing.expect(w == .timed_out);
+}
+
+test "killByName: an exact count signals through pidfd_send_signal and reports exited/still_running" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // Skip rather than flake if this shared host already has a "sleep" running: `killByName`'s
+    // exact-count assertion is a system-wide name match, and MEASURED live on this dev host
+    // (2026-09-15) the "sleep" count shifts between two nearly-simultaneous /proc scans (other
+    // sessions'/hooks' own short sleeps churning) -- exactly the class of interference
+    // "killByName: a name matching a different count..." above already warns about. Only ONE
+    // up-front scan here, so this test either finds a quiet host and proceeds, or skips; it never
+    // asserts across two racing scans the way the pre-fix version of this test did.
+    {
+        const pre = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, pre);
+        for (pre) |p| if (std.mem.eql(u8, p.name(), "sleep")) return error.SkipZigTest;
+    }
+
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    const pid = child.id.?;
+
+    const res = try killByName(gpa, io, "sleep", 1, .kill, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    defer gpa.free(res.matched);
+    try testing.expect(res.outcome == .signalled);
+    defer gpa.free(res.outcome.signalled.signalled);
+    defer gpa.free(res.outcome.signalled.exited);
+    defer gpa.free(res.outcome.signalled.still_running);
+
+    var found = false;
+    for (res.outcome.signalled.exited) |p| if (p == pid) {
+        found = true;
+    };
+    try testing.expect(found);
+    try testing.expectEqual(@as(usize, 0), res.outcome.signalled.still_running.len);
+    _ = child.kill(io); // reap (already dead; this just clears child.id)
+}
+
+test "killByName: a match that fails checkKillable (pid 1) refuses atomically, signalling nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // "init" always matches at least pid 1 on a normal Linux process tree; the exact count is
+    // irrelevant here since checkKillable's refusal fires before any count-vs-signal split would
+    // matter -- what this test asserts is that a pid-1 match refuses rather than reporting
+    // signalled:true the way pre-fix killByName did.
+    const procs = try listProcesses(gpa, io);
+    var init_count: usize = 0;
+    for (procs) |p| if (std.mem.eql(u8, p.name(), "init")) {
+        init_count += 1;
+    };
+    freeProcesses(gpa, procs);
+    if (init_count == 0) return error.SkipZigTest; // no "init"-named process visible in this pid namespace
+
+    const res = try killByName(gpa, io, "init", init_count, .term, .none);
+    defer gpa.free(res.matched);
+    try testing.expect(res.outcome == .refused);
 }
 
 test "killByName: an exactly-asserted count signals the match, and waitDeadline observes the exit" {
@@ -771,6 +958,129 @@ test "waitDeadline: a bound shorter than the child's lifetime times out without 
     const w = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
     try testing.expect(w == .timed_out);
     child.kill(io); // clean up: waitDeadline's contract never kills on our behalf
+}
+
+test "waitDeadline: TWO timeouts on the same child leave it waitable and killable (Opus review finding 2)" {
+    // Regression for: the original Io.Select-raced waitDeadline cancelled a blocking `child.wait`
+    // on every timeout, and Zig 0.16's Threaded childWaitPosix nulls child.id on that cancellation
+    // path WITHOUT reaping -- so a second waitDeadline call hit `assert(child.id != null)` (a
+    // ReleaseSafe panic) and `child.kill` silently did nothing (early-return on a null id),
+    // orphaning the `sleep` as an unwaitable, unkillable zombie. This must FAIL before the pidfd
+    // rebuild above: two back-to-back short timeouts, then a real kill-and-reap.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+
+    const w1 = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
+    try testing.expect(w1 == .timed_out);
+    try testing.expect(child.id != null); // the bug nulled this after the FIRST timeout
+
+    const w2 = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
+    try testing.expect(w2 == .timed_out);
+    try testing.expect(child.id != null); // and would have PANICKED getting here, pre-fix
+
+    killPid(child.id.?, .kill) catch {};
+    const w3 = try waitDeadline(&child, io, .none);
+    switch (w3) {
+        .term => |t| switch (t) {
+            .signal, .exited => {}, // reaped successfully either way
+            else => return error.UnexpectedTerm,
+        },
+        .timed_out => return error.UnexpectedTimeout,
+    }
+}
+
+test "killPid refuses pid 1, 0 and a negative pid (finding 3: -1/0 are broadcast/group signals)" {
+    try testing.expectError(error.RefusedPidRange, killPid(1, .term));
+    try testing.expectError(error.RefusedPidRange, killPid(0, .term));
+    try testing.expectError(error.RefusedPidRange, killPid(-1, .term));
+}
+
+test "ProcessInfo.name(): a WSL interop process's real name is basename(argv[1]), not exe/argv[0]" {
+    // Fabricated, not a live process -- name() is a pure function of already-populated fields, and
+    // this shape was MEASURED live 2026-09-15 against a real `PING.EXE` interop process: readlink
+    // /proc/<pid>/exe -> "/init" (the binfmt_misc interpreter for an MZ header), cmdline ->
+    // ["/init", "/mnt/c/Windows/System32/PING.EXE", "/mnt/c/Windows/System32/PING.EXE", "-n", "8",
+    // "127.0.0.1"].
+    const argv = [_][]const u8{ "/init", "/mnt/c/Windows/System32/PING.EXE", "/mnt/c/Windows/System32/PING.EXE", "-n", "8", "127.0.0.1" };
+    const p = ProcessInfo{
+        .pid = 1234,
+        .ppid = 1,
+        .uid = 1000,
+        .comm = "PING.EXE",
+        .exe = "/init",
+        .argv = &argv,
+        .cwd = null,
+        .start_time = null,
+        .rss_kb = null,
+        .state = null,
+    };
+    try testing.expectEqualStrings("PING.EXE", p.name());
+}
+
+test "ProcessInfo.name(): strips a kernel-appended \" (deleted)\" suffix, interop and ordinary alike" {
+    const ordinary = ProcessInfo{
+        .pid = 1,
+        .ppid = 1,
+        .uid = 0,
+        .comm = "x",
+        .exe = "/usr/bin/enixnet (deleted)",
+        .argv = &.{},
+        .cwd = null,
+        .start_time = null,
+        .rss_kb = null,
+        .state = null,
+    };
+    try testing.expectEqualStrings("enixnet", ordinary.name());
+
+    const argv = [_][]const u8{ "/init", "/mnt/c/tool.exe (deleted)" };
+    const interop = ProcessInfo{
+        .pid = 1,
+        .ppid = 1,
+        .uid = 0,
+        .comm = "tool.exe",
+        .exe = "/init",
+        .argv = &argv,
+        .cwd = null,
+        .start_time = null,
+        .rss_kb = null,
+        .state = null,
+    };
+    try testing.expectEqualStrings("tool.exe", interop.name());
+}
+
+test "ProcessInfo.name(): a normal (non-interop) process is unaffected -- exe basename wins" {
+    const p = ProcessInfo{
+        .pid = 1,
+        .ppid = 1,
+        .uid = 0,
+        .comm = "sleep",
+        .exe = "/usr/bin/sleep",
+        .argv = &.{ "sleep", "5" },
+        .cwd = null,
+        .start_time = null,
+        .rss_kb = null,
+        .state = null,
+    };
+    try testing.expectEqualStrings("sleep", p.name());
+}
+
+test "killPidChecked: refuses pid 1 and a start_time mismatch; a correct call signals and reports exited" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    try testing.expectError(error.RefusedPidRange, killPidChecked(gpa, io, 1, .term, null, .none));
+
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    const pid = child.id.?;
+    const real_start = startTime(gpa, io, pid).?;
+
+    try testing.expectError(error.RefusedStartTimeMismatch, killPidChecked(gpa, io, pid, .term, real_start + 999999, .none));
+    try testing.expect(startTime(gpa, io, pid) != null); // still alive: the mismatch signalled nothing
+
+    const res = try killPidChecked(gpa, io, pid, .kill, real_start, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    try testing.expect(res.exited);
+    _ = child.kill(io); // reap (already dead; clears child.id)
 }
 
 test "listProcesses finds our own spawned child by exact exe basename" {

@@ -198,12 +198,17 @@ fn graceDeadline(io: Io, grace_s: f64) Io.Timeout {
     return (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(io);
 }
 
-/// `true` (exited) unless `waitPidExit` observes the pid still alive at the deadline. A pidfd-open
-/// failure (the process was already gone before we even asked) also reads as exited, since that is
-/// the strictly stronger fact.
-fn waitExitedByDeadline(io: Io, pid: proc.Pid, deadline: Io.Timeout) bool {
-    const outcome = proc.waitPidExit(io, pid, deadline) catch return false;
-    return outcome != .timed_out;
+/// Text for a `proc.KillRefusal` -- the "every caller" refusals now live in `proc.checkKillable`
+/// (Opus review findings 11/12), applied by `proc.killPidChecked`/`proc.killByName`; this module
+/// only translates the resulting error into the refusal text this tool's callers see.
+fn killRefusalText(e: proc.KillRefusal) []const u8 {
+    return switch (e) {
+        error.RefusedPidRange => "refused: pid 1 (or another non-signallable pid: 0 or negative)",
+        error.RefusedSelfOrAncestor => "refused: target is the server itself or one of its ancestors",
+        error.RefusedOtherUid => "refused: process belongs to another uid",
+        error.RefusedStartTimeMismatch => "refused: start_time does not match -- the pid was likely reused",
+        error.RefusedNoSuchProcess => "refused: no such process",
+    };
 }
 
 pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs) !Outcome(ProcessKillResult) {
@@ -211,68 +216,63 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
     const has_name = args.name != null;
     if (has_pid == has_name) return .{ .refused = refused("process_kill requires exactly one of `pid` or `name`") };
 
+    const deadline = graceDeadline(io, args.grace_s);
+
     if (has_pid) {
         const pid = args.pid.?;
-        if (pid == 1) return .{ .refused = refused("refused: pid 1") };
 
-        const ancestors = try proc.selfAndAncestors(gpa, io);
-        defer gpa.free(ancestors);
-        for (ancestors) |a| if (a == pid) return .{ .refused = refused("refused: target is the server itself or one of its ancestors") };
-
+        // Only for the report's `name` field -- the actual kill-eligibility check and signal are
+        // proc.killPidChecked's job now, not duplicated here.
         const procs = try proc.listProcesses(gpa, io);
-        defer proc.freeProcesses(gpa, procs);
-        const target = findByPid(procs, pid) orelse return .{ .refused = refused("refused: no such process") };
+        const target_name: []const u8 = blk: {
+            for (procs) |p| if (p.pid == pid) break :blk arena.dupe(u8, p.name()) catch "";
+            break :blk "";
+        };
+        proc.freeProcesses(gpa, procs);
 
-        if (target.uid != proc.selfUid()) return .{ .refused = refused("refused: process belongs to another uid") };
-        if (args.start_time) |want| {
-            const actual = target.start_time orelse return .{ .refused = refused("refused: no such process") };
-            if (actual != want) return .{ .refused = refused("refused: start_time does not match -- the pid was likely reused") };
-        }
-
-        const name_copy = try arena.dupe(u8, target.name());
-        proc.killPid(pid, args.signal) catch |e| switch (e) {
-            error.RefusedInit => return .{ .refused = refused("refused: pid 1") },
+        const result = proc.killPidChecked(gpa, io, pid, args.signal, args.start_time, deadline) catch |e| switch (e) {
+            error.RefusedPidRange, error.RefusedSelfOrAncestor, error.RefusedOtherUid, error.RefusedStartTimeMismatch, error.RefusedNoSuchProcess => |ke| return .{ .refused = refused(killRefusalText(ke)) },
+            else => return e,
         };
 
-        const deadline = graceDeadline(io, args.grace_s);
-        const exited = waitExitedByDeadline(io, pid, deadline);
-
         return .{ .ok = .{
-            .signalled = try arena.dupe(KillSignalled, &.{.{ .pid = pid, .name = name_copy }}),
-            .exited = if (exited) try arena.dupe(i32, &.{pid}) else &.{},
-            .still_running = if (exited) &.{} else try arena.dupe(i32, &.{pid}),
+            .signalled = try arena.dupe(KillSignalled, &.{.{ .pid = pid, .name = target_name }}),
+            .exited = if (result.exited) try arena.dupe(i32, &.{pid}) else &.{},
+            .still_running = if (result.exited) &.{} else try arena.dupe(i32, &.{pid}),
         } };
     }
 
     const name = args.name.?;
     const count = args.count orelse return .{ .refused = refused("process_kill with `name` requires `count`") };
 
-    const res = proc.killByName(gpa, io, name, count, args.signal) catch |e| switch (e) {
+    const res = proc.killByName(gpa, io, name, count, args.signal, deadline) catch |e| switch (e) {
         error.PatternShapedName => return .{ .refused = refused("refused: `name` must be a plain exact basename, never a pattern") },
         else => return e,
     };
     defer gpa.free(res.matched);
 
-    if (!res.signalled) {
-        return .{ .refused = .{
+    switch (res.outcome) {
+        .count_mismatch => return .{ .refused = .{
             .detail = "refused: `name` matched a different number of processes than `count` asserted -- nothing was signalled",
             .matched = try arena.dupe(i32, res.matched),
-        } };
+        } },
+        .refused => |r| return .{ .refused = .{
+            .detail = try std.fmt.allocPrint(arena, "{s} (pid {d} of the {d} matches) -- nothing was signalled", .{ killRefusalText(r.reason), r.pid, res.matched.len }),
+            .matched = try arena.dupe(i32, res.matched),
+        } },
+        .signalled => |s| {
+            defer gpa.free(s.signalled);
+            defer gpa.free(s.exited);
+            defer gpa.free(s.still_running);
+            var signalled = try arena.alloc(KillSignalled, s.signalled.len);
+            for (s.signalled, 0..) |pid, i| signalled[i] = .{ .pid = pid, .name = try arena.dupe(u8, name) };
+            return .{ .ok = .{
+                .signalled = signalled,
+                .exited = try arena.dupe(i32, s.exited),
+                .still_running = try arena.dupe(i32, s.still_running),
+            } };
+        },
     }
-
-    const deadline = graceDeadline(io, args.grace_s);
-    var signalled: std.ArrayList(KillSignalled) = .empty;
-    var exited: std.ArrayList(i32) = .empty;
-    var still: std.ArrayList(i32) = .empty;
-    for (res.matched) |pid| {
-        try signalled.append(arena, .{ .pid = pid, .name = try arena.dupe(u8, name) });
-        if (waitExitedByDeadline(io, pid, deadline)) {
-            try exited.append(arena, pid);
-        } else {
-            try still.append(arena, pid);
-        }
-    }
-    return .{ .ok = .{ .signalled = signalled.items, .exited = exited.items, .still_running = still.items } };
 }
 
 fn processKillHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs) mcp.Outcome {
@@ -692,21 +692,20 @@ test "processKill: name form with an exact count kills and reports still_running
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const marker = "wb-host-tools-test-marker-sleep";
-    _ = marker;
+    // Skip rather than flake if this shared host already has a "sleep" running: the count assertion
+    // is a system-wide exact-name match, and MEASURED live (2026-09-15) the "sleep" count can shift
+    // between this pre-check and proc.killByName's own internal re-scan (other sessions'/hooks' own
+    // short sleeps churning) -- so only ONE up-front scan gates entry, count is always exactly 1.
+    {
+        const pre = try proc.listProcesses(gpa, io);
+        defer proc.freeProcesses(gpa, pre);
+        for (pre) |p| if (std.mem.eql(u8, p.name(), "sleep")) return error.SkipZigTest;
+    }
+
     var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
     const pid = child.id.?;
 
-    // Count deliberately includes only our own child by asserting exactly the matches we already
-    // know exist for "sleep" right now (isolate by first listing).
-    const procs = try proc.listProcesses(gpa, io);
-    var sleep_count: usize = 0;
-    for (procs) |p| if (std.mem.eql(u8, p.name(), "sleep")) {
-        sleep_count += 1;
-    };
-    proc.freeProcesses(gpa, procs);
-
-    const result = try processKill(gpa, io, arena, .{ .name = "sleep", .count = @intCast(sleep_count), .signal = .kill, .grace_s = 1 });
+    const result = try processKill(gpa, io, arena, .{ .name = "sleep", .count = 1, .signal = .kill, .grace_s = 1 });
     try testing.expect(result == .ok);
     var found_exited = false;
     for (result.ok.exited) |p| if (p == pid) {
