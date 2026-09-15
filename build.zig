@@ -260,10 +260,18 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mcp", .module = mcp },
             .{ .name = "roots", .module = roots },
             .{ .name = "config", .module = config },
+            .{ .name = "proc", .module = proc },
         },
     });
     const git_tools_test = b.addTest(.{ .root_module = git_tools });
-    test_step.dependOn(&b.addRunArtifact(git_tools_test).step);
+    const git_tools_run = b.addRunArtifact(git_tools_test);
+    // Inputs of the test that runs a real git child and dumps its environment (git_tools.zig, A12b):
+    // a variable the child must INHERIT and one `scrubbed_git_env` must REMOVE, both set on this
+    // process so neither assertion can pass vacuously. `GIT_CEILING_DIRECTORIES` at a nonexistent
+    // path bounds nothing any test's own git discovery walks through.
+    git_tools_run.setEnvironmentVariable("WORKBENCH_GIT_ENV_PROBE", "inherited-by-git");
+    git_tools_run.setEnvironmentVariable("GIT_CEILING_DIRECTORIES", "/nonexistent/workbench-scrub-probe");
+    test_step.dependOn(&git_tools_run.step);
 
     // `exe_tools` -- the `exe_run` tool (docs/server.md, "Tool families -> exe_run"): runs a Windows
     // PE directly through WSL interop, built on `proc.runWindowsExe`. Built BY HAND rather than
@@ -282,6 +290,21 @@ pub fn build(b: *std.Build) void {
     });
     const exe_tools_test = b.addTest(.{ .root_module = exe_tools });
     test_step.dependOn(&b.addRunArtifact(exe_tools_test).step);
+
+    // The procfs-read guard (Enix 01M2K666T): a test that walks `src/` and fails on a stat-sized
+    // whole-file read of a `/proc` path, which procfs's st_size 0 turns into an empty slice. Enix
+    // guards its own tree with `scripts/procfs-read-guard.py`; workbench has no scripts tree, so the
+    // same scan runs here. `src_dir` is absolute, so the population never depends on the run's cwd.
+    const procfs_guard_opts = b.addOptions();
+    procfs_guard_opts.addOption([]const u8, "src_dir", b.pathFromRoot("src"));
+    const procfs_guard = b.createModule(.{
+        .root_source_file = b.path("src/procfs_read_guard.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "build_options", .module = procfs_guard_opts.createModule() }},
+    });
+    const procfs_guard_test = b.addTest(.{ .root_module = procfs_guard });
+    test_step.dependOn(&b.addRunArtifact(procfs_guard_test).step);
 
     // `workbench` -- the cross-project MCP server executable (docs/server.md; Enix 01M2G69M9 +
     // 01M29TNCR): one binary, four modes (serve/scope-check/selftest/install). `edt` stays its own

@@ -64,6 +64,7 @@ const Io = std.Io;
 const mcp = @import("mcp");
 const roots = @import("roots");
 const config = @import("config");
+const proc = @import("proc");
 
 // ── shared result shape (this codebase's usual Outcome/Refused convention: scratch.zig,
 // host_tools.zig, wait_tools.zig each keep their own small copy rather than a shared cross-family
@@ -278,10 +279,21 @@ pub const scrubbed_git_env = [_][]const u8{
 fn buildEnv(gpa: Allocator, io: Io, kind: EnvKind) !std.process.Environ.Map {
     // Inherit the CURRENT process environment (PATH, HOME, SSH_AUTH_SOCK, credential-helper
     // config, ...) from /proc/self/environ -- never std.c.environ (libc-free, matching
-    // host_tools.zig's own raw-syscall statfs).
-    const inherited = Io.Dir.cwd().readFileAlloc(io, "/proc/self/environ", gpa, .limited(1 << 20)) catch null;
-    defer if (inherited) |text| gpa.free(text);
-    return buildEnvFrom(gpa, inherited, kind);
+    // host_tools.zig's own raw-syscall statfs). Read STREAMED (`proc.readWholeFileBounded`), never
+    // `readFileAlloc`: procfs reports st_size 0, and a stat-sized read returns an empty slice with no
+    // error -- measured, every git child then inherited nothing but git's own fallback PATH (A12b).
+    // The bound is above the kernel's exec-time ceiling for argv + envp (3/4 of an 8 MiB stack);
+    // were it ever hit, the cut entry after the last NUL is dropped rather than inherited mangled.
+    const read = proc.readWholeFileBounded(gpa, io, "/proc/self/environ", 8 << 20);
+    defer if (read) |r| gpa.free(r.bytes);
+    return buildEnvFrom(gpa, if (read) |r| wholeEntries(r) else null, kind);
+}
+
+/// The complete NUL-terminated entries of an environment block: a truncated read ends mid-entry,
+/// so everything after its last NUL is dropped.
+fn wholeEntries(r: proc.BoundedRead) []const u8 {
+    if (!r.truncated) return r.bytes;
+    return r.bytes[0..(std.mem.lastIndexOfScalar(u8, r.bytes, 0) orelse 0)];
 }
 
 /// `buildEnv` over an explicit NUL-separated environment block, so the scrub and the fixed keys are
@@ -1922,7 +1934,9 @@ fn elapsedMs(io: Io, since: Io.Timestamp) i64 {
 fn processGone(pid_text: []const u8) bool {
     var buf: [64]u8 = undefined;
     const p = std.fmt.bufPrint(&buf, "/proc/{s}/stat", .{std.mem.trim(u8, pid_text, " \t\r\n")}) catch return false;
-    const stat = Io.Dir.cwd().readFileAlloc(testing.io, p, testing.allocator, .limited(4096)) catch return true;
+    // Streamed, never `readFileAlloc`: procfs's st_size 0 made that read "" -- no `)`, so a zombie
+    // read as alive and only a REAPED pid (FileNotFound) as gone.
+    const stat = proc.readWholeFile(testing.allocator, testing.io, p, 4096) orelse return true;
     defer testing.allocator.free(stat);
     // A zombie awaiting its reaper is gone for this purpose: it runs nothing.
     const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
@@ -2582,6 +2596,76 @@ test "A12: the git environment drops every inherited repository-relocating varia
     var read_map = try buildEnvFrom(gpa, inherited, .read);
     defer read_map.deinit();
     try testing.expectEqualStrings("0", read_map.get("GIT_OPTIONAL_LOCKS").?);
+}
+
+/// The value of `key` in a NUL-separated `KEY=VALUE` block, or null.
+fn envBlockGet(block: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, block, 0);
+    while (it.next()) |entry| {
+        if (entry.len > key.len and entry[key.len] == '=' and std.mem.startsWith(u8, entry, key)) return entry[key.len + 1 ..];
+    }
+    return null;
+}
+
+test "A12b: a real git child inherits the server's environment -- the /proc/self/environ read is not stat-sized -- minus the scrub" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Preconditions: build.zig sets both variables on this test run. Read streamed, so a missing
+    // wiring fails here instead of letting the child assertions below pass vacuously.
+    const own = proc.readWholeFile(gpa, io, "/proc/self/environ", 1 << 20) orelse return error.TestUnexpectedResult;
+    defer gpa.free(own);
+    try testing.expectEqualStrings("inherited-by-git", envBlockGet(own, "WORKBENCH_GIT_ENV_PROBE") orelse return error.ProbeNotSetByBuildZig);
+    try testing.expect(envBlockGet(own, "GIT_CEILING_DIRECTORIES") != null);
+    const own_path = envBlockGet(own, "PATH") orelse return error.TestUnexpectedResult;
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    // A `!` alias runs through /bin/sh with exactly the environment runGitOpts built for git.
+    const r = try runGit(gpa, io, repo.root, &.{ "-c", "alias.envdump=!env -0", "envdump" }, .read, default_timeout_s);
+    defer r.deinit(gpa);
+    try testing.expectEqual(@as(i32, 0), r.exit_code);
+
+    try testing.expectEqualStrings("inherited-by-git", envBlockGet(r.stdout, "WORKBENCH_GIT_ENV_PROBE") orelse {
+        std.debug.print("git child environment lacks the inherited probe:\n{s}\n", .{r.stdout});
+        return error.TestUnexpectedResult;
+    });
+    // git prepends its exec path to the PATH it was given, so the server's whole PATH ends the child's.
+    try testing.expect(std.mem.endsWith(u8, envBlockGet(r.stdout, "PATH").?, own_path));
+    if (envBlockGet(own, "HOME")) |home| try testing.expectEqualStrings(home, envBlockGet(r.stdout, "HOME").?);
+    // The scrub still applies to what was inherited, and the fixed keys still override.
+    try testing.expect(envBlockGet(r.stdout, "GIT_CEILING_DIRECTORIES") == null);
+    try testing.expectEqualStrings("0", envBlockGet(r.stdout, "GIT_OPTIONAL_LOCKS").?);
+    try testing.expectEqualStrings("C", envBlockGet(r.stdout, "LC_ALL").?);
+}
+
+test "wholeEntries: a truncated environment block drops its cut entry; a whole one is kept as read" {
+    var cut = "A=1\x00B=2\x00C=trunc".*;
+    try testing.expectEqualStrings("A=1\x00B=2", wholeEntries(.{ .bytes = &cut, .truncated = true }));
+    var none = "C=trunc".*;
+    try testing.expectEqualStrings("", wholeEntries(.{ .bytes = &none, .truncated = true }));
+    // Paired positive: the same bytes, not truncated, are all inherited.
+    try testing.expectEqualStrings("A=1\x00B=2\x00C=trunc", wholeEntries(.{ .bytes = &cut, .truncated = false }));
+}
+
+test "processGone: a live process is not gone; its unreaped zombie is" {
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const pid = child.id.?;
+    var buf: [16]u8 = undefined;
+    const pid_text = try std.fmt.bufPrint(&buf, "{d}", .{pid});
+    try testing.expect(!processGone(pid_text));
+
+    _ = std.os.linux.kill(pid, .KILL);
+    // Not reaped: /proc/<pid> stays, in state Z, until `child.kill` waits it.
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const s = proc.statFields(testing.allocator, io, pid) orelse return error.TestUnexpectedResult;
+        if (s.state == 'Z') break;
+        try Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
+    try testing.expectEqual(@as(u8, 'Z'), proc.statFields(testing.allocator, io, pid).?.state);
+    try testing.expect(processGone(pid_text));
 }
 
 test "A13: a push attempt that times out is a network attempt -- retried, reported, not an error" {
