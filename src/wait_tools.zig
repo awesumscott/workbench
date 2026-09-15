@@ -78,6 +78,8 @@ pub const max_timeout_s: f64 = 900;
 /// re-checking on a schedule rather than a wakeup. Kept short so a short-bound fallback test
 /// resolves promptly.
 const poll_interval_ms: i64 = 20;
+/// The longest a `wait` holding a cancellation token blocks between checks of it.
+const cancel_check_ms: i64 = 100;
 
 // ---- args shapes (JSON-schema-compatible: no tagged unions -- `mcp.schemaFor` cannot derive a
 // schema for one, so `from` and each condition are plain structs with an explicit `kind` field) ---
@@ -139,6 +141,9 @@ pub const WaitResult = struct {
     /// back to the fixed interval.
     mode: ?[]const u8 = null,
     timed_out: bool,
+    /// True when the call's `mcp.Cancel` was requested (an explicit `notifications/cancelled`, or
+    /// end of input) before any condition held or the bound passed: server.md's "ends waiting".
+    cancelled: bool = false,
     elapsed_s: f64,
     observed: Observed,
 };
@@ -355,7 +360,10 @@ fn elapsedSecs(from: Io.Timestamp, io: Io) f64 {
     return @as(f64, @floatFromInt(from.durationTo(now_ts).toMilliseconds())) / 1000.0;
 }
 
-pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs) !Outcome(WaitResult) {
+/// `cancel` is the calling tool call's cancellation token (null outside the server, e.g. tests that
+/// exercise the loop alone). While one is present the shared `poll(2)` never blocks longer than
+/// `cancel_check_ms`, so a cancellation is observed within that bound.
+pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*const mcp.Cancel) !Outcome(WaitResult) {
     if (args.timeout_s < 0) return .{ .refused = refused("timeout_s must not be negative") };
     if (args.timeout_s > max_timeout_s) return .{ .refused = refused("timeout_s exceeds the 900s cap") };
 
@@ -444,10 +452,19 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs) !Outcome(W
         const now_ts = Io.Timestamp.now(io, .awake);
         const remaining_ms = now_ts.durationTo(deadline_ts).toMilliseconds();
         if (remaining_ms <= 0) break;
-        const timeout_ms: i32 = if (any_fallback)
-            std.math.cast(i32, @min(remaining_ms, poll_interval_ms)) orelse poll_interval_ms
-        else
-            std.math.cast(i32, remaining_ms) orelse std.math.maxInt(i32);
+        if (cancel) |c| if (c.isRequested()) return .{ .ok = .{
+            .satisfied = false,
+            .which = null,
+            .mode = null,
+            .timed_out = false,
+            .cancelled = true,
+            .elapsed_s = elapsedSecs(start_ts, io),
+            .observed = .{},
+        } };
+        var bound_ms: i64 = remaining_ms;
+        if (any_fallback) bound_ms = @min(bound_ms, poll_interval_ms);
+        if (cancel != null) bound_ms = @min(bound_ms, cancel_check_ms);
+        const timeout_ms: i32 = std.math.cast(i32, bound_ms) orelse std.math.maxInt(i32);
 
         var woke_by_own_fd = [_]bool{false} ** max_poll_conditions;
         if (poll_len > 0) {
@@ -503,8 +520,8 @@ fn observedHitCopy(gpa: Allocator, arena: Allocator, obs: Observed) !Observed {
     return obs;
 }
 
-fn waitHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs) mcp.Outcome {
-    const result = wait(gpa, io, arena, args) catch return mcp.Outcome.err("wait failed");
+fn waitHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+    const result = wait(gpa, io, arena, args, cancel) catch return mcp.Outcome.err("wait failed");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
         .refused => |r| jsonErr(arena, r),
@@ -534,7 +551,7 @@ test "wait: process_exits on a pid that never existed is a REFUSAL, not an insta
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .process_exits, .pid = 2_000_000_000 },
         .timeout_s = 0.2,
-    });
+    }, null);
     try testing.expect(result == .refused);
 }
 
@@ -551,7 +568,7 @@ test "wait: process_exits returns satisfied when the process exits before the bo
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .process_exits, .pid = pid },
         .timeout_s = 1.5,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expect(!result.ok.timed_out);
@@ -574,7 +591,7 @@ test "wait: process_exits times out (data, not an error) when the process outliv
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .process_exits, .pid = pid },
         .timeout_s = 0.2,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(!result.ok.satisfied);
     try testing.expect(result.ok.timed_out);
@@ -598,7 +615,7 @@ test "wait: file_exists is satisfied once the file appears" {
     const not_yet = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_exists, .path = file_path },
         .timeout_s = 0.15,
-    });
+    }, null);
     try testing.expect(not_yet == .ok);
     try testing.expect(not_yet.ok.timed_out);
 
@@ -606,7 +623,7 @@ test "wait: file_exists is satisfied once the file appears" {
     const now_there = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_exists, .path = file_path },
         .timeout_s = 1.0,
-    });
+    }, null);
     try testing.expect(now_there == .ok);
     try testing.expect(now_there.ok.satisfied);
 }
@@ -629,14 +646,14 @@ test "wait: file_line honours from:end -- a line already in the file does not sa
     const from_end = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .end } },
         .timeout_s = 0.2,
-    });
+    }, null);
     try testing.expect(from_end == .ok);
     try testing.expect(from_end.ok.timed_out); // the stale line must NOT satisfy it
 
     const from_start = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
         .timeout_s = 1.0,
-    });
+    }, null);
     try testing.expect(from_start == .ok);
     try testing.expect(from_start.ok.satisfied); // from:start DOES see it
 }
@@ -659,7 +676,7 @@ test "wait: file_line's observed.offset handoff means a second wait never re-rea
     const first = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .contains = "hello", .from = .{ .kind = .start } },
         .timeout_s = 1.0,
-    });
+    }, null);
     try testing.expect(first == .ok);
     try testing.expect(first.ok.satisfied);
     const off = first.ok.observed.file_line.?.offset;
@@ -669,7 +686,7 @@ test "wait: file_line's observed.offset handoff means a second wait never re-rea
     const second = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .contains = "hello", .from = .{ .kind = .offset, .offset = off } },
         .timeout_s = 0.2,
-    });
+    }, null);
     try testing.expect(second == .ok);
     try testing.expect(second.ok.timed_out);
 }
@@ -701,7 +718,7 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
             },
         },
         .timeout_s = 1.5,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("process_exits", result.ok.which.?);
@@ -737,7 +754,7 @@ test "wait: any_of returns via file_line when the write wins the race" {
             },
         },
         .timeout_s = 1.0,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("file_line", result.ok.which.?);
@@ -754,13 +771,13 @@ test "wait: refuses timeout_s beyond the 900s cap, and a negative timeout_s" {
     const too_long = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_exists, .path = "/nonexistent-xyz" },
         .timeout_s = 901,
-    });
+    }, null);
     try testing.expect(too_long == .refused);
 
     const negative = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_exists, .path = "/nonexistent-xyz" },
         .timeout_s = -1,
-    });
+    }, null);
     try testing.expect(negative == .refused);
 }
 
@@ -774,19 +791,19 @@ test "wait: file_line refuses a relative path, and requiring exactly one of cont
     const rel = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = "relative.txt", .contains = "x", .from = .{ .kind = .start } },
         .timeout_s = 0.1,
-    });
+    }, null);
     try testing.expect(rel == .refused);
 
     const neither = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = "/tmp/x", .from = .{ .kind = .start } },
         .timeout_s = 0.1,
-    });
+    }, null);
     try testing.expect(neither == .refused);
 
     const both = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = "/tmp/x", .contains = "a", .regex = "b", .from = .{ .kind = .start } },
         .timeout_s = 0.1,
-    });
+    }, null);
     try testing.expect(both == .refused);
 }
 
@@ -808,14 +825,14 @@ test "wait: file_line with edt's regex subset matches, and an unsupported patter
     const matched = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .regex = "count=[0-9]+", .from = .{ .kind = .start } },
         .timeout_s = 1.0,
-    });
+    }, null);
     try testing.expect(matched == .ok);
     try testing.expect(matched.ok.satisfied);
 
     const bad_pattern = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .regex = "(grouped)+", .from = .{ .kind = .start } },
         .timeout_s = 0.1,
-    });
+    }, null);
     try testing.expect(bad_pattern == .refused);
 }
 
@@ -829,7 +846,7 @@ test "wait: any_of requires at least one member" {
     const r = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .any_of, .members = &.{} },
         .timeout_s = 0.1,
-    });
+    }, null);
     try testing.expect(r == .refused);
 }
 
@@ -861,7 +878,7 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
         .timeout_s = 5.0,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
@@ -891,7 +908,7 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_exists, .path = file_path },
         .timeout_s = 5.0,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
@@ -932,7 +949,7 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
             },
         },
         .timeout_s = 3.0,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("file_line", result.ok.which.?);
@@ -969,7 +986,7 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
         .timeout_s = 5.0,
-    });
+    }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("poll", result.ok.mode.?); // /mnt/ never even attempts inotify
@@ -979,4 +996,42 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
 test "setupInotifyWatch: refuses a /mnt/ path outright, without ever attempting inotify_add_watch" {
     const gpa = testing.allocator;
     try testing.expect(setupInotifyWatch(gpa, "/mnt/c/whatever/path", linux.IN.CREATE) == null);
+}
+
+test "wait: a requested cancellation ends the wait promptly with cancelled=true, and an unrequested token lets the bound decide" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const never = try std.fs.path.join(gpa, &.{ dir, "never-created" });
+    defer gpa.free(never);
+
+    // Requested before the call: returns at the first check, far inside a 30 s bound.
+    var requested: mcp.Cancel = .{};
+    requested.state.store(.stop, .release);
+    const cut = try wait(gpa, io, arena, .{
+        .condition = .{ .kind = .file_exists, .path = never },
+        .timeout_s = 30,
+    }, &requested);
+    try testing.expect(cut == .ok);
+    try testing.expect(cut.ok.cancelled);
+    try testing.expect(!cut.ok.satisfied);
+    try testing.expect(!cut.ok.timed_out);
+    try testing.expect(cut.ok.elapsed_s < 2.0);
+
+    // Not requested: the same condition runs to its (short) bound and reports a timeout instead.
+    var idle: mcp.Cancel = .{};
+    const bounded = try wait(gpa, io, arena, .{
+        .condition = .{ .kind = .file_exists, .path = never },
+        .timeout_s = 0.3,
+    }, &idle);
+    try testing.expect(bounded == .ok);
+    try testing.expect(!bounded.ok.cancelled);
+    try testing.expect(bounded.ok.timed_out);
 }

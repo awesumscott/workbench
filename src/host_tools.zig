@@ -163,7 +163,7 @@ pub fn processList(gpa: Allocator, io: Io, arena: Allocator, args: ProcessListAr
     return out.items;
 }
 
-fn processListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ProcessListArgs) mcp.Outcome {
+fn processListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ProcessListArgs, _: *const mcp.Cancel) mcp.Outcome {
     const entries = processList(gpa, io, arena, args) catch return mcp.Outcome.err("failed to read the process table");
     return jsonOk(arena, entries);
 }
@@ -275,7 +275,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
     }
 }
 
-fn processKillHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs) mcp.Outcome {
+fn processKillHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs, _: *const mcp.Cancel) mcp.Outcome {
     const result = processKill(gpa, io, arena, args) catch return mcp.Outcome.err("failed to read or signal the process table");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
@@ -411,7 +411,7 @@ pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatus
     } };
 }
 
-fn systemStatusHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: SystemStatusArgs) mcp.Outcome {
+fn systemStatusHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: SystemStatusArgs, _: *const mcp.Cancel) mcp.Outcome {
     const result = systemStatus(gpa, io, arena, args) catch return mcp.Outcome.err("failed to read system status");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
@@ -493,7 +493,7 @@ pub fn diskUsage(gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs) 
     return .{ .ok = out.items };
 }
 
-fn diskUsageHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs) mcp.Outcome {
+fn diskUsageHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, _: *const mcp.Cancel) mcp.Outcome {
     const result = diskUsage(gpa, io, arena, args) catch return mcp.Outcome.err("failed to compute disk usage");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
