@@ -63,10 +63,9 @@ fn resetConfigFilesRecordForTest(io: Io) void {
     config.resetConfigFilesRecordForTest(io);
 }
 
-fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.ok(text);
-}
+// Paths (the running executable's, a config file's) are the filesystem's bytes, and a failed build's
+// or self-test's text is a child's output, so results go through `mcp.jsonText`.
+const jsonOk = mcp.jsonOk;
 
 /// Overridable in tests (`Prefix` seam) so `server_info`/`server_install` never resolve against the
 /// real `~/.local/share/workbench`.
@@ -127,6 +126,9 @@ pub const ServerInfoResult = struct {
     /// Config files the last call against `args.root` read (empty when `root` is omitted, unknown,
     /// or unresolvable) -- see `recordConfigFilesRead` above for who writes this.
     config_files_read: []const []const u8 = &.{},
+    /// A path in this result (the running executable's, an installed binary's, a config file's) was
+    /// not valid UTF-8 and has U+FFFD in place of each invalid sequence.
+    lossy: bool = false,
 };
 
 fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ServerInfoArgs, _: *const mcp.Cancel) mcp.Outcome {
@@ -169,8 +171,68 @@ fn serverInstallHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args:
         .bad_source => return mcp.Outcome.err(bad_source_detail),
         .done => |o| o,
     };
-    const text = std.json.Stringify.valueAlloc(arena, outcome, .{}) catch return mcp.Outcome.err("oom");
+    const text = installText(arena, outcome) catch return mcp.Outcome.err("oom");
     return .{ .text = text, .is_error = !outcome.succeeded() };
+}
+
+/// A failure's text on the wire, which can quote a candidate binary's own output.
+pub const InstallFailure = struct {
+    detail: []const u8,
+    /// `detail` was not valid UTF-8 and has U+FFFD in place of each invalid sequence.
+    lossy: bool = false,
+};
+
+/// `install.Outcome` on the wire: the same tags and payloads, except that the two bare-text failures
+/// are `{detail, lossy}` so their text can say it was replaced (`install.BuildFailure`, `Installed`
+/// and `Swapped` carry their own `lossy`). The `inline else` in `from` is exhaustive over
+/// `install.Outcome`, so a tag added there fails to compile here until it is carried.
+pub const InstallResult = union(enum) {
+    installed: install.Installed,
+    swapped: install.Swapped,
+    build_failed: install.BuildFailure,
+    stage_failed: InstallFailure,
+    selftest_failed: InstallFailure,
+    no_prev,
+    exchange_unsupported,
+    install_in_progress,
+
+    pub fn from(outcome: install.Outcome) InstallResult {
+        return switch (outcome) {
+            .stage_failed => |d| .{ .stage_failed = .{ .detail = d } },
+            .selftest_failed => |d| .{ .selftest_failed = .{ .detail = d } },
+            inline else => |payload, tag| @unionInit(InstallResult, @tagName(tag), payload),
+        };
+    }
+};
+
+/// `server_install`'s JSON text (also what `workbench install` prints).
+pub fn installText(arena: Allocator, outcome: install.Outcome) Allocator.Error![]const u8 {
+    return mcp.jsonText(arena, InstallResult.from(outcome));
+}
+
+test "01M2JST7B: a failed install's non-UTF-8 text is a lossy JSON string under its own flag; a UTF-8 one is not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Parse = struct {
+        fn run(a: Allocator, o: install.Outcome) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, a, try installText(a, o), .{});
+        }
+    };
+
+    const selftest_latin = try Parse.run(arena, .{ .selftest_failed = "initialize response missing serverInfo: caf\xe9" });
+    const st = selftest_latin.object.get("selftest_failed").?;
+    try testing.expectEqualStrings("initialize response missing serverInfo: caf\u{FFFD}", st.object.get("detail").?.string);
+    try testing.expect(st.object.get("lossy").?.bool);
+
+    const build_latin = try Parse.run(arena, .{ .build_failed = .{ .timed_out = false, .exit_code = 1, .stderr_tail = "error: caf\xe9", .stderr_dropped = 0 } });
+    try testing.expect(build_latin.object.get("build_failed").?.object.get("lossy").?.bool);
+
+    const stage_utf8 = try Parse.run(arena, .{ .stage_failed = "the build exited 0 but /p/caf\xc3\xa9 could not be staged: FileNotFound" });
+    try testing.expect(!stage_utf8.object.get("stage_failed").?.object.get("lossy").?.bool);
+
+    const no_prev = try Parse.run(arena, .no_prev);
+    try testing.expect(no_prev.object.get("no_prev") != null);
 }
 
 pub const tool_table = [_]mcp.Tool(void){

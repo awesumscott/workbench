@@ -112,15 +112,10 @@ pub var extra_excludes_loader: ExcludeLoader = configExcludes;
 
 // ---- shared plumbing ----------------------------------------------------------------------------
 
-fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.ok(text);
-}
-
-fn jsonErr(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.err(text);
-}
+// A preview is the file's own bytes and a glob-expanded name is the directory's, so results go through
+// `mcp.jsonText` (`edt.ApplyResult.lossy`, `edt.HunkPreview.lossy`).
+const jsonOk = mcp.jsonOk;
+const jsonErr = mcp.jsonErr;
 
 fn errFmt(arena: Allocator, comptime fmt: []const u8, args: anytype) mcp.Outcome {
     const text = std.fmt.allocPrint(arena, fmt, args) catch return mcp.Outcome.err("oom");
@@ -913,6 +908,43 @@ test "edt_tools: edt_conflict_list/resolve round-trip on a real conflicted file"
     const content = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
     defer gpa.free(content);
     try testing.expectEqualStrings("before\nours\nafter\n", content);
+}
+
+test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file name are lossy JSON strings; UTF-8 ones are not; a preview never ends in half a character" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Hunk 0 is Latin-1; hunk 1 is UTF-8 and long enough that the 72-byte teaser cuts it, with the
+    // cut landing inside a euro sign.
+    const long_side = "x" ** 67 ++ "\xe2\x82\xac" ++ "y" ** 10;
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "<<<<<<< HEAD\ncaf\xe9\n=======\ntheirs\n>>>>>>> b\nmid\n<<<<<<< HEAD\n" ++ long_side ++ "\n=======\ncaf\xc3\xa9\n>>>>>>> b\n" });
+    const list = try std.json.parseFromSliceLeaky(std.json.Value, arena, edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined).text, .{});
+    const hunks = list.object.get("hunks").?.array.items;
+    // (A preview collapses each newline run to one space, so a one-line side ends in a space.)
+    try testing.expectEqualStrings("caf\u{FFFD} ", hunks[0].object.get("head_preview").?.string);
+    try testing.expect(hunks[0].object.get("lossy").?.bool);
+    try testing.expectEqualStrings("x" ** 67 ++ "...", hunks[1].object.get("head_preview").?.string);
+    try testing.expectEqualStrings("caf\xc3\xa9 ", hunks[1].object.get("incoming_preview").?.string);
+    try testing.expect(!hunks[1].object.get("lossy").?.bool);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "lat\xe9.md", .data = "old\n" });
+    const latin = try std.json.parseFromSliceLeaky(std.json.Value, arena, runSimple(io, arena, root, null, "*.md", "old", null, "new", 1, true, .replace).text, .{});
+    try testing.expectEqualStrings("lat\u{FFFD}.md", latin.object.get("outcomes").?.array.items[0].object.get("file").?.string);
+    try testing.expect(latin.object.get("lossy").?.bool);
+    try tmp.dir.deleteFile(io, "lat\xe9.md");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9.md", .data = "old\n" });
+    const utf8 = try std.json.parseFromSliceLeaky(std.json.Value, arena, runSimple(io, arena, root, null, "*.md", "old", null, "new", 1, true, .replace).text, .{});
+    try testing.expectEqualStrings("caf\xc3\xa9.md", utf8.object.get("outcomes").?.array.items[0].object.get("file").?.string);
+    try testing.expect(!utf8.object.get("lossy").?.bool);
 }
 
 // ── the config-backed exclude seam (docs/server.md "Config": edt.exclude) ────────────────────────

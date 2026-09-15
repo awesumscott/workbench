@@ -76,6 +76,8 @@ pub fn Outcome(comptime Ok: type) type {
 
 pub const Refused = struct {
     detail: []const u8,
+    /// `detail` quotes git's stderr, which can carry a non-UTF-8 path or message (`mcp.jsonText`).
+    lossy: bool = false,
 
     pub fn deinit(self: Refused, gpa: Allocator) void {
         gpa.free(self.detail);
@@ -90,15 +92,11 @@ fn refusedStatic(text: []const u8) Refused {
     return .{ .detail = text };
 }
 
-fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.ok(text);
-}
-
-fn jsonErr(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.err(text);
-}
+// Every string git prints -- a path, a branch name, an author, a subject, a patch -- is whatever
+// bytes the repository holds, so results go through `mcp.jsonText`, and each record that can carry
+// such a string declares `lossy` (docs/server.md "Results are JSON in one text content block").
+const jsonOk = mcp.jsonOk;
+const jsonErr = mcp.jsonErr;
 
 // ── root validation (docs/server.md "Paths": the git_* row) ───────────────────────────────────────
 
@@ -241,21 +239,6 @@ fn checkRev(rev: []const u8) ?[]const u8 {
 fn refuseRev(arena: Allocator, name: []const u8, rev: []const u8) !?Refused {
     const reason = checkRev(rev) orelse return null;
     return try refusedFmt(arena, "{s} '{s}': {s}", .{ name, rev, reason });
-}
-
-/// Truncates `bytes` to at most `max` bytes without splitting a UTF-8 sequence: a cut that lands
-/// inside a multi-byte character backs off to that character's lead byte, so a truncated patch or
-/// file stays a JSON string rather than std.json's integer-array fallback for invalid UTF-8.
-fn utf8Prefix(bytes: []const u8, max: usize) []const u8 {
-    if (bytes.len <= max) return bytes;
-    var cut = max;
-    var back: usize = 0;
-    while (cut > 0 and back < 3 and (bytes[cut] & 0xC0) == 0x80) : (back += 1) cut -= 1;
-    // `bytes[cut]` is now a lead byte (or ASCII, or we gave up after 3 continuation bytes). If the
-    // sequence it starts would run past `max`, cut before it; otherwise the original cut was whole.
-    if ((bytes[cut] & 0xC0) == 0x80) return bytes[0..max];
-    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[cut]) catch return bytes[0..max];
-    return if (cut + seq_len > max) bytes[0..cut] else bytes[0..max];
 }
 
 // ── the fixed environment ──────────────────────────────────────────────────────────────────────────
@@ -514,19 +497,46 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
     };
 }
 
-const Capped = union(enum) { ok: struct { bytes: []const u8, truncated: bool }, failed: []const u8 };
+const Capped = union(enum) { ok: struct { raw: []const u8, more: bool }, failed: []const u8 };
 
 /// A read whose output is bounded by a caller's `max_bytes` (`git_diff` patch, `git_show`): output
-/// past the bound is `truncated` rather than a failure however large it is, and the cut never
-/// splits a UTF-8 sequence. Results are arena-owned.
+/// past the bound is cut rather than a failure however large it is. `raw` holds up to 4 bytes past
+/// `max_bytes`, so the cut (`textCut`, `fileContent`) can see whether it lands inside a character;
+/// `more` says git printed past even that. Results are arena-owned.
 fn runCapped(gpa: Allocator, io: Io, arena: Allocator, root_abs: []const u8, args: []const []const u8, max_bytes: u32) !Capped {
-    // Four bytes past the bound, so `utf8Prefix` can see whether the cut lands inside a character.
     const r = try runGitOpts(gpa, io, root_abs, args, .{ .stdout_cap = @as(usize, max_bytes) + 4 });
     defer r.deinit(gpa);
     if (r.timed_out) return error.Timeout;
     if (r.exit_code != 0) return .{ .failed = try arena.dupe(u8, r.stderr) };
-    const kept = utf8Prefix(r.stdout, max_bytes);
-    return .{ .ok = .{ .bytes = try arena.dupe(u8, kept), .truncated = r.truncated or kept.len < r.stdout.len } };
+    return .{ .ok = .{ .raw = try arena.dupe(u8, r.stdout), .more = r.truncated } };
+}
+
+const Cut = struct { bytes: []const u8, truncated: bool };
+
+/// A patch, read by a person or a model: `max_bytes` bounds the RAW bytes, cut at the last whole UTF-8
+/// character at or below it. A non-UTF-8 patch (a Latin-1 file git classifies as text) keeps its
+/// bytes here; `mcp.jsonText` replaces each invalid sequence with U+FFFD and sets the result's `lossy`.
+fn textCut(raw: []const u8, more: bool, max_bytes: u32) Cut {
+    const kept = mcp.utf8Prefix(raw, max_bytes);
+    return .{ .bytes = kept, .truncated = more or kept.len < raw.len };
+}
+
+const FileContent = struct { text: []const u8, encoding: mcp.Encoding, truncated: bool };
+
+/// `git_show mode:file`'s content, carried exactly (docs/server.md git table). `max_bytes` bounds the
+/// RAW bytes and the cut happens before encoding, so one `max_bytes` bounds the same repository content
+/// in either encoding: bytes that are valid UTF-8 (after a cut backed off to a whole character) are
+/// `utf8`; anything else is standard base64 of a cut on a 3-byte boundary, so the text carries no
+/// padding mid-content and is at most 4/3 of `max_bytes`.
+fn fileContent(arena: Allocator, raw: []const u8, more: bool, max_bytes: u32) !FileContent {
+    const max: usize = max_bytes;
+    if (!more and raw.len <= max) {
+        const whole = try mcp.encodeContent(arena, raw);
+        return .{ .text = whole.text, .encoding = whole.encoding, .truncated = false };
+    }
+    const as_text = mcp.utf8Prefix(raw, max);
+    if (std.unicode.utf8ValidateSlice(as_text)) return .{ .text = as_text, .encoding = .utf8, .truncated = true };
+    return .{ .text = try mcp.base64Encode(arena, raw[0 .. max - max % 3]), .encoding = .base64, .truncated = true };
 }
 
 fn termExitCode(term: std.process.Child.Term) i32 {
@@ -562,6 +572,9 @@ pub const StatusResult = struct {
     in_progress: InProgress,
     entries: []const StatusEntry,
     unmerged: []const []const u8,
+    /// A path or branch name in this result was not valid UTF-8 and has U+FFFD in place of each
+    /// invalid sequence (`mcp.sanitizeUtf8`); such a path cannot be named back to a tool exactly.
+    lossy: bool = false,
 };
 
 fn gitDir(gpa: Allocator, io: Io, root_abs: []const u8) ![]const u8 {
@@ -722,6 +735,10 @@ pub const LogEntry = struct {
     author_date: []const u8,
     subject: []const u8,
     body: ?[]const u8 = null,
+    /// The author, subject or body was not valid UTF-8 (a commit message written in another encoding
+    /// with no `encoding` header, which git prints as stored) and has U+FFFD in place of each invalid
+    /// sequence.
+    lossy: bool = false,
 };
 
 const log_sep = "\x1f"; // unit separator: never legitimately present in a subject/author line
@@ -826,6 +843,10 @@ pub const DiffResult = struct {
     files: []const DiffFile,
     patch: ?[]const u8 = null,
     truncated: bool = false,
+    /// The patch or a path was not valid UTF-8 (a Latin-1 file git classifies as text reaches the patch
+    /// as its raw bytes) and has U+FFFD in place of each invalid sequence; false on valid UTF-8. The
+    /// exact bytes of a file are `git_show` `mode: file`.
+    lossy: bool = false,
 };
 
 pub fn gitDiff(gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs) !Outcome(DiffResult) {
@@ -856,27 +877,14 @@ pub fn gitDiff(gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs) !Outcom
     var stat_args: std.ArrayList([]const u8) = .empty;
     defer stat_args.deinit(gpa);
     try stat_args.appendSlice(gpa, git_args.items);
-    try stat_args.insert(gpa, 1, "--numstat");
+    // `-z`: paths verbatim, never C-quoted (without it git prints a non-ASCII name as
+    // `"caf\303\251.txt"`, quotes included), and a rename as its own two paths.
+    try stat_args.insertSlice(gpa, 1, &.{ "--numstat", "-z" });
     const stat_r = try runGit(gpa, io, args.root, stat_args.items, .read, default_timeout_s);
     defer stat_r.deinit(gpa);
     if (stat_r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git diff failed: {s}", .{stat_r.stderr}) };
 
-    var files: std.ArrayList(DiffFile) = .empty;
-    var lines = std.mem.splitScalar(u8, stat_r.stdout, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        var it = std.mem.tokenizeScalar(u8, line, '\t');
-        const added_s = it.next() orelse continue;
-        const removed_s = it.next() orelse continue;
-        const path = it.next() orelse continue;
-        const binary = std.mem.eql(u8, added_s, "-");
-        try files.append(arena, .{
-            .path = try arena.dupe(u8, path),
-            .added = if (binary) null else std.fmt.parseInt(u32, added_s, 10) catch null,
-            .removed = if (binary) null else std.fmt.parseInt(u32, removed_s, 10) catch null,
-            .binary = binary,
-        });
-    }
+    const files = try parseNumstatZ(arena, stat_r.stdout);
 
     var patch: ?[]const u8 = null;
     var truncated = false;
@@ -885,13 +893,42 @@ pub fn gitDiff(gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs) !Outcom
         switch (capped) {
             .failed => |stderr| return .{ .refused = try refusedFmt(arena, "git diff failed: {s}", .{stderr}) },
             .ok => |c| {
-                patch = c.bytes;
-                truncated = c.truncated;
+                const cut = textCut(c.raw, c.more, args.max_bytes);
+                patch = cut.bytes;
+                truncated = cut.truncated;
             },
         }
     }
 
-    return .{ .ok = .{ .files = files.items, .patch = patch, .truncated = truncated } };
+    return .{ .ok = .{ .files = files, .patch = patch, .truncated = truncated } };
+}
+
+/// `git diff --numstat -z`: `<added>\t<removed>\t<path>\0` per file, or for a rename
+/// `<added>\t<removed>\t\0<old>\0<new>\0`; a binary file's counts are `-`. Arena-owned.
+fn parseNumstatZ(arena: Allocator, output: []const u8) ![]const DiffFile {
+    var files: std.ArrayList(DiffFile) = .empty;
+    var it = std.mem.splitScalar(u8, output, 0);
+    while (it.next()) |tok| {
+        if (tok.len == 0) continue;
+        var fields = std.mem.splitScalar(u8, tok, '\t');
+        const added_s = fields.next() orelse continue;
+        const removed_s = fields.next() orelse continue;
+        const rest = fields.rest();
+        var orig_path: ?[]const u8 = null;
+        const path = if (rest.len != 0) rest else blk: {
+            orig_path = try arena.dupe(u8, it.next() orelse continue);
+            break :blk it.next() orelse continue;
+        };
+        const binary = std.mem.eql(u8, added_s, "-");
+        try files.append(arena, .{
+            .path = try arena.dupe(u8, path),
+            .orig_path = orig_path,
+            .added = if (binary) null else std.fmt.parseInt(u32, added_s, 10) catch null,
+            .removed = if (binary) null else std.fmt.parseInt(u32, removed_s, 10) catch null,
+            .binary = binary,
+        });
+    }
+    return files.items;
 }
 
 fn gitDiffHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs, _: *const mcp.Cancel) mcp.Outcome {
@@ -917,8 +954,15 @@ pub const ShowResult = struct {
     subject: []const u8,
     stat: ?[]const u8 = null,
     patch: ?[]const u8 = null,
+    /// `mode: file` only: the file's bytes, always a JSON string, carried as `encoding` says.
     file: ?[]const u8 = null,
+    /// `mode: file` only: `utf8` when `file` is the bytes themselves, `base64` (RFC 4648 s4, standard
+    /// alphabet, padded) when the bytes are not valid UTF-8 (`fileContent`).
+    encoding: ?mcp.Encoding = null,
     truncated: bool = false,
+    /// The author, subject, stat or patch was not valid UTF-8 and has U+FFFD in place of each invalid
+    /// sequence; false on valid UTF-8. `file` is never lossy: see `encoding`.
+    lossy: bool = false,
 };
 
 pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs) !Outcome(ShowResult) {
@@ -953,8 +997,9 @@ pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs) !Outcom
         .patch => switch (try runCapped(gpa, io, arena, args.root, &.{ "show", "--format=", "--end-of-options", args.rev }, args.max_bytes)) {
             .failed => |stderr| return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{stderr}) },
             .ok => |c| {
-                result.patch = c.bytes;
-                result.truncated = c.truncated;
+                const cut = textCut(c.raw, c.more, args.max_bytes);
+                result.patch = cut.bytes;
+                result.truncated = cut.truncated;
             },
         },
         .file => {
@@ -963,8 +1008,10 @@ pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs) !Outcom
             switch (try runCapped(gpa, io, arena, args.root, &.{ "show", "--end-of-options", spec }, args.max_bytes)) {
                 .failed => |stderr| return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{stderr}) },
                 .ok => |c| {
-                    result.file = c.bytes;
-                    result.truncated = c.truncated;
+                    const content = try fileContent(arena, c.raw, c.more, args.max_bytes);
+                    result.file = content.text;
+                    result.encoding = content.encoding;
+                    result.truncated = content.truncated;
                 },
             }
         },
@@ -1008,7 +1055,9 @@ fn gitRevParseHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: R
 }
 
 pub const BranchListArgs = struct { root: []const u8, remote: bool = false };
-pub const BranchEntry = struct { name: []const u8, sha: []const u8, upstream: ?[]const u8, ahead: u32, behind: u32 };
+/// `lossy`: a ref name holding bytes that are not UTF-8 (git's ref-name rules allow them) has U+FFFD
+/// in place of each invalid sequence.
+pub const BranchEntry = struct { name: []const u8, sha: []const u8, upstream: ?[]const u8, ahead: u32, behind: u32, lossy: bool = false };
 
 pub fn gitBranchList(gpa: Allocator, io: Io, arena: Allocator, args: BranchListArgs) !Outcome([]BranchEntry) {
     switch (try validateRoot(gpa, io, args.root)) {
@@ -1064,7 +1113,8 @@ fn gitBranchListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args:
 }
 
 pub const WorktreeListArgs = struct { root: []const u8 };
-pub const WorktreeEntry = struct { path: []const u8, head: ?[]const u8, branch: ?[]const u8, locked: bool, prunable: bool };
+/// `lossy`: the path or branch was not valid UTF-8 and has U+FFFD in place of each invalid sequence.
+pub const WorktreeEntry = struct { path: []const u8, head: ?[]const u8, branch: ?[]const u8, locked: bool, prunable: bool, lossy: bool = false };
 
 pub fn gitWorktreeList(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeListArgs) !Outcome([]WorktreeEntry) {
     switch (try validateRoot(gpa, io, args.root)) {
@@ -1183,7 +1233,9 @@ fn freeOwnedStrings(gpa: Allocator, list: *std.ArrayList([]const u8)) void {
 }
 
 pub const AddArgs = struct { root: []const u8, paths: []const []const u8 };
-pub const StagedEntry = struct { path: []const u8, index: u8 };
+/// `lossy`: a staged path that is not valid UTF-8 (every staged path is listed, not only `paths`) has
+/// U+FFFD in place of each invalid sequence.
+pub const StagedEntry = struct { path: []const u8, index: u8, lossy: bool = false };
 
 fn stagedEntries(gpa: Allocator, arena: Allocator, io: Io, root_abs: []const u8) ![]StagedEntry {
     // `--no-renames` for the same reason as `stagedPaths`: a staged deletion is its own entry.
@@ -1279,7 +1331,9 @@ fn gitUnstageHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Un
 }
 
 pub const CommitArgs = struct { root: []const u8, message: []const u8, paths: []const []const u8 };
-pub const CommitResult = struct { sha: []const u8, branch: ?[]const u8, paths: []const []const u8 };
+/// `lossy`: the branch name was not valid UTF-8 and has U+FFFD in place of each invalid sequence
+/// (`paths` are the caller's own, and JSON strings are always UTF-8).
+pub const CommitResult = struct { sha: []const u8, branch: ?[]const u8, paths: []const []const u8, lossy: bool = false };
 
 /// A trailer key is present in `message` iff some line reads `<Key>:` with the key matched the way
 /// git's own trailer parser matches it: case-insensitively, and with whitespace allowed before the
@@ -1642,6 +1696,9 @@ pub const PushRemoteReport = struct {
     from: []const u8,
     to: []const u8,
     stderr_tail: []const u8,
+    /// `stderr_tail` (a remote's own messages, or a path) or the branch in `from`/`to` was not valid
+    /// UTF-8 and has U+FFFD in place of each invalid sequence.
+    lossy: bool = false,
 };
 
 /// The retry loop over a real exit status (`docs/server.md`): tries `runner.run(attempt_idx)`
@@ -1678,7 +1735,9 @@ pub fn runPushWithRetry(gpa: Allocator, io: Io, remote: []const u8, branch: []co
         }
     }
     defer gpa.free(last_stderr);
-    const tail_start = if (last_stderr.len > 2000) last_stderr.len - 2000 else 0;
+    // A tail cut mid-character starts past that character's orphaned continuation bytes, so the cut
+    // itself is never reported `lossy`.
+    const tail = if (last_stderr.len > 2000) mcp.utf8CutHead(last_stderr[last_stderr.len - 2000 ..]) else last_stderr;
     return .{
         .remote = try gpa.dupe(u8, remote),
         .ok = last_class == .ok,
@@ -1686,7 +1745,7 @@ pub fn runPushWithRetry(gpa: Allocator, io: Io, remote: []const u8, branch: []co
         .attempts = attempt,
         .from = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{branch}),
         .to = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{branch}),
-        .stderr_tail = try gpa.dupe(u8, last_stderr[tail_start..]),
+        .stderr_tail = try gpa.dupe(u8, tail),
     };
 }
 
@@ -1811,6 +1870,10 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
         gpa.free(rep.stderr_tail);
         if (!rep.ok) any_failed = true;
     }
+
+    // The reports are formatted into the refusal's text below, past the reach of the result's own
+    // `mcp.jsonText`: made valid UTF-8 here, so an embedded report is never an integer array either.
+    _ = try mcp.sanitizeUtf8(arena, &reports);
 
     // The refusal CARRIES the per-remote reports (it previously pointed at reports it did not
     // include, so an `isError` push lost every remote's class, attempts and stderr).
@@ -2878,11 +2941,7 @@ test "git_diff/git_show truncation: never splits a UTF-8 character, and output f
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expectEqualStrings("a", utf8Prefix("a\xc3\xa9", 2));
-    try testing.expectEqualStrings("a\xc3\xa9", utf8Prefix("a\xc3\xa9b", 3));
-    try testing.expectEqualStrings("ab", utf8Prefix("ab\xe2\x82\xac", 4));
-    try testing.expectEqualStrings("abc", utf8Prefix("abc", 10));
-
+    // `mcp.utf8Prefix`'s own cases are its test in mcp.zig.
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "u.txt", .data = "a\xc3\xa9\xc3\xa9\n" });
@@ -2913,6 +2972,205 @@ test "git_diff/git_show truncation: never splits a UTF-8 character, and output f
     try testing.expect(whole == .ok);
     try testing.expectEqualStrings("a\xc3\xa9\xc3\xa9\n", whole.ok.file.?);
     try testing.expect(!whole.ok.truncated);
+}
+
+/// A handler's result text parsed as JSON (arena-owned), failing the test if it is not JSON at all.
+fn resultJson(arena: Allocator, outcome: mcp.Outcome) !std.json.Value {
+    try testing.expect(std.unicode.utf8ValidateSlice(outcome.text));
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{});
+}
+
+fn jsonGet(v: std.json.Value, key: []const u8) std.json.Value {
+    return v.object.get(key) orelse .null;
+}
+
+fn decodeBase64(arena: Allocator, text: []const u8) ![]u8 {
+    const out = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(text));
+    try std.base64.standard.Decoder.decode(out, text);
+    return out;
+}
+
+const png_header = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x06\x00\x00\x00\x1f\xf3\xffa";
+const latin1_text = "caf\xe9 cr\xe8me br\xfbl\xe9e\n";
+const utf8_text = "caf\xc3\xa9 \xe2\x82\xac\n";
+
+test "01M2JST7B: git_show mode:file carries exact bytes (utf8 or base64); a non-UTF-8 patch is a lossy string, never an integer array" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: mcp.Cancel = .{};
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "pic.png", .data = png_header });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "latin1.txt", .data = latin1_text });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9.txt", .data = utf8_text });
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "pic.png", "latin1.txt", "caf\xc3\xa9.txt" });
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "fixtures" });
+
+    // A PNG header: base64, decoding to the exact committed bytes.
+    const png = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png" }, &cancel));
+    try testing.expectEqualStrings("base64", jsonGet(png, "encoding").string);
+    try testing.expectEqualSlices(u8, png_header, try decodeBase64(arena, jsonGet(png, "file").string));
+    try testing.expect(!jsonGet(png, "truncated").bool);
+
+    // A Latin-1 file's content is retrieval too: exact, as base64.
+    const lat_file = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "latin1.txt" }, &cancel));
+    try testing.expectEqualStrings("base64", jsonGet(lat_file, "encoding").string);
+    try testing.expectEqualSlices(u8, latin1_text, try decodeBase64(arena, jsonGet(lat_file, "file").string));
+
+    // The paired positive: a UTF-8 file is `utf8`, the bytes themselves, and nothing is lossy.
+    const u8file = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "caf\xc3\xa9.txt" }, &cancel));
+    try testing.expectEqualStrings("utf8", jsonGet(u8file, "encoding").string);
+    try testing.expectEqualStrings(utf8_text, jsonGet(u8file, "file").string);
+    try testing.expect(!jsonGet(u8file, "lossy").bool);
+
+    // max_bytes measures RAW bytes, cut before encoding: base64 on a 3-byte boundary.
+    const cut = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png", .max_bytes = 10 }, &cancel));
+    try testing.expectEqualStrings("base64", jsonGet(cut, "encoding").string);
+    try testing.expectEqualSlices(u8, png_header[0..9], try decodeBase64(arena, jsonGet(cut, "file").string));
+    try testing.expect(jsonGet(cut, "truncated").bool);
+
+    // A Latin-1 patch: a JSON string with U+FFFD in place of each invalid byte, and `lossy: true`.
+    const lat_diff = try resultJson(arena, gitDiffHandler({}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"latin1.txt"}, .mode = .patch }, &cancel));
+    const lat_patch = jsonGet(lat_diff, "patch");
+    try testing.expect(lat_patch == .string);
+    try testing.expect(std.mem.indexOf(u8, lat_patch.string, "+caf\u{FFFD} cr\u{FFFD}me br\u{FFFD}l\u{FFFD}e") != null);
+    try testing.expect(jsonGet(lat_diff, "lossy").bool);
+
+    const show_patch = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .patch }, &cancel));
+    try testing.expect(jsonGet(show_patch, "patch") == .string);
+    try testing.expect(jsonGet(show_patch, "lossy").bool);
+
+    // The paired positive: a UTF-8 patch is the bytes themselves, `lossy: false`, and its path is the
+    // name verbatim (`--numstat -z`), not git's C-quoted `"caf\303\251.txt"`.
+    const u8diff = try resultJson(arena, gitDiffHandler({}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"caf\xc3\xa9.txt"}, .mode = .patch }, &cancel));
+    try testing.expect(std.mem.indexOf(u8, jsonGet(u8diff, "patch").string, "+" ++ utf8_text) != null);
+    try testing.expect(!jsonGet(u8diff, "lossy").bool);
+    try testing.expectEqualStrings("caf\xc3\xa9.txt", jsonGet(jsonGet(u8diff, "files").array.items[0], "path").string);
+}
+
+test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the record flagged; UTF-8 records are not; a rename carries orig_path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: mcp.Cancel = .{};
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    // git_log: git re-encodes a message to `i18n.logOutputEncoding` (a non-UTF-8 message with no
+    // encoding header is itself read as Latin-1 into UTF-8 -- measured), so a repository configured
+    // for a Latin-1 log prints a UTF-8 subject as Latin-1 bytes.
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "n.txt", .data = "n\n" });
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "n.txt" });
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "subj caf\xc3\xa9" });
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "i18n.logOutputEncoding", "ISO-8859-1" });
+    const log = try resultJson(arena, gitLogHandler({}, gpa, io, arena, .{ .root = repo.root, .max_count = 2 }, &cancel));
+    const newest = log.array.items[0];
+    try testing.expectEqualStrings("subj caf\u{FFFD}", jsonGet(newest, "subject").string);
+    try testing.expect(jsonGet(newest, "lossy").bool);
+    try testing.expect(!jsonGet(log.array.items[1], "lossy").bool); // "base": the paired positive
+
+    // git_status: an untracked Latin-1 file name (porcelain -z prints it raw).
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "lat\xe9.txt", .data = "x\n" });
+    const status = try resultJson(arena, gitStatusHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    try testing.expectEqualStrings("lat\u{FFFD}.txt", jsonGet(jsonGet(status, "entries").array.items[0], "path").string);
+    try testing.expect(jsonGet(status, "lossy").bool);
+    try repo.tmp.dir.deleteFile(io, "lat\xe9.txt");
+    const clean_status = try resultJson(arena, gitStatusHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    try testing.expect(!jsonGet(clean_status, "lossy").bool);
+
+    // git_branch_list: git's ref-name rules allow a non-UTF-8 byte.
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "branch", "caf\xe9" });
+    const branches = try resultJson(arena, gitBranchListHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    var saw_lossy = false;
+    var saw_clean = false;
+    for (branches.array.items) |b| {
+        if (std.mem.eql(u8, jsonGet(b, "name").string, "caf\u{FFFD}")) saw_lossy = jsonGet(b, "lossy").bool;
+        if (std.mem.eql(u8, jsonGet(b, "name").string, "main")) saw_clean = !jsonGet(b, "lossy").bool;
+    }
+    try testing.expect(saw_lossy and saw_clean);
+
+    // git_worktree_list: a linked worktree at a Latin-1 path; the main checkout is the paired positive.
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt-caf\xe9" });
+    const worktrees = try resultJson(arena, gitWorktreeListHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    try testing.expect(!jsonGet(worktrees.array.items[0], "lossy").bool);
+    try testing.expect(std.mem.endsWith(u8, jsonGet(worktrees.array.items[1], "path").string, "/wt-caf\u{FFFD}"));
+    try testing.expect(jsonGet(worktrees.array.items[1], "lossy").bool);
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "remove", "wt-caf\xe9" });
+
+    // git_add: every staged entry is listed, including a Latin-1 path beside a UTF-8 one.
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "st-caf\xe9.txt", .data = "a\n" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "st-caf\xc3\xa9.txt", .data = "b\n" });
+    const staged = try resultJson(arena, gitAddHandler({}, gpa, io, arena, .{ .root = repo.root, .paths = &.{ "st-caf\xe9.txt", "st-caf\xc3\xa9.txt" } }, &cancel));
+    var staged_lossy: usize = 0;
+    for (staged.array.items) |e| {
+        if (jsonGet(e, "lossy").bool) {
+            try testing.expectEqualStrings("st-caf\u{FFFD}.txt", jsonGet(e, "path").string);
+            staged_lossy += 1;
+        } else try testing.expectEqualStrings("st-caf\xc3\xa9.txt", jsonGet(e, "path").string);
+    }
+    try testing.expectEqual(@as(usize, 2), staged.array.items.len);
+    try testing.expectEqual(@as(usize, 1), staged_lossy);
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "staged" });
+
+    // git_diff files: a rename is its two paths (`--numstat -z`), not one "old => new" string.
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "mv", "README", "README.md" });
+    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "rename" });
+    const renamed = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD" });
+    try testing.expect(renamed == .ok);
+    try testing.expectEqual(@as(usize, 1), renamed.ok.files.len);
+    try testing.expectEqualStrings("README.md", renamed.ok.files[0].path);
+    try testing.expectEqualStrings("README", renamed.ok.files[0].orig_path.?);
+}
+
+test "01M2JST7B: a failed push's per-remote reports, embedded in the refusal text, carry non-UTF-8 stderr as a lossy string, never an integer array" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: mcp.Cancel = .{};
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const bare_path = try repo.addBareRemote(gpa, io, "origin");
+    defer gpa.free(bare_path);
+
+    try repo.writeHook(io, "pre-push", "#!/bin/sh\nprintf 'refus\\351 par la politique\\n' >&2\nexit 1\n");
+    const latin = gitPushHandler({}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
+    try testing.expect(latin.is_error);
+    const detail = jsonGet(try resultJson(arena, latin), "detail").string;
+    try testing.expect(std.mem.indexOf(u8, detail, "refus\u{FFFD} par la politique") != null);
+    try testing.expect(std.mem.indexOf(u8, detail, "\"lossy\":true") != null);
+
+    // The paired positive: the same refusal in UTF-8 is carried as itself and not flagged.
+    try repo.writeHook(io, "pre-push", "#!/bin/sh\nprintf 'refus\\303\\251 par la politique\\n' >&2\nexit 1\n");
+    const utf8 = gitPushHandler({}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
+    const utf8_detail = jsonGet(try resultJson(arena, utf8), "detail").string;
+    try testing.expect(std.mem.indexOf(u8, utf8_detail, "refus\xc3\xa9 par la politique") != null);
+    try testing.expect(std.mem.indexOf(u8, utf8_detail, "\"lossy\":false") != null);
+}
+
+test "01M2JST7B: a push stderr tail cut mid-character drops the orphaned bytes rather than reading as lossy" {
+    const gpa = testing.allocator;
+    const Fake = struct {
+        fn run(_: @This(), _: u32) !PushAttempt {
+            // 2001 bytes: the 2000-byte tail starts on the euro sign's second byte.
+            const s = try testing.allocator.alloc(u8, 2001);
+            @memcpy(s[0..3], "\xe2\x82\xac");
+            @memset(s[3..], 'e');
+            return .{ .exit_code = 1, .stderr = s };
+        }
+    };
+    const report = try runPushWithRetry(gpa, testing.io, "origin", "main", .{ .attempts = 1 }, Fake{});
+    defer freeReport(gpa, report);
+    try testing.expectEqual(@as(usize, 1998), report.stderr_tail.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(report.stderr_tail));
 }
 
 test "validateRoot: a symlink to a main checkout is that checkout, not a separate repository" {

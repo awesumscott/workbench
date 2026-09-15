@@ -3,7 +3,7 @@
 //! The `exe_run` tool (`docs/server.md`, "Tool families -> exe_run"): the single subagent-callable
 //! MCP front end onto `proc.runWindowsExe` (WSL's own direct-exec interop, never a shell). Runs a
 //! Windows PE and returns `{exit_code, stdout, stderr, truncated, timed_out, cancelled, duration_ms,
-//! env_passed, still_running_windows_pids}`. `tool_table` is registered by `registry.zig`.
+//! env_passed, still_running_windows_pids, lossy}`. `tool_table` is registered by `registry.zig`.
 //!
 //! **Built through `mcp.def`, so its schema and its parser are one type.** `docs/server.md` rules the
 //! wire shape: an `args` element or `env` value is either a bare string (verbatim) or `{path:
@@ -77,7 +77,36 @@ pub const ExeRunResult = struct {
     /// otherwise -- including the common, measured case where killing the interop child already
     /// ended it.
     still_running_windows_pids: []const i64 = &.{},
+    /// `stdout` or `stderr` was not valid UTF-8 -- a Windows console program writes its OEM or ANSI
+    /// code page, not UTF-8 -- and has U+FFFD in place of each invalid sequence (`mcp.jsonText`). A
+    /// character cut in half by `stdout_max_bytes` is dropped, not replaced, so a cut alone is never
+    /// lossy.
+    lossy: bool = false,
 };
+
+/// The JSON text of one finished run: `ExeRunResult` through `mcp.jsonText`, with a stream its byte
+/// limit cut short first losing the partial character at its end (`mcp.utf8CutTail`).
+fn resultText(arena: Allocator, result: proc.WindowsRunResult, stdout_max_bytes: usize, duration_ms: i64, still_running: []const i64) Allocator.Error![]const u8 {
+    const cut = struct {
+        fn stream(bytes: []const u8, truncated: bool, limit: usize) []const u8 {
+            return if (truncated and bytes.len >= limit) mcp.utf8CutTail(bytes) else bytes;
+        }
+    };
+    return mcp.jsonText(arena, ExeRunResult{
+        .exit_code = if (result.term) |t| switch (t) {
+            .exited => |c| c,
+            else => null,
+        } else null,
+        .stdout = cut.stream(result.stdout, result.truncated, stdout_max_bytes),
+        .stderr = cut.stream(result.stderr, result.truncated, stdout_max_bytes),
+        .truncated = result.truncated,
+        .timed_out = result.timed_out,
+        .cancelled = result.cancelled,
+        .duration_ms = duration_ms,
+        .env_passed = result.env_passed,
+        .still_running_windows_pids = still_running,
+    });
+}
 
 // ---- arguments: shape from `ExeRunArgs` (via `mcp.def`), then what a type cannot say (`validate`) --
 
@@ -293,21 +322,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
         still_running = stillRunningWindowsPidsSettled(gpa, io, std.fs.path.basename(pa.exe), tasklistQuery, null, settle_budget_ms);
     }
 
-    const out_val = ExeRunResult{
-        .exit_code = if (result.term) |t| switch (t) {
-            .exited => |c| c,
-            else => null,
-        } else null,
-        .stdout = result.stdout,
-        .stderr = result.stderr,
-        .truncated = result.truncated,
-        .timed_out = result.timed_out,
-        .cancelled = result.cancelled,
-        .duration_ms = elapsedMs(start, io),
-        .env_passed = result.env_passed,
-        .still_running_windows_pids = still_running,
-    };
-    const text = std.json.Stringify.valueAlloc(arena, out_val, .{}) catch return mcp.Outcome.err("oom");
+    const text = resultText(arena, result, pa.stdout_max_bytes, elapsedMs(start, io), still_running) catch return mcp.Outcome.err("oom");
     return mcp.Outcome.ok(text);
 }
 
@@ -487,6 +502,36 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     try testing.expect(parsed.value.stdout.len > 0);
     try testing.expect(!parsed.value.timed_out);
     try testing.expect(!parsed.value.truncated);
+}
+
+test "01M2JST7B: exe_run's code-page stdout is a lossy JSON string; UTF-8 output is not lossy; a limit's cut character is dropped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env_names = [_][]const u8{"FOO"};
+    const Run = struct {
+        fn make(stdout: []const u8, stderr: []const u8, truncated: bool, env: [][]const u8) proc.WindowsRunResult {
+            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env };
+        }
+    };
+
+    // CP850 "Répertoire de C:\" as a French `dir` prints it: 0x82 is not UTF-8.
+    const lossy_text = try resultText(arena, Run.make("R\x82pertoire de C:\\\r\n", "", false, &env_names), 1 << 20, 5, &.{});
+    const lossy = try std.json.parseFromSliceLeaky(Value, arena, lossy_text, .{});
+    try testing.expect(lossy.object.get("stdout").? == .string);
+    try testing.expectEqualStrings("R\u{FFFD}pertoire de C:\\\r\n", lossy.object.get("stdout").?.string);
+    try testing.expect(lossy.object.get("lossy").?.bool);
+
+    const clean_text = try resultText(arena, Run.make("caf\xc3\xa9\r\n", "warn \xe2\x82\xac", false, &env_names), 1 << 20, 5, &.{});
+    const clean = try std.json.parseFromSliceLeaky(Value, arena, clean_text, .{});
+    try testing.expectEqualStrings("caf\xc3\xa9\r\n", clean.object.get("stdout").?.string);
+    try testing.expect(!clean.object.get("lossy").?.bool);
+
+    // A 4-byte limit that cut the euro sign after its second byte: the half character is dropped.
+    const cut_text = try resultText(arena, Run.make("ab\xe2\x82", "", true, &env_names), 4, 5, &.{});
+    const cut = try std.json.parseFromSliceLeaky(Value, arena, cut_text, .{});
+    try testing.expectEqualStrings("ab", cut.object.get("stdout").?.string);
+    try testing.expect(!cut.object.get("lossy").?.bool);
 }
 
 test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, never a crash" {

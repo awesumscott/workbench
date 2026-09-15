@@ -53,15 +53,10 @@ fn refused(detail: []const u8) Refused {
     return .{ .detail = detail };
 }
 
-fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.ok(text);
-}
-
-fn jsonErr(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.err(text);
-}
+// A process's name, argv and cwd, and a directory entry's name, are whatever bytes the kernel holds,
+// so results go through `mcp.jsonText`, and each record carrying one declares `lossy`.
+const jsonOk = mcp.jsonOk;
+const jsonErr = mcp.jsonErr;
 
 fn dupeStrings(arena: Allocator, in: []const []const u8) ![]const []const u8 {
     const out = try arena.alloc([]const u8, in.len);
@@ -96,6 +91,9 @@ pub const ProcessEntry = struct {
     start_time: ?u64,
     rss_kb: ?u64,
     state: ?[]const u8,
+    /// The name, comm, an argv element or the cwd was not valid UTF-8 and has U+FFFD in place of each
+    /// invalid sequence; the `name` filter still matched the real bytes.
+    lossy: bool = false,
 };
 
 fn findByPid(all: []const proc.ProcessInfo, pid: proc.Pid) ?proc.ProcessInfo {
@@ -190,7 +188,9 @@ pub const ProcessKillArgs = struct {
 /// measured survivable stdio call.
 pub const max_grace_s: f64 = 900;
 
-pub const KillSignalled = struct { pid: i32, name: []const u8 };
+/// `lossy`: a `pid` kill's name, read from `/proc`, was not valid UTF-8 and has U+FFFD in place of
+/// each invalid sequence (a `name` kill echoes the caller's own name).
+pub const KillSignalled = struct { pid: i32, name: []const u8, lossy: bool = false };
 
 /// A match whose signal delivery failed: `error` is the errno name (`SRCH`: it exited between the
 /// identity check and the send; `PERM`: the kernel refused it). Nothing was delivered to it.
@@ -470,7 +470,9 @@ pub const DiskUsageArgs = struct {
     depth: u32 = 0,
 };
 
-pub const DiskUsageEntry = struct { path: []const u8, bytes: u64 };
+/// `lossy`: a directory name under `path` was not valid UTF-8 and has U+FFFD in place of each invalid
+/// sequence.
+pub const DiskUsageEntry = struct { path: []const u8, bytes: u64, lossy: bool = false };
 
 /// How deep below `path` the walk descends before refusing. Every level holds one open directory
 /// fd while its subtree is summed, so the depth is bounded well under the default 1024-fd soft
@@ -694,6 +696,90 @@ test "processList: argv_contains and ppid/descendants_of filters" {
     // A pid that is NOT our own pid can never be a "descendant" of our spawned child.
     const empty = try processList(gpa, io, arena, .{ .descendants_of = pid });
     for (empty) |p| try testing.expect(p.pid != proc.selfPid());
+}
+
+test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or directory name as a lossy string, flagging only that record" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: mcp.Cancel = .{};
+
+    // `sh -c '<cmd>; :' <$0>`: the trailing `:` keeps the shell from exec'ing its command, so the shell
+    // itself stays listed with its Latin-1 `$0`, and a second one with a UTF-8 `$0` is the paired positive.
+    var latin = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", "sleep 5; :", "wbenc-marker-caf\xe9" } });
+    defer _ = latin.kill(io);
+    var utf8 = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", "sleep 5; :", "wbenc-marker-caf\xc3\xa9" } });
+    defer _ = utf8.kill(io);
+
+    const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena, processListHandler({}, gpa, io, arena, .{ .argv_contains = "wbenc-marker-caf", .ppid = proc.selfPid() }, &cancel).text, .{});
+    var saw_latin = false;
+    var saw_utf8 = false;
+    for (listed.array.items) |e| {
+        const pid = e.object.get("pid").?.integer;
+        const argv = e.object.get("argv").?.array.items;
+        const last = argv[argv.len - 1].string;
+        if (pid == latin.id.?) {
+            try testing.expectEqualStrings("wbenc-marker-caf\u{FFFD}", last);
+            try testing.expect(e.object.get("lossy").?.bool);
+            saw_latin = true;
+        }
+        if (pid == utf8.id.?) {
+            try testing.expectEqualStrings("wbenc-marker-caf\xc3\xa9", last);
+            try testing.expect(!e.object.get("lossy").?.bool);
+            saw_utf8 = true;
+        }
+    }
+    try testing.expect(saw_latin and saw_utf8);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "caf\xe9");
+    try tmp.dir.writeFile(io, .{ .sub_path = "caf\xe9/a.txt", .data = "0123456789" });
+    try tmp.dir.createDirPath(io, "caf\xc3\xa9");
+    try tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9/b.txt", .data = "01234" });
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    const usage = try std.json.parseFromSliceLeaky(std.json.Value, arena, diskUsageHandler({}, gpa, io, arena, .{ .path = root_path, .depth = 1 }, &cancel).text, .{});
+    var lossy_dirs: usize = 0;
+    var clean_utf8_dir = false;
+    for (usage.array.items) |e| {
+        const path = e.object.get("path").?.string;
+        if (std.mem.endsWith(u8, path, "/caf\u{FFFD}")) {
+            try testing.expect(e.object.get("lossy").?.bool);
+            lossy_dirs += 1;
+        } else {
+            try testing.expect(!e.object.get("lossy").?.bool);
+            if (std.mem.endsWith(u8, path, "/caf\xc3\xa9")) clean_utf8_dir = true;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), lossy_dirs);
+    try testing.expect(clean_utf8_dir);
+
+    // process_kill by pid reports the name read from /proc: a copy of `sleep` under a Latin-1 name.
+    const sleep_copy = try std.fs.path.join(gpa, &.{ root_path, "sl\xe9ep" });
+    defer gpa.free(sleep_copy);
+    try Io.Dir.copyFileAbsolute("/bin/sleep", sleep_copy, io, .{});
+    var odd = try proc.spawn(io, gpa, .{ .argv = &.{ sleep_copy, "5" } });
+    defer _ = odd.kill(io);
+    var plain = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    defer _ = plain.kill(io);
+    const Kill = struct {
+        fn signalled(a: Allocator, g: Allocator, i: Io, c: *mcp.Cancel, pid: i32) !std.json.Value {
+            const out = processKillHandler({}, g, i, a, .{ .pid = pid, .signal = .kill }, c);
+            try testing.expect(!out.is_error);
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.text, .{});
+            return v.object.get("signalled").?.array.items[0];
+        }
+    };
+    const odd_kill = try Kill.signalled(arena, gpa, io, &cancel, odd.id.?);
+    try testing.expectEqualStrings("sl\u{FFFD}ep", odd_kill.object.get("name").?.string);
+    try testing.expect(odd_kill.object.get("lossy").?.bool);
+    const plain_kill = try Kill.signalled(arena, gpa, io, &cancel, plain.id.?);
+    try testing.expectEqualStrings("sleep", plain_kill.object.get("name").?.string);
+    try testing.expect(!plain_kill.object.get("lossy").?.bool);
 }
 
 test "processKill: refuses when neither or both of pid/name are given" {

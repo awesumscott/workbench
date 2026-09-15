@@ -175,13 +175,27 @@ in-flight calls are tracked in one group. What this server adds:
 - **Results are JSON in one text content block**, as trk's and Enix's are. Every output that can grow
   (a log, a diff, a file, a process's stdout) takes a bound and reports `truncated: true` when it hits it;
   nothing is silently cut.
+- **Every string in a result is valid UTF-8, and a replaced one says so.** JSON text is UTF-8 (RFC 8259
+  s8.1), while a file, a filename, a process's output or git's output is whatever bytes it holds; left
+  alone, std.json writes such a string as an array of integers, a different JSON type in the same field
+  with nothing saying so. The MCP spec's only carrier for bytes is base64, so the shape follows what a
+  field is for. **Content retrieval** (`git_show` `mode: file`) carries the exact bytes: the field is
+  always a string, beside `encoding: utf8 | base64`, `base64` being standard RFC 4648 s4 (padded, not
+  URL-safe) whenever the bytes are not valid UTF-8. **Everything read by a person or a model** (a patch,
+  a path, a subject, a process's stdout, a preview) has each invalid sequence replaced by U+FFFD, and the
+  record holding it carries `lossy: true`; `lossy` is always present and `false` when nothing was
+  replaced, and each table below names the record that carries it. A character a byte bound cut in half
+  is dropped, never replaced, so a cut alone is never `lossy`. A plain-text error is replaced the same
+  way on the wire. The walk that does this (`mcp.jsonText`) reaches every string of every result, so a
+  field with no `lossy` of its own is still valid UTF-8, only unflagged -- and every field that can hold
+  outside bytes has one.
 
 **The package.** workbench's `build.zig` exposes, with `b.addModule`, exactly the modules a second server
 needs and nothing it would re-serve:
 
 | Module | Contents |
 |---|---|
-| `mcp` | the loop above; tool-table-to-schema derivation; result and refusal helpers; the PreToolUse hook's input parsing and fail-closed decision output |
+| `mcp` | the loop above; tool-table-to-schema derivation; result and refusal helpers, including the UTF-8 result text (`jsonText`, `encodeContent`); the PreToolUse hook's input parsing and fail-closed decision output |
 | `roots` | explicit-root validation and confinement (below); trk's two-way gitdir check, for servers whose parameter is a `tree` of one repository |
 | `proc` | argv spawn with explicit env and cwd; wait with a deadline; kill by pid or exact name with a count; the process table read; the Windows-exe launcher (WSLENV composition, path translation, the interpreter refusal) |
 | `runs` | the generic run substrate (below, "Long runs") |
@@ -286,11 +300,11 @@ raise one the same way, by measuring a real need for more.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root) |
+| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `lossy` (a glob-expanded file name) |
 | `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
-| `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start, end, head_preview, incoming_preview}]}` |
+| `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start, end, head_preview, incoming_preview, lossy}]}` |
 | `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}` |
 
 **The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
@@ -334,26 +348,32 @@ Reads:
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path]}` |
-| `git_log` | `root`, `rev` or `range`, `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body}]` |
-| `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated}` |
-| `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | commit metadata plus the stat, patch or file content, `truncated` |
+| `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path], lossy}`; `lossy` covers every path and branch name |
+| `git_log` | `root`, `rev` or `range`, `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]` |
+| `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated, lossy}`; paths are verbatim (never git's C-quoting) and a rename is its `path` and `orig_path`; `lossy` covers the patch and every path |
+| `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | `{sha, author, author_date, subject, stat, patch, file, encoding, truncated, lossy}`: the stat, patch or file per `mode`; `file` is always a string and `encoding` (`utf8 \| base64`, null outside `mode: file`) says how it carries the bytes; `lossy` covers author, subject, stat and patch, never `file` |
 | `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call; an entry spelled as an option refuses the call |
-| `git_branch_list` | `root`, `remote` | `[{name, sha, upstream, ahead, behind}]` |
-| `git_worktree_list` | `root` | `[{path, head, branch, locked, prunable}]` |
+| `git_branch_list` | `root`, `remote` | `[{name, sha, upstream, ahead, behind, lossy}]` (git's ref-name rules admit non-UTF-8 bytes) |
+| `git_worktree_list` | `root` | `[{path, head, branch, locked, prunable, lossy}]` |
 | `git_merge_base` | `root`, `a`, `b` | `{merge_base, a_is_ancestor_of_b, b_is_ancestor_of_a}` |
 
-A patch or file past `max_bytes` is cut at the last whole UTF-8 character at or below it and marked
-`truncated`, however large git's output is.
+`max_bytes` bounds the RAW bytes git printed, and the cut happens before any encoding, so one `max_bytes`
+bounds the same repository content in every encoding. A patch past it is cut at the last whole UTF-8
+character at or below it; a non-UTF-8 patch (a Latin-1 file git classifies as text -- a genuinely binary
+file is git's own "Binary files ... differ") is then made `lossy`, and the file's exact bytes are
+`git_show` `mode: file`. A file is `utf8` when its bytes, cut at a whole character, are valid UTF-8, and
+otherwise `base64` of a cut on a 3-byte boundary, so the text carries no padding mid-content: base64 is
+4/3 the size of the bytes, so a `base64` `file` runs up to 4/3 of `max_bytes`. Either is marked
+`truncated`, however large git's output is. A refusal quoting git's stderr is `{detail, lossy}`.
 
 Writes:
 
 | Tool | Inputs | Result | Refuses |
 |---|---|---|---|
-| `git_add` | `root`, `paths` (required, non-empty) | the staged entries after | a directory, a pathspec, `.`, a path neither present nor tracked |
+| `git_add` | `root`, `paths` (required, non-empty) | the staged entries after, `[{path, index, lossy}]` | a directory, a pathspec, `.`, a path neither present nor tracked |
 | `git_unstage` | `root`, `paths` | the staged entries after; the working tree is never touched | as `git_add` |
-| `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths}` | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after) |
-| `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail}`, also carried in the refusal when any remote failed | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
+| `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths, lossy}` | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after) |
+| `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail, lossy}`, also carried in the refusal when any remote failed; a tail cut mid-character starts past the cut character | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
 
 - **`git_commit`'s `paths` is an assertion, not a filter** — `edt`'s `count` applied to staging. The verb
   stages `paths`, then requires the index's staged set to equal `paths` exactly, then commits the index.
@@ -395,10 +415,10 @@ push, history rewriting) is not refused per call; it has no tool.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `process_list` | filters: `name` (exact), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state}]` |
-| `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
+| `process_list` | filters: `name` (exact), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
+| `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
 | `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
-| `disk_usage` | `path`, `depth` (capped) | `[{path, bytes}]` sorted descending |
+| `disk_usage` | `path`, `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |
 
 - **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
   to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
@@ -447,8 +467,8 @@ tagged union ("The tool table is the schema"): `{"file_line": {"path": ..., "con
 | `any_of` | a list of the above | any member is satisfied |
 
 Result: `{satisfied, which, timed_out, elapsed_s, observed}`, where `observed` carries each condition's last
-state: for `file_line` the matched line and the byte `offset` after it, so a following wait passes that
-offset and never re-reads what it has seen.
+state: for `file_line` `{line, offset, lossy}`, the matched line and the byte `offset` after it, so a
+following wait passes that offset and never re-reads what it has seen.
 
 - **A condition that can never become false, or that is false-but-satisfied at call time, cannot be
   expressed.** `process_exits` on a pid that does not exist when the call starts is a refusal ("no such
@@ -475,8 +495,9 @@ offset and never re-reads what it has seen.
 
 `exe_run(exe, args, cwd, env, timeout_s, stdout_max_bytes)` runs a Windows PE and returns
 `{exit_code, stdout, stderr, truncated, timed_out, cancelled, duration_ms, env_passed: [key],
-still_running_windows_pids: [pid]}`. `env` is a list of `{key, value}`. An argument or `env` entry key
-outside the schema is refused, never ignored.
+still_running_windows_pids: [pid], lossy}`; `lossy` covers `stdout` and `stderr`, which a Windows
+console program writes in its OEM or ANSI code page, not UTF-8. `env` is a list of `{key, value}`. An
+argument or `env` entry key outside the schema is refused, never ignored.
 
 - **The environment is exactly `env`.** The server composes `WSLENV` itself from `env`'s keys with the
   `/w` flag (the Linux-to-Windows direction; `/u` is the other way, the flag that silently dropped
@@ -513,8 +534,9 @@ outside the schema is refused, never ignored.
 | `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source); a `from` or `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a cross-filesystem move of a tree containing a FIFO, device node or socket (`special_file_not_copyable`); a move that committed but whose cleanup failed, with `detail` naming the destination and each leftover path (`moved_with_residue`); an overwrite that did not happen because another writer recreated `to` mid-move and the old `to` could not be put back, with `detail` naming the tombstone that preserves it (`raced_with_residue`); an overwrite that did not happen and whose put-back of the old `to` failed for any other reason, with `detail` naming that error and the tombstone that preserves it (`rollback_failed_with_residue`) |
 
 Every path must be absolute, and a `..` segment is refused as outside every scratch root, never resolved.
-A refusal is `isError` with `{reason, field, path, detail}`: the reason's name, the argument it is about,
-the path as given, and a readable explanation.
+A refusal is `isError` with `{reason, field, path, detail, lossy}`: the reason's name, the argument it is
+about, the path as given, and a readable explanation (`lossy` when a residue `detail` names a real path
+that is not UTF-8). Results name only paths derived from the call's own arguments, always UTF-8.
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
@@ -546,8 +568,10 @@ hygiene.
 `server_info` returns the running binary's path and build id, the commit it was compiled from, the
 installed and previous binaries (each present or not, its build id, and its source when the sidecar names
 that binary, else `sidecar_mismatch`), whether the running binary is either, and the config files the
-last call on a given root read. `server_install(source)` is above; its result is the install's outcome,
-`installed`/`swapped` or the refusal that left the installed binaries untouched.
+last call on a given root read, with `lossy` covering every path. `server_install(source)` is above; its
+result is the install's outcome, `installed`/`swapped` or the refusal that left the installed binaries
+untouched; `installed`, `swapped` and `build_failed` carry `lossy`, and `stage_failed` and
+`selftest_failed` (which can quote the candidate binary's own output) are `{detail, lossy}`.
 
 ### Long runs: workbench hosts no supervisor; the run substrate lives in its package
 

@@ -172,6 +172,187 @@ pub const Outcome = struct {
     }
 };
 
+// ── result text: every string a result carries is valid UTF-8 ─────────────────────────────────────
+//
+// docs/server.md "Results are JSON in one text content block". JSON text is UTF-8 (RFC 8259 s8.1), and
+// std.json's Stringify writes a `[]const u8` that fails `utf8ValidateSlice` as an ARRAY OF INTEGERS
+// (lib/std/json/Stringify.zig, the `.slice` branch) -- a different JSON type in the same field, with
+// nothing saying so. Bytes from outside the process (a file, a filename, a process's output, git's
+// output) can be anything, so a result never reaches Stringify with one: content retrieval carries its
+// exact bytes as `encoding: utf8 | base64` (`encodeContent`), and everything read by a person or a
+// model has each invalid sequence replaced by U+FFFD and says so with `lossy: true` (`jsonText`).
+
+/// How a content-retrieval field carries its bytes: as themselves when they are valid UTF-8, else as
+/// standard base64 (RFC 4648 s4 alphabet with padding -- not the URL-safe variant).
+pub const Encoding = enum { utf8, base64 };
+
+pub const EncodedContent = struct { text: []const u8, encoding: Encoding };
+
+/// `bytes` carried exactly: themselves when valid UTF-8, else their standard base64.
+pub fn encodeContent(arena: Allocator, bytes: []const u8) Allocator.Error!EncodedContent {
+    if (std.unicode.utf8ValidateSlice(bytes)) return .{ .text = bytes, .encoding = .utf8 };
+    return .{ .text = try base64Encode(arena, bytes), .encoding = .base64 };
+}
+
+/// Standard (RFC 4648 s4) padded base64 of `bytes`.
+pub fn base64Encode(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    const enc = std.base64.standard.Encoder;
+    const out = try arena.alloc(u8, enc.calcSize(bytes.len));
+    return enc.encode(out, bytes);
+}
+
+/// `bytes` with every ill-formed UTF-8 sequence replaced by U+FFFD, by the Unicode "maximal subpart"
+/// rule (std.unicode.fmtUtf8, the WHATWG decoder's behaviour); null when `bytes` is already valid.
+pub fn utf8Lossy(arena: Allocator, bytes: []const u8) Allocator.Error!?[]u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return null;
+    return try std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)});
+}
+
+/// Truncates `bytes` to at most `max` bytes without splitting a UTF-8 sequence: a cut that lands
+/// inside a multi-byte character backs off to that character's lead byte. `bytes` should extend at
+/// least 3 bytes past `max` when it is longer, so the character the cut lands in can be seen whole.
+pub fn utf8Prefix(bytes: []const u8, max: usize) []const u8 {
+    if (bytes.len <= max) return bytes;
+    var cut = max;
+    var back: usize = 0;
+    while (cut > 0 and back < 3 and (bytes[cut] & 0xC0) == 0x80) : (back += 1) cut -= 1;
+    // `bytes[cut]` is now a lead byte (or ASCII, or we gave up after 3 continuation bytes). If the
+    // sequence it starts would run past `max`, cut before it; otherwise the original cut was whole.
+    if ((bytes[cut] & 0xC0) == 0x80) return bytes[0..max];
+    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[cut]) catch return bytes[0..max];
+    return if (cut + seq_len > max) bytes[0..cut] else bytes[0..max];
+}
+
+/// `bytes` -- a capture that a byte limit cut at its END -- without a trailing multi-byte sequence the
+/// cut left incomplete, so the cut itself is never reported as `lossy`.
+pub fn utf8CutTail(bytes: []const u8) []const u8 {
+    var i = bytes.len;
+    var seen: usize = 0;
+    while (i > 0 and seen < 4) : (seen += 1) {
+        i -= 1;
+        if ((bytes[i] & 0xC0) == 0x80) continue;
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return bytes;
+        return if (i + n > bytes.len) bytes[0..i] else bytes;
+    }
+    return bytes;
+}
+
+/// `bytes` -- a tail whose START a byte limit cut -- without the (at most 3) continuation bytes of a
+/// character whose lead byte was cut away.
+pub fn utf8CutHead(bytes: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < bytes.len and i < 3 and (bytes[i] & 0xC0) == 0x80) i += 1;
+    return bytes[i..];
+}
+
+/// What `sanitizeUtf8` did.
+pub const Sanitized = struct {
+    /// At least one string was replaced.
+    replaced: bool = false,
+    /// At least one replaced string had no enclosing struct declaring `lossy: bool` to report it.
+    unflagged: bool = false,
+};
+
+/// Replaces, in place, every `[]const u8` reachable from `ptr` that is not valid UTF-8 with its
+/// `utf8Lossy` form (a slice holding a replaced element is re-allocated from `arena`; nothing is
+/// written through the original memory). Every struct on the path to a replaced string that declares
+/// a `lossy: bool` field has it set, so `lossy: true` on a record means some string within it, at any
+/// depth, is not the bytes that were read. Walks structs, tagged unions, optionals, slices and arrays;
+/// any other pointer is a compile error, since the walk could not see what it points at.
+pub fn sanitizeUtf8(arena: Allocator, ptr: anytype) Allocator.Error!Sanitized {
+    const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+    return sanitizeWalk(T, arena, ptr);
+}
+
+fn sanitizeWalk(comptime T: type, arena: Allocator, p: *T) Allocator.Error!Sanitized {
+    switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum", .void, .null, .comptime_int, .comptime_float, .enum_literal => return .{},
+        .optional => |o| {
+            if (p.*) |v| {
+                var inner = v;
+                const r = try sanitizeWalk(o.child, arena, &inner);
+                if (r.replaced) p.* = inner;
+                return r;
+            }
+            return .{};
+        },
+        .array => |a| {
+            if (a.child == u8) @compileError("sanitizeUtf8: a fixed-size byte array cannot hold a replacement: " ++ @typeName(T));
+            var acc: Sanitized = .{};
+            for (&p.*) |*e| {
+                const r = try sanitizeWalk(a.child, arena, e);
+                acc.replaced = acc.replaced or r.replaced;
+                acc.unflagged = acc.unflagged or r.unflagged;
+            }
+            return acc;
+        },
+        .pointer => |info| {
+            if (info.size != .slice or info.sentinel_ptr != null)
+                @compileError("sanitizeUtf8: only plain slices are walked, not " ++ @typeName(T));
+            if (info.child == u8) {
+                const fixed = try utf8Lossy(arena, p.*) orelse return .{};
+                p.* = fixed;
+                return .{ .replaced = true, .unflagged = true };
+            }
+            var acc: Sanitized = .{};
+            var copy: ?[]info.child = null;
+            for (p.*, 0..) |elem, i| {
+                var e = elem;
+                const r = try sanitizeWalk(info.child, arena, &e);
+                if (!r.replaced) continue;
+                if (copy == null) copy = try arena.dupe(info.child, p.*);
+                copy.?[i] = e;
+                acc.replaced = true;
+                acc.unflagged = acc.unflagged or r.unflagged;
+            }
+            if (copy) |c| p.* = c;
+            return acc;
+        },
+        .@"struct" => |s| {
+            var acc: Sanitized = .{};
+            inline for (s.fields) |f| {
+                if (!f.is_comptime) {
+                    const r = try sanitizeWalk(f.type, arena, &@field(p.*, f.name));
+                    acc.replaced = acc.replaced or r.replaced;
+                    acc.unflagged = acc.unflagged or r.unflagged;
+                }
+            }
+            if (comptime (@hasField(T, "lossy") and @FieldType(T, "lossy") == bool)) {
+                if (acc.replaced) {
+                    p.lossy = true;
+                    acc.unflagged = false;
+                }
+            }
+            return acc;
+        },
+        .@"union" => |u| {
+            if (u.tag_type == null) @compileError("sanitizeUtf8: an untagged union cannot be walked: " ++ @typeName(T));
+            switch (p.*) {
+                inline else => |*payload| return sanitizeWalk(@TypeOf(payload.*), arena, payload),
+            }
+        },
+        else => @compileError("sanitizeUtf8: cannot walk " ++ @typeName(T)),
+    }
+}
+
+/// A tool result's JSON text: `value` (copied, never modified) with every string made valid UTF-8 by
+/// `sanitizeUtf8`, then serialized -- so no field is ever Stringify's integer-array fallback.
+pub fn jsonText(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
+    var copy = value;
+    _ = try sanitizeUtf8(arena, &copy);
+    return std.json.Stringify.valueAlloc(arena, copy, .{}) catch return error.OutOfMemory;
+}
+
+/// `jsonText` as a successful result.
+pub fn jsonOk(arena: Allocator, value: anytype) Outcome {
+    return Outcome.ok(jsonText(arena, value) catch return Outcome.err("oom"));
+}
+
+/// `jsonText` as an `isError` result.
+pub fn jsonErr(arena: Allocator, value: anytype) Outcome {
+    return Outcome.err(jsonText(arena, value) catch return Outcome.err("oom"));
+}
+
 /// One entry of a caller-supplied verb table, parameterized on the context type every handler
 /// receives (a server's own state -- `*MyServer`, or `void` for a stateless tool). Build one with
 /// `def`, never by hand: `def` is what keeps `schema` and the handler's argument type from
@@ -1429,10 +1610,15 @@ fn writeIdTo(w: *Io.Writer, id: Value) Io.Writer.Error!void {
     }
 }
 
+/// Writes `s` as a JSON string. A plain-text tool result or error message that is not valid UTF-8 has
+/// each invalid sequence replaced by U+FFFD (`utf8Lossy`), so the response line is always valid JSON
+/// text; a JSON tool result already is (`jsonText`).
 fn writeJsonString(resp: *std.ArrayList(u8), gpa: Allocator, s: []const u8) Allocator.Error!void {
+    const fixed = try utf8Lossy(gpa, s);
+    defer if (fixed) |f| gpa.free(f);
     var aw: Io.Writer.Allocating = .fromArrayList(gpa, resp);
     defer resp.* = aw.toArrayList();
-    writeJsonStringTo(&aw.writer, s) catch return error.OutOfMemory;
+    writeJsonStringTo(&aw.writer, fixed orelse s) catch return error.OutOfMemory;
 }
 
 fn writeJsonStringTo(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
@@ -2922,4 +3108,115 @@ test "parseHookInput -> emitDecision: a malformed hook call ends in a deny, exit
     const code = try emitDecision(&writer.writer, "workbench", decision);
     try testing.expectEqual(@as(u8, 2), code);
     try testing.expect(writer.written().len > 0);
+}
+
+// ── result text (valid UTF-8 everywhere) ─────────────────────────────────────────────────────────
+
+test "utf8Prefix: a cut never splits a UTF-8 character" {
+    try testing.expectEqualStrings("a", utf8Prefix("a\xc3\xa9", 2));
+    try testing.expectEqualStrings("a\xc3\xa9", utf8Prefix("a\xc3\xa9b", 3));
+    try testing.expectEqualStrings("ab", utf8Prefix("ab\xe2\x82\xac", 4));
+    try testing.expectEqualStrings("abc", utf8Prefix("abc", 10));
+}
+
+test "utf8CutTail/utf8CutHead: drop only the character a limit cut in half" {
+    try testing.expectEqualStrings("ab", utf8CutTail("ab\xe2\x82"));
+    try testing.expectEqualStrings("ab\xe2\x82\xac", utf8CutTail("ab\xe2\x82\xac"));
+    try testing.expectEqualStrings("abc", utf8CutTail("abc"));
+    // A Latin-1 byte before the end is not a cut character: it stays, for `utf8Lossy` to flag.
+    try testing.expectEqualStrings("caf\xe9x", utf8CutTail("caf\xe9x"));
+    try testing.expectEqualStrings("b", utf8CutHead("\x82\xacb"));
+    try testing.expectEqualStrings("\xe2\x82\xacb", utf8CutHead("\xe2\x82\xacb"));
+}
+
+test "encodeContent: valid UTF-8 is carried as itself; anything else is standard base64 that round-trips" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text = try encodeContent(arena, "caf\xc3\xa9\n");
+    try testing.expectEqual(Encoding.utf8, text.encoding);
+    try testing.expectEqualStrings("caf\xc3\xa9\n", text.text);
+
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfb";
+    const bin = try encodeContent(arena, png);
+    try testing.expectEqual(Encoding.base64, bin.encoding);
+    try testing.expect(std.mem.indexOfAny(u8, bin.text, "-_") == null); // standard alphabet, not URL-safe
+    const back = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(bin.text));
+    try std.base64.standard.Decoder.decode(back, bin.text);
+    try testing.expectEqualSlices(u8, png, back);
+}
+
+const SanInner = struct { name: []const u8, lossy: bool = false };
+const SanNoFlag = struct { note: []const u8 };
+const SanUnion = union(enum) { text: []const u8, inner: SanInner, none };
+const SanOuter = struct {
+    items: []const SanInner,
+    tags: []const []const u8,
+    maybe: ?[]const u8,
+    choice: SanUnion,
+    bare: SanNoFlag,
+    lossy: bool = false,
+};
+
+test "sanitizeUtf8: every invalid string at any depth is replaced, and each enclosing `lossy` is set" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const items = [_]SanInner{ .{ .name = "ok" }, .{ .name = "caf\xe9" } };
+    const tags = [_][]const u8{ "fine", "\xff" };
+    var v: SanOuter = .{ .items = &items, .tags = &tags, .maybe = "x\xe9", .choice = .{ .text = "\xc3" }, .bare = .{ .note = "b\xe9" } };
+    const r = try sanitizeUtf8(arena, &v);
+    try testing.expect(r.replaced);
+    try testing.expect(!r.unflagged); // every replacement had `SanOuter.lossy` above it
+    try testing.expect(v.lossy);
+    try testing.expect(!v.items[0].lossy); // the paired positive: a valid record is not flagged
+    try testing.expect(v.items[1].lossy);
+    try testing.expectEqualStrings("caf\u{FFFD}", v.items[1].name);
+    try testing.expectEqualStrings("\u{FFFD}", v.tags[1]);
+    try testing.expectEqualStrings("x\u{FFFD}", v.maybe.?);
+    try testing.expectEqualStrings("\u{FFFD}", v.choice.text);
+    try testing.expectEqualStrings("b\u{FFFD}", v.bare.note);
+    // The original memory is never written through.
+    try testing.expectEqualStrings("caf\xe9", items[1].name);
+    try testing.expectEqualStrings("\xff", tags[1]);
+
+    // All valid: nothing replaced, nothing flagged.
+    var clean: SanOuter = .{ .items = items[0..1], .tags = tags[0..1], .maybe = null, .choice = .none, .bare = .{ .note = "fine" } };
+    const rc = try sanitizeUtf8(arena, &clean);
+    try testing.expect(!rc.replaced and !clean.lossy);
+
+    // A replacement with no `lossy` anywhere above it is reported as unflagged.
+    var bare: SanNoFlag = .{ .note = "\xe9" };
+    const rb = try sanitizeUtf8(arena, &bare);
+    try testing.expect(rb.replaced and rb.unflagged);
+}
+
+test "jsonText: a non-UTF-8 field is a JSON string with U+FFFD, never Stringify's integer array" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try jsonText(arena, SanInner{ .name = "caf\xe9" });
+    try testing.expectEqualStrings("{\"name\":\"caf\u{FFFD}\",\"lossy\":true}", text);
+    const valid = try jsonText(arena, SanInner{ .name = "caf\xc3\xa9" });
+    try testing.expectEqualStrings("{\"name\":\"caf\xc3\xa9\",\"lossy\":false}", valid);
+}
+
+fn rawBytesHandler(_: void, _: Allocator, _: Io, _: Allocator, args: EchoArgs, _: *const Cancel) Outcome {
+    return if (args.loud) Outcome.err("bad \xe9 bytes") else Outcome.ok("fine");
+}
+
+test "tools/call: a plain-text result that is not UTF-8 is written as a valid JSON string" {
+    const gpa = testing.allocator;
+    const tools = [_]Tool(void){def(void, EchoArgs, "raw", "returns raw bytes", .{ .read_only = true }, rawBytesHandler)};
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"raw\",\"arguments\":{\"text\":\"x\",\"loud\":true}}}\n";
+    const out = try runOnce(gpa, testing.io, &tools, req);
+    defer gpa.free(out);
+    try testing.expect(std.unicode.utf8ValidateSlice(out));
+    const line = std.mem.trim(u8, out, "\n");
+    const parsed = try std.json.parseFromSlice(Value, gpa, line, .{});
+    defer parsed.deinit();
+    const text = parsed.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+    try testing.expectEqualStrings("bad \u{FFFD} bytes", text);
 }
