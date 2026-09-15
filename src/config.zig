@@ -669,6 +669,124 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
     return out.toOwnedSlice(gpa);
 }
 
+// ---- the per-root config-files-read record (docs/server.md "Server": server_info reports "the
+// config files the last call on a given root read") ------------------------------------------------
+//
+// Lives HERE, not in `server_tools.zig` (where it was first written, for the `edt_*` family alone):
+// `git_tools.zig` is its OWN separate build module (`build.zig`'s `git_tools = b.createModule(...)`),
+// so a relative `@import("server_tools.zig")` from it would compile a SECOND, independent copy of
+// that file -- and of this record's module-level state -- rather than share the one `server_tools.zig`
+// answers `server_info` calls from. `config` is the one module every project-config reader already
+// imports (`edt_tools.zig`, `git_tools.zig`, `scope.zig`, and now `server_tools.zig` too), so the
+// record and the ONE seam that writes it (`loadProjectConfigForRoot` below) both live here.
+// `server_tools.recordConfigFilesRead`/its own `configFilesFor` now just forward to the functions
+// below, so `edt_tools.zig`'s existing call site (`loadExcludesOrRefuse`) keeps compiling and
+// behaving exactly as before.
+//
+// A small, server-wide, mutex-guarded record: LAST-WRITER-WINS per resolved root, never a history.
+// **Always backed by `std.heap.page_allocator`, never a caller's `gpa`.** This record outlives any
+// one call (by design -- it is the server's own state, not a call's), and a plain server process
+// never asks it to account for leaks. Fixing the allocator here (rather than accepting whichever
+// `gpa` a given call happens to carry) also means it is not `testing.allocator`'s business: dozens of
+// unrelated tests exercise a config-reading handler and would otherwise have to remember to reset
+// this record before their own leak check, for state they never asked about.
+
+var config_files_mutex: Io.Mutex = .init;
+var config_files_by_root: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+
+/// Records the config file(s) a call against `root_real` (an already-resolved real path) read,
+/// REPLACING any previous record for that root. Best-effort: an allocation failure here drops the
+/// record silently rather than failing the caller's actual tool call -- this is observability, not
+/// correctness, and `server_info`'s own doc never promises a complete history, only the last call.
+pub fn recordConfigFilesRead(io: Io, root_real: []const u8, files: []const []const u8) void {
+    const gpa = std.heap.page_allocator;
+    const owned_files = gpa.alloc([]const u8, files.len) catch return;
+    var filled: usize = 0;
+    for (files) |f| {
+        owned_files[filled] = gpa.dupe(u8, f) catch {
+            for (owned_files[0..filled]) |s| gpa.free(s);
+            gpa.free(owned_files);
+            return;
+        };
+        filled += 1;
+    }
+    const key = gpa.dupe(u8, root_real) catch {
+        for (owned_files) |s| gpa.free(s);
+        gpa.free(owned_files);
+        return;
+    };
+
+    config_files_mutex.lockUncancelable(io);
+    defer config_files_mutex.unlock(io);
+    if (config_files_by_root.fetchRemove(key)) |kv| {
+        gpa.free(kv.key);
+        for (kv.value) |s| gpa.free(s);
+        gpa.free(kv.value);
+    }
+    config_files_by_root.put(gpa, key, owned_files) catch {
+        gpa.free(key);
+        for (owned_files) |s| gpa.free(s);
+        gpa.free(owned_files);
+    };
+}
+
+/// The config file(s) the LAST call against `root_real` read, or `&.{}` if nothing has touched this
+/// root yet.
+pub fn configFilesFor(io: Io, root_real: []const u8) []const []const u8 {
+    config_files_mutex.lockUncancelable(io);
+    defer config_files_mutex.unlock(io);
+    return config_files_by_root.get(root_real) orelse &.{};
+}
+
+/// Test-only: clears the record so one test's writes cannot leak into another's assertions. Never
+/// called outside a test.
+pub fn resetConfigFilesRecordForTest(io: Io) void {
+    const gpa = std.heap.page_allocator;
+    config_files_mutex.lockUncancelable(io);
+    defer config_files_mutex.unlock(io);
+    var it = config_files_by_root.iterator();
+    while (it.next()) |kv| {
+        gpa.free(kv.key_ptr.*);
+        for (kv.value_ptr.*) |s| gpa.free(s);
+        gpa.free(kv.value_ptr.*);
+    }
+    config_files_by_root.clearAndFree(gpa);
+}
+
+/// THE ONE seam a `.workbench.json` reader should call instead of hand-rolling `findWorkTreeTop` +
+/// `loadProjectConfig` (which is exactly what `git_tools.zig`'s `git_commit`/`git_push` and
+/// `scope.zig`'s `configBackedPolicy` all did before this seam existed): it performs the same
+/// walk-up-and-load, and additionally records the config file(s) this load actually read against
+/// `root_real` (present, whether or not it parsed -- the same rule `edt_tools.zig`'s own
+/// `ExcludeSet.files_read` already follows), so `server_tools`'s `server_info(root)` can report it.
+/// Routing every reader through here rather than through N separate call sites means a FUTURE
+/// project-config reader cannot forget to record simply by not knowing the record exists.
+///
+/// `root_real` must already be resolved (`roots.resolveRoot`) -- the same real path a caller would
+/// later pass as `server_info`'s own `root` argument, or the two will never agree on a key.
+///
+/// **`scope.zig`'s `configBackedPolicy` deliberately does NOT route through this.** It runs only in
+/// the `scope-check` mode, which `workbench_main.zig` dispatches as a brand-new, short-lived process
+/// per PreToolUse hook invocation (read one JSON decision off stdin, decide, exit) -- it shares no
+/// memory with the long-running `workbench serve` process that actually answers `server_info`. A
+/// record written there would live and die in a process nothing ever queries: dead accounting with
+/// no observer, which is worse than no accounting, since an empty `server_info` result would then
+/// read as "nothing was read" when scope-check's own process, invisible to the query, did read it.
+pub fn loadProjectConfigForRoot(io: Io, gpa: Allocator, root_real: []const u8) !ConfigResult(ProjectConfig) {
+    std.debug.assert(std.fs.path.isAbsolute(root_real));
+    const tree_top = (try findWorkTreeTop(io, gpa, root_real)) orelse root_real;
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top, project_config_filename });
+    defer gpa.free(cfg_path);
+    const present = blk: {
+        _ = Io.Dir.cwd().statFile(io, cfg_path, .{ .follow_symlinks = false }) catch break :blk false;
+        break :blk true;
+    };
+    recordConfigFilesRead(io, root_real, if (present) &.{cfg_path} else &.{});
+
+    return loadProjectConfig(io, gpa, tree_top);
+}
+
 // ---- tests --------------------------------------------------------------------------------------
 
 const testing = std.testing;
