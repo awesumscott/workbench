@@ -259,6 +259,14 @@ pub const Sanitized = struct {
 /// a `lossy: bool` field has it set, so `lossy: true` on a record means some string within it, at any
 /// depth, is not the bytes that were read. Walks structs, tagged unions, optionals, slices and arrays;
 /// any other pointer is a compile error, since the walk could not see what it points at.
+///
+/// The walk's accepted set is exactly `std.json.Stringify`'s, since the only reason to walk a value is
+/// to serialize it afterwards. Scalars it cannot carry text through -- ints, floats, bools, enums, enum
+/// literals, ERROR VALUES, vectors of scalars -- are left alone: Stringify writes an enum, an enum
+/// literal and an error value as `@tagName`/`@errorName`, a Zig identifier, and Zig source is UTF-8, so
+/// the name is always valid. What is refused is refused because Stringify refuses it too (an error
+/// UNION, a `type`, a function, an opaque, a frame), so a refused value could never have been
+/// serialized and the fix is the type, not the walk -- each message says which.
 pub fn sanitizeUtf8(arena: Allocator, ptr: anytype) Allocator.Error!Sanitized {
     const T = @typeInfo(@TypeOf(ptr)).pointer.child;
     return sanitizeWalk(T, arena, ptr);
@@ -266,7 +274,10 @@ pub fn sanitizeUtf8(arena: Allocator, ptr: anytype) Allocator.Error!Sanitized {
 
 fn sanitizeWalk(comptime T: type, arena: Allocator, p: *T) Allocator.Error!Sanitized {
     switch (@typeInfo(T)) {
-        .bool, .int, .float, .@"enum", .void, .null, .comptime_int, .comptime_float, .enum_literal => return .{},
+        // Scalars Stringify cannot carry text through. An `.@"enum"`, an `.enum_literal` and an
+        // `.error_set` become `@tagName`/`@errorName` -- a Zig identifier out of UTF-8 source, so
+        // always valid UTF-8 and never a replacement candidate.
+        .bool, .int, .float, .@"enum", .void, .null, .comptime_int, .comptime_float, .enum_literal, .error_set => return .{},
         .optional => |o| {
             if (p.*) |v| {
                 var inner = v;
@@ -331,7 +342,17 @@ fn sanitizeWalk(comptime T: type, arena: Allocator, p: *T) Allocator.Error!Sanit
                 inline else => |*payload| return sanitizeWalk(@TypeOf(payload.*), arena, payload),
             }
         },
-        else => @compileError("sanitizeUtf8: cannot walk " ++ @typeName(T)),
+        .vector => |v| {
+            // Stringify writes a vector as an array. A vector element can only be a bool, an int, a
+            // float or a pointer, so a vector of scalars holds no text at all -- nothing to walk.
+            if (@typeInfo(v.child) == .pointer)
+                @compileError("sanitizeUtf8: a vector of pointers cannot be walked, since a vector element is not addressable and the walk could not replace what it points at: " ++ @typeName(T));
+            return .{};
+        },
+        // Refused because Stringify refuses it too: there is no value here that could have reached the
+        // wire, so the fix is the type, not the walk.
+        .error_union => @compileError("sanitizeUtf8: an error union has no JSON form -- std.json.Stringify refuses it too; unwrap it first (`v catch |e| e` gives a payload-or-error value the walk does accept): " ++ @typeName(T)),
+        else => @compileError("sanitizeUtf8: cannot walk " ++ @typeName(T) ++ " -- std.json.Stringify has no wire form for it either, so the value could not be serialized once walked"),
     }
 }
 
@@ -3201,6 +3222,84 @@ test "jsonText: a non-UTF-8 field is a JSON string with U+FFFD, never Stringify'
     try testing.expectEqualStrings("{\"name\":\"caf\u{FFFD}\",\"lossy\":true}", text);
     const valid = try jsonText(arena, SanInner{ .name = "caf\xc3\xa9" });
     try testing.expectEqualStrings("{\"name\":\"caf\xc3\xa9\",\"lossy\":false}", valid);
+}
+
+/// An error-set payload in every shape the walk has to reach it through: bare, optional, and an
+/// element of a slice. `note` is the paired positive -- a string in the SAME record that still gets
+/// replaced and still sets `lossy`, so "the errors were left alone" is not "the walk did nothing".
+const SanErrors = struct {
+    failed: anyerror,
+    maybe_failed: ?anyerror,
+    all_failed: []const anyerror,
+    note: []const u8,
+    lossy: bool = false,
+};
+
+test "sanitizeUtf8/jsonText: an error value is walked untouched and serialized as its name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const errs = [_]anyerror{ error.AccessDenied, error.FileNotFound };
+    var v: SanErrors = .{
+        .failed = error.OutOfMemory,
+        .maybe_failed = error.BrokenPipe,
+        .all_failed = &errs,
+        .note = "caf\xe9",
+    };
+    const r = try sanitizeUtf8(arena, &v);
+    // The paired positive: the string beside the errors was replaced and the record says so.
+    try testing.expect(r.replaced and !r.unflagged);
+    try testing.expect(v.lossy);
+    try testing.expectEqualStrings("caf\u{FFFD}", v.note);
+    // The errors themselves are untouched -- the walk only had to stop refusing them.
+    try testing.expectEqual(@as(anyerror, error.OutOfMemory), v.failed);
+    try testing.expectEqual(@as(?anyerror, error.BrokenPipe), v.maybe_failed);
+    try testing.expectEqualSlices(anyerror, &errs, v.all_failed);
+
+    const text = try jsonText(arena, SanErrors{
+        .failed = error.OutOfMemory,
+        .maybe_failed = error.BrokenPipe,
+        .all_failed = &errs,
+        .note = "caf\xe9",
+    });
+    try testing.expectEqualStrings(
+        "{\"failed\":\"OutOfMemory\",\"maybe_failed\":\"BrokenPipe\"," ++
+            "\"all_failed\":[\"AccessDenied\",\"FileNotFound\"],\"note\":\"caf\u{FFFD}\",\"lossy\":true}",
+        text,
+    );
+
+    // The other half of the pair: the same error fields beside a VALID string leave `lossy` false,
+    // so the flag tracks the string and never the errors.
+    const clean = try jsonText(arena, SanErrors{
+        .failed = error.OutOfMemory,
+        .maybe_failed = null,
+        .all_failed = &.{},
+        .note = "caf\xc3\xa9",
+    });
+    try testing.expectEqualStrings(
+        "{\"failed\":\"OutOfMemory\",\"maybe_failed\":null,\"all_failed\":[]," ++
+            "\"note\":\"caf\xc3\xa9\",\"lossy\":false}",
+        clean,
+    );
+}
+
+const SanVector = struct { dims: @Vector(2, i32), note: []const u8, lossy: bool = false };
+
+test "sanitizeUtf8/jsonText: a vector of scalars is walked untouched and serialized as an array" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var v: SanVector = .{ .dims = .{ 3, -4 }, .note = "caf\xe9" };
+    const r = try sanitizeUtf8(arena, &v);
+    try testing.expect(r.replaced and v.lossy); // the paired positive, again beside the scalar
+    try testing.expectEqualStrings("caf\u{FFFD}", v.note);
+    try testing.expectEqual(@as(i32, 3), v.dims[0]);
+    try testing.expectEqual(@as(i32, -4), v.dims[1]);
+
+    const text = try jsonText(arena, SanVector{ .dims = .{ 3, -4 }, .note = "ok" });
+    try testing.expectEqualStrings("{\"dims\":[3,-4],\"note\":\"ok\",\"lossy\":false}", text);
 }
 
 fn rawBytesHandler(_: void, _: Allocator, _: Io, _: Allocator, args: EchoArgs, _: *const Cancel) Outcome {

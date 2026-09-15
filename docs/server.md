@@ -188,7 +188,14 @@ in-flight calls are tracked in one group. What this server adds:
   is dropped, never replaced, so a cut alone is never `lossy`. A plain-text error is replaced the same
   way on the wire. The walk that does this (`mcp.jsonText`) reaches every string of every result, so a
   field with no `lossy` of its own is still valid UTF-8, only unflagged -- and every field that can hold
-  outside bytes has one.
+  outside bytes has one. **The walk accepts exactly what std.json serializes**, since walking a value
+  only ever precedes serializing it. A scalar that cannot carry outside bytes is left alone: an enum, an
+  enum literal and an **error value** all serialize as `@tagName`/`@errorName`, a Zig identifier out of
+  UTF-8 source, so the name is valid by construction; a vector of scalars likewise holds no text. What
+  the walk refuses, it refuses because std.json refuses it too -- an error *union*, a `type`, a function,
+  an opaque, an untagged union, a non-slice pointer -- so the value could never have reached the wire
+  and the fix is the result type (unwrap the error union), not the walk. Each refusal's compile error
+  says which.
 
 **The package.** workbench's `build.zig` exposes, with `b.addModule`, exactly the modules a second server
 needs and nothing it would re-serve:
