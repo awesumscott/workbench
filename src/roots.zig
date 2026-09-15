@@ -199,7 +199,9 @@ fn realPath(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
 //     (unlink, rename, mkdir, or the file `edt`/`git` writes), never on whatever it points to, which
 //     is what lets `fs_rm` remove a symlink inside a root that points outside it (the link's dirent
 //     lives inside root; removing it never follows the link) while still refusing a target reached
-//     THROUGH a symlinked ancestor that leads outside every root.
+//     THROUGH a symlinked ancestor that leads outside every root. The one exception is a write that
+//     opens its target by path and so follows a final-component link (`edt`'s `file`): that caller
+//     uses `resolveForWriteThrough`, which follows the final link too.
 
 /// Resolve `abs_path` (must already be absolute) to the canonical form every containment check
 /// compares against: lexically normalize `.`/`..` first (so a `..` chain under a not-yet-existing
@@ -230,6 +232,37 @@ pub fn resolveForContainment(io: Io, gpa: Allocator, abs_path: []const u8) ![]co
     defer gpa.free(real_parent);
     if (base.len == 0) return gpa.dupe(u8, real_parent); // abs_path normalized to "/" itself
     return std.fs.path.join(gpa, &.{ real_parent, base });
+}
+
+/// `resolveForContainment` for a target the caller will open and write THROUGH rather than act on
+/// as a dirent: `edt`'s `file`, which `Dir.readFileAlloc`/`Dir.writeFile` open by path, following a
+/// symlink at the final component to wherever it points. Containment must therefore be judged on
+/// that final destination, not on where the link's own dirent lives (review-2 finding A5: root R's
+/// `docs/x.md -> /elsewhere/CLAUDE.md` passed `resolveForContainment` as `R/docs/x.md`, and
+/// `edt_replace` then rewrote `/elsewhere/CLAUDE.md`). Same `..` refusal and parent-chain
+/// resolution as `resolveForContainment`; then, only when the final component exists and IS a
+/// symlink, it is followed (through any chain of links) to its real path. A final component that
+/// does not exist, or is not a symlink, resolves exactly as `resolveForContainment` does. A symlink
+/// whose target does not exist is `error.DanglingSymlink`: a write through it would CREATE the
+/// target wherever it points, and there is no real path to check that against. Caller owns the
+/// returned slice (`gpa.free`).
+pub fn resolveForWriteThrough(io: Io, gpa: Allocator, abs_path: []const u8) ![]const u8 {
+    const entry = try resolveForContainment(io, gpa, abs_path);
+    const st = Io.Dir.cwd().statFile(io, entry, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return entry,
+        else => {
+            gpa.free(entry);
+            return err;
+        },
+    };
+    if (st.kind != .sym_link) return entry;
+    defer gpa.free(entry);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = Io.Dir.realPathFileAbsolute(io, entry, &buf) catch |err| switch (err) {
+        error.FileNotFound => return error.DanglingSymlink,
+        else => return err,
+    };
+    return gpa.dupe(u8, buf[0..n]);
 }
 
 /// Resolve `abs_path` fully, INCLUDING its final component, following every symlink along the
@@ -613,6 +646,76 @@ test "resolveForContainment: never dereferences the target's OWN final symlink c
     const resolved = try resolveForContainment(io, gpa, link_path);
     defer gpa.free(resolved);
     try testing.expectEqualStrings(link_path, resolved);
+}
+
+test "resolveForWriteThrough: follows a final-component symlink to its real target (review-2 A5), leaves a plain file, a missing file and an in-root link where they really are" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const base = buf[0..n];
+
+    try tmp.dir.createDirPath(io, "root/docs");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.md", .data = "v" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/docs/plain.md", .data = "p" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/real.md", .data = "r" });
+
+    const victim = try std.fs.path.join(gpa, &.{ base, "outside", "victim.md" });
+    defer gpa.free(victim);
+    const out_link = try std.fs.path.join(gpa, &.{ base, "root", "docs", "x.md" });
+    defer gpa.free(out_link);
+    try Io.Dir.symLinkAbsolute(io, victim, out_link, .{});
+    // A chain: docs/chain.md -> docs/x.md -> outside/victim.md.
+    const chain = try std.fs.path.join(gpa, &.{ base, "root", "docs", "chain.md" });
+    defer gpa.free(chain);
+    try Io.Dir.cwd().symLink(io, "x.md", chain, .{});
+    // An in-root relative link: docs/in.md -> ../real.md.
+    const in_link = try std.fs.path.join(gpa, &.{ base, "root", "docs", "in.md" });
+    defer gpa.free(in_link);
+    try Io.Dir.cwd().symLink(io, "../real.md", in_link, .{});
+    const dangling = try std.fs.path.join(gpa, &.{ base, "root", "docs", "dangling.md" });
+    defer gpa.free(dangling);
+    try Io.Dir.cwd().symLink(io, "../../outside/not-yet.md", dangling, .{});
+
+    // The escaping link and the chain both resolve to the victim OUTSIDE root.
+    for ([_][]const u8{ out_link, chain }) |p| {
+        const r = try resolveForWriteThrough(io, gpa, p);
+        defer gpa.free(r);
+        try testing.expectEqualStrings(victim, r);
+    }
+    // Contrast: the dirent-level primitive keeps the link where its dirent lives (fs_rm's rule).
+    {
+        const r = try resolveForContainment(io, gpa, out_link);
+        defer gpa.free(r);
+        try testing.expectEqualStrings(out_link, r);
+    }
+    // An in-root link resolves to its in-root target.
+    {
+        const r = try resolveForWriteThrough(io, gpa, in_link);
+        defer gpa.free(r);
+        const want = try std.fs.path.join(gpa, &.{ base, "root", "real.md" });
+        defer gpa.free(want);
+        try testing.expectEqualStrings(want, r);
+    }
+    // A plain file and a missing file resolve exactly as resolveForContainment does.
+    const plain = try std.fs.path.join(gpa, &.{ base, "root", "docs", "plain.md" });
+    defer gpa.free(plain);
+    const missing = try std.fs.path.join(gpa, &.{ base, "root", "docs", "missing.md" });
+    defer gpa.free(missing);
+    for ([_][]const u8{ plain, missing }) |p| {
+        const r = try resolveForWriteThrough(io, gpa, p);
+        defer gpa.free(r);
+        try testing.expectEqualStrings(p, r);
+    }
+    // A dangling link has no real path to check.
+    try testing.expectError(error.DanglingSymlink, resolveForWriteThrough(io, gpa, dangling));
+    // `..` is refused exactly as resolveForContainment refuses it.
+    const dotdot = try std.fs.path.join(gpa, &.{ base, "root", "docs", "..", "real.md" });
+    defer gpa.free(dotdot);
+    try testing.expectError(error.DotDotSegment, resolveForWriteThrough(io, gpa, dotdot));
 }
 
 test "containingRoot: the root-prefix-sibling trick is refused" {
