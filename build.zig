@@ -294,4 +294,23 @@ pub fn build(b: *std.Build) void {
     });
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
     test_step.dependOn(&b.addRunArtifact(workbench_test).step);
+
+    // `exe_tools` -- the `exe_run` tool (docs/server.md, "Tool families -> exe_run"): runs a Windows
+    // PE directly through WSL interop, built on `proc.runWindowsExe`. Built BY HAND rather than
+    // through `mcp.def` (exe_tools.zig's own module doc comment): the ruled wire shape tags a
+    // path-valued `args`/`env` entry with `{path: ...}`, a union `mcp.schemaFor` cannot derive a
+    // schema for. Not wired into any server (a sibling lane owns the server binary; the
+    // orchestrator registers this tool at merge) -- `tool_table` is the schema-derivation input
+    // that registration reads.
+    const exe_tools = b.addModule("exe_tools", .{
+        .root_source_file = b.path("src/exe_tools.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mcp", .module = mcp },
+            .{ .name = "proc", .module = proc },
+        },
+    });
+    const exe_tools_test = b.addTest(.{ .root_module = exe_tools });
+    test_step.dependOn(&b.addRunArtifact(exe_tools_test).step);
 }
