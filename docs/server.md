@@ -524,16 +524,17 @@ outlive the server instance that started it. The Windows executables that are lo
 enixnet serve) are a project's runs, started by that project's server.
 
 **The run substrate is generic, and generic code belongs here. Built** (Enix tracker `01M2J0F25`,
-branch `runs-module`): `src/runs.zig` and its four files, exported as the `runs` module beside `edt` in
-`build.zig`, std-only, with no Enix path or assumption anywhere -- the record root and the repository
-key are parameters on every call.
+branch `runs-module`): `src/runs.zig` and its five files, exported as the `runs` module beside `edt` in
+`build.zig`, built on `proc`, with no Enix path or assumption anywhere -- the record root and the
+repository key are parameters on every call.
 
 - **`runs_record.zig`** -- the on-disk run record's shape and `start`. A run lives at
   `<root>/<repo_key>/<run_id>/run.json` (immutable: argv, cwd, an env-name *summary* -- the KEYS a
   caller's `env` set, never values, since a run record is read back with no particular trust
   relationship to whatever secrets might be in an environment -- `created_ms`, `repo_key`,
   `format_version`), `events.jsonl`, `exit.json`, a reserved `result.json` slot for a consumer's own
-  structured result, `lock`, and `logs/{stdout,stderr}.log`. `start(allocator, io, .{root, repo_key,
+  structured result, `lock`, `logs/{stdout,stderr}.log`, and the cancel pair `process.json` /
+  `cancel.json` (`runs_cancel.zig`, below). `start(allocator, io, .{root, repo_key,
   argv, cwd, env, shim_exe, shim_prefix_args})` creates that directory, writes `run.json`, and spawns
   `shim_exe shim_prefix_args... <dir>` DETACHED in its own process group (`.pgid = 0`), returning
   `{run_id, dir, pid}` as soon as the shim process exists -- it does not wait for the shim to acquire
@@ -548,17 +549,23 @@ key are parameters on every call.
   holding process dies for any reason, so "is this run alive" is "can another process take this lock
   right now", with no `/proc` start-time comparison and no pid-reuse hazard. The run's command is
   spawned with stdout/stderr redirected straight to the log files by the OS at spawn time
-  (`SpawnOptions.StdIo.file`), not a manual pipe-and-pump loop. Two events are appended to
+  (`SpawnOptions.StdIo.file`), not a manual pipe-and-pump loop. The command leads its own process
+  group (`.pgid = 0`); right after spawning it the shim writes `process.json` (its own pid and the
+  command's, which is the group id, each with its `/proc` start time from `proc.startTime`), then
+  waits on a pidfd (`proc.waitDeadlineCancelable`) rather than a blocking `wait`, so it notices a
+  `cancel.json` request on `proc`'s cancel tick. Two events are appended to
   `events.jsonl` per run: `started`, then exactly one terminal event (`exited` / `signalled` /
-  `unknown` / `spawn_failed`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
+  `unknown` / `spawn_failed` / `cancelled`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
   exit_code, signal}`, `kind` a Zig enum (`runs.Kind`) rather than a string, which sidesteps the
   string-lifetime hazard of the JSON parser's default `.alloc_if_needed` (a short-lived read buffer
   freed out from under an unparsed string reference) rather than requiring every caller to remember
   `.alloc_always`.
 - **`runs_read.zig`** -- `list(allocator, io, root, repo_key)`, `status(...)`, `log(...,
   stream: .stdout|.stderr, from, max_bytes)`, `wait(..., after_seq, wait_s)`. State is derived, never
-  stored: `exit.json` present -> `.exited`; absent and the lock is free (a non-blocking `tryLock`
-  probe, immediately released) -> `.crashed`; absent and the lock is held -> `.running`. `wait` polls
+  stored: `exit.json` present -> `.cancelled` when its kind is `cancelled`, else `.exited`; absent
+  and the lock is free (a non-blocking `tryLock` probe, immediately released) -> `.crashed`; absent
+  and the lock is held -> `.running`. `status` also reports `cancel_requested` (`cancel.json`
+  exists), which is how a run inside its cancel grace shows. `wait` polls
   `events.jsonl` on a short fixed interval (50 ms) up to `wait_s` and returns the events with
   `seq > after_seq`, or `timed_out: true` with none.
 - **`runs_feed.zig`** -- `FeedServer.start(allocator, io, root, repo_key)` binds an ephemeral loopback
@@ -573,6 +580,24 @@ key are parameters on every call.
   cursor already covers one. Any OTHER close carries no such meaning, and replay from any cursor is
   idempotent, so a re-arm after a lost socket (a `ws` watch's 30-minute lifetime, 01M2HJC49) loses
   nothing.
+- **`runs_cancel.zig`** -- `cancel(allocator, io, root, repo_key, run_id, .{grace_ms, wait_ms})` stops
+  a live run from any process, with no control channel to its shim. **A pid is used to signal, never
+  to decide liveness, and is trusted only beside its start time.** An ended run returns
+  `already_terminal` with its exit record and is not touched; a run whose shim died is `crashed`; a
+  run without `process.json` yet is `not_started`. Otherwise both recorded identities are verified
+  with `proc.openCheckedPidfd` (pidfd opened first, `/proc` read after, the pidfd confirmed still
+  unreadable), so a pid that exited and was reused is `refused` (`start_time_mismatch`,
+  `no_such_process`, `other_uid`, ...) with nothing written or signalled. Then `cancel.json` is
+  written exclusively (a concurrent second cancel gets `already_requested`), and SIGTERM goes to the
+  command's whole process group through the verified pidfd (`pidfd_send_signal` with
+  `PIDFD_SIGNAL_PROCESS_GROUP`), so a make's QEMU goes with the make. The request follows the check,
+  so the shim never records `cancelled` for a run nobody signalled, and precedes the signal, so it
+  never records `signalled` for a cancelled one. **The shim owns everything after the SIGTERM**: from
+  when it first sees the request it gives the group `grace_ms`, keeps waiting past the leader's exit
+  for the rest of the group, sends SIGKILL to whatever remains when the grace ends, and records
+  `cancelled`. The escalation is the shim's because the shim outlives every caller, so a canceller
+  that dies mid-grace still leaves a cancel that completes. `process.json` is its own file, not fields
+  of `run.json`, because `run.json` is written before either pid exists.
 
 **Deliberately NOT built here, because it is Enix-specific or a future consumer's own concern**:
 deriving gate frames from `gate-report.tsv`/`gate-check.sh` lines, admitting boot runs one per host,
@@ -583,11 +608,11 @@ needs to build that policy on top; it does not build the policy. The next projec
 process links the same module instead of re-deriving flock liveness and cursor replay. The Enix-side
 consequences are 01M2HQBYF.
 
-**Not built on `proc`.** This section originally described `runs` as built on workbench's own `proc`
-module (argv spawn, wait, kill); `proc` does not exist yet in this repository (only `edt` does), so
-`runs` is, for now, self-contained std-only Zig (`std.process.spawn`, `std.Io.File.lock`, `std.Io.net`)
-with no dependency on it. When `proc` lands, `runs_record.zig`'s spawn call and `runs_shim.zig`'s
-child-process management are the code that should move onto it rather than duplicate it.
+**Built on `proc`.** The shim's wait (`waitDeadlineCancelable`, `waitDeadline`), the recorded start
+times (`startTime`) and the cancel's identity check (`openCheckedPidfd`) are `proc`'s, imported rather
+than duplicated. The two spawns (`runs_record.start`'s detached shim, the shim's command) stay
+`std.process.spawn`, because both need `.pgid = 0` and output to files, which `proc.SpawnOptions`
+does not carry.
 
 The measured push facts (Monitor accepts `ws://127.0.0.1`; a `ws` watch lives 30 minutes, 01M2GTT47 and
 01M2HJC49) bind `runs`'s consumers, not workbench's own tools, which never hand back a feed.

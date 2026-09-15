@@ -5,16 +5,17 @@
 //! alive", exactly as `runs_shim.zig` documents.
 //!
 //! State derivation, the whole of it:
-//!   exit.json present            -> `.exited` (its `ExitInfo.kind` says how)
-//!   exit.json absent, lock held  -> `.running`
-//!   exit.json absent, lock free  -> `.crashed` (the shim died before it could write exit.json)
+//!   exit.json present, kind `cancelled` -> `.cancelled` (`runs_cancel.zig`)
+//!   exit.json present, any other kind   -> `.exited` (its `ExitInfo.kind` says how)
+//!   exit.json absent, lock held         -> `.running`
+//!   exit.json absent, lock free         -> `.crashed` (the shim died before it could write exit.json)
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const record = @import("runs_record.zig");
 
-pub const RunState = enum { running, exited, crashed };
+pub const RunState = enum { running, exited, cancelled, crashed };
 
 pub const RunStatus = struct {
     run_id: []const u8,
@@ -22,6 +23,9 @@ pub const RunStatus = struct {
     record: std.json.Parsed(record.RunRecord),
     exit: ?std.json.Parsed(record.ExitInfo),
     last_seq: u64,
+    /// `cancel.json` exists: true for a run still inside its cancel grace, and for every cancelled
+    /// run after it.
+    cancel_requested: bool,
 
     pub fn deinit(self: *RunStatus, allocator: Allocator) void {
         self.record.deinit();
@@ -34,8 +38,8 @@ fn runDir(allocator: Allocator, root: []const u8, repo_key: []const u8, run_id: 
     return std.fs.path.join(allocator, &.{ root, repo_key, run_id });
 }
 
-fn probeState(io: Io, dir: Io.Dir, has_exit: bool) RunState {
-    if (has_exit) return .exited;
+fn probeState(io: Io, dir: Io.Dir, exit_kind: ?record.Kind) RunState {
+    if (exit_kind) |k| return if (k == .cancelled) .cancelled else .exited;
     var lock_file = dir.openFile(io, "lock", .{ .mode = .write_only }) catch return .crashed;
     defer lock_file.close(io);
     const got = lock_file.tryLock(io, .exclusive) catch return .running; // ambiguous -> assume alive
@@ -73,11 +77,13 @@ pub fn status(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
 
     const rec = try record.readRunRecord(allocator, io, dir);
     const exit = try record.readExitInfo(allocator, io, dir);
-    const state = probeState(io, dir, exit != null);
+    const state = probeState(io, dir, if (exit) |e| e.value.kind else null);
 
     const events = try readAllEvents(allocator, io, dir);
     defer allocator.free(events);
     const last_seq: u64 = if (events.len == 0) 0 else events[events.len - 1].seq;
+
+    const cancel_requested = if (dir.access(io, "cancel.json", .{})) |_| true else |_| false;
 
     return .{
         .run_id = try allocator.dupe(u8, run_id),
@@ -85,6 +91,7 @@ pub fn status(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
         .record = rec,
         .exit = exit,
         .last_seq = last_seq,
+        .cancel_requested = cancel_requested,
     };
 }
 
@@ -117,7 +124,7 @@ pub fn list(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8
         defer rec.deinit();
         const exit = record.readExitInfo(allocator, io, run_dir) catch null;
         defer if (exit) |e| e.deinit();
-        const state = probeState(io, run_dir, exit != null);
+        const state = probeState(io, run_dir, if (exit) |e| e.value.kind else null);
         try out.append(allocator, .{
             .run_id = try allocator.dupe(u8, entry.name),
             .state = state,

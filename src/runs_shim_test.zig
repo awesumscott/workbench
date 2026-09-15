@@ -204,3 +204,219 @@ test "feed replay: after=0 gets everything, a cursor past the terminal closes at
         try std.testing.expectEqual(@as(u64, 2), events[0].seq);
     }
 }
+
+// ---- cancel -------------------------------------------------------------------------------------
+
+const proc = @import("proc");
+
+/// Polls until the shim has recorded `process.json`, returning it.
+fn waitForIdentity(run_dir: []const u8, timeout_ms: i64) !runs.ProcessIdentity {
+    const start_ns = Io.Timestamp.now(io, .awake).nanoseconds;
+    const deadline_ns = start_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    var dir = try Io.Dir.openDirAbsolute(io, run_dir, .{});
+    defer dir.close(io);
+    while (true) {
+        if (try runs.record.readProcessIdentity(gpa, io, dir)) |ident| return ident;
+        if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) return error.TimedOut;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+}
+
+fn rewriteIdentity(run_dir: []const u8, ident: runs.ProcessIdentity) !void {
+    var dir = try Io.Dir.openDirAbsolute(io, run_dir, .{});
+    defer dir.close(io);
+    try dir.deleteFile(io, "process.json");
+    try runs.record.writeJsonFileAtomic(gpa, io, dir, "process.json", ident);
+}
+
+// Outcome accessors that fail the test rather than panicking on the wrong union field, so a
+// broken cancel reports which test it broke instead of aborting the whole test binary.
+fn terminalOf(outcome: runs.CancelOutcome) !runs.ExitInfo {
+    return switch (outcome) {
+        .signalled => |s| s.terminal orelse error.TestUnexpectedResult,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+fn refusalOf(outcome: runs.CancelOutcome) !runs.CancelRefusal {
+    return switch (outcome) {
+        .refused => |r| r,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+fn alreadyTerminalOf(outcome: runs.CancelOutcome) !runs.ExitInfo {
+    return switch (outcome) {
+        .already_terminal => |e| e,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+fn fileExists(run_dir: []const u8, name: []const u8) !bool {
+    var dir = try Io.Dir.openDirAbsolute(io, run_dir, .{});
+    defer dir.close(io);
+    dir.access(io, name, .{}) catch return false;
+    return true;
+}
+
+test "cancel: a live run's whole process group gets SIGTERM, and the shim records cancelled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    // A background member of the command's group that nothing but a GROUP signal reaches: the
+    // leader is killed by SIGTERM without forwarding it.
+    const script = try std.fmt.allocPrint(gpa, "sleep 30 & echo $! > {s}/bg.pid; wait", .{root});
+    defer gpa.free(script);
+    const result = try startTest(root, &.{ "sh", "-c", script });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+
+    try waitForState(root, "t", result.run_id, .running, 5000);
+    const ident = try waitForIdentity(result.dir, 5000);
+    try std.testing.expect(ident.shim_start_time != null);
+    try std.testing.expect(ident.leader_start_time != null);
+    try std.testing.expectEqual(result.pid, ident.shim_pid);
+
+    var bg_pid: proc.Pid = 0;
+    {
+        var tries: u32 = 0;
+        while (tries < 500 and bg_pid == 0) : (tries += 1) {
+            if (tmp.dir.readFileAlloc(io, "bg.pid", gpa, .limited(64))) |text| {
+                defer gpa.free(text);
+                const trimmed = std.mem.trim(u8, text, " \n");
+                if (trimmed.len != 0) bg_pid = try std.fmt.parseInt(proc.Pid, trimmed, 10);
+            } else |_| {}
+            if (bg_pid == 0) try Io.sleep(io, .fromMilliseconds(10), .awake);
+        }
+    }
+    try std.testing.expect(bg_pid > 1);
+
+    // The grace is far longer than the wait: the run can only be terminal within `wait_ms` if the
+    // SIGTERM itself reached the background member. (The shim waits for the whole group before
+    // recording, and would otherwise SIGKILL it only when the grace ends.)
+    const outcome = try runs.cancel(gpa, io, root, "t", result.run_id, .{ .grace_ms = 30_000, .wait_ms = 5000 });
+    const sig = switch (outcome) {
+        .signalled => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(sig.delivered);
+    const terminal = sig.terminal orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(runs.Kind.cancelled, terminal.kind);
+    try std.testing.expectEqual(@as(?u32, @intFromEnum(std.posix.SIG.TERM)), terminal.signal);
+
+    const bg_gone = switch (try proc.waitPidExit(io, bg_pid, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
+        .exited, .no_such_process => true,
+        .timed_out => false,
+    };
+    try std.testing.expect(bg_gone);
+
+    var st = try runs.status(gpa, io, root, "t", result.run_id);
+    defer st.deinit(gpa);
+    try std.testing.expectEqual(runs.RunState.cancelled, st.state);
+    try std.testing.expect(st.cancel_requested);
+
+    var run_dir = try Io.Dir.openDirAbsolute(io, result.dir, .{});
+    defer run_dir.close(io);
+    const events = try runs.read.readAllEvents(gpa, io, run_dir);
+    defer gpa.free(events);
+    try std.testing.expectEqual(runs.Kind.cancelled, events[events.len - 1].kind);
+    try std.testing.expect(events[events.len - 1].terminal);
+
+    // Cancelling the now-terminal run again changes nothing.
+    const again = try runs.cancel(gpa, io, root, "t", result.run_id, .{});
+    try std.testing.expectEqual(runs.Kind.cancelled, (try alreadyTerminalOf(again)).kind);
+}
+
+test "cancel: a group that ignores SIGTERM gets SIGKILL from the shim once the grace ends" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, &.{ "sh", "-c", "trap '' TERM; sleep 30; true" });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .running, 5000);
+    _ = try waitForIdentity(result.dir, 5000);
+
+    const start_ns = Io.Timestamp.now(io, .awake).nanoseconds;
+    const outcome = try runs.cancel(gpa, io, root, "t", result.run_id, .{ .grace_ms = 300, .wait_ms = 10_000 });
+    const elapsed_ms = @divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - start_ns, std.time.ns_per_ms);
+    const terminal = try terminalOf(outcome);
+    try std.testing.expectEqual(runs.Kind.cancelled, terminal.kind);
+    try std.testing.expectEqual(@as(?u32, @intFromEnum(std.posix.SIG.KILL)), terminal.signal);
+    try std.testing.expect(elapsed_ms >= 300);
+}
+
+test "cancel: a recorded identity that no longer matches is refused, and nothing is requested or signalled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, &.{ "sleep", "30" });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .running, 5000);
+    const real = try waitForIdentity(result.dir, 5000);
+
+    // A live pid whose start time is not the recorded one: what a reused pid looks like.
+    var reused = real;
+    reused.leader_start_time = real.leader_start_time.? + 1;
+    try rewriteIdentity(result.dir, reused);
+    try std.testing.expectEqual(runs.CancelRefusal.start_time_mismatch, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
+    try std.testing.expect(!try fileExists(result.dir, "cancel.json"));
+
+    // A pid that has exited and been reaped: a stale record.
+    var dead = try std.process.spawn(io, .{ .argv = &.{"true"} });
+    const dead_pid = dead.id.?;
+    _ = try dead.wait(io);
+    var stale = real;
+    stale.pgid = dead_pid;
+    try rewriteIdentity(result.dir, stale);
+    try std.testing.expectEqual(runs.CancelRefusal.no_such_process, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
+    try std.testing.expect(!try fileExists(result.dir, "cancel.json"));
+
+    {
+        var st = try runs.status(gpa, io, root, "t", result.run_id);
+        defer st.deinit(gpa);
+        try std.testing.expectEqual(runs.RunState.running, st.state);
+    }
+
+    // Paired positive: the true identity is accepted and ends the run.
+    try rewriteIdentity(result.dir, real);
+    const outcome = try runs.cancel(gpa, io, root, "t", result.run_id, .{ .wait_ms = 5000 });
+    try std.testing.expectEqual(runs.Kind.cancelled, (try terminalOf(outcome)).kind);
+}
+
+test "cancel: an exited run is a no-op reported as already_terminal; a crashed run is reported crashed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const done = try startTest(root, &.{ "sh", "-c", "exit 3" });
+    defer gpa.free(done.run_id);
+    defer gpa.free(done.dir);
+    try waitForState(root, "t", done.run_id, .exited, 5000);
+    const outcome = try runs.cancel(gpa, io, root, "t", done.run_id, .{});
+    const ended = try alreadyTerminalOf(outcome);
+    try std.testing.expectEqual(runs.Kind.exited, ended.kind);
+    try std.testing.expectEqual(@as(?u8, 3), ended.exit_code);
+    try std.testing.expect(!try fileExists(done.dir, "cancel.json"));
+    {
+        var st = try runs.status(gpa, io, root, "t", done.run_id);
+        defer st.deinit(gpa);
+        try std.testing.expectEqual(runs.RunState.exited, st.state);
+    }
+
+    const killed = try startTest(root, &.{ "sleep", "0.05" });
+    defer gpa.free(killed.run_id);
+    defer gpa.free(killed.dir);
+    try waitForState(root, "t", killed.run_id, .running, 5000);
+    try std.posix.kill(killed.pid, std.posix.SIG.KILL);
+    try waitForState(root, "t", killed.run_id, .crashed, 5000);
+    try std.testing.expect((try runs.cancel(gpa, io, root, "t", killed.run_id, .{})) == .crashed);
+}

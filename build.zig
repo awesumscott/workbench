@@ -105,7 +105,8 @@ pub fn build(b: *std.Build) void {
 
     // `runs` -- the generic run substrate (docs/server.md, "Long runs"): a process shim that is its
     // own run's parent, an on-disk run record with flock-based liveness, and a cursor-replayable
-    // event log served over a loopback WebSocket. Std-only; the record root and repo key are always
+    // event log served over a loopback WebSocket. Built on `proc` (its import is added below, once
+    // `proc` is declared); the record root and repo key are always
     // caller parameters, so this module carries no project-specific path.
     const runs = b.addModule("runs", .{
         .root_source_file = b.path("src/runs.zig"),
@@ -165,6 +166,13 @@ pub fn build(b: *std.Build) void {
     });
     const proc_test = b.addTest(.{ .root_module = proc });
     test_step.dependOn(&b.addRunArtifact(proc_test).step);
+
+    // `runs` is built on `proc` (docs/server.md "Long runs"): the shim's pidfd wait, the recorded
+    // start-time identity and `runs_cancel`'s checked process-group signal use `proc`'s primitives
+    // rather than a second copy. Added here, once `proc` exists; the exported module and the test
+    // root (which reaches the same files by relative import) both need it.
+    runs.addImport("proc", proc);
+    runs_test_mod.addImport("proc", proc);
 
     // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
     // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a

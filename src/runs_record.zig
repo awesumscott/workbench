@@ -16,6 +16,12 @@
 //!   events.jsonl  -- append-only, one JSON object per line, monotonic `seq` (`runs_record.Event`).
 //!   exit.json     -- written once, atomically (temp + rename), by the shim itself when its child
 //!                     exits normally. Absent + lock free = crashed (`runs_read.zig`).
+//!   process.json  -- written once, atomically, by the shim right after it spawns the command:
+//!                     `ProcessIdentity`, the pids and `/proc` start times `runs_cancel.zig` checks
+//!                     before it signals anything. Never a liveness signal (that stays the lock).
+//!   cancel.json   -- written once, atomically and exclusively, by `runs_cancel.cancel`:
+//!                     `CancelRequest`. Its presence is what makes the shim record `cancelled`
+//!                     and escalate to SIGKILL after the request's grace.
 //!   result.json   -- reserved slot for a consumer's own structured result; this module never
 //!                     writes it.
 //!   logs/stdout.log, logs/stderr.log -- the run's command's output, redirected by the OS at
@@ -61,6 +67,9 @@ pub const Kind = enum {
     signalled,
     unknown,
     spawn_failed,
+    /// The command ended after a `cancel.json` request, however it ended; `exit_code`/`signal`
+    /// still say how (a command that ignored SIGTERM shows the shim's SIGKILL).
+    cancelled,
 };
 
 pub const Event = struct {
@@ -78,6 +87,50 @@ pub const ExitInfo = struct {
     signal: ?u32 = null,
     finished_ms: i64,
 };
+
+/// The processes a run consists of, as `process.json` records them. Not part of `RunRecord`:
+/// `run.json` is written before the shim exists, and neither pid is known until the shim runs.
+///
+/// A pid alone is not an identity -- pids are reused. Each pid is paired with its `/proc/<pid>/stat`
+/// start time (`proc.startTime`, clock ticks since boot), which a reused pid cannot match; that pair
+/// is what `proc.openCheckedPidfd` verifies. A start time is null only if `/proc` could not be read
+/// at record time, and a null start time is never treated as a match.
+pub const ProcessIdentity = struct {
+    shim_pid: i32,
+    shim_start_time: ?u64,
+    /// The run's command. The shim spawns it with `.pgid = 0`, so its pid is also the id of the
+    /// process group everything it starts inherits -- the group a cancel signals.
+    pgid: i32,
+    leader_start_time: ?u64,
+};
+
+/// `cancel.json`: a request to cancel, written by `runs_cancel.cancel` after it has verified the
+/// run's identity and before it signals. `grace_ms` is how long the shim waits, after first
+/// observing the request, before it sends SIGKILL to the whole process group.
+pub const CancelRequest = struct {
+    requested_ms: i64,
+    grace_ms: u32,
+};
+
+pub fn readProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir) !?ProcessIdentity {
+    return readSmallJson(ProcessIdentity, allocator, io, dir, "process.json");
+}
+
+pub fn readCancelRequest(allocator: Allocator, io: Io, dir: Io.Dir) !?CancelRequest {
+    return readSmallJson(CancelRequest, allocator, io, dir, "cancel.json");
+}
+
+/// `T` holds no strings, so the parsed value is copied out and the parse freed here.
+fn readSmallJson(comptime T: type, allocator: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8) !?T {
+    const text = dir.readFileAlloc(io, sub_path, allocator, .limited(1 << 16)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(text);
+    const parsed = try std.json.parseFromSlice(T, allocator, text, .{});
+    defer parsed.deinit();
+    return parsed.value;
+}
 
 pub const StartOptions = struct {
     /// Absolute path to the record root (a cache directory the caller owns).
@@ -105,8 +158,9 @@ pub const StartOptions = struct {
 pub const StartResult = struct {
     run_id: []const u8,
     dir: []const u8,
-    /// The SHIM process's own pid -- informational only (diagnostics, a caller that wants to send
-    /// it a signal directly). Liveness is never derived from this; see `runs_shim.zig`.
+    /// The SHIM process's own pid -- informational only. Liveness is never derived from this (see
+    /// `runs_shim.zig`), and a caller that wants to stop the run uses `runs_cancel.cancel`, which
+    /// checks the identity `process.json` records rather than trusting a bare pid.
     pid: std.process.Child.Id,
 };
 
