@@ -2,10 +2,8 @@
 // Copyright (C) 2026 Scott Lowe
 //! The `git` tool family (`docs/server.md`, "Tool families -> git"): every read and write in that
 //! section's tables, run as `git` by argv (never a library, never a shell) with cwd at a validated
-//! `root` and the section's fixed environment. Not wired into an MCP server yet -- `01M2G69M9`
-//! tracks registering it once the server binary exists (a sibling lane's own task); `tool_table`
-//! below is the schema-derivation input that server reads, built with `mcp.def` exactly like
-//! `wait_tools`/`host_tools`.
+//! `root` and the section's fixed environment. `tool_table` below is registered by `registry.zig`,
+//! built with `mcp.def` exactly like `wait_tools`/`host_tools`.
 //!
 //! **Root validation** (`docs/server.md` "Paths"): a `git_*` `root` must be the TOP LEVEL of a git
 //! work tree -- a main checkout (`.git` a directory), a linked worktree, or a submodule -- never a

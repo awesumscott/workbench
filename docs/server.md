@@ -83,13 +83,24 @@ new ones.
   that wrote this doc: the user-scope `session-rag` server's tool was listed by name and its schema
   fetched only on use), so an unused server costs a project a list of names, not their schemas.
 - **Updates never touch a running server.** `server_install(source)` (orchestrator-only) builds workbench
-  from the named source checkout with `-Doptimize=ReleaseSafe` into a staging directory beside the
-  installed binary, runs `selftest` against the new binary, renames the current binary to
-  `workbench.prev`, and renames the new one into place. A rename leaves every running server on its old
+  from the named source checkout with `-Doptimize=ReleaseSafe` into a staging binary beside the
+  installed one, runs `selftest` against the new binary, keeps the current binary as `workbench.prev`,
+  and renames the new one into place. A rename leaves every running server on its old
   inode, so live sessions keep working; a new session or `/mcp` reconnect starts the new build. This is
   why a single static binary replaced by rename is safe where session-rag's in-place publish over lazily
   loaded assemblies was not (finding-20260613224612). A failed self-test leaves the installed binary
   untouched and returns the transcript.
+- **An install is crash-atomic: `workbench` exists at every instant.** Renaming current to
+  `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
+  every session in every project starts. So no step removes the current name: current is hard-linked
+  to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
+  current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` -- a
+  filesystem without it refuses the swap and changes nothing. The staged binary and the build-id
+  sidecars are fsync'd before the rename that publishes them, and each sidecar is written by temp file
+  and rename. A crash can leave a sidecar naming the previous build, never a missing binary.
+- **The install build is bounded.** `zig build` gets 600 s (leaving the staging copy and the self-test
+  inside the 900 s survivable call), is killed at the bound, and has its stderr drained continuously to
+  a 64 KiB tail -- a build that prints more than a pipe holds must never block on it.
 - **Skew between the hook and a running server is expected.** The hook runs the *installed* binary on
   every call, so after an install a still-running old server's calls are checked by the new table. The
   scope table therefore keys on tool names, which are stable across builds (a rename or removal is a
@@ -223,9 +234,11 @@ wrong tree).
 
 Shapes at the level a builder needs. Every result is JSON; every failure of the verb itself is `isError`
 with the reason; every `timeout_s` is required, and is capped at 900 s, the measured survivable stdio call
-(01M2GTT47), raised only by measuring a longer one. `disk_usage`'s `depth` is likewise capped, at 32
-(`host_tools.max_disk_usage_depth`) -- an implementation choice, not a measured bound; raise it the same
-way, by measuring a real need for more.
+(01M2GTT47), raised only by measuring a longer one; `process_kill`'s `grace_s` carries the same cap.
+`disk_usage`'s `depth` is likewise capped, at 32 (`host_tools.max_disk_usage_depth`), and its walk at
+256 directory levels (`host_tools.max_disk_usage_walk_depth`) and 900 s; `wait`'s `any_of` takes at most
+16 members (`wait_tools.max_any_of_members`). These are implementation choices, not measured bounds;
+raise one the same way, by measuring a real need for more.
 
 #### edt
 
@@ -300,8 +313,8 @@ push, history rewriting) is not refused per call; it has no tool.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `process_list` | filters: `name` (exact), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, cwd, start_time, rss_kb, state}]` |
-| `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` | `{signalled: [{pid, name}], exited: [pid], still_running: [pid]}` |
+| `process_list` | filters: `name` (exact), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state}]` |
+| `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
 | `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
 | `disk_usage` | `path`, `depth` (capped) | `[{path, bytes}]` sorted descending |
 
@@ -321,9 +334,20 @@ push, history rewriting) is not refused per call; it has no tool.
   caller owns, and `0`, which signals the caller's own process group -- corrected 2026-09-15, Opus review
   finding 3); the server's own pid and every ancestor of it (the session's Claude Code process among them,
   which relocates the old shell self-kill to the session itself); a process of another uid; a `start_time`
-  that does not match the pid's. These are applied by the primitive itself (`proc.checkKillable`), not
-  left to each consuming server, so a bare pid cannot be signalled without re-verifying identity through
-  the same pidfd the signal is delivered on (Opus review findings 11/12).
+  that does not match the pid's. These are applied by the primitive itself (`proc.openCheckedPidfd`),
+  not left to each consuming server, so a bare pid cannot be signalled without re-verifying identity
+  through the same pidfd the signal is delivered on (Opus review findings 11/12). The order is what
+  makes that true: the pidfd is opened first, `/proc/<pid>` is read after, and the pidfd must still be
+  unreadable -- the process never exited, so its pid could not have been reused during the reads. A
+  process that has already exited is refused as gone.
+- **Delivery is reported, never assumed.** A `pidfd_send_signal` that fails lists the pid under
+  `failed` with its errno (a `pid` kill refuses instead), never under `signalled`. The `grace_s` wait
+  ends early on cancellation, reporting `cancelled` with what it had observed; the signal itself stands.
+- **`argv_truncated`** marks a command line longer than the 1 MiB `process_list` reads; `argv` is then
+  the prefix that fit. A process whose `/proc/<pid>/status` does not parse is left out, never listed with
+  an invented uid or ppid.
+- **`disk_usage` refuses rather than reporting a partial total** when it is cancelled, meets a tree
+  deeper than its walk bound, or reaches 900 s.
 - **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
   reads that would otherwise argue for a generic command tool have a home.
 
@@ -353,12 +377,22 @@ offset and never re-reads what it has seen.
   is required and capped, and one agent's calls are serialized (01M2HJC49), so a caller chooses how much
   of its own turn a wait may hold; siblings are unaffected by the concurrent loop.
 - Files are watched with inotify where the filesystem delivers events, and polled at a fixed short
-  interval where it does not (DrvFs under `/mnt`).
+  interval where it does not (DrvFs under `/mnt`). A wait holds ONE inotify instance for all of its
+  file conditions, since instances are a per-uid limit (default 128) that a wide `any_of` or many
+  concurrent waits would otherwise exhaust for every program on the host; `any_of` takes at most 16
+  members.
+- **`file_line` reads only what it has not seen**, from its own offset onward, carrying an unterminated
+  line forward until its newline arrives; there is no file-size cap. A file that shrank below that
+  offset, or whose inode changed (truncated and rewritten, or replaced by rename), is rescanned from
+  byte 0, so a `from: end` wait on the previous run's log still sees the new run's line. A line is
+  matched against at most its first 1 MiB.
 
 #### exe_run
 
 `exe_run(exe, args, cwd, env, timeout_s, stdout_max_bytes)` runs a Windows PE and returns
-`{exit_code, stdout, stderr, truncated, timed_out, duration_ms, env_passed: [key]}`.
+`{exit_code, stdout, stderr, truncated, timed_out, cancelled, duration_ms, env_passed: [key],
+still_running_windows_pids: [pid]}`. An argument or `env` entry key outside the schema is refused, never
+ignored.
 
 - **The environment is exactly `env`.** The server composes `WSLENV` itself from `env`'s keys with the
   `/w` flag (the Linux-to-Windows direction; `/u` is the other way, the flag that silently dropped
@@ -373,9 +407,14 @@ offset and never re-reads what it has seen.
   whose basename is `powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe` or `bash.exe`, because a shell
   with a command argument is the rejected generic command tool one interop hop away.
 - **Bounded like every other verb.** At `timeout_s` the server terminates the interop child and reports
-  `timed_out`. Whether terminating the WSL-side interop process also ends the Windows process is measured
-  when the verb is built; the result field `still_running_windows_pid` exists either way, filled from
-  `tasklist.exe` by argv when the answer is no.
+  `timed_out`; the bound covers the wait for the child's exit after its output closes too, since a PE
+  can close its stdio and keep running. Terminating the WSL-side interop process ends the Windows
+  process (measured 2026-09-15 against a long-lived `PING.EXE`). For the residue that measurement does
+  not cover -- a Windows child of the PE's own -- a timed-out or cancelled call fills
+  `still_running_windows_pids` from `tasklist.exe` by argv, within a 5 s settle window. Those pids are
+  **matched by image name**: interop exposes no Windows pid for the process it launched, so the list is
+  every same-named process still running, which can include an unrelated one (a sibling lane's
+  `enixnet.exe`); it is never presented as this call's own pid.
 
 #### Scratch fs
 

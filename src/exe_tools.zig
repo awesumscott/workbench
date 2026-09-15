@@ -2,12 +2,8 @@
 // Copyright (C) 2026 Scott Lowe
 //! The `exe_run` tool (`docs/server.md`, "Tool families -> exe_run"): the single subagent-callable
 //! MCP front end onto `proc.runWindowsExe` (WSL's own direct-exec interop, never a shell). Runs a
-//! Windows PE and returns `{exit_code, stdout, stderr, truncated, timed_out, duration_ms,
-//! env_passed, still_running_windows_pid}`.
-//!
-//! **Not wired into any server** (per this task's brief: a sibling lane builds the server binary;
-//! the orchestrator adds the registration at merge). `tool_table` is the schema-derivation input a
-//! future server reads, mirroring `wait_tools.tool_table`'s role.
+//! Windows PE and returns `{exit_code, stdout, stderr, truncated, timed_out, cancelled, duration_ms,
+//! env_passed, still_running_windows_pids}`. `tool_table` is registered by `registry.zig`.
 //!
 //! **Why this tool is built BY HAND, not through `mcp.def`.** `docs/server.md` rules the wire
 //! shape: an `args` element or `env` value is either a bare string (verbatim) or `{path: "<absolute
@@ -42,11 +38,19 @@
 //! **Terminating the WSL-side interop child DOES end the Windows process** -- measured live
 //! 2026-09-15 against a real, long-lived `PING.EXE -n 30 127.0.0.1`: `tasklist.exe` showed it
 //! running, `child.kill(io)` was called, and two seconds later `tasklist.exe` showed nothing. This
-//! tool still fills `still_running_windows_pid` from `tasklist.exe` after a timeout or
-//! cancellation, per `docs/server.md`'s exe_run contract ("the result field
-//! `still_running_windows_pid` exists either way"), for the case that measurement does not cover
-//! (a Windows process that has already spawned a detached child of ITS OWN by the time it is
+//! tool still fills `still_running_windows_pids` from `tasklist.exe` after a timeout or
+//! cancellation, per `docs/server.md`'s exe_run contract, for the case that measurement does not
+//! cover (a Windows process that has already spawned a detached child of ITS OWN by the time it is
 //! killed).
+//!
+//! **Those pids are matched by image name, so they are candidates, not an identity** (wave-2 review
+//! A28). WSL interop exposes no Windows pid for the process it launched, and `tasklist.exe` filters
+//! by image name only, so any same-named Windows process -- a sibling lane's `enixnet.exe`, another
+//! agent's `PING.EXE` -- matches too. The field is therefore a LIST of every same-named process still
+//! running, never a single pid presented as this call's own (the single-pid form named an unrelated
+//! process as this call's whenever one shared the name -- this file's own timeout test failed that
+//! way once while sibling lanes ran the same suite on the host). The settle checks are bounded in
+//! total by `settle_budget_ms`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -74,11 +78,12 @@ pub const ExeRunResult = struct {
     cancelled: bool,
     duration_ms: i64,
     env_passed: []const []const u8,
-    /// Filled from `tasklist.exe` only after a `timed_out`/`cancelled` call, when the Windows
-    /// process was STILL found running (the case `docs/server.md` names this field for). Null
+    /// After a `timed_out`/`cancelled` call only: every Windows process whose image name equals
+    /// `exe`'s basename that `tasklist.exe` still found running once the settle window ended. Matched
+    /// by NAME (this module's doc comment), so it may include unrelated same-named processes. Empty
     /// otherwise -- including the common, measured case where killing the interop child already
     /// ended it.
-    still_running_windows_pid: ?i64 = null,
+    still_running_windows_pids: []const i64 = &.{},
 };
 
 // ---- manual JSON parsing (the union-shaped args/env values `mcp.def` cannot derive) --------------
@@ -158,11 +163,28 @@ fn parseArgsArray(arena: Allocator, v: Value) !union(enum) { ok: []const proc.Pa
     return .{ .ok = try out.toOwnedSlice(arena) };
 }
 
+/// The first key of `obj` not in `allowed`, or null. The schema says `additionalProperties: false`
+/// at both levels, and a parser that ignored an unknown key would take a typo (`stdout_max_byte`)
+/// as silently absent (wave-2 review A27).
+fn unknownKey(obj: std.json.ObjectMap, comptime allowed: []const []const u8) ?[]const u8 {
+    var it = obj.iterator();
+    next: while (it.next()) |kv| {
+        for (allowed) |a| if (std.mem.eql(u8, kv.key_ptr.*, a)) continue :next;
+        return kv.key_ptr.*;
+    }
+    return null;
+}
+
+const top_level_keys = [_][]const u8{ "exe", "args", "cwd", "env", "timeout_s", "stdout_max_bytes" };
+const env_entry_keys = [_][]const u8{ "key", "value", "path" };
+
 fn parseEnvArray(arena: Allocator, v: Value) !union(enum) { ok: []const proc.EnvEntry, refused: []const u8 } {
     const arr = asArray(v) orelse return .{ .refused = "env must be an array" };
     var out: std.ArrayList(proc.EnvEntry) = .empty;
     for (arr.items) |item| {
         const eo = asObject(item) orelse return .{ .refused = "each env entry must be an object" };
+        if (unknownKey(eo, &env_entry_keys)) |k|
+            return .{ .refused = try std.fmt.allocPrint(arena, "unknown env entry key `{s}` -- an env entry has only `key` and one of `value` or `path`", .{k}) };
         const key_v = eo.get("key") orelse return .{ .refused = "an env entry requires a `key`" };
         const key = asString(key_v) orelse return .{ .refused = "an env entry's `key` must be a string" };
         if (std.ascii.eqlIgnoreCase(key, "WSLENV")) return .{ .refused = "WSLENV is reserved; the server composes it itself from every env key" };
@@ -185,6 +207,8 @@ fn parseEnvArray(arena: Allocator, v: Value) !union(enum) { ok: []const proc.Env
 
 fn parseExeRunArgs(arena: Allocator, v: Value) !ParseOutcome {
     const obj = asObject(v) orelse return .{ .refused = "arguments must be a JSON object" };
+    if (unknownKey(obj, &top_level_keys)) |k|
+        return .{ .refused = try std.fmt.allocPrint(arena, "unknown argument `{s}` -- exe_run takes exe, args, cwd, env, timeout_s, stdout_max_bytes", .{k}) };
 
     const exe_v = obj.get("exe") orelse return .{ .refused = "exe is required" };
     const exe = asString(exe_v) orelse return .{ .refused = "exe must be a string" };
@@ -231,35 +255,66 @@ fn parseExeRunArgs(arena: Allocator, v: Value) !ParseOutcome {
     return .{ .ok = .{ .exe = exe, .args = args, .cwd = cwd, .env = env, .timeout_s = timeout_s, .stdout_max_bytes = stdout_max_bytes } };
 }
 
-// ---- still_running_windows_pid (tasklist.exe, argv, never a shell) -------------------------------
+// ---- still_running_windows_pids (tasklist.exe, argv, never a shell) ------------------------------
 
-/// `stillRunningWindowsPid` (below), retried a few times over a short window: killing the WSL-side
-/// interop child ends the real Windows process (measured, this file's module doc comment), but
-/// Windows' own process teardown is not necessarily complete the INSTANT `child.kill(io)` returns,
-/// so a single immediate `tasklist.exe` check can catch it mid-teardown and report a false
-/// positive. Reports "still running" only if EVERY retry over ~1s still finds it; any retry that
-/// finds it gone settles the answer immediately.
-fn stillRunningWindowsPidSettled(gpa: Allocator, io: Io, exe_basename: []const u8) ?i64 {
-    const attempts = 5;
+/// The whole settle window's budget: every `tasklist.exe` run and every pause between them fits
+/// inside it, so a timed-out or cancelled call returns at most this long after its own bound
+/// (wave-2 review A28: five checks of up to 10 s each could add ~51 s past the 900 s cap).
+const settle_budget_ms: i64 = 5000;
+const settle_attempts: usize = 5;
+const settle_pause_ms: i64 = 200;
+
+/// One `tasklist.exe` image-name query: the pids it found, or null when it could not be run or
+/// read within `timeout_ms` (caller-owned slice).
+const TasklistQuery = *const fn (ctx: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8, timeout_ms: i64) ?[]i64;
+
+/// `query` retried over a short window: killing the WSL-side interop child ends the real Windows
+/// process (measured, this file's module doc comment), but Windows' own teardown is not necessarily
+/// complete the INSTANT `child.kill(io)` returns, so a single immediate check can catch it
+/// mid-teardown. Reports the matches of the LAST check, and stops early at the first check that
+/// finds none. Every check and pause is bounded by what is left of `settle_budget_ms`; a check that
+/// cannot run is "no evidence", never a failure of the call.
+fn stillRunningWindowsPidsSettled(gpa: Allocator, io: Io, image_name: []const u8, query: TasklistQuery, ctx: ?*anyopaque, budget_ms: i64) []i64 {
+    const start = Io.Timestamp.now(io, .awake);
+    var last: []i64 = &.{};
     var i: usize = 0;
-    while (i < attempts) : (i += 1) {
-        const pid = stillRunningWindowsPid(gpa, io, exe_basename) orelse return null;
-        if (i + 1 == attempts) return pid;
-        Io.sleep(io, .fromMilliseconds(200), .awake) catch {};
+    while (i < settle_attempts) : (i += 1) {
+        const remaining = budget_ms - start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+        if (remaining <= 0) break;
+        const found = query(ctx, gpa, io, image_name, remaining) orelse break;
+        gpa.free(last);
+        last = found;
+        if (found.len == 0 or i + 1 == settle_attempts) break;
+        const left = budget_ms - start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+        if (left <= settle_pause_ms) break;
+        Io.sleep(io, .fromMilliseconds(settle_pause_ms), .awake) catch {};
     }
-    unreachable;
+    return last;
 }
 
-/// Runs `tasklist.exe /FI "IMAGENAME eq <basename>" /FO CSV /NH` and returns the pid of the first
-/// still-running match, or null if none. Best-effort: any failure to run or parse `tasklist.exe`
-/// itself is treated as "no evidence it is still running", never a hard error -- this field exists
-/// only to surface a residual `docs/server.md` names, not to gate the call's own result.
-fn stillRunningWindowsPid(gpa: Allocator, io: Io, exe_basename: []const u8) ?i64 {
-    const filter = std.fmt.allocPrint(gpa, "IMAGENAME eq {s}", .{exe_basename}) catch return null;
+/// Every pid in `tasklist.exe /FO CSV /NH` output (`"PING.EXE","29072","Console","1","5,460 K"`;
+/// the pid is the second field). Lines that do not parse are skipped. Caller-owned.
+fn parseTasklistPids(gpa: Allocator, csv: []const u8) ![]i64 {
+    var out: std.ArrayList(i64) = .empty;
+    errdefer out.deinit(gpa);
+    var lines = std.mem.tokenizeAny(u8, csv, "\r\n");
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ',');
+        _ = fields.next() orelse continue; // image name
+        const pid_field = fields.next() orelse continue;
+        const pid = std.fmt.parseInt(i64, std.mem.trim(u8, pid_field, "\" "), 10) catch continue;
+        try out.append(gpa, pid);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Runs `tasklist.exe /FI "IMAGENAME eq <name>" /FO CSV /NH` by argv, bounded by `timeout_ms`.
+fn tasklistQuery(_: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8, timeout_ms: i64) ?[]i64 {
+    const filter = std.fmt.allocPrint(gpa, "IMAGENAME eq {s}", .{image_name}) catch return null;
     defer gpa.free(filter);
     const run = std.process.run(gpa, io, .{
         .argv = &.{ "/mnt/c/Windows/System32/tasklist.exe", "/FI", filter, "/FO", "CSV", "/NH" },
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
     }) catch return null;
     defer gpa.free(run.stdout);
     defer gpa.free(run.stderr);
@@ -268,18 +323,7 @@ fn stillRunningWindowsPid(gpa: Allocator, io: Io, exe_basename: []const u8) ?i64
         else => false,
     };
     if (!ok) return null;
-
-    // CSV, no header: "PING.EXE","29072","Console","1","5,460 K". The pid is the second field.
-    var lines = std.mem.tokenizeAny(u8, run.stdout, "\r\n");
-    while (lines.next()) |line| {
-        var fields = std.mem.splitScalar(u8, line, ',');
-        _ = fields.next() orelse continue; // image name
-        const pid_field = fields.next() orelse continue;
-        const trimmed = std.mem.trim(u8, pid_field, "\" ");
-        const pid = std.fmt.parseInt(i64, trimmed, 10) catch continue;
-        return pid;
-    }
-    return null;
+    return parseTasklistPids(gpa, run.stdout) catch null;
 }
 
 // ---- the tool ------------------------------------------------------------------------------------
@@ -328,9 +372,10 @@ fn exeRunHandler(gpa: Allocator, io: Io, arena: Allocator, args_json: Value, can
     defer gpa.free(result.stderr);
     defer gpa.free(result.env_passed);
 
-    var still_running: ?i64 = null;
+    var still_running: []i64 = &.{};
+    defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
-        still_running = stillRunningWindowsPidSettled(gpa, io, std.fs.path.basename(pa.exe));
+        still_running = stillRunningWindowsPidsSettled(gpa, io, std.fs.path.basename(pa.exe), tasklistQuery, null, settle_budget_ms);
     }
 
     const out_val = ExeRunResult{
@@ -345,7 +390,7 @@ fn exeRunHandler(gpa: Allocator, io: Io, arena: Allocator, args_json: Value, can
         .cancelled = result.cancelled,
         .duration_ms = elapsedMs(start, io),
         .env_passed = result.env_passed,
-        .still_running_windows_pid = still_running,
+        .still_running_windows_pids = still_running,
     };
     const text = std.json.Stringify.valueAlloc(arena, out_val, .{}) catch return mcp.Outcome.err("oom");
     return mcp.Outcome.ok(text);
@@ -602,9 +647,23 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const args_json = try parseObj(arena,
-        \\{"exe": "/mnt/c/Windows/System32/PING.EXE", "args": ["-n", "30", "127.0.0.1"], "timeout_s": 2}
-    );
+    // A uniquely-named copy: `still_running_windows_pids` matches by image name, so the system name
+    // would also match any other PING.EXE on the host (a sibling lane running this same test).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = proc.readWholeFile(gpa, io, "/mnt/c/Windows/System32/PING.EXE", 16 << 20) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+    const name = try std.fmt.allocPrint(arena, "wbping{d}x{d}.exe", .{ proc.selfPid(), @as(u64, @intCast(Io.Timestamp.now(io, .awake).nanoseconds)) % 1_000_000 });
+    {
+        var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
+        defer f.close(io);
+        try f.writeStreamingAll(io, bytes);
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const exe = try std.fs.path.join(arena, &.{ dir_path, name });
+
+    const json_text = try std.fmt.allocPrint(arena, "{{\"exe\": \"{s}\", \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{exe});
+    const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
@@ -616,6 +675,72 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     try testing.expect(parsed.value.timed_out);
     try testing.expect(parsed.value.exit_code == null);
     // The measured mechanism (this file's module doc comment): killing the interop child ends the
-    // real Windows process, so `still_running_windows_pid` reads null here, not merely by luck.
-    try testing.expect(parsed.value.still_running_windows_pid == null);
+    // real Windows process, so no process of this unique name is still running.
+    try testing.expectEqual(@as(usize, 0), parsed.value.still_running_windows_pids.len);
+}
+
+test "parseExeRunArgs: an unknown top-level or env-entry key is refused, naming it; the known keys still parse (A27)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const typo = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_byte\": 100}");
+    const r1 = try parseExeRunArgs(arena, typo);
+    try testing.expect(r1 == .refused);
+    try testing.expect(std.mem.indexOf(u8, r1.refused, "stdout_max_byte") != null);
+
+    const env_typo = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"env\": [{\"key\": \"A\", \"value\": \"b\", \"is_path\": true}]}");
+    const r2 = try parseExeRunArgs(arena, env_typo);
+    try testing.expect(r2 == .refused);
+    try testing.expect(std.mem.indexOf(u8, r2.refused, "is_path") != null);
+
+    const every_key = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"a\"], \"cwd\": \"/tmp\", \"env\": [{\"key\": \"A\", \"value\": \"b\"}, {\"key\": \"P\", \"path\": \"/tmp\"}], \"timeout_s\": 5, \"stdout_max_bytes\": 10}");
+    try testing.expect((try parseExeRunArgs(arena, every_key)) == .ok);
+}
+
+test "parseTasklistPids: every same-named process is reported, not just the first" {
+    const gpa = testing.allocator;
+    const pids = try parseTasklistPids(gpa, "\"PING.EXE\",\"29072\",\"Console\",\"1\",\"5,460 K\"\r\n\"PING.EXE\",\"31337\",\"Console\",\"1\",\"5,500 K\"\r\nINFO: garbage\r\n");
+    defer gpa.free(pids);
+    try testing.expectEqualSlices(i64, &.{ 29072, 31337 }, pids);
+
+    const none = try parseTasklistPids(gpa, "INFO: No tasks are running which match the specified criteria.\r\n");
+    defer gpa.free(none);
+    try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+const StubQuery = struct {
+    calls: usize = 0,
+    delay_ms: i64,
+    /// Report a match on every call through this one (1-based); none after it.
+    found_until: usize,
+
+    fn query(ctx: ?*anyopaque, gpa: Allocator, io: Io, _: []const u8, timeout_ms: i64) ?[]i64 {
+        const self: *StubQuery = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        Io.sleep(io, .fromMilliseconds(@min(self.delay_ms, timeout_ms)), .awake) catch {};
+        if (self.calls > self.found_until) return gpa.alloc(i64, 0) catch null;
+        return gpa.dupe(i64, &.{ 7, 8 }) catch null;
+    }
+};
+
+test "stillRunningWindowsPidsSettled: every check and pause fits inside the budget, however slow tasklist is (A28)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // Always found, 300 ms per check: unbounded, five checks plus four pauses take ~2.3 s.
+    var slow: StubQuery = .{ .delay_ms = 300, .found_until = 99 };
+    const start = Io.Timestamp.now(io, .awake);
+    const pids = stillRunningWindowsPidsSettled(gpa, io, "x.exe", StubQuery.query, &slow, 700);
+    defer gpa.free(pids);
+    const elapsed = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(elapsed < 1100);
+    try testing.expectEqualSlices(i64, &.{ 7, 8 }, pids);
+
+    // Paired positive: a process that goes away settles to empty at the first check that misses it.
+    var goes: StubQuery = .{ .delay_ms = 1, .found_until = 1 };
+    const gone = stillRunningWindowsPidsSettled(gpa, io, "x.exe", StubQuery.query, &goes, 5000);
+    defer gpa.free(gone);
+    try testing.expectEqual(@as(usize, 0), gone.len);
+    try testing.expectEqual(@as(usize, 2), goes.calls);
 }
