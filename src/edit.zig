@@ -723,7 +723,11 @@ pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolv
 // zero or more whole segments, so it is the only way to cross a directory boundary. No `?`, no `[...]`
 // classes, no brace expansion -- none of the 9 corpus glob-discovery cases needed them.
 
-fn globSegMatch(pat: []const u8, s: []const u8) bool {
+/// `pub` (rather than the file-private default every other glob helper here keeps) because the
+/// scratch fs tool family's host-config scratch roots (`docs/server.md`, "Config") use this exact
+/// per-segment `*` rule for their glob-segment entries (`/tmp/claude-*/*/*/scratchpad`) and reuses
+/// this matcher via the `edt` module rather than duplicating it -- see `scratch_paths.zig`.
+pub fn globSegMatch(pat: []const u8, s: []const u8) bool {
     // Classic two-pointer wildcard match: on a mismatch, back up to the most recent `*` and retry
     // one byte further into `s`. `star_pi`/`star_si` are that saved backtrack point.
     var pi: usize = 0;

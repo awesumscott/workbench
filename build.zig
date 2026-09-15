@@ -122,4 +122,19 @@ pub fn build(b: *std.Build) void {
     });
     const proc_test = b.addTest(.{ .root_module = proc });
     test_step.dependOn(&b.addRunArtifact(proc_test).step);
+    // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
+    // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a
+    // parameter) supplies. Std-only aside from `edt`, imported ONLY for its `globSegMatch` --
+    // reused for the host-config scratch roots' glob-segment entries (docs/server.md, "Config")
+    // rather than duplicating that matcher. The minimal config-discovery slice scratch needs
+    // (scratch_config.zig) lives here too, pending the shared config module docs/server.md
+    // describes.
+    const scratch = b.addModule("scratch", .{
+        .root_source_file = b.path("src/scratch.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "edt", .module = edt }},
+    });
+    const scratch_test = b.addTest(.{ .root_module = scratch });
+    test_step.dependOn(&b.addRunArtifact(scratch_test).step);
 }
