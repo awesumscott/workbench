@@ -428,9 +428,15 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
 
 pub const PidWaitOutcome = enum { exited, timed_out, no_such_process };
 
-const PidfdOpenError = error{ NoSuchProcess, InvalidPid, SystemFdQuotaExceeded, SystemResources, Unexpected };
+pub const PidfdOpenError = error{ NoSuchProcess, InvalidPid, SystemFdQuotaExceeded, SystemResources, Unexpected };
 
-fn openPidfd(pid: Pid) PidfdOpenError!std.posix.fd_t {
+/// Opens a pidfd for `pid` (`pidfd_open(2)`). Exported so a caller that needs to poll the SAME fd
+/// repeatedly across several ticks of its own loop (`wait_tools`' `any_of`, racing a process_exits
+/// condition against a file condition on one shared poll cadence) can open once and poll many times
+/// -- re-opening a pidfd on every tick is wrong, not just wasteful: once `pid` has fully exited AND
+/// been reaped, a FRESH `pidfd_open` on it returns `NoSuchProcess` instead of "ready", so a
+/// re-open-per-tick loop can miss a fast exit and misreport it as gone rather than exited.
+pub fn openPidfd(pid: Pid) PidfdOpenError!std.posix.fd_t {
     const rc = linux.pidfd_open(@intCast(pid), 0);
     return switch (std.posix.errno(rc)) {
         .SUCCESS => @intCast(rc),
@@ -442,32 +448,40 @@ fn openPidfd(pid: Pid) PidfdOpenError!std.posix.fd_t {
     };
 }
 
+/// Polls an already-open pidfd for readability (the process has exited), bounded by `timeout_ms`
+/// (posix `poll(2)` semantics: 0 returns immediately, -1 blocks unbounded). Self-bounding, so this
+/// needs no `Io.Select` race against a separate timer the way `waitDeadline` races `child.wait` --
+/// a raw pidfd has no Io-native, cancelable wait to race in the first place, and racing a blocking
+/// poll() against an Io sleep would leave the poll's task uncancelable, so `cancelDiscard` would
+/// block until the pid actually exits instead of at the timeout.
+pub fn pollPidfdOnce(fd: std.posix.fd_t, timeout_ms: i32) !bool {
+    var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const n = try std.posix.poll(&fds, timeout_ms);
+    return n > 0;
+}
+
+fn timeoutMs(io: Io, timeout: Io.Timeout) i32 {
+    return if (timeout.toDurationFromNow(io)) |dur| blk: {
+        const ms = dur.raw.toMilliseconds();
+        break :blk if (ms < 0) 0 else std.math.cast(i32, ms) orelse std.math.maxInt(i32);
+    } else -1;
+}
+
 /// Blocks until `pid` exits, observed through a pidfd becoming readable (docs/server.md "wait":
 /// "the process exits (observed through a pidfd, so pid reuse cannot fake it)"), or `timeout`
 /// passes, whichever comes first. `.no_such_process` when `pid` does not exist AT CALL TIME -- the
 /// primitive half of "a `process_exits` on a pid that does not exist when the call starts is a
 /// refusal, not an instant success" (docs/server.md); turning that into the tool's actual refusal
-/// text is the caller's job, same split as the rest of this module.
+/// text is the caller's job, same split as the rest of this module. Convenience over
+/// `openPidfd`/`pollPidfdOnce` for a caller with only ONE condition to wait on; a caller racing
+/// several conditions on a shared poll cadence (`wait_tools`' `any_of`) uses those two directly.
 pub fn waitPidExit(io: Io, pid: Pid, timeout: Io.Timeout) !PidWaitOutcome {
     const fd = openPidfd(pid) catch |e| switch (e) {
         error.NoSuchProcess => return .no_such_process,
         else => return e,
     };
     defer _ = linux.close(fd);
-
-    // poll(2) is already self-bounding by `timeout_ms`, so this needs no `Io.Select` race against
-    // a separate timer the way `waitDeadline` races `child.wait` -- a raw pidfd has no Io-native,
-    // cancelable wait to race in the first place, and racing a blocking poll() against an Io sleep
-    // would leave the poll's task uncancelable, so `cancelDiscard` would block until the pid
-    // actually exits instead of at the timeout.
-    const timeout_ms: i32 = if (timeout.toDurationFromNow(io)) |dur| blk: {
-        const ms = dur.raw.toMilliseconds();
-        break :blk if (ms < 0) 0 else std.math.cast(i32, ms) orelse std.math.maxInt(i32);
-    } else -1;
-
-    var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const n = try std.posix.poll(&fds, timeout_ms);
-    return if (n > 0) .exited else .timed_out;
+    return if (try pollPidfdOnce(fd, timeoutMs(io, timeout))) .exited else .timed_out;
 }
 
 // ── the Windows-exe launcher ──────────────────────────────────────────────────────────────────
@@ -745,7 +759,7 @@ test "killByName: an exactly-asserted count signals the match, and waitDeadline 
 test "waitDeadline: an unbounded wait observes a fast exit" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "true" } });
+    var child = try spawn(io, gpa, .{ .argv = &.{"true"} });
     const w = try waitDeadline(&child, io, .none);
     try testing.expect(w == .term);
 }
