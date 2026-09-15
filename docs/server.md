@@ -223,7 +223,9 @@ wrong tree).
 
 Shapes at the level a builder needs. Every result is JSON; every failure of the verb itself is `isError`
 with the reason; every `timeout_s` is required, and is capped at 900 s, the measured survivable stdio call
-(01M2GTT47), raised only by measuring a longer one.
+(01M2GTT47), raised only by measuring a longer one. `disk_usage`'s `depth` is likewise capped, at 32
+(`host_tools.max_disk_usage_depth`) -- an implementation choice, not a measured bound; raise it the same
+way, by measuring a real need for more.
 
 #### edt
 

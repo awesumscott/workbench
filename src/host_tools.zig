@@ -514,6 +514,23 @@ pub const tool_table = [_]mcp.Tool(void){
 
 const testing = std.testing;
 
+/// Copies the real `sleep` binary into `tmp` under a per-call unique basename so an exact
+/// name-match count can never collide with anything else on a shared host (proc.zig's own copy of
+/// this same helper: nothing here can import a `proc.zig` test-only function, and it is not worth
+/// making `pub` for production callers that will never need it).
+fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
+    const bytes = proc.readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20) orelse return error.SleepBinaryNotFound;
+    defer gpa.free(bytes);
+    const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    defer gpa.free(name);
+    var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
+    defer f.close(io);
+    try f.writeStreamingAll(io, bytes);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    return std.fs.path.join(gpa, &.{ dir_path, name });
+}
+
 test "tool_table: one entry per docs/server.md 'Process and host reads' row" {
     try testing.expectEqual(@as(usize, 4), tool_table.len);
     const names = [_][]const u8{ "process_list", "process_kill", "system_status", "disk_usage" };
@@ -691,21 +708,20 @@ test "processKill: name form with an exact count kills and reports still_running
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
 
-    // Skip rather than flake if this shared host already has a "sleep" running: the count assertion
-    // is a system-wide exact-name match, and MEASURED live (2026-09-15) the "sleep" count can shift
-    // between this pre-check and proc.killByName's own internal re-scan (other sessions'/hooks' own
-    // short sleeps churning) -- so only ONE up-front scan gates entry, count is always exactly 1.
-    {
-        const pre = try proc.listProcesses(gpa, io);
-        defer proc.freeProcesses(gpa, pre);
-        for (pre) |p| if (std.mem.eql(u8, p.name(), "sleep")) return error.SkipZigTest;
-    }
+    // A uniquely-named copy of `sleep`: nothing else on the host can ever share this basename, so
+    // the exact-count assertion cannot race against unrelated "sleep" churn (measured live,
+    // 2026-09-15, on this shared dev host).
+    const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
+    defer gpa.free(unique_path);
+    const unique_name = try arena.dupe(u8, std.fs.path.basename(unique_path));
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try proc.spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
     const pid = child.id.?;
 
-    const result = try processKill(gpa, io, arena, .{ .name = "sleep", .count = 1, .signal = .kill, .grace_s = 1 });
+    const result = try processKill(gpa, io, arena, .{ .name = unique_name, .count = 1, .signal = .kill, .grace_s = 1 });
     try testing.expect(result == .ok);
     var found_exited = false;
     for (result.ok.exited) |p| if (p == pid) {

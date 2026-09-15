@@ -12,13 +12,25 @@
 //! whether a stale line already in the file counts is the caller's explicit choice, and `from:end`
 //! captures the file's size once, at wait-start, so anything already there never satisfies it.
 //!
-//! **Polling cadence.** No inotify integration in this pass (docs/server.md's fast path for a
-//! filesystem that delivers events); every condition -- including a bare `process_exits`, which
-//! could otherwise block efficiently on its own pidfd -- is checked on ONE shared fixed-interval
-//! poll loop (`poll_interval_ms`), which is what makes racing `any_of`'s members against each other
-//! simple: same cadence, same loop, no separate wake mechanism to fan back in. This is a scope note
-//! for this task's report, not a silent resolution of an open question: server.md describes the
-//! inotify path as this family's fast path, not a requirement of this specific tool table.
+//! **Event-driven, per docs/server.md: "Files are watched with inotify where the filesystem
+//! delivers events, and polled at a fixed short interval where it does not (DrvFs under /mnt)."**
+//! `process_exits` blocks on its own pidfd (readable once, and only once, the process exits --
+//! `proc.pollPidfdOnce`). `file_exists`/`file_line` watch the target's PARENT DIRECTORY with
+//! `inotify_add_watch` (`IN.CREATE | IN.MOVED_TO` for `file_exists`; those plus `IN.MODIFY |
+//! IN.CLOSE_WRITE` for `file_line`) rather than the file itself, so a `file_line` wait on a file
+//! that does not exist YET still wakes the instant it is created. `any_of` composes every
+//! condition's fd -- pidfds and inotify fds alike -- into ONE `poll(2)` call bounded by the
+//! deadline, so whichever fires first wakes the whole wait immediately; no fd is ever drained by a
+//! previous condition's own loop, because they all share this one call. The fixed-interval fallback
+//! (`poll_interval_ms`) applies ONLY to a condition where inotify could not be established: a path
+//! under `/mnt/` (DrvFs, server.md's own named case) is never even attempted, and a failed
+//! `inotify_add_watch` (e.g. the per-process watch-count limit) falls back silently for that ONE
+//! condition -- an `any_of` mixing an event-driven and a fallback condition still composes
+//! correctly, since the fallback just caps the shared `poll()` timeout to the tick interval instead
+//! of the full remaining deadline. `WaitResult.mode` names which path actually woke the call
+//! ("pidfd" / "inotify" / "poll" / "immediate" -- already true before the first check), so a
+//! caller (and this module's own tests) can tell the fast path was genuinely taken rather than
+//! silently falling back every time.
 //!
 //! Not wired into an MCP server yet (01M2G69M9 tracks registering it). `tool_table` is the
 //! schema-derivation input a future server reads. `void` context: no per-server state needed.
@@ -26,6 +38,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const linux = std.os.linux;
 const mcp = @import("mcp");
 const proc = @import("proc");
 const edt = @import("edt");
@@ -58,9 +71,12 @@ fn jsonErr(arena: Allocator, value: anytype) mcp.Outcome {
 /// stdio call (01M2GTT47), raised only by measuring a longer one."
 pub const max_timeout_s: f64 = 900;
 
-/// Fixed short poll interval for the no-inotify fallback path (this module's whole path, this
-/// pass). Kept short so a short-bound test (docs/server.md's own "keep tests fast" -- this task's
-/// brief: "<2s so tests stay fast") resolves promptly.
+/// Fixed short poll interval for the ONLY case docs/server.md names for it: a condition where
+/// inotify could not be established (a `/mnt/` DrvFs path, or a failed `inotify_add_watch`). Every
+/// other condition blocks in the shared `poll(2)` call up to the full remaining deadline -- this
+/// constant only caps that call's timeout down to a short tick WHEN at least one condition needs
+/// re-checking on a schedule rather than a wakeup. Kept short so a short-bound fallback test
+/// resolves promptly.
 const poll_interval_ms: i64 = 20;
 
 // ---- args shapes (JSON-schema-compatible: no tagged unions -- `mcp.schemaFor` cannot derive a
@@ -115,6 +131,13 @@ pub const Observed = struct {
 pub const WaitResult = struct {
     satisfied: bool,
     which: ?[]const u8 = null,
+    /// How the satisfying condition was actually observed: `"immediate"` (already true before the
+    /// first check -- never touched a wait mechanism at all), `"pidfd"` / `"inotify"` (this
+    /// condition's own fd woke the shared `poll(2)` call), or `"poll"` (found on a fixed-interval
+    /// fallback tick -- inotify could not be established, or the deadline forced one final check).
+    /// Proves docs/server.md's inotify path was actually taken rather than silently always falling
+    /// back to the fixed interval.
+    mode: ?[]const u8 = null,
     timed_out: bool,
     elapsed_s: f64,
     observed: Observed,
@@ -130,12 +153,69 @@ const Cond = struct {
     contains: ?[]const u8 = null,
     regex: ?rx.Regex = null,
     start_offset: u64 = 0,
+    /// `file_exists`/`file_line` only: an inotify fd watching the target's PARENT DIRECTORY, or -1
+    /// when inotify could not be established for this condition (a `/mnt/` path, or a failed
+    /// `inotify_add_watch`) -- that case falls back to the fixed-interval poll for THIS condition
+    /// only, never for the whole `wait` call.
+    watch_fd: std.posix.fd_t = -1,
 
     fn deinit(self: *Cond, gpa: Allocator) void {
-        if (self.kind == .process_exits and self.pidfd >= 0) _ = std.os.linux.close(self.pidfd);
+        if (self.kind == .process_exits and self.pidfd >= 0) _ = linux.close(self.pidfd);
+        if (self.watch_fd >= 0) _ = linux.close(self.watch_fd);
         if (self.regex) |*r| r.deinit(gpa);
     }
+
+    /// The fd this condition can be `poll()`-ed on, or `null` when it has none (fallback-only).
+    fn watchFd(self: *const Cond) ?std.posix.fd_t {
+        const fd = switch (self.kind) {
+            .process_exits => self.pidfd,
+            .file_exists, .file_line => self.watch_fd,
+        };
+        return if (fd >= 0) fd else null;
+    }
 };
+
+/// Establishes an inotify watch on `path`'s PARENT DIRECTORY (never the file itself: watching the
+/// parent is what lets `file_line` wake on a file that does not exist yet, and directory watches
+/// already deliver CREATE/MODIFY/CLOSE_WRITE events for entries inside them, `name` filled in).
+/// Returns `null` -- meaning "the caller falls back to fixed-interval polling for this condition
+/// alone" -- for a path under `/mnt/` (DrvFs, server.md's own named non-inotify case, never even
+/// attempted) or when `inotify_init1`/`inotify_add_watch` itself fails (e.g. the per-process
+/// watch-count limit).
+fn setupInotifyWatch(gpa: Allocator, path: []const u8, mask: u32) ?std.posix.fd_t {
+    if (std.mem.startsWith(u8, path, "/mnt/")) return null;
+    const dir = std.fs.path.dirname(path) orelse return null;
+
+    const rc_init = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
+    if (std.posix.errno(rc_init) != .SUCCESS) return null;
+    const ifd: std.posix.fd_t = @intCast(rc_init);
+
+    const dir_z = gpa.dupeZ(u8, dir) catch {
+        _ = linux.close(ifd);
+        return null;
+    };
+    defer gpa.free(dir_z);
+
+    const rc_watch = linux.inotify_add_watch(ifd, dir_z.ptr, mask);
+    if (std.posix.errno(rc_watch) != .SUCCESS) {
+        _ = linux.close(ifd);
+        return null;
+    }
+    return ifd;
+}
+
+/// Reads and discards every pending event on an inotify fd (non-blocking) so its readiness level
+/// clears -- `poll()` is level-triggered, so an undrained fd would report ready forever. The event
+/// CONTENT is never inspected: `evalOnce` always re-verifies the real filesystem state directly
+/// (`statFile`/`readWholeFile`), so an event for an unrelated file in the same directory is at
+/// worst one harmless extra recheck, never a missed or a false match.
+fn drainFd(fd: std.posix.fd_t) void {
+    var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+    while (true) {
+        const n = std.posix.read(fd, &buf) catch return;
+        if (n == 0) return;
+    }
+}
 
 fn kindName(kind: BaseKind) []const u8 {
     return switch (kind) {
@@ -180,7 +260,8 @@ fn buildCond(
         .file_exists => {
             const p = path orelse return .{ .refused = "file_exists requires `path`" };
             if (!std.fs.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
-            return .{ .ok = .{ .kind = .file_exists, .path = p } };
+            const wfd = setupInotifyWatch(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO) orelse -1;
+            return .{ .ok = .{ .kind = .file_exists, .path = p, .watch_fd = wfd } };
         },
         .file_line => {
             const p = path orelse return .{ .refused = "file_line requires `path`" };
@@ -205,7 +286,8 @@ fn buildCond(
                     break :blk st.size;
                 },
             };
-            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = contains, .regex = compiled, .start_offset = start_offset } };
+            const wfd = setupInotifyWatch(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE) orelse -1;
+            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = contains, .regex = compiled, .start_offset = start_offset, .watch_fd = wfd } };
         },
     }
 }
@@ -216,8 +298,10 @@ const Hit = union(enum) {
     file_line: ObservedFileLine,
 };
 
-/// One non-blocking evaluation attempt. `null` means "not yet satisfied" -- the caller's poll loop
-/// tries again after `poll_interval_ms`.
+/// One non-blocking evaluation attempt. `null` means "not yet satisfied" -- the caller's `poll()`
+/// loop tries again once something wakes it (an fd of ITS OWN or another condition's, or the
+/// fixed-interval tick). Always drains this condition's inotify fd first (if it has one): `poll()`
+/// is level-triggered, so undrained pending events would report ready forever and spin the loop.
 fn evalOnce(gpa: Allocator, io: Io, cond: *Cond) !?Hit {
     switch (cond.kind) {
         .process_exits => {
@@ -225,10 +309,12 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond) !?Hit {
             return null;
         },
         .file_exists => {
+            if (cond.watch_fd >= 0) drainFd(cond.watch_fd);
             _ = Io.Dir.cwd().statFile(io, cond.path, .{ .follow_symlinks = true }) catch return null;
             return .file_exists;
         },
         .file_line => {
+            if (cond.watch_fd >= 0) drainFd(cond.watch_fd);
             const text = proc.readWholeFile(gpa, io, cond.path, 64 << 20) orelse return null;
             defer gpa.free(text);
             if (cond.start_offset > text.len) return null; // truncated since we captured start_offset
@@ -262,6 +348,11 @@ const Entry = struct { name: []const u8, cond: Cond };
 fn freeEntries(gpa: Allocator, entries: []Entry) void {
     for (entries) |*e| e.cond.deinit(gpa);
     gpa.free(entries);
+}
+
+fn elapsedSecs(from: Io.Timestamp, io: Io) f64 {
+    const now_ts = Io.Timestamp.now(io, .awake);
+    return @as(f64, @floatFromInt(from.durationTo(now_ts).toMilliseconds())) / 1000.0;
 }
 
 pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs) !Outcome(WaitResult) {
@@ -312,35 +403,91 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs) !Outcome(W
     const start_ts = Io.Timestamp.now(io, .awake);
     const deadline_ts = start_ts.addDuration(.fromMilliseconds(@intFromFloat(args.timeout_s * 1000.0)));
 
+    // Checked once before ever blocking: a condition already true costs nothing and needs no
+    // wait mechanism at all ("immediate" -- distinct from "poll", which means a fixed-interval
+    // tick actually had to fire).
+    for (owned) |*e| {
+        if (try evalOnce(gpa, io, &e.cond)) |hit| {
+            return .{ .ok = .{
+                .satisfied = true,
+                .which = e.name,
+                .mode = "immediate",
+                .timed_out = false,
+                .elapsed_s = elapsedSecs(start_ts, io),
+                .observed = try observedHitCopy(gpa, arena, observedFromHit(hit)),
+            } };
+        }
+    }
+
+    // Up to `max_poll_conditions` fds are polled together in one syscall; a condition beyond that
+    // bound (or with no fd of its own -- inotify unavailable for it) is re-checked on every tick
+    // instead, exactly like the pre-inotify fallback loop, without blocking the OTHERS from
+    // waking early on their own fds.
+    const max_poll_conditions = 8;
+    var pollfds: [max_poll_conditions]std.posix.pollfd = undefined;
+    var poll_entry: [max_poll_conditions]usize = undefined;
+    var poll_len: usize = 0;
+    var any_fallback = false;
+    for (owned, 0..) |*e, i| {
+        if (e.cond.watchFd()) |fd| {
+            if (poll_len < max_poll_conditions) {
+                pollfds[poll_len] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+                poll_entry[poll_len] = i;
+                poll_len += 1;
+                continue;
+            }
+        }
+        any_fallback = true;
+    }
+
     while (true) {
-        for (owned) |*e| {
+        const now_ts = Io.Timestamp.now(io, .awake);
+        const remaining_ms = now_ts.durationTo(deadline_ts).toMilliseconds();
+        if (remaining_ms <= 0) break;
+        const timeout_ms: i32 = if (any_fallback)
+            std.math.cast(i32, @min(remaining_ms, poll_interval_ms)) orelse poll_interval_ms
+        else
+            std.math.cast(i32, remaining_ms) orelse std.math.maxInt(i32);
+
+        var woke_by_own_fd = [_]bool{false} ** max_poll_conditions;
+        if (poll_len > 0) {
+            for (pollfds[0..poll_len]) |*pfd| pfd.revents = 0;
+            const ready = std.posix.poll(pollfds[0..poll_len], timeout_ms) catch 0;
+            if (ready > 0) {
+                for (pollfds[0..poll_len], 0..) |pfd, slot| {
+                    if (pfd.revents != 0) woke_by_own_fd[slot] = true;
+                }
+            }
+        } else {
+            Io.sleep(io, .fromMilliseconds(timeout_ms), .awake) catch {};
+        }
+
+        for (owned, 0..) |*e, i| {
             if (try evalOnce(gpa, io, &e.cond)) |hit| {
-                const now_ts = Io.Timestamp.now(io, .awake);
-                const elapsed_s = @as(f64, @floatFromInt(start_ts.durationTo(now_ts).toMilliseconds())) / 1000.0;
+                var mode: []const u8 = "poll";
+                for (poll_entry[0..poll_len], 0..) |entry_idx, slot| {
+                    if (entry_idx == i and woke_by_own_fd[slot]) {
+                        mode = if (e.cond.kind == .process_exits) "pidfd" else "inotify";
+                    }
+                }
                 return .{ .ok = .{
                     .satisfied = true,
                     .which = e.name,
+                    .mode = mode,
                     .timed_out = false,
-                    .elapsed_s = elapsed_s,
+                    .elapsed_s = elapsedSecs(start_ts, io),
                     .observed = try observedHitCopy(gpa, arena, observedFromHit(hit)),
                 } };
             }
         }
-
-        const now_ts = Io.Timestamp.now(io, .awake);
-        const remaining_ms = now_ts.durationTo(deadline_ts).toMilliseconds();
-        if (remaining_ms <= 0) break;
-        const tick: i64 = @min(poll_interval_ms, remaining_ms);
-        Io.sleep(io, .fromMilliseconds(tick), .awake) catch {};
     }
 
-    const now_ts = Io.Timestamp.now(io, .awake);
-    const elapsed_s = @as(f64, @floatFromInt(start_ts.durationTo(now_ts).toMilliseconds())) / 1000.0;
     return .{ .ok = .{
         .satisfied = false,
         .which = null,
+        .mode = "poll",
         .timed_out = true,
-        .elapsed_s = elapsed_s,
+        .elapsed_s = elapsedSecs(start_ts, io),
         .observed = .{},
     } };
 }
@@ -409,6 +556,7 @@ test "wait: process_exits returns satisfied when the process exits before the bo
     try testing.expect(result.ok.satisfied);
     try testing.expect(!result.ok.timed_out);
     try testing.expectEqualStrings("process_exits", result.ok.which.?);
+    try testing.expectEqualStrings("pidfd", result.ok.mode.?); // blocked on the pidfd, not polled
     _ = try proc.waitDeadline(&child, io, .none); // reap
 }
 
@@ -557,6 +705,7 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("process_exits", result.ok.which.?);
+    try testing.expectEqualStrings("pidfd", result.ok.mode.?);
     _ = try proc.waitDeadline(&child, io, .none); // reap
 }
 
@@ -592,6 +741,7 @@ test "wait: any_of returns via file_line when the write wins the race" {
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("file_line", result.ok.which.?);
+    try testing.expectEqualStrings("immediate", result.ok.mode.?); // already true before the first check
 }
 
 test "wait: refuses timeout_s beyond the 900s cap, and a negative timeout_s" {
@@ -681,4 +831,152 @@ test "wait: any_of requires at least one member" {
         .timeout_s = 0.1,
     });
     try testing.expect(r == .refused);
+}
+
+test "wait: file_line wakes via inotify when a writer appends after the wait starts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    defer gpa.free(file_path);
+
+    // A background writer appends the matching line 0.3s after this wait has already started
+    // blocking (the file starts empty, so the pre-loop immediate check cannot satisfy this). If
+    // the poll fallback (20ms ticks) were doing the work instead of inotify, `mode` would read
+    // "poll", not "inotify" -- the direct proof the coordinator asked for, stronger than timing
+    // alone (elapsed_s is also asserted, as a generous secondary check).
+    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.3; echo PASS >> {s}", .{file_path});
+    defer gpa.free(cmd);
+    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
+    defer _ = writer.kill(io);
+
+    const result = try wait(gpa, io, arena, .{
+        .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
+        .timeout_s = 5.0,
+    });
+    try testing.expect(result == .ok);
+    try testing.expect(result.ok.satisfied);
+    try testing.expectEqualStrings("inotify", result.ok.mode.?);
+    try testing.expect(result.ok.elapsed_s < 2.0); // generous bound; the writer only sleeps 0.3s
+    _ = try proc.waitDeadline(&writer, io, .none); // reap
+}
+
+test "wait: file_exists wakes via inotify when the file is created after the wait starts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "marker" });
+    defer gpa.free(file_path);
+
+    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.3; touch {s}", .{file_path});
+    defer gpa.free(cmd);
+    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
+    defer _ = writer.kill(io);
+
+    const result = try wait(gpa, io, arena, .{
+        .condition = .{ .kind = .file_exists, .path = file_path },
+        .timeout_s = 5.0,
+    });
+    try testing.expect(result == .ok);
+    try testing.expect(result.ok.satisfied);
+    try testing.expectEqualStrings("inotify", result.ok.mode.?);
+    try testing.expect(result.ok.elapsed_s < 2.0);
+    _ = try proc.waitDeadline(&writer, io, .none); // reap
+}
+
+test "wait: any_of races inotify against a pidfd, and whichever fires first wins (mode proves it)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    defer gpa.free(file_path);
+
+    var long_lived = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } }); // outlives the bound
+    defer _ = long_lived.kill(io);
+    const pid = long_lived.id.?;
+
+    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.2; echo PASS >> {s}", .{file_path});
+    defer gpa.free(cmd);
+    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
+    defer _ = writer.kill(io);
+
+    const result = try wait(gpa, io, arena, .{
+        .condition = .{
+            .kind = .any_of,
+            .members = &.{
+                .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
+                .{ .kind = .process_exits, .pid = pid },
+            },
+        },
+        .timeout_s = 3.0,
+    });
+    try testing.expect(result == .ok);
+    try testing.expect(result.ok.satisfied);
+    try testing.expectEqualStrings("file_line", result.ok.which.?);
+    try testing.expectEqualStrings("inotify", result.ok.mode.?);
+    try testing.expect(result.ok.elapsed_s < 2.0);
+    _ = try proc.waitDeadline(&writer, io, .none); // reap
+}
+
+test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still works" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // /mnt/ is docs/server.md's own named non-inotify case (DrvFs). Only a WSL host has one;
+    // skip (a capability gap, not a host-LOAD flake) if this host does not.
+    _ = Io.Dir.cwd().statFile(io, "/mnt/c", .{}) catch return error.SkipZigTest;
+
+    const unique_dir = try std.fmt.allocPrint(gpa, "/mnt/c/wbtest-wait-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    defer gpa.free(unique_dir);
+    try Io.Dir.cwd().createDirPath(io, unique_dir);
+    defer Io.Dir.cwd().deleteTree(io, unique_dir) catch {};
+
+    const file_path = try std.fs.path.join(gpa, &.{ unique_dir, "log.txt" });
+    defer gpa.free(file_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = "" });
+
+    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.1; echo PASS >> {s}", .{file_path});
+    defer gpa.free(cmd);
+    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
+    defer _ = writer.kill(io);
+
+    const result = try wait(gpa, io, arena, .{
+        .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
+        .timeout_s = 5.0,
+    });
+    try testing.expect(result == .ok);
+    try testing.expect(result.ok.satisfied);
+    try testing.expectEqualStrings("poll", result.ok.mode.?); // /mnt/ never even attempts inotify
+    _ = try proc.waitDeadline(&writer, io, .none); // reap
+}
+
+test "setupInotifyWatch: refuses a /mnt/ path outright, without ever attempting inotify_add_watch" {
+    const gpa = testing.allocator;
+    try testing.expect(setupInotifyWatch(gpa, "/mnt/c/whatever/path", linux.IN.CREATE) == null);
 }

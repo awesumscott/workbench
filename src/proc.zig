@@ -819,6 +819,26 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
 
 const testing = std.testing;
 
+/// Copies the real `sleep` binary into `tmp` under a per-call unique basename
+/// (`wbtest-sleep-<hex>`) and returns its absolute path (caller-owned). Used instead of spawning
+/// the SYSTEM `sleep` directly wherever a test needs an EXACT name-match count: two nearly
+/// back-to-back `/proc` scans for a system-wide name like "sleep" can disagree on a shared dev
+/// host that has its own background `sleep` churn (measured live, 2026-09-15: 5 vs 4 matches
+/// between `killByName`'s own two internal reads a moment apart) -- a name nothing else on the
+/// host can possibly share removes the race (and the test-skips-when-busy escape hatch) entirely.
+fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
+    const bytes = readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20) orelse return error.SleepBinaryNotFound;
+    defer gpa.free(bytes);
+    const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}", .{ selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    defer gpa.free(name);
+    var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
+    defer f.close(io);
+    try f.writeStreamingAll(io, bytes);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    return std.fs.path.join(gpa, &.{ dir_path, name });
+}
+
 test "isPatternShaped refuses glob/path/regex-shaped names and accepts a plain basename" {
     try testing.expect(isPatternShaped("qemu-system-*"));
     try testing.expect(isPatternShaped("a/b"));
@@ -857,24 +877,21 @@ test "killByName: a name matching a different count than asserted signals nothin
 test "killByName: an exact count signals through pidfd_send_signal and reports exited/still_running" {
     const gpa = testing.allocator;
     const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
 
-    // Skip rather than flake if this shared host already has a "sleep" running: `killByName`'s
-    // exact-count assertion is a system-wide name match, and MEASURED live on this dev host
-    // (2026-09-15) the "sleep" count shifts between two nearly-simultaneous /proc scans (other
-    // sessions'/hooks' own short sleeps churning) -- exactly the class of interference
-    // "killByName: a name matching a different count..." above already warns about. Only ONE
-    // up-front scan here, so this test either finds a quiet host and proceeds, or skips; it never
-    // asserts across two racing scans the way the pre-fix version of this test did.
-    {
-        const pre = try listProcesses(gpa, io);
-        defer freeProcesses(gpa, pre);
-        for (pre) |p| if (std.mem.eql(u8, p.name(), "sleep")) return error.SkipZigTest;
-    }
+    // A uniquely-named copy of `sleep`: nothing else on the host can ever share this basename, so
+    // the exact-count assertion below cannot race against unrelated "sleep" churn the way matching
+    // the real system-wide name did (measured live, 2026-09-15: 5 vs 4 between two nearly
+    // simultaneous /proc scans on this shared dev host).
+    const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
+    defer gpa.free(unique_path);
+    const unique_name = std.fs.path.basename(unique_path);
 
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
     const pid = child.id.?;
 
-    const res = try killByName(gpa, io, "sleep", 1, .kill, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    const res = try killByName(gpa, io, unique_name, 1, .kill, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
     defer gpa.free(res.matched);
     try testing.expect(res.outcome == .signalled);
     defer gpa.free(res.outcome.signalled.signalled);
@@ -894,19 +911,30 @@ test "killByName: a match that fails checkKillable (pid 1) refuses atomically, s
     const gpa = testing.allocator;
     const io = testing.io;
 
-    // "init" always matches at least pid 1 on a normal Linux process tree; the exact count is
-    // irrelevant here since checkKillable's refusal fires before any count-vs-signal split would
-    // matter -- what this test asserts is that a pid-1 match refuses rather than reporting
-    // signalled:true the way pre-fix killByName did.
+    // pid 1 always exists and always fails checkKillable's pid<=1 refusal -- a fact fixed for the
+    // life of the boot, unlike a transient process COUNT, so this is not the host-load-dependent
+    // class of flake a "how many X are running right now" assertion is. What varies by OS/
+    // pid-namespace is pid 1's NAME (systemd/init/...), so that is read live, once, rather than
+    // hardcoded; a hard assertion (not a skip) on finding at least one match keeps this from
+    // silently no-op'ing if some environment ever fails to expose it.
+    const pid1_name = blk: {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        for (procs) |p| if (p.pid == 1) break :blk try gpa.dupe(u8, p.name());
+        break :blk try gpa.dupe(u8, "");
+    };
+    defer gpa.free(pid1_name);
+    try testing.expect(pid1_name.len != 0);
+
     const procs = try listProcesses(gpa, io);
-    var init_count: usize = 0;
-    for (procs) |p| if (std.mem.eql(u8, p.name(), "init")) {
-        init_count += 1;
+    var matched_count: usize = 0;
+    for (procs) |p| if (std.mem.eql(u8, p.name(), pid1_name)) {
+        matched_count += 1;
     };
     freeProcesses(gpa, procs);
-    if (init_count == 0) return error.SkipZigTest; // no "init"-named process visible in this pid namespace
+    try testing.expect(matched_count >= 1);
 
-    const res = try killByName(gpa, io, "init", init_count, .term, .none);
+    const res = try killByName(gpa, io, pid1_name, matched_count, .term, .none);
     defer gpa.free(res.matched);
     try testing.expect(res.outcome == .refused);
 }
