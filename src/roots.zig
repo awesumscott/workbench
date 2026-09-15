@@ -54,6 +54,19 @@ pub const Resolver = struct {
         var self: Resolver = .{ .gpa = gpa, .main_root = null, .common_dir = null };
         errdefer self.deinit();
 
+        // A ceiling with a trailing slash would never byte-compare equal to `dir` (which
+        // `std.fs.path.dirname` never returns with one), silently making the upward search
+        // UNBOUNDED past the caller's intended stop (Opus review finding 12, 2026-09-15; the same
+        // fix as tools/enixdev/tree.zig's `Resolver.initCeiling`, cited rather than restated) --
+        // normalize once, up front. `assert`, not a refusal: `ceiling` is a TEST-ONLY fixturing
+        // knob (this fn's own doc-comment: "so a test can fixture 'outside git' at all"), never
+        // live argv, so a `ceiling` that isn't an ancestor of `start` is a bug in this binary's OWN
+        // test suite to catch loudly, not runtime input to validate.
+        const norm_ceiling: ?[]const u8 = if (ceiling) |c| std.mem.trimEnd(u8, c, "/") else null;
+        if (norm_ceiling) |c| {
+            std.debug.assert(std.mem.startsWith(u8, start, c) and (start.len == c.len or start[c.len] == '/'));
+        }
+
         var dir: []const u8 = start;
         while (true) {
             const dotgit = try std.fs.path.join(gpa, &.{ dir, ".git" });
@@ -86,7 +99,7 @@ pub const Resolver = struct {
                     self.main_root = try gpa.dupe(u8, std.fs.path.dirname(self.common_dir.?).?);
                 return self;
             } else |_| {}
-            if (ceiling) |c| if (std.mem.eql(u8, dir, c)) break;
+            if (norm_ceiling) |c| if (std.mem.eql(u8, dir, c)) break;
             dir = std.fs.path.dirname(dir) orelse break;
         }
         // Not in a git repository: the start dir is "main", and no other tree exists.
@@ -491,6 +504,32 @@ test "tree: a start dir with no repository up to the ceiling makes \"main\" the 
         try testing.expect(r.common_dir != null);
         try testing.expectEqualStrings(root, r.main_root.?);
     }
+}
+
+test "tree: initCeiling normalizes a trailing slash on the ceiling instead of silently becoming unbounded" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runGit(tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.createDirPath(io, "inner");
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const inner = try std.fs.path.join(gpa, &.{ root, "inner" });
+    defer gpa.free(inner);
+    const ceiling_with_slash = try std.fmt.allocPrint(gpa, "{s}/", .{inner});
+    defer gpa.free(ceiling_with_slash);
+
+    var r = try Resolver.initCeiling(gpa, io, inner, ceiling_with_slash);
+    defer r.deinit();
+    // Without normalizing the trailing slash, `inner` never byte-compares equal to the raw
+    // ceiling argument, so the search would not stop there -- it would keep walking up, find the
+    // real git repository at `root`, and wrongly return ITS common_dir/main_root instead of
+    // treating `inner` as outside any repository up to its own ceiling.
+    try testing.expect(r.common_dir == null);
+    try testing.expectEqualStrings(inner, r.main_root.?);
 }
 
 // ── explicit-root confinement tests (moved verbatim from scratch_paths.zig, 01M2JCA4H) ───────────
