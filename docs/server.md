@@ -489,7 +489,7 @@ outside the schema is refused, never ignored.
 |---|---|---|
 | `fs_mkdir` | `path`, `parents` | a path outside every scratch root; a missing intermediate directory without `parents` (`missing_parent_without_parents`) |
 | `fs_rm` | `path`, `recursive` | outside every scratch root; a scratch root itself; a missing path; a non-empty directory without `recursive` |
-| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; a `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other, a `from` symlink judged by where it points (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a directory `from` without `recursive` (`recursive_required`); a `from` that is, or contains, a FIFO, device node or socket (`special_file_not_copyable`) |
+| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; a `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other, a `from` symlink judged by where it points (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a directory `from` without `recursive` (`recursive_required`); a `from` that is, or contains, a FIFO, device node or socket (`special_file_not_copyable`); a recursive overwrite that committed but could not delete the old `to`, with `detail` naming the destination and the leftover tombstone (`copied_with_residue`) |
 | `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source); a `from` or `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a cross-filesystem move of a tree containing a FIFO, device node or socket (`special_file_not_copyable`); a move that committed but whose cleanup failed, with `detail` naming the destination and each leftover path (`moved_with_residue`) |
 
 Every path must be absolute, and a `..` segment is refused as outside every scratch root, never resolved.
@@ -502,14 +502,15 @@ the link and never follows it. An overwrite never deletes the old `to` before it
 the new content is built beside it (a cross-filesystem move copies to a staged sibling), the old `to` is
 renamed aside, the new one renamed in, and only then is the old one deleted; a failure before the new one
 is in puts the old `to` back. A cross-filesystem move likewise renames its source aside before deleting
-it, so an interrupted move never leaves a partial tree under the source's name. A move commits once the
-complete entry is at `to`, and nothing after that point is a failed move: an overwrite's set-aside old
-`to` is deleted, never restored; a source that vanished before it could be renamed aside leaves nothing
-to clean, so the move is ok; and any other cleanup failure is `moved_with_residue`, whose `detail` names
-the committed `to` and the leftover path (the source's tombstone, the source itself, or the old `to`'s
-tombstone) to remove with `fs_rm`. Results list what was created, removed, copied
-or moved. This family is
-the scratch residue of the audit's fs row after its other uses route to Enix's build, lane and gate verbs:
+it, so an interrupted move never leaves a partial tree under the source's name. A move or copy commits
+once the complete entry is at `to`, and nothing after that point is a failed move or copy: an overwrite's
+set-aside old `to` is deleted, never restored; a move's source that vanished before it could be renamed
+aside leaves nothing to clean, so the move is ok; and any other cleanup failure is `moved_with_residue`
+or `copied_with_residue`, whose `detail` names the committed `to` and the leftover path to remove with
+`fs_rm`. For a move that path is the source's tombstone, the source itself, or the old `to`'s tombstone;
+for a copy, which only reads its source, it is always the old `to`'s tombstone. Results list what was
+created, removed, copied or moved. This family is the scratch residue of the audit's fs row after its
+other uses route to Enix's build, lane and gate verbs:
 a backup copied aside before a sabotage test, a cold-cache directory deleted after its proof, scratchpad
 hygiene.
 

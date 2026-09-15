@@ -64,6 +64,11 @@ pub const Refusal = enum {
     /// destination and every residue path (Enix 01M2JZH7Y). Never a silent ok, and never a failure
     /// kind that would read as "nothing moved".
     moved_with_residue,
+    /// `fs_cp` COMMITTED -- a recursive overwrite's complete copy is at `to` -- but deleting the
+    /// superseded old `to`, set aside under a tombstone, failed. `detail` names the committed `to`
+    /// and the tombstone (Enix 01M2K1TDW). A parallel kind, not `moved_with_residue`: nothing moved
+    /// -- the source is only ever read -- and a copy's only residue is the old `to`, never the source.
+    copied_with_residue,
 };
 
 pub const Refused = struct {
@@ -362,7 +367,18 @@ fn isPathOrAncestor(a: []const u8, b: []const u8) bool {
     return b.len > a.len and std.mem.startsWith(u8, b, a) and b[a.len] == '/';
 }
 
+/// Every filesystem step `cp` takes through a seam rather than directly; `.{}` is production.
+const CpSeams = struct {
+    /// The removal of a recursive overwrite's superseded old-`to` tombstone once the copy has
+    /// committed; a test passes one that fails, to reach the post-commit residue path.
+    remove_superseded: Remove = removeAny,
+};
+
 pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
+    return cpWith(io, gpa, home, args, .{});
+}
+
+fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams) !CpOutcome {
     if (!std.fs.path.isAbsolute(args.from))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "from", args.from, "from must be absolute") };
     if (!std.fs.path.isAbsolute(args.to))
@@ -442,13 +458,21 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
                     else => |other| return other,
                 }
             };
-            installReplacing(io, gpa, tmp_to, resolved_to) catch |e| {
+            const residue = installReplacing(io, gpa, tmp_to, resolved_to, seams.remove_superseded) catch |e| {
                 removeAny(io, tmp_to) catch {};
                 switch (e) {
                     error.PathAlreadyExists => return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to was (re)created by another writer during this copy") },
                     else => |other| return other,
                 }
             };
+            // The copy has COMMITTED (Enix 01M2K1TDW): `to` holds the complete copy, so a failed
+            // delete of the superseded old `to` is residue to report, never a failed copy.
+            if (residue) |r| {
+                defer gpa.free(r.tomb);
+                const detail = try std.fmt.allocPrint(gpa, "the copy committed -- {s} holds the complete copy -- but cleanup left residue: the replaced to's tombstone {s} ({s}); remove the residue with fs_rm; the copy itself needs no retry", .{ resolved_to, r.tomb, @errorName(r.cause) });
+                defer gpa.free(detail);
+                return .{ .refused = try makeRefused(gpa, .copied_with_residue, "to", args.to, detail) };
+            }
         } else {
             copyTree(io, gpa, args.from, resolved_to) catch |e| switch (e) {
                 error.SpecialFileNotCopyable => {
@@ -508,9 +532,16 @@ fn siblingName(io: Io, gpa: Allocator, abs_path: []const u8, tag: []const u8) ![
 /// deleted. A failed install renames the tombstone back. A crash at any point leaves every byte
 /// under some name: the old `to` (or its tombstone), and the staged copy. `to_abs` having vanished
 /// since the caller's existence check is fine -- there is simply nothing to set aside.
-fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []const u8) !void {
+///
+/// The install COMMITS when `staged_abs` is renamed into `to_abs` (Enix 01M2K1TDW, the ruling of
+/// 01M2JZH7Y applied to `fs_cp`). An error returned from here is therefore always a pre-commit
+/// failure, with the old `to` already put back; a failed delete of the superseded tombstone after
+/// the commit is returned as a `SupersededResidue` instead, so nothing past the commit point may
+/// fail with an error -- the tombstone's name is allocated before it.
+fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []const u8, remove_superseded: Remove) !?SupersededResidue {
     const tomb = try siblingName(io, gpa, to_abs, "wbtomb");
-    defer gpa.free(tomb);
+    var tomb_owned = true;
+    defer if (tomb_owned) gpa.free(tomb);
     var set_aside = true;
     renameViaSyscall(to_abs, tomb, true) catch |e| switch (e) {
         error.SourceNotFound => set_aside = false,
@@ -520,8 +551,20 @@ fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []co
         if (set_aside) renameViaSyscall(tomb, to_abs, true) catch {};
         return e;
     };
-    if (set_aside) try removeAny(io, tomb);
+    // Committed: `to_abs` holds the complete staged copy.
+    if (set_aside) remove_superseded(io, tomb) catch |e| {
+        tomb_owned = false;
+        return .{ .tomb = tomb, .cause = e };
+    };
+    return null;
 }
+
+/// What a COMMITTED `installReplacing` could not clean up: the replaced `to`, still under its tombstone.
+const SupersededResidue = struct {
+    /// The old `to`'s tombstone (owned).
+    tomb: []u8,
+    cause: RemoveError,
+};
 
 /// EXDEV fallback (review finding 20): `renameat2` cannot move a dirent between filesystems, and
 /// this server's own scratch roots span tmpfs (the harness scratchpad) and ext4 (`~/.cache/enix`,
@@ -596,7 +639,7 @@ fn moveEntry(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8, s
 const Rename = *const fn (from_abs: []const u8, to_abs: []const u8, noreplace: bool) RenameError!void;
 const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, NameTooLong, Unexpected };
 
-/// A tombstone removal of `mv`, as a seam: production passes `removeAny`.
+/// A tombstone removal of `mv` or `cp`, as a seam: production passes `removeAny`.
 const Remove = *const fn (io: Io, abs_path: []const u8) RemoveError!void;
 const RemoveError = Io.Dir.StatFileError || Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError;
 
@@ -1730,7 +1773,7 @@ test "installReplacing: a failed install keeps the old `to` (set aside, then ren
     // order) loses old.txt here.
     const missing_staged = try std.fs.path.join(gpa, &.{ env.root_a, "never-staged" });
     defer gpa.free(missing_staged);
-    try testing.expectError(error.SourceNotFound, installReplacing(io, gpa, missing_staged, to));
+    try testing.expectError(error.SourceNotFound, installReplacing(io, gpa, missing_staged, to, removeAny));
     const old_body = try readSmall(io, gpa, old_file);
     defer gpa.free(old_body);
     try testing.expectEqualStrings("old", old_body);
@@ -1743,7 +1786,7 @@ test "installReplacing: a failed install keeps the old `to` (set aside, then ren
     const staged_file = try std.fs.path.join(gpa, &.{ staged, "new.txt" });
     defer gpa.free(staged_file);
     try writeSmall(io, staged_file, "new");
-    try installReplacing(io, gpa, staged, to);
+    try testing.expect(try installReplacing(io, gpa, staged, to, removeAny) == null);
     const new_file = try std.fs.path.join(gpa, &.{ to, "new.txt" });
     defer gpa.free(new_file);
     const new_body = try readSmall(io, gpa, new_file);
@@ -1887,12 +1930,12 @@ fn onlyEntryWithPrefix(io: Io, gpa: Allocator, dir_abs: []const u8, prefix: []co
     };
 }
 
-/// Fails unless `outcome` is a `moved_with_residue` refusal about `field` whose detail names every
-/// path in `named`.
-fn expectResidue(outcome: anytype, field: []const u8, named: []const []const u8) !void {
+/// Fails unless `outcome` is a `reason` refusal (`moved_with_residue` or `copied_with_residue`)
+/// about `field` whose detail names every path in `named`.
+fn expectResidue(outcome: anytype, reason: Refusal, field: []const u8, named: []const []const u8) !void {
     switch (outcome) {
         .refused => |r| {
-            try testing.expectEqual(Refusal.moved_with_residue, r.reason);
+            try testing.expectEqual(reason, r.reason);
             try testing.expectEqualStrings(field, r.field);
             for (named) |p| if (std.mem.indexOf(u8, r.detail, p) == null) {
                 std.debug.print("refusal detail does not name {s}: {s}\n", .{ p, r.detail });
@@ -1928,7 +1971,7 @@ test "fs_mv: a cross-device move whose source delete fails partway refuses as mo
     const tomb_abs = try onlyEntryWithPrefix(io, gpa, env.root_a, "src.wbtomb-", true);
     defer gpa.free(tomb_abs);
     // Before 01M2JZH7Y this surfaced as a bare `error.AccessDenied`, as if nothing had moved.
-    try expectResidue(outcome, "from", &.{ to, tomb_abs });
+    try expectResidue(outcome, .moved_with_residue, "from", &.{ to, tomb_abs });
     {
         var d = try Io.Dir.openDirAbsolute(io, tomb_abs, .{ .iterate = true });
         defer d.close(io);
@@ -1978,7 +2021,7 @@ test "fs_mv: a committed cross-device OVERWRITE whose source cleanup fails delet
 
     const src_tomb = try onlyEntryWithPrefix(io, gpa, env.root_a, "src.wbtomb-", true);
     defer gpa.free(src_tomb);
-    try expectResidue(outcome, "from", &.{ to, src_tomb });
+    try expectResidue(outcome, .moved_with_residue, "from", &.{ to, src_tomb });
     // The new tree is `to`, and the old `to` is gone rather than left as `dst.wbtomb-*`: before the
     // fix mvWith tried to rename it back over the committed copy, NOREPLACE refused, and the
     // tombstone stayed behind untracked. (The pre-commit half -- a failed copy puts the old `to`
@@ -2031,7 +2074,7 @@ test "fs_mv: a committed cross-device move whose source cannot be renamed aside 
         .source_tombstone_rename = renameColliding,
     });
     defer freeOk(gpa, outcome);
-    try expectResidue(outcome, "from", &.{ to, src });
+    try expectResidue(outcome, .moved_with_residue, "from", &.{ to, src });
     try expectTombTestTreeComplete(io, gpa, src);
     try expectTombTestTreeComplete(io, gpa, to);
     try expectNoStagingDebris(io, env.root_a);
@@ -2062,7 +2105,7 @@ test "fs_mv: a committed overwrite whose superseded old-`to` tombstone cannot be
     defer freeOk(gpa, outcome);
     const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
     defer gpa.free(dst_tomb);
-    try expectResidue(outcome, "to", &.{ to, dst_tomb });
+    try expectResidue(outcome, .moved_with_residue, "to", &.{ to, dst_tomb });
     try expectTombTestTreeComplete(io, gpa, to);
     try testing.expect(!try existsNoFollow(io, src));
     try expectNoStagingDebris(io, env.root_a);
@@ -2111,6 +2154,78 @@ test "fs_cp: a failed recursive overwrite keeps the old `to` and leaves no stage
     defer gpa.free(new_file);
     try testing.expect(try existsNoFollow(io, new_file));
     try expectNoStagingDebris(io, env.root_b);
+}
+
+/// A recursive `fs_cp` overwrite fixture: a complete source tree outside every scratch root (`from`
+/// is a read) and an existing `to` in root-b holding only `old.txt`. Returns `{from, to}`, both owned.
+fn makeCpOverwriteFixture(io: Io, gpa: Allocator, env: *const TestEnv) !struct { from: []u8, to: []u8 } {
+    const src = try std.fs.path.join(gpa, &.{ env.outside, "src" });
+    errdefer gpa.free(src);
+    try makeTombTestTree(io, gpa, src);
+    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    errdefer gpa.free(to);
+    try Io.Dir.createDirAbsolute(io, to, .default_dir);
+    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    defer gpa.free(old_file);
+    try writeSmall(io, old_file, "old");
+    return .{ .from = src, .to = to };
+}
+
+test "fs_cp: a committed recursive overwrite whose superseded old-`to` tombstone cannot be deleted refuses as copied_with_residue naming `to` and the tombstone, never a bare error (01M2K1TDW)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+    const fx = try makeCpOverwriteFixture(io, gpa, &env);
+    defer gpa.free(fx.from);
+    defer gpa.free(fx.to);
+
+    // Before the fix: `try removeAny(tomb)` returned `error.AccessDenied` for a copy already at `to`.
+    const outcome = try cpWith(io, gpa, env.home, .{ .from = fx.from, .to = fx.to, .recursive = true, .overwrite = true }, .{
+        .remove_superseded = removeRefused,
+    });
+    defer freeOk(gpa, outcome);
+    const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
+    defer gpa.free(dst_tomb);
+    try expectResidue(outcome, .copied_with_residue, "to", &.{ fx.to, dst_tomb });
+
+    // The refusal's claims are true: `to` holds the complete copy, the old `to` survives only under
+    // the named tombstone, and the source is untouched.
+    try expectTombTestTreeComplete(io, gpa, fx.to);
+    const old_at_to = try std.fs.path.join(gpa, &.{ fx.to, "old.txt" });
+    defer gpa.free(old_at_to);
+    try testing.expect(!try existsNoFollow(io, old_at_to));
+    const old_in_tomb = try std.fs.path.join(gpa, &.{ dst_tomb, "old.txt" });
+    defer gpa.free(old_in_tomb);
+    const old_body = try readSmall(io, gpa, old_in_tomb);
+    defer gpa.free(old_body);
+    try testing.expectEqualStrings("old", old_body);
+    try expectTombTestTreeComplete(io, gpa, fx.from);
+
+    // The tombstone is the ONLY residue: once it is removed, no staged copy remains either.
+    try Io.Dir.cwd().deleteTree(io, dst_tomb);
+    try expectNoStagingDebris(io, env.root_b);
+}
+
+test "fs_cp: a clean recursive overwrite through the production remover is ok, replaces `to`, and leaves no tombstone or staged copy (01M2K1TDW paired positive)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+    const fx = try makeCpOverwriteFixture(io, gpa, &env);
+    defer gpa.free(fx.from);
+    defer gpa.free(fx.to);
+
+    try expectOk(gpa, try cpWith(io, gpa, env.home, .{ .from = fx.from, .to = fx.to, .recursive = true, .overwrite = true }, .{}));
+    try expectTombTestTreeComplete(io, gpa, fx.to);
+    const old_at_to = try std.fs.path.join(gpa, &.{ fx.to, "old.txt" });
+    defer gpa.free(old_at_to);
+    try testing.expect(!try existsNoFollow(io, old_at_to));
+    try expectTombTestTreeComplete(io, gpa, fx.from);
+    // root-b holds exactly `dst`: no `dst.wbtomb-*`, no `dst.wbtmp-*`.
+    const only = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst", true);
+    defer gpa.free(only);
+    try testing.expectEqualStrings(fx.to, only);
 }
 
 test "fs_mv: overwrite replaces across DIFFERENT kinds -- a directory replacing a file, and a file replacing a non-empty directory (review finding 20: plain rename() cannot do either)" {
