@@ -182,4 +182,73 @@ pub fn build(b: *std.Build) void {
     });
     const wait_tools_test = b.addTest(.{ .root_module = wait_tools });
     test_step.dependOn(&b.addRunArtifact(wait_tools_test).step);
+
+    // `workbench` -- the cross-project MCP server executable (docs/server.md; Enix 01M2G69M9 +
+    // 01M29TNCR): one binary, four modes (serve/scope-check/selftest/install). `edt` stays its own
+    // CLI binary above -- this is a SEPARATE executable, not a mode of `edt`. Registered families
+    // at this branch's HEAD: `edt_tools` (edt_*), `host_tools`, `wait_tools`, `scratch_tools`
+    // (fs_*), `server_tools` (server_info/server_install) -- `src/registry.zig` is the one place a
+    // new family's line goes; sibling lanes not yet merged here ("launcher": exe_tools/exe_run,
+    // "config-git": git_tools/git_*) add their own line there at merge.
+    //
+    // build_id/source_commit are embedded at COMPILE time (docs/server.md "Server"): build_id is
+    // this configure run's own timestamp (unique per build, all "was this replaced" needs), and
+    // source_commit is `git rev-parse HEAD` in the checkout being built FROM -- "unknown" outside a
+    // git checkout (a tarball, a CI export) rather than failing the build over it.
+    const workbench_build_id = b.fmt("{d}", .{std.Io.Timestamp.now(b.graph.io, .real).nanoseconds});
+    var workbench_git_code: u8 = undefined;
+    const workbench_source_commit_raw = b.runAllowFail(&.{ "git", "rev-parse", "HEAD" }, &workbench_git_code, .ignore) catch b.dupe("unknown");
+    const workbench_source_commit = std.mem.trim(u8, workbench_source_commit_raw, " \t\r\n");
+
+    const workbench_opts = b.addOptions();
+    workbench_opts.addOption([]const u8, "build_id", workbench_build_id);
+    workbench_opts.addOption([]const u8, "source_commit", workbench_source_commit);
+    // Empty in the real executable (never read outside a `test` block, see `selftest.zig`); the
+    // TEST module below overrides it with the actually-built exe's own path, mirroring `runs`'s
+    // own `test_shim_path` pattern (`runs_test_shim_exe.getEmittedBin()`) so a test build can
+    // locate a real freshly-built `workbench` binary for `selftest`'s subprocess leg.
+    workbench_opts.addOption([]const u8, "workbench_test_bin_path", "");
+
+    const workbench_imports = [_]std.Build.Module.Import{
+        .{ .name = "edt", .module = edt },
+        .{ .name = "mcp", .module = mcp },
+        .{ .name = "roots", .module = roots },
+        .{ .name = "proc", .module = proc },
+        .{ .name = "host_tools", .module = host_tools },
+        .{ .name = "wait_tools", .module = wait_tools },
+        .{ .name = "scratch", .module = scratch },
+        .{ .name = "build_options", .module = workbench_opts.createModule() },
+    };
+    const workbench_exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/workbench_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &workbench_imports,
+    });
+    const workbench_exe = b.addExecutable(.{ .name = "workbench", .root_module = workbench_exe_mod });
+    b.installArtifact(workbench_exe);
+
+    const workbench_test_opts = b.addOptions();
+    workbench_test_opts.addOption([]const u8, "build_id", workbench_build_id);
+    workbench_test_opts.addOption([]const u8, "source_commit", workbench_source_commit);
+    workbench_test_opts.addOptionPath("workbench_test_bin_path", workbench_exe.getEmittedBin());
+
+    const workbench_test_imports = [_]std.Build.Module.Import{
+        .{ .name = "edt", .module = edt },
+        .{ .name = "mcp", .module = mcp },
+        .{ .name = "roots", .module = roots },
+        .{ .name = "proc", .module = proc },
+        .{ .name = "host_tools", .module = host_tools },
+        .{ .name = "wait_tools", .module = wait_tools },
+        .{ .name = "scratch", .module = scratch },
+        .{ .name = "build_options", .module = workbench_test_opts.createModule() },
+    };
+    const workbench_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/workbench_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &workbench_test_imports,
+    });
+    const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
+    test_step.dependOn(&b.addRunArtifact(workbench_test).step);
 }
