@@ -1083,10 +1083,14 @@ pub fn gitCommit(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs) !Ou
     if (try checkPathEntries(gpa, io, args.root, args.paths, true)) |bad|
         return .{ .refused = try refusedFmt(arena, "paths entry '{s}': {s}", .{ bad.path, bad.reason }) };
 
-    const proj = try config.findWorkTreeTop(io, gpa, args.root);
-    if (proj) |top| {
-        const cfg = try config.loadProjectConfig(io, gpa, top);
-        switch (cfg) {
+    {
+        // `config.loadProjectConfigForRoot`, not a hand-rolled `findWorkTreeTop` + `loadProjectConfig`:
+        // it also records the config file(s) this read actually touched against `root_real`, so
+        // `server_info(root)` can report a `git_commit` call's own config read exactly as it already
+        // reports an `edt_*` call's (`config.zig`'s own doc comment on the seam).
+        const root_real = try roots.resolveRoot(io, gpa, args.root);
+        defer gpa.free(root_real);
+        switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
             .invalid => |p| {
                 defer p.deinit(gpa);
                 return .{ .refused = try refusedFmt(arena, "{s}: {s} ({s})", .{ p.file, p.detail, p.key }) };
@@ -1298,8 +1302,12 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
 
     var project_cfg: ?config.ProjectConfig = null;
     defer if (project_cfg) |c| c.deinit(gpa);
-    if (try config.findWorkTreeTop(io, gpa, args.root)) |top| {
-        switch (try config.loadProjectConfig(io, gpa, top)) {
+    {
+        // `config.loadProjectConfigForRoot` (see `gitCommit`'s own comment on this seam above): also
+        // records the config file(s) this `git_push` call's own read touched against `root_real`.
+        const root_real = try roots.resolveRoot(io, gpa, args.root);
+        defer gpa.free(root_real);
+        switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
             .invalid => |p| {
                 defer p.deinit(gpa);
                 return .{ .refused = try refusedFmt(arena, "{s}: {s} ({s})", .{ p.file, p.detail, p.key }) };

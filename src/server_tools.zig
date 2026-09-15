@@ -21,82 +21,36 @@ const mcp = @import("mcp");
 const roots = @import("roots");
 const build_options = @import("build_options");
 const install = @import("install.zig");
+const config = @import("config");
+const git_tools = @import("git_tools");
 
 // ---- the per-root config-files-read record (docs/server.md "Server": server_info reports "the
 // config files the last call on a given root read") ------------------------------------------------
 //
-// A small, server-wide, mutex-guarded record: LAST-WRITER-WINS per resolved root, never a history.
-// `edt_tools.zig`'s exclude seam is the only writer today (`loadExcludesOrRefuse`); a future
-// `git_tools.zig` config read could call this too, but that lane's own config reads (already wired
-// for `git.push`/`git.commit.refuse_trailers`) are not yet threaded through this record -- named
-// here as a known gap, not silently claimed as covered.
-//
-// **Always backed by `std.heap.page_allocator`, never a caller's `gpa`.** This record outlives any
-// one call (by design -- it is the server's own state, not a call's), and a plain server process
-// never asks it to account for leaks. Fixing the allocator here (rather than accepting whichever
-// `gpa` a given call happens to carry) also means it is not `testing.allocator`'s business: dozens
-// of unrelated tests exercise an `edt_*` handler and would otherwise have to remember to reset this
-// record before their own leak check, for state they never asked about.
+// The record itself, and the ONE seam that writes it (`config.loadProjectConfigForRoot`), now live
+// in `config.zig` -- not here, where the record was first written for the `edt_*` family alone.
+// Reason: `git_tools.zig` is its OWN separate build module (`build.zig`'s `git_tools =
+// b.createModule(...)`), so a relative `@import("server_tools.zig")` from it would compile a SECOND,
+// independent copy of this file -- and of the record's module-level state -- rather than share the
+// one this file's own `serverInfoHandler` reads from. `config` is the one module every
+// project-config reader already imports (`edt_tools.zig`, `git_tools.zig`, `scope.zig`, and this
+// file), so the record moved there. These three just forward, so `edt_tools.zig`'s existing call
+// site (`loadExcludesOrRefuse`) keeps compiling and behaving exactly as before -- and `git_tools.zig`'s
+// own config reads (`git.push.remotes`/`retry`, `git.commit.refuse_trailers`) now route through
+// `config.loadProjectConfigForRoot` too, so `server_info(root)` reports them as well.
 
-var config_files_mutex: Io.Mutex = .init;
-var config_files_by_root: std.StringHashMapUnmanaged([]const []const u8) = .empty;
-
-/// Records the config file(s) a call against `root_real` (an already-resolved real path) read,
-/// REPLACING any previous record for that root. Best-effort: an allocation failure here drops the
-/// record silently rather than failing the caller's actual tool call -- this is observability, not
-/// correctness, and `server_info`'s own doc never promises a complete history, only the last call.
 pub fn recordConfigFilesRead(io: Io, root_real: []const u8, files: []const []const u8) void {
-    const gpa = std.heap.page_allocator;
-    const owned_files = gpa.alloc([]const u8, files.len) catch return;
-    var filled: usize = 0;
-    for (files) |f| {
-        owned_files[filled] = gpa.dupe(u8, f) catch {
-            for (owned_files[0..filled]) |s| gpa.free(s);
-            gpa.free(owned_files);
-            return;
-        };
-        filled += 1;
-    }
-    const key = gpa.dupe(u8, root_real) catch {
-        for (owned_files) |s| gpa.free(s);
-        gpa.free(owned_files);
-        return;
-    };
-
-    config_files_mutex.lockUncancelable(io);
-    defer config_files_mutex.unlock(io);
-    if (config_files_by_root.fetchRemove(key)) |kv| {
-        gpa.free(kv.key);
-        for (kv.value) |s| gpa.free(s);
-        gpa.free(kv.value);
-    }
-    config_files_by_root.put(gpa, key, owned_files) catch {
-        gpa.free(key);
-        for (owned_files) |s| gpa.free(s);
-        gpa.free(owned_files);
-    };
+    config.recordConfigFilesRead(io, root_real, files);
 }
 
 fn configFilesFor(io: Io, root_real: []const u8) []const []const u8 {
-    config_files_mutex.lockUncancelable(io);
-    defer config_files_mutex.unlock(io);
-    return config_files_by_root.get(root_real) orelse &.{};
+    return config.configFilesFor(io, root_real);
 }
 
-/// Test-only: clears the record so one test's writes cannot leak into another's assertions (the
-/// record is server-wide `pub var` state, same shape `install_prefix` below already needs a seam
-/// for). Never called outside a test.
+/// Test-only: clears the record so one test's writes cannot leak into another's assertions. Never
+/// called outside a test.
 fn resetConfigFilesRecordForTest(io: Io) void {
-    const gpa = std.heap.page_allocator;
-    config_files_mutex.lockUncancelable(io);
-    defer config_files_mutex.unlock(io);
-    var it = config_files_by_root.iterator();
-    while (it.next()) |kv| {
-        gpa.free(kv.key_ptr.*);
-        for (kv.value_ptr.*) |s| gpa.free(s);
-        gpa.free(kv.value_ptr.*);
-    }
-    config_files_by_root.clearAndFree(gpa);
+    config.resetConfigFilesRecordForTest(io);
 }
 
 fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
@@ -234,4 +188,66 @@ test "server_tools: server_info(root) lists the config file(s) the last call aga
     defer gpa.free(other);
     const other_info = serverInfoHandler({}, gpa, io, arena, .{ .root = other }, undefined);
     try testing.expect(std.mem.indexOf(u8, other_info.text, "\"config_files_read\":[]") != null);
+}
+
+fn runGitForTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    defer testing.allocator.free(r.stdout);
+    defer testing.allocator.free(r.stderr);
+    const ok = switch (r.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("git command failed (argv len {d}): {s}\n", .{ argv.len, r.stderr });
+        return error.GitCommandFailed;
+    }
+}
+
+test "server_tools + git_tools: server_info(root) lists the .workbench.json a git_commit call itself read against that root, and a root with no config lists none" {
+    // This is the seam this task built: `git_tools.zig`'s `git_commit` (a SEPARATE build module
+    // from `server_tools.zig`'s own) now routes its config read through `config.zig`'s shared
+    // `loadProjectConfigForRoot`/record rather than `server_tools.zig`'s own (module-local) state,
+    // so a `git_commit` call's config read shows up in `server_info(root)` exactly as an `edt_*`
+    // call's already does.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try runGitForTest(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
+    try runGitForTest(tmp.dir, io, &.{ "git", "config", "user.email", "server-tools-test@example.com" });
+    try runGitForTest(tmp.dir, io, &.{ "git", "config", "user.name", "server tools test" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
+    try runGitForTest(tmp.dir, io, &.{ "git", "add", "README" });
+    try runGitForTest(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = try gpa.dupe(u8, buf[0..n]);
+    defer gpa.free(root);
+
+    defer resetConfigFilesRecordForTest(io);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // No `.workbench.json` yet: server_info(root) reports none.
+    const before = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
+    try testing.expect(!before.is_error);
+    try testing.expect(std.mem.indexOf(u8, before.text, "\"config_files_read\":[]") != null);
+
+    // Add and commit a `.workbench.json` through `git_tools.gitCommit` itself.
+    try tmp.dir.writeFile(io, .{ .sub_path = config.project_config_filename, .data = "{}" });
+    const commit = try git_tools.gitCommit(gpa, io, arena, .{
+        .root = root,
+        .message = "add .workbench.json",
+        .paths = &.{config.project_config_filename},
+    });
+    try testing.expect(commit == .ok);
+
+    const after = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
+    try testing.expect(!after.is_error);
+    try testing.expect(std.mem.indexOf(u8, after.text, config.project_config_filename) != null);
 }
