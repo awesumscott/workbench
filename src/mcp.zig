@@ -16,8 +16,9 @@
 //!
 //! **The tool table is the schema.** A caller supplies a comptime-typed argument struct per tool
 //! (`def`); `schemaFor` derives its JSON Schema by reflection -- a field with no default value is
-//! required, `?T`/a defaulted field is optional -- so a tool's accepted shape and its advertised
-//! schema cannot drift apart. A call parses its `arguments` object with `parseArgsStrict`, a
+//! required, a defaulted field is optional, a `?T` also accepts `null`, and a `union(enum)` is a
+//! `oneOf` over its externally tagged forms (`unionSchema`) -- so a tool's accepted shape and its
+//! advertised schema cannot drift apart. A call parses its `arguments` object with `parseArgsStrict`, a
 //! comptime-generated walk of `Args` against the raw `std.json.Value` that mirrors `schemaFor`'s
 //! own reflection (finding 22, 01M2JFWYJ) rather than `std.json.parseFromValue`: an enum accepts
 //! only its tag strings (never an integer), a non-optional field never accepts `null`, and an
@@ -189,10 +190,11 @@ pub fn Tool(comptime Ctx: type) type {
 }
 
 /// Builds one `Tool(Ctx)` from a typed handler. `Args` must be a plain struct (nesting allowed);
-/// supported field types are `bool`, any integer, `[]const u8`, an enum (rendered as a JSON string
-/// enum), an optional of any supported type, a slice of any supported type, or another such struct.
-/// Anything else is a compile error naming the offending type, since a schema this module cannot
-/// express for a type it also cannot parse would silently disagree with itself.
+/// supported field types are `bool`, any integer, a float, `[]const u8`, an enum (rendered as a JSON
+/// string enum), an optional of any supported type (which also accepts JSON `null`), a slice of any
+/// supported type, another such struct, or a `union(enum)` of supported payloads (wire forms:
+/// `unionSchema`). Anything else is a compile error naming the offending type, since a schema this
+/// module cannot express for a type it also cannot parse would silently disagree with itself.
 pub fn def(
     comptime Ctx: type,
     comptime Args: type,
@@ -226,6 +228,8 @@ pub fn def(
 
 /// The JSON Schema `def` derives for `Args`. Exported so a caller can assert its own schema
 /// expectations directly, or build a tool table entry by hand for a shape `def` cannot express.
+/// Built only from `++`-joined single-line literals and `escapeJson`'d names, so it never carries a
+/// raw newline byte (`tools/list` splices it into one JSON-RPC line unre-encoded).
 pub fn schemaFor(comptime Args: type) []const u8 {
     return comptime objectSchema(Args);
 }
@@ -249,9 +253,13 @@ fn escapeJson(comptime s: []const u8) []const u8 {
 fn typeSchema(comptime T: type) []const u8 {
     return switch (@typeInfo(T)) {
         .bool => "{\"type\":\"boolean\"}",
-        .int => "{\"type\":\"integer\"}",
+        // The width's range is advertised because `parseValue` enforces it.
+        .int => std.fmt.comptimePrint("{{\"type\":\"integer\",\"minimum\":{d},\"maximum\":{d}}}", .{ std.math.minInt(T), std.math.maxInt(T) }),
         .float => "{\"type\":\"number\"}",
-        .optional => |o| typeSchema(o.child),
+        // `parseValue` takes JSON `null` for any optional, so the schema says so: without the null
+        // arm a `?T` field with no default -- required to appear, and `null` its only way to say
+        // "none" -- would advertise no value a caller could send for "none".
+        .optional => |o| "{\"anyOf\":[" ++ typeSchema(o.child) ++ ",{\"type\":\"null\"}]}",
         .@"enum" => |e| blk: {
             var s: []const u8 = "{\"type\":\"string\",\"enum\":[";
             inline for (e.fields, 0..) |f, i| {
@@ -266,8 +274,141 @@ fn typeSchema(comptime T: type) []const u8 {
             @compileError("mcp.schemaFor: unsupported pointer type " ++ @typeName(T));
         },
         .@"struct" => objectSchema(T),
+        .@"union" => unionSchema(T),
         else => @compileError("mcp.schemaFor: unsupported argument type " ++ @typeName(T)),
     };
+}
+
+// ── tagged unions: one wire representation, read by both the schema and the parser ───────────────
+// A `union(enum)` is EXTERNALLY tagged, std.json's own representation: `{"<tag>": <payload>}`, an
+// object with exactly one key. Two refinements keep common shapes short, each a pure function of the
+// type so `unionSchema` and `parseUnion` read the same facts:
+//
+//   * a `void` variant is its bare tag string (`"start"`, not std.json's `{"start":{}}`), so a union
+//     of only void variants has exactly an enum's wire shape;
+//   * a union may name ONE variant as its untagged form with `pub const mcp_untagged = .<tag>;`, whose
+//     payload is then written bare (`"verbatim"` beside `{"path": "/abs"}`). That payload may not be
+//     an object-shaped type (a struct or union) or an optional, and the union may then have no void
+//     variant, so every JSON value still selects at most one variant: an object is always a tagged
+//     form, and a non-object is always the untagged or a void form, never both.
+//
+// Rejected: an internal discriminator (`{"kind": "<tag>", ...payload}`). It cannot carry a non-struct
+// payload without inventing a field name for it, and exe_run's ruled contract (docs/server.md: an
+// argument is "a string, passed verbatim, or `{path: ...}`") is already the external form.
+
+/// The name of `T`'s untagged variant (`mcp_untagged`), or null.
+fn untaggedName(comptime T: type) ?[]const u8 {
+    if (!@hasDecl(T, "mcp_untagged")) return null;
+    return @tagName(T.mcp_untagged);
+}
+
+const VariantForm = enum { void_string, untagged, keyed };
+
+/// How variant `name` of `T` is written. Also the one place a union this representation cannot keep
+/// unambiguous is refused, as a compile error naming the type.
+fn variantForm(comptime T: type, comptime name: []const u8) VariantForm {
+    const info = @typeInfo(T).@"union";
+    if (info.tag_type == null) @compileError("mcp: bare union " ++ @typeName(T) ++ " has no wire form; declare it union(enum)");
+    const untagged = untaggedName(T);
+    if (untagged) |u| {
+        var found = false;
+        for (info.fields) |f| {
+            if (f.type == void) @compileError("mcp: union " ++ @typeName(T) ++ " declares mcp_untagged, so its void variant ." ++ f.name ++ " could not be told from the untagged payload");
+            if (std.mem.eql(u8, f.name, u)) {
+                found = true;
+                switch (@typeInfo(f.type)) {
+                    .@"struct", .@"union", .optional => @compileError("mcp: " ++ @typeName(T) ++ ".mcp_untagged names ." ++ u ++ ", whose payload " ++ @typeName(f.type) ++ " is object-shaped or nullable and so could not be told from a tagged form"),
+                    else => {},
+                }
+            }
+        }
+        if (!found) @compileError("mcp: " ++ @typeName(T) ++ ".mcp_untagged names ." ++ u ++ ", which is not a variant");
+    }
+    for (info.fields) |f| {
+        if (!std.mem.eql(u8, f.name, name)) continue;
+        if (f.type == void) return .void_string;
+        if (untagged != null and std.mem.eql(u8, untagged.?, name)) return .untagged;
+        return .keyed;
+    }
+    @compileError("mcp: " ++ @typeName(T) ++ " has no variant ." ++ name);
+}
+
+/// `"a", "b"` over the variants of `T` written in `form`.
+fn variantList(comptime T: type, comptime form: VariantForm) []const u8 {
+    var s: []const u8 = "";
+    for (@typeInfo(T).@"union".fields) |f| {
+        if (variantForm(T, f.name) != form) continue;
+        if (s.len != 0) s = s ++ ", ";
+        s = s ++ "\"" ++ f.name ++ "\"";
+    }
+    return s;
+}
+
+/// What a JSON value of type `T` looks like, in words, for a union's refusal message.
+fn kindPhrase(comptime T: type) []const u8 {
+    return switch (@typeInfo(T)) {
+        .bool => "a boolean",
+        .int => "an integer",
+        .float => "a number",
+        .@"enum" => "one of " ++ enumTagList(T),
+        .pointer => |p| if (p.child == u8) "a string" else "an array",
+        else => @compileError("mcp: no kind phrase for " ++ @typeName(T)),
+    };
+}
+
+/// Every form `T` accepts, in words: `one of "start", "end", or an object with exactly one key, one
+/// of "offset"`.
+fn unionExpectation(comptime T: type) []const u8 {
+    var parts: []const u8 = "";
+    const voids = variantList(T, .void_string);
+    if (voids.len != 0) parts = "one of " ++ voids;
+    if (untaggedName(T)) |u| {
+        parts = kindPhrase(@FieldType(T, u));
+    }
+    const keyed = variantList(T, .keyed);
+    if (keyed.len != 0) {
+        if (parts.len != 0) parts = parts ++ ", or ";
+        parts = parts ++ "an object with exactly one key, one of " ++ keyed;
+    }
+    return parts;
+}
+
+/// `oneOf` over `T`'s variant forms (`variantForm`): one string-enum entry for every void variant
+/// together, the untagged payload's own schema, and per keyed variant an object whose single required
+/// property is the tag. The entries are pairwise exclusive (distinct JSON kinds, or objects each
+/// requiring a different sole key), so `oneOf` states exactly what `parseUnion` accepts.
+fn unionSchema(comptime T: type) []const u8 {
+    const info = @typeInfo(T).@"union";
+    var entries: []const u8 = "";
+    var count: usize = 0;
+    var voids_emitted = false;
+    for (info.fields) |f| {
+        var entry: []const u8 = "";
+        switch (variantForm(T, f.name)) {
+            .void_string => {
+                if (voids_emitted) continue;
+                voids_emitted = true;
+                var tags: []const u8 = "";
+                for (info.fields) |g| {
+                    if (g.type != void) continue;
+                    if (tags.len != 0) tags = tags ++ ",";
+                    tags = tags ++ "\"" ++ escapeJson(g.name) ++ "\"";
+                }
+                entry = "{\"type\":\"string\",\"enum\":[" ++ tags ++ "]}";
+            },
+            .untagged => entry = typeSchema(f.type),
+            .keyed => {
+                const key = "\"" ++ escapeJson(f.name) ++ "\"";
+                entry = "{\"type\":\"object\",\"properties\":{" ++ key ++ ":" ++ typeSchema(f.type) ++ "},\"required\":[" ++ key ++ "],\"additionalProperties\":false}";
+            },
+        }
+        if (count != 0) entries = entries ++ ",";
+        entries = entries ++ entry;
+        count += 1;
+    }
+    if (count == 0) @compileError("mcp: union " ++ @typeName(T) ++ " has no variants");
+    if (count == 1) return entries;
+    return "{\"oneOf\":[" ++ entries ++ "]}";
 }
 
 fn objectSchema(comptime T: type) []const u8 {
@@ -428,8 +569,75 @@ fn parseValue(comptime T: type, arena: Allocator, path: []const u8, value: Value
             @compileError("mcp.parseValue: unsupported pointer type " ++ @typeName(T));
         },
         .@"struct" => return parseStruct(T, arena, path, value),
+        .@"union" => return parseUnion(T, arena, path, value),
         else => @compileError("mcp.parseValue: unsupported argument type " ++ @typeName(T)),
     }
+}
+
+/// True when `value` is the JSON kind `T` parses from, so a mismatch on a union's untagged payload is
+/// refused with the union's whole expectation rather than just the payload's own.
+fn kindMatches(comptime T: type, value: Value) bool {
+    return switch (@typeInfo(T)) {
+        .bool => value == .bool,
+        .int => value == .integer,
+        .float => value == .integer or value == .float,
+        .@"enum" => value == .string,
+        .pointer => |p| if (p.child == u8) value == .string else value == .array,
+        else => @compileError("mcp: no JSON kind for " ++ @typeName(T)),
+    };
+}
+
+/// Parses one JSON `value` as the `union(enum)` `T`, per the forms `unionSchema` advertises
+/// (`variantForm`). An object must have exactly one key -- none is a missing tag, two or more is
+/// refused, a key naming no keyed variant is an unknown tag -- and its value is walked by `parseValue`
+/// under `path.<tag>`, so a payload key foreign to the chosen variant is `parseStruct`'s own "unknown
+/// field" at `path.<tag>.<key>`. A string names a void variant; any other non-object is the untagged
+/// variant's payload. A form used for the wrong variant (`{"start": {}}` for a void one, `"offset"`
+/// for a keyed one) is refused saying which form that variant takes.
+fn parseUnion(comptime T: type, arena: Allocator, path: []const u8, value: Value) Allocator.Error!ParseResult(T) {
+    const info = @typeInfo(T).@"union";
+    const expectation = comptime unionExpectation(T);
+    const keyed = comptime variantList(T, .keyed);
+    if (value == .object) {
+        const obj = value.object;
+        if (keyed.len == 0) return .{ .err = try errAt(arena, path, "expected {s}, got an object", .{expectation}) };
+        if (obj.count() == 0) return .{ .err = try errAt(arena, path, "missing variant tag: expected exactly one key, one of {s}", .{keyed}) };
+        if (obj.count() > 1) return .{ .err = try errAt(arena, path, "expected exactly one variant key, one of {s}, got {d} keys", .{ keyed, obj.count() }) };
+        var it = obj.iterator();
+        const kv = it.next().?;
+        const tag_path = try childPath(arena, path, kv.key_ptr.*);
+        inline for (info.fields) |f| {
+            if (std.mem.eql(u8, f.name, kv.key_ptr.*)) {
+                switch (comptime variantForm(T, f.name)) {
+                    .void_string => return .{ .err = try errAt(arena, tag_path, "\"{s}\" takes no payload; write it as the string \"{s}\"", .{ f.name, f.name }) },
+                    .untagged => return .{ .err = try errAt(arena, tag_path, "\"{s}\" is written bare, never as a key; expected {s}", .{ f.name, expectation }) },
+                    .keyed => return switch (try parseValue(f.type, arena, tag_path, kv.value_ptr.*)) {
+                        .ok => |v| .{ .ok = @unionInit(T, f.name, v) },
+                        .err => |e| .{ .err = e },
+                    },
+                }
+            }
+        }
+        return .{ .err = try errAt(arena, tag_path, "unknown variant tag; expected one of {s}", .{keyed}) };
+    }
+    if (value == .string and comptime variantList(T, .void_string).len != 0) {
+        inline for (info.fields) |f| {
+            if (std.mem.eql(u8, f.name, value.string)) {
+                switch (comptime variantForm(T, f.name)) {
+                    .void_string => return .{ .ok = @unionInit(T, f.name, {}) },
+                    else => return .{ .err = try errAt(arena, path, "\"{s}\" carries a payload; write it as {{\"{s}\": ...}}", .{ f.name, f.name }) },
+                }
+            }
+        }
+    }
+    if (comptime untaggedName(T)) |u| {
+        const P = @FieldType(T, u);
+        if (kindMatches(P, value)) return switch (try parseValue(P, arena, path, value)) {
+            .ok => |v| .{ .ok = @unionInit(T, u, v) },
+            .err => |e| .{ .err = e },
+        };
+    }
+    return .{ .err = try errAt(arena, path, "expected {s}, got {s}", .{ expectation, try describeValue(arena, value) }) };
 }
 
 /// Parses one JSON object `value` as `T`, per `path`. A field present in the JSON (even as
@@ -437,12 +645,21 @@ fn parseValue(comptime T: type, arena: Allocator, path: []const u8, value: Value
 /// when it has one, or refuses "missing required field" when it does not -- the SAME
 /// `f.default_value_ptr == null` test `objectSchema` uses to decide `required` (finding 13,
 /// 01M2JCA4H), so a field's requiredness can never disagree between the advertised schema and what
-/// this parser actually enforces. After every known field is placed, any JSON key that named none
-/// of `T`'s fields refuses "unknown field" -- `additionalProperties: false`'s enforcement.
+/// this parser actually enforces. Any JSON key that names none of `T`'s fields refuses "unknown
+/// field" -- `additionalProperties: false`'s enforcement -- and is checked FIRST, since a misspelt or
+/// outdated key is usually why a required field is missing, and the key is the thing to name.
 fn parseStruct(comptime T: type, arena: Allocator, path: []const u8, value: Value) Allocator.Error!ParseResult(T) {
     if (value != .object) return .{ .err = try errAt(arena, path, "expected an object, got {s}", .{try describeValue(arena, value)}) };
     const obj = value.object;
     const info = @typeInfo(T).@"struct";
+    var it = obj.iterator();
+    outer: while (it.next()) |kv| {
+        inline for (info.fields) |f| {
+            if (std.mem.eql(u8, f.name, kv.key_ptr.*)) continue :outer;
+        }
+        const bad_path = try childPath(arena, path, kv.key_ptr.*);
+        return .{ .err = try errAt(arena, bad_path, "unknown field", .{}) };
+    }
     var result: T = undefined;
     inline for (info.fields) |f| {
         const field_path = try childPath(arena, path, f.name);
@@ -457,14 +674,6 @@ fn parseStruct(comptime T: type, arena: Allocator, path: []const u8, value: Valu
         } else {
             return .{ .err = try errAt(arena, field_path, "missing required field", .{}) };
         }
-    }
-    var it = obj.iterator();
-    outer: while (it.next()) |kv| {
-        inline for (info.fields) |f| {
-            if (std.mem.eql(u8, f.name, kv.key_ptr.*)) continue :outer;
-        }
-        const bad_path = try childPath(arena, path, kv.key_ptr.*);
-        return .{ .err = try errAt(arena, bad_path, "unknown field", .{}) };
     }
     return .{ .ok = result };
 }
@@ -1329,7 +1538,10 @@ test "mcp: tools/list derives the schema from the handler's argument struct" {
     const props = schema.get("properties").?.object;
     try testing.expectEqualStrings("string", props.get("text").?.object.get("type").?.string);
     try testing.expectEqualStrings("boolean", props.get("loud").?.object.get("type").?.string);
-    try testing.expectEqualStrings("integer", props.get("count").?.object.get("type").?.string);
+    // `count: ?i64 = null` -- nullable, since the parser takes an explicit `null` for it.
+    const count = props.get("count").?.object.get("anyOf").?.array.items;
+    try testing.expectEqualStrings("integer", count[0].object.get("type").?.string);
+    try testing.expectEqualStrings("null", count[1].object.get("type").?.string);
     const required = schema.get("required").?.array.items;
     try testing.expectEqual(@as(usize, 1), required.len);
     try testing.expectEqualStrings("text", required[0].string);
@@ -1539,6 +1751,16 @@ test "parseArgsStrict: an unknown TOP-LEVEL field is refused, naming it" {
     , "bogus: unknown field");
 }
 
+test "parseArgsStrict: a misspelt key is named as unknown, not reported as the required field it was meant to be" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"necesary":null}
+    , "necesary: unknown field");
+    // Paired positive: with no stray key, the same omission is still "missing required field".
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1}
+    , "necessary: missing required field");
+}
+
 test "parseArgsStrict: an unknown NESTED field is refused, naming its dotted path" {
     try expectStrictErr(StrictArgs,
         \\{"nested":{"kind":"alpha","bogus":1},"id":"x","count":1,"necessary":null}
@@ -1620,6 +1842,274 @@ test "parseArgsStrict: a non-object top-level `arguments` value is refused with 
         .ok => return error.TestUnexpectedResult,
         .err => |msg| try testing.expectEqualStrings("expected an object, got 5", msg),
     }
+}
+
+// ── tagged unions, and schema/parser agreement ────────────────────────────────────────────────────
+
+/// Every union form at once: void variants (`start`, `end`) beside a keyed one (`offset`); an
+/// untagged string beside a keyed string (`text`/`path`, exe_run's argument shape); and keyed struct
+/// and slice payloads (`exits`/`line`/`any`), nested inside optionals and slices.
+const UnionFrom = union(enum) { start, end, offset: u64 };
+
+const UnionArg = union(enum) {
+    text: []const u8,
+    path: []const u8,
+    pub const mcp_untagged = .text;
+};
+
+const UnionCondition = union(enum) {
+    exits: struct { pid: i32, start_time: ?u64 = null },
+    line: struct { path: []const u8, from: UnionFrom },
+    any: []const UnionArg,
+};
+
+const UnionArgs = struct {
+    cond: UnionCondition,
+    args: []const UnionArg = &.{},
+    from: ?UnionFrom = null,
+};
+
+/// A JSON Schema validator for exactly the keywords `schemaFor` emits (`type`, `enum`, `minimum`,
+/// `maximum`, `properties`, `required`, `additionalProperties`, `items`, `oneOf`, `anyOf`) -- written
+/// against the JSON Schema meaning of each, never against `parseValue`, so the agreement tests below
+/// compare two independent readings of one type. An unknown keyword fails the test rather than being
+/// ignored, so a new emitted keyword cannot silently go unchecked.
+fn schemaAccepts(schema: Value, v: Value) error{UnknownSchemaKeyword}!bool {
+    const s = schema.object;
+    var it = s.iterator();
+    while (it.next()) |kv| {
+        const known = [_][]const u8{ "type", "enum", "minimum", "maximum", "properties", "required", "additionalProperties", "items", "oneOf", "anyOf" };
+        for (known) |k| {
+            if (std.mem.eql(u8, k, kv.key_ptr.*)) break;
+        } else return error.UnknownSchemaKeyword;
+    }
+    if (s.get("oneOf")) |alts| {
+        var n: usize = 0;
+        for (alts.array.items) |a| {
+            if (try schemaAccepts(a, v)) n += 1;
+        }
+        if (n != 1) return false;
+    }
+    if (s.get("anyOf")) |alts| {
+        var any = false;
+        for (alts.array.items) |a| {
+            if (try schemaAccepts(a, v)) any = true;
+        }
+        if (!any) return false;
+    }
+    if (s.get("type")) |t| {
+        const ty = t.string;
+        const ok = if (std.mem.eql(u8, ty, "object")) v == .object else if (std.mem.eql(u8, ty, "array")) v == .array else if (std.mem.eql(u8, ty, "string")) v == .string else if (std.mem.eql(u8, ty, "integer")) v == .integer else if (std.mem.eql(u8, ty, "number")) (v == .integer or v == .float) else if (std.mem.eql(u8, ty, "boolean")) v == .bool else if (std.mem.eql(u8, ty, "null")) v == .null else return error.UnknownSchemaKeyword;
+        if (!ok) return false;
+    }
+    if (s.get("enum")) |e| {
+        if (v != .string) return false;
+        for (e.array.items) |m| {
+            if (std.mem.eql(u8, m.string, v.string)) break;
+        } else return false;
+    }
+    if (v == .integer) {
+        const bound = struct {
+            fn of(b: Value) i128 {
+                return switch (b) {
+                    .integer => |n| n,
+                    .number_string => |ns| std.fmt.parseInt(i128, ns, 10) catch unreachable,
+                    else => unreachable,
+                };
+            }
+        };
+        if (s.get("minimum")) |m| if (v.integer < bound.of(m)) return false;
+        if (s.get("maximum")) |m| if (v.integer > bound.of(m)) return false;
+    }
+    if (v == .object) {
+        const props = if (s.get("properties")) |p| p.object else null;
+        if (s.get("required")) |req| for (req.array.items) |r| {
+            if (v.object.get(r.string) == null) return false;
+        };
+        var vit = v.object.iterator();
+        while (vit.next()) |kv| {
+            const sub = if (props) |p| p.get(kv.key_ptr.*) else null;
+            if (sub) |sch| {
+                if (!try schemaAccepts(sch, kv.value_ptr.*)) return false;
+            } else if (s.get("additionalProperties")) |ap| {
+                if (ap == .bool and !ap.bool) return false;
+            }
+        }
+    }
+    if (v == .array) if (s.get("items")) |items| for (v.array.items) |item| {
+        if (!try schemaAccepts(items, item)) return false;
+    };
+    return true;
+}
+
+/// For each of `accepted` and `refused`: `schemaFor(Args)` and `parseArgsStrict(Args)` must give the
+/// same verdict, and that verdict must be the listed one -- so a case where the two agree only by
+/// both being wrong fails too.
+fn expectAgreement(comptime Args: type, accepted: []const []const u8, refused: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schema = try std.json.parseFromSliceLeaky(Value, arena, schemaFor(Args), .{});
+    for ([_][]const []const u8{ accepted, refused }, [_]bool{ true, false }) |cases, want| {
+        for (cases) |json| {
+            const instance = try std.json.parseFromSliceLeaky(Value, arena, json, .{});
+            const by_schema = try schemaAccepts(schema, instance);
+            const by_parser = try parseArgsStrict(Args, arena, instance) == .ok;
+            if (by_schema != want or by_parser != want) {
+                std.debug.print("disagreement on {s}: want {}, schema says {}, parser says {}\n", .{ json, want, by_schema, by_parser });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "schemaFor/parseArgsStrict agree over a union-bearing Args type: every accepted form, and every refused one (unknown tag, missing tag, foreign payload key, wrong form)" {
+    try expectAgreement(UnionArgs, &.{
+        \\{"cond":{"exits":{"pid":5}}}
+        ,
+        \\{"cond":{"exits":{"pid":5,"start_time":null}}}
+        ,
+        \\{"cond":{"line":{"path":"/x","from":"start"}},"from":"end"}
+        ,
+        \\{"cond":{"line":{"path":"/x","from":{"offset":7}}},"args":["a",{"path":"/p"}]}
+        ,
+        \\{"cond":{"any":["a",{"path":"/b"}]},"from":null}
+        ,
+        \\{"cond":{"any":[]},"from":{"offset":0}}
+    }, &.{
+        \\{"cond":{}}
+        ,
+        \\{"cond":{"exits":{"pid":5},"line":{"path":"/x","from":"end"}}}
+        ,
+        \\{"cond":{"bogus":{"pid":5}}}
+        ,
+        \\{"cond":{"exits":{"pid":5,"path":"/x"}}}
+        ,
+        \\{"cond":{"exits":{}}}
+        ,
+        \\{"cond":"exits"}
+        ,
+        \\{"cond":null}
+        ,
+        \\{"cond":{"line":{"path":"/x","from":{"start":{}}}}}
+        ,
+        \\{"cond":{"line":{"path":"/x","from":"offset"}}}
+        ,
+        \\{"cond":{"line":{"path":"/x","from":"middle"}}}
+        ,
+        \\{"cond":{"line":{"path":"/x","from":{"offset":-1}}}}
+        ,
+        \\{"cond":{"exits":{"pid":5}},"args":[42]}
+        ,
+        \\{"cond":{"exits":{"pid":5}},"args":[{"text":"a"}]}
+        ,
+        \\{"cond":{"exits":{"pid":5}},"args":[{"path":5}]}
+        ,
+        \\{"cond":{"exits":{"pid":5}},"args":[{"path":"/a","text":"b"}]}
+        ,
+        \\{"cond":{"exits":{"pid":3000000000}}}
+        ,
+        \\{"cond":{"exits":{"pid":5}},"extra":1}
+    });
+}
+
+test "schemaFor/parseArgsStrict agree over StrictArgs too: a nullable required field, and an int width's range, are advertised exactly as enforced" {
+    try expectAgreement(StrictArgs, &.{
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"necessary":null}
+        ,
+        \\{"nested":{"kind":"beta","depth":255},"id":"x","count":65535,"necessary":5,"extra":null}
+    }, &.{
+        \\{"nested":{"kind":"alpha"},"id":"x","count":70000,"necessary":null}
+        ,
+        \\{"nested":{"kind":"alpha","depth":-1},"id":"x","count":1,"necessary":null}
+        ,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1}
+        ,
+        \\{"nested":{"kind":"alpha"},"id":null,"count":1,"necessary":null}
+    });
+}
+
+test "schemaFor: a union-bearing schema is a oneOf per union, carries no raw newline, and every union site is additionalProperties:false" {
+    const schema_json = schemaFor(UnionArgs);
+    try testing.expect(std.mem.indexOfScalar(u8, schema_json, '\n') == null);
+    const parsed = try std.json.parseFromSlice(Value, testing.allocator, schema_json, .{});
+    defer parsed.deinit();
+    const props = parsed.value.object.get("properties").?.object;
+
+    const cond = props.get("cond").?.object.get("oneOf").?.array.items;
+    try testing.expectEqual(@as(usize, 3), cond.len);
+    for (cond, [_][]const u8{ "exits", "line", "any" }) |entry, tag| {
+        try testing.expectEqualStrings("object", entry.object.get("type").?.string);
+        try testing.expectEqualStrings(tag, entry.object.get("required").?.array.items[0].string);
+        try testing.expect(!entry.object.get("additionalProperties").?.bool);
+    }
+
+    const args = props.get("args").?.object.get("items").?.object.get("oneOf").?.array.items;
+    try testing.expectEqual(@as(usize, 2), args.len);
+    try testing.expectEqualStrings("string", args[0].object.get("type").?.string); // untagged, bare
+
+    // `from: ?UnionFrom`: nullable, and the void variants share ONE string-enum entry.
+    const from = props.get("from").?.object.get("anyOf").?.array.items;
+    const from_forms = from[0].object.get("oneOf").?.array.items;
+    try testing.expectEqual(@as(usize, 2), from_forms.len);
+    try testing.expectEqual(@as(usize, 2), from_forms[0].object.get("enum").?.array.items.len);
+    try testing.expectEqualStrings("null", from[1].object.get("type").?.string);
+}
+
+test "parseArgsStrict: a union parses each of its forms to the right variant" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = switch (try parseJsonStrict(UnionArgs, arena,
+        \\{"cond":{"line":{"path":"/x","from":{"offset":7}}},"args":["a",{"path":"/p"}],"from":"end"}
+    )) {
+        .ok => |v| v,
+        .err => |e| {
+            std.debug.print("unexpected refusal: {s}\n", .{e});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expectEqualStrings("/x", parsed.cond.line.path);
+    try testing.expectEqual(@as(u64, 7), parsed.cond.line.from.offset);
+    try testing.expectEqualStrings("a", parsed.args[0].text);
+    try testing.expectEqualStrings("/p", parsed.args[1].path);
+    try testing.expect(parsed.from.? == .end);
+}
+
+test "parseArgsStrict: each union refusal names the JSON path it happened at" {
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{}}
+    , "cond: missing variant tag: expected exactly one key, one of \"exits\", \"line\", \"any\"");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"exits":{"pid":5},"any":[]}}
+    , "cond: expected exactly one variant key, one of \"exits\", \"line\", \"any\", got 2 keys");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"bogus":{}}}
+    , "cond.bogus: unknown variant tag; expected one of \"exits\", \"line\", \"any\"");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"exits":{"pid":5,"path":"/x"}}}
+    , "cond.exits.path: unknown field");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":"exits"}
+    , "cond: expected an object with exactly one key, one of \"exits\", \"line\", \"any\", got \"exits\"");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"line":{"path":"/x","from":{"start":{}}}}}
+    , "cond.line.from.start: \"start\" takes no payload; write it as the string \"start\"");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"line":{"path":"/x","from":"offset"}}}
+    , "cond.line.from: \"offset\" carries a payload; write it as {\"offset\": ...}");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"line":{"path":"/x","from":"middle"}}}
+    , "cond.line.from: expected one of \"start\", \"end\", or an object with exactly one key, one of \"offset\", got \"middle\"");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"any":[{"text":"a"}]}}
+    , "cond.any[0].text: \"text\" is written bare, never as a key; expected a string, or an object with exactly one key, one of \"path\"");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"exits":{"pid":5}},"args":["a",42]}
+    , "args[1]: expected a string, or an object with exactly one key, one of \"path\", got 42");
+    try expectStrictErr(UnionArgs,
+        \\{"cond":{"exits":{"pid":5}},"args":[{"path":5}]}
+    , "args[0].path: expected a string, got 5");
 }
 
 fn strictNoopHandler(ctx: void, gpa: Allocator, io: Io, arena: Allocator, args: StrictArgs, cancel: *const Cancel) Outcome {

@@ -5,20 +5,13 @@
 //! Windows PE and returns `{exit_code, stdout, stderr, truncated, timed_out, cancelled, duration_ms,
 //! env_passed, still_running_windows_pids}`. `tool_table` is registered by `registry.zig`.
 //!
-//! **Why this tool is built BY HAND, not through `mcp.def`.** `docs/server.md` rules the wire
-//! shape: an `args` element or `env` value is either a bare string (verbatim) or `{path: "<absolute
-//! Linux path>"}` (translated via `wslpath -w`) -- a caller-visible UNION of two JSON shapes per
-//! array element. `mcp.def`'s comptime schema derivation cannot describe a tagged union (its own
-//! doc comment: "supported field types are bool, any integer, `[]const u8`, an enum, an optional,
-//! a slice, or another such struct" -- a union is none of those), so this tool's schema and its
-//! `call` are written directly, the same escape hatch `mcp.schemaFor`'s doc comment names ("build a
-//! tool table entry by hand for a shape `def` cannot express") and the one `edt`'s own tools use.
-//! `parseExeRunArgs` below walks the raw `std.json.Value` itself rather than reinterpreting the
-//! wire contract into something `def` could derive (e.g. `wait_tools.EnvEntry`'s `is_path: bool`
-//! flag shape) -- the doc's literal `{path: ...}` tagging is what a caller and this module's own
-//! tests were written against, and narrowing it to fit `def` would be redefining the ruled shape to
-//! fit the tool rather than building the tool the doc rules (`CLAUDE.md`, "'THIS SLICE' IS A
-//! SCOPE-OUT WEARING SEQUENCING'S CLOTHES").
+//! **Built through `mcp.def`, so its schema and its parser are one type.** `docs/server.md` rules the
+//! wire shape: an `args` element or `env` value is either a bare string (verbatim) or `{path:
+//! "<absolute Linux path>"}` (translated via `wslpath -w`). That is `ArgValue`, a `union(enum)` whose
+//! `text` variant is `mcp`'s untagged form and whose `path` variant is its keyed form, so the
+//! advertised `oneOf` and the strict parser's refusals both come from `ExeRunArgs` itself. What a type
+//! cannot say -- an absolute path, a valid env key, the timeout cap -- `validate` refuses after
+//! parsing, naming the same JSON path the parser would.
 //!
 //! **Path translation only through `{path: ...}`.** A bare string is passed to the Windows process
 //! completely verbatim, never inspected for whether it "looks like" a path -- the same invariant
@@ -86,9 +79,34 @@ pub const ExeRunResult = struct {
     still_running_windows_pids: []const i64 = &.{},
 };
 
-// ---- manual JSON parsing (the union-shaped args/env values `mcp.def` cannot derive) --------------
+// ---- arguments: shape from `ExeRunArgs` (via `mcp.def`), then what a type cannot say (`validate`) --
 
-const ParsedArgs = struct {
+/// One `args` element or `env` value (`docs/server.md` exe_run): a bare JSON string, passed verbatim,
+/// or `{"path": "<absolute Linux path>"}`, translated by `wslpath -w`.
+pub const ArgValue = union(enum) {
+    /// Passed to the Windows process byte for byte, never inspected for looking like a path.
+    text: []const u8,
+    path: []const u8,
+
+    pub const mcp_untagged = .text;
+};
+
+pub const EnvEntry = struct {
+    key: []const u8,
+    value: ArgValue,
+};
+
+pub const ExeRunArgs = struct {
+    exe: []const u8,
+    args: []const ArgValue = &.{},
+    cwd: ?[]const u8 = null,
+    env: []const EnvEntry = &.{},
+    timeout_s: f64,
+    stdout_max_bytes: usize = default_stdout_max_bytes,
+};
+
+/// `ExeRunArgs` in `proc.runWindowsExe`'s own shapes, every check `validate` makes already passed.
+const Validated = struct {
     exe: []const u8,
     args: []const proc.PathArg,
     cwd: ?[]const u8,
@@ -97,40 +115,7 @@ const ParsedArgs = struct {
     stdout_max_bytes: usize,
 };
 
-const ParseOutcome = union(enum) { ok: ParsedArgs, refused: []const u8 };
-
-fn asObject(v: Value) ?std.json.ObjectMap {
-    return switch (v) {
-        .object => |o| o,
-        else => null,
-    };
-}
-fn asString(v: Value) ?[]const u8 {
-    return switch (v) {
-        .string => |s| s,
-        else => null,
-    };
-}
-fn asArray(v: Value) ?std.json.Array {
-    return switch (v) {
-        .array => |a| a,
-        else => null,
-    };
-}
-fn asNumber(v: Value) ?f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
-        else => null,
-    };
-}
-fn asInt(v: Value) ?i64 {
-    return switch (v) {
-        .integer => |i| i,
-        else => null,
-    };
-}
+const ValidateOutcome = union(enum) { ok: Validated, refused: []const u8 };
 
 /// True if `key` is safe to cross into the Windows environment -- the SAME shape
 /// `proc.runWindowsExe` itself enforces (review finding 9); checked again here, as an
@@ -144,115 +129,45 @@ fn validEnvKey(key: []const u8) bool {
     return true;
 }
 
-fn parseArgsArray(arena: Allocator, v: Value) !union(enum) { ok: []const proc.PathArg, refused: []const u8 } {
-    const arr = asArray(v) orelse return .{ .refused = "args must be an array" };
-    var out: std.ArrayList(proc.PathArg) = .empty;
-    for (arr.items) |item| {
-        switch (item) {
-            .string => |s| try out.append(arena, .{ .text = s }),
-            .object => |o| {
-                if (o.count() != 1) return .{ .refused = "an args object entry must have exactly one key, `path`" };
-                const p = o.get("path") orelse return .{ .refused = "an args object entry must have a `path` key -- path translation via `{path: ...}` values only" };
-                const ps = asString(p) orelse return .{ .refused = "an args entry's `path` must be a string" };
-                if (!std.fs.path.isAbsolute(ps)) return .{ .refused = "an args `path` entry must be an absolute Linux path" };
-                try out.append(arena, .{ .path = ps });
+fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
+    return .{ .refused = try std.fmt.allocPrint(arena, fmt, args) };
+}
+
+/// Every refusal the `ExeRunArgs` type cannot express, each naming the JSON path it is about in the
+/// strict parser's own `<path>: <message>` form: an absolute `exe`, `cwd` and `path` value; an env
+/// key that is valid and not `WSLENV`; `timeout_s` within 0..900; a positive `stdout_max_bytes`.
+fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
+    if (!std.fs.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be an absolute Linux path", .{});
+
+    const args = try arena.alloc(proc.PathArg, a.args.len);
+    for (a.args, args, 0..) |in, *out, i| switch (in) {
+        .text => |t| out.* = .{ .text = t },
+        .path => |p| {
+            if (!std.fs.path.isAbsolute(p)) return refuse(arena, "args[{d}].path: must be an absolute Linux path", .{i});
+            out.* = .{ .path = p };
+        },
+    };
+
+    if (a.cwd) |c| if (!std.fs.path.isAbsolute(c)) return refuse(arena, "cwd: must be an absolute Linux path", .{});
+
+    const env = try arena.alloc(proc.EnvEntry, a.env.len);
+    for (a.env, env, 0..) |in, *out, i| {
+        if (std.ascii.eqlIgnoreCase(in.key, "WSLENV")) return refuse(arena, "env[{d}].key: WSLENV is reserved; the server composes it itself from every env key", .{i});
+        if (!validEnvKey(in.key)) return refuse(arena, "env[{d}].key: must be non-empty and free of '=', ':', '/', and NUL", .{i});
+        switch (in.value) {
+            .text => |t| out.* = .{ .key = in.key, .value = t, .is_path = false },
+            .path => |p| {
+                if (!std.fs.path.isAbsolute(p)) return refuse(arena, "env[{d}].value.path: must be an absolute Linux path", .{i});
+                out.* = .{ .key = in.key, .value = p, .is_path = true };
             },
-            else => return .{ .refused = "each args entry must be a string or {path: \"<absolute Linux path>\"}" },
-        }
-    }
-    return .{ .ok = try out.toOwnedSlice(arena) };
-}
-
-/// The first key of `obj` not in `allowed`, or null. The schema says `additionalProperties: false`
-/// at both levels, and a parser that ignored an unknown key would take a typo (`stdout_max_byte`)
-/// as silently absent (wave-2 review A27).
-fn unknownKey(obj: std.json.ObjectMap, comptime allowed: []const []const u8) ?[]const u8 {
-    var it = obj.iterator();
-    next: while (it.next()) |kv| {
-        for (allowed) |a| if (std.mem.eql(u8, kv.key_ptr.*, a)) continue :next;
-        return kv.key_ptr.*;
-    }
-    return null;
-}
-
-const top_level_keys = [_][]const u8{ "exe", "args", "cwd", "env", "timeout_s", "stdout_max_bytes" };
-const env_entry_keys = [_][]const u8{ "key", "value", "path" };
-
-fn parseEnvArray(arena: Allocator, v: Value) !union(enum) { ok: []const proc.EnvEntry, refused: []const u8 } {
-    const arr = asArray(v) orelse return .{ .refused = "env must be an array" };
-    var out: std.ArrayList(proc.EnvEntry) = .empty;
-    for (arr.items) |item| {
-        const eo = asObject(item) orelse return .{ .refused = "each env entry must be an object" };
-        if (unknownKey(eo, &env_entry_keys)) |k|
-            return .{ .refused = try std.fmt.allocPrint(arena, "unknown env entry key `{s}` -- an env entry has only `key` and one of `value` or `path`", .{k}) };
-        const key_v = eo.get("key") orelse return .{ .refused = "an env entry requires a `key`" };
-        const key = asString(key_v) orelse return .{ .refused = "an env entry's `key` must be a string" };
-        if (std.ascii.eqlIgnoreCase(key, "WSLENV")) return .{ .refused = "WSLENV is reserved; the server composes it itself from every env key" };
-        if (!validEnvKey(key)) return .{ .refused = "an env `key` must be non-empty and free of '=', ':', '/', and NUL" };
-
-        const has_value = eo.get("value") != null;
-        const has_path = eo.get("path") != null;
-        if (has_value == has_path) return .{ .refused = "an env entry requires EXACTLY ONE of `value` or `path`" };
-        if (has_value) {
-            const val = asString(eo.get("value").?) orelse return .{ .refused = "an env entry's `value` must be a string" };
-            try out.append(arena, .{ .key = key, .value = val, .is_path = false });
-        } else {
-            const val = asString(eo.get("path").?) orelse return .{ .refused = "an env entry's `path` must be a string" };
-            if (!std.fs.path.isAbsolute(val)) return .{ .refused = "an env `path` entry must be an absolute Linux path" };
-            try out.append(arena, .{ .key = key, .value = val, .is_path = true });
-        }
-    }
-    return .{ .ok = try out.toOwnedSlice(arena) };
-}
-
-fn parseExeRunArgs(arena: Allocator, v: Value) !ParseOutcome {
-    const obj = asObject(v) orelse return .{ .refused = "arguments must be a JSON object" };
-    if (unknownKey(obj, &top_level_keys)) |k|
-        return .{ .refused = try std.fmt.allocPrint(arena, "unknown argument `{s}` -- exe_run takes exe, args, cwd, env, timeout_s, stdout_max_bytes", .{k}) };
-
-    const exe_v = obj.get("exe") orelse return .{ .refused = "exe is required" };
-    const exe = asString(exe_v) orelse return .{ .refused = "exe must be a string" };
-    if (!std.fs.path.isAbsolute(exe)) return .{ .refused = "exe must be an absolute Linux path" };
-
-    var args: []const proc.PathArg = &.{};
-    if (obj.get("args")) |av| {
-        switch (try parseArgsArray(arena, av)) {
-            .refused => |r| return .{ .refused = r },
-            .ok => |a| args = a,
         }
     }
 
-    var cwd: ?[]const u8 = null;
-    if (obj.get("cwd")) |cv| {
-        cwd = switch (cv) {
-            .null => null,
-            .string => |s| s,
-            else => return .{ .refused = "cwd must be a string" },
-        };
-        if (cwd) |c| if (!std.fs.path.isAbsolute(c)) return .{ .refused = "cwd must be an absolute Linux path" };
-    }
+    if (!(a.timeout_s >= 0)) return refuse(arena, "timeout_s: must not be negative", .{});
+    if (a.timeout_s > max_timeout_s) return refuse(arena, "timeout_s: exceeds the 900 s cap", .{});
+    if (a.stdout_max_bytes == 0) return refuse(arena, "stdout_max_bytes: must be positive", .{});
 
-    var env: []const proc.EnvEntry = &.{};
-    if (obj.get("env")) |ev| {
-        switch (try parseEnvArray(arena, ev)) {
-            .refused => |r| return .{ .refused = r },
-            .ok => |e| env = e,
-        }
-    }
-
-    const timeout_v = obj.get("timeout_s") orelse return .{ .refused = "timeout_s is required" };
-    const timeout_s = asNumber(timeout_v) orelse return .{ .refused = "timeout_s must be a number" };
-    if (timeout_s < 0) return .{ .refused = "timeout_s must not be negative" };
-    if (timeout_s > max_timeout_s) return .{ .refused = "timeout_s exceeds the 900s cap" };
-
-    var stdout_max_bytes: usize = default_stdout_max_bytes;
-    if (obj.get("stdout_max_bytes")) |smb| {
-        const n = asInt(smb) orelse return .{ .refused = "stdout_max_bytes must be an integer" };
-        if (n <= 0) return .{ .refused = "stdout_max_bytes must be positive" };
-        stdout_max_bytes = @intCast(n);
-    }
-
-    return .{ .ok = .{ .exe = exe, .args = args, .cwd = cwd, .env = env, .timeout_s = timeout_s, .stdout_max_bytes = stdout_max_bytes } };
+    return .{ .ok = .{ .exe = a.exe, .args = args, .cwd = a.cwd, .env = env, .timeout_s = a.timeout_s, .stdout_max_bytes = a.stdout_max_bytes } };
 }
 
 // ---- still_running_windows_pids (tasklist.exe, argv, never a shell) ------------------------------
@@ -339,9 +254,9 @@ fn elapsedMs(from: Io.Timestamp, io: Io) i64 {
     return from.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 }
 
-fn exeRunHandler(gpa: Allocator, io: Io, arena: Allocator, args_json: Value, cancel: *const mcp.Cancel) mcp.Outcome {
-    const parsed = parseExeRunArgs(arena, args_json) catch return mcp.Outcome.err("oom");
-    const pa = switch (parsed) {
+fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRunArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+    const validated = validate(arena, args) catch return mcp.Outcome.err("oom");
+    const pa = switch (validated) {
         .refused => |msg| return mcp.Outcome.err(msg),
         .ok => |p| p,
     };
@@ -396,41 +311,15 @@ fn exeRunHandler(gpa: Allocator, io: Io, arena: Allocator, args_json: Value, can
     return mcp.Outcome.ok(text);
 }
 
-fn call(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Value, out: *std.ArrayList(u8), cancel: *const mcp.Cancel) Allocator.Error!bool {
-    const outcome = exeRunHandler(gpa, io, arena, args, cancel);
-    try out.appendSlice(gpa, outcome.text);
-    return outcome.is_error;
-}
-
-/// The exact schema `docs/server.md`'s "Tool families -> exe_run" and "Paths" tables rule: `exe`
-/// and `timeout_s` required, everything else optional, `args`/`env` elements the union shape
-/// `mcp.def` cannot derive (this file's own module doc comment).
-///
-/// **Built from `++`-joined double-quoted literals, never a multi-line `\\` string.** `mcp.zig`'s
-/// `tools/list` splices `Tool.schema` bytes straight into the response line (`resp.appendSlice(gpa,
-/// t.schema)`, no re-encoding) -- a raw literal `\n` inside the schema (which Zig's `\\` multi-line
-/// string syntax inserts BETWEEN each continued line) becomes a raw newline byte in that line,
-/// breaking the newline-delimited JSON-RPC framing every response otherwise guarantees. Caught only
-/// once this tool was actually wired into a live `serve` dispatch (its own standalone tests never
-/// drove it through `mcp.Server`): registering `exe_run` here turned this from a latent defect into
-/// a `selftest` failure (`tools/list` response split across 9 lines instead of the expected 2).
-const exe_run_schema = "{\"type\":\"object\",\"properties\":{" ++
-    "\"exe\":{\"type\":\"string\",\"description\":\"Absolute Linux path to the .exe.\"}," ++
-    "\"args\":{\"type\":\"array\",\"items\":{},\"description\":\"Each entry is a string (passed verbatim) or {\\\"path\\\":\\\"<absolute Linux path>\\\"} (translated via wslpath -w).\"}," ++
-    "\"cwd\":{\"type\":\"string\",\"description\":\"Absolute Linux path.\"}," ++
-    "\"env\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"Each entry is {key, value} or {key, path} (path values are translated via wslpath -w).\"}," ++
-    "\"timeout_s\":{\"type\":\"number\",\"description\":\"Required; capped at 900.\"}," ++
-    "\"stdout_max_bytes\":{\"type\":\"integer\",\"description\":\"Caps stdout and stderr capture; default 1 MiB.\"}" ++
-    "},\"required\":[\"exe\",\"timeout_s\"],\"additionalProperties\":false}";
-
 pub const tool_table = [_]mcp.Tool(void){
-    .{
-        .name = "exe_run",
-        .description = "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. The environment is exactly `env`; path translation is explicit via {path: ...} values only.",
-        .annotations = .{ .read_only = false, .destructive = false, .is_write = false },
-        .schema = exe_run_schema,
-        .call = call,
-    },
+    mcp.def(
+        void,
+        ExeRunArgs,
+        "exe_run",
+        "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The environment is exactly `env` ([{key, value}]). `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
+        .{ .read_only = false, .destructive = false, .is_write = false },
+        exeRunHandler,
+    ),
 };
 
 // ---- tests -----------------------------------------------------------------------------------
@@ -447,46 +336,71 @@ test "tool_table: one entry, matching docs/server.md's exe_run row" {
     try testing.expectEqualStrings("exe_run", tool_table[0].name);
 }
 
-test "exe_run_schema: valid JSON, and -- unlike a multi-line `\\` string -- carries no raw newline byte, since mcp.zig splices it straight into one JSON-RPC response line" {
-    try testing.expect(std.mem.indexOfScalar(u8, exe_run_schema, '\n') == null);
-    const parsed = try std.json.parseFromSlice(Value, testing.allocator, exe_run_schema, .{});
+test "exe_run's schema is exactly mcp.schemaFor(ExeRunArgs): valid JSON with no raw newline byte (mcp.zig splices it into one JSON-RPC line), additionalProperties:false at the top and in every env entry, args elements a string-or-{path} oneOf" {
+    const schema = tool_table[0].schema;
+    try testing.expectEqualStrings(mcp.schemaFor(ExeRunArgs), schema);
+    try testing.expect(std.mem.indexOfScalar(u8, schema, '\n') == null);
+    const parsed = try std.json.parseFromSlice(Value, testing.allocator, schema, .{});
     defer parsed.deinit();
-    try testing.expectEqualStrings("object", parsed.value.object.get("type").?.string);
-    const required = parsed.value.object.get("required").?.array.items;
+    const top = parsed.value.object;
+    try testing.expectEqualStrings("object", top.get("type").?.string);
+    try testing.expect(!top.get("additionalProperties").?.bool);
+    const required = top.get("required").?.array.items;
     try testing.expectEqual(@as(usize, 2), required.len);
+    try testing.expectEqualStrings("exe", required[0].string);
+    try testing.expectEqualStrings("timeout_s", required[1].string);
+
+    const props = top.get("properties").?.object;
+    const arg_forms = props.get("args").?.object.get("items").?.object.get("oneOf").?.array.items;
+    try testing.expectEqual(@as(usize, 2), arg_forms.len);
+    try testing.expectEqualStrings("string", arg_forms[0].object.get("type").?.string);
+    try testing.expectEqualStrings("path", arg_forms[1].object.get("required").?.array.items[0].string);
+    try testing.expect(!arg_forms[1].object.get("additionalProperties").?.bool);
+
+    const env_entry = props.get("env").?.object.get("items").?.object;
+    try testing.expect(!env_entry.get("additionalProperties").?.bool);
+    try testing.expectEqual(@as(usize, 2), env_entry.get("required").?.array.items.len);
 }
 
-test "parseExeRunArgs: exe and timeout_s are required" {
+/// What runs before `exeRunHandler` touches `proc`: `def`'s strict parse, then `validate`. A refusal
+/// from either comes back as its message.
+fn resolveArgs(arena: Allocator, json_text: []const u8) !ValidateOutcome {
+    const v = try parseObj(arena, json_text);
+    const parsed = switch (try mcp.parseArgsStrict(ExeRunArgs, arena, v)) {
+        .ok => |p| p,
+        .err => |e| return .{ .refused = e },
+    };
+    return validate(arena, parsed);
+}
+
+fn expectRefused(json_text: []const u8, expected: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    switch (try resolveArgs(arena_state.allocator(), json_text)) {
+        .ok => {
+            std.debug.print("accepted, expected refusal \"{s}\": {s}\n", .{ expected, json_text });
+            return error.TestUnexpectedResult;
+        },
+        .refused => |msg| try testing.expectEqualStrings(expected, msg),
+    }
+}
+
+test "exe_run args: exe and timeout_s are required" {
+    try expectRefused("{\"timeout_s\": 5}", "exe: missing required field");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\"}", "timeout_s: missing required field");
+}
+
+test "exe_run args: exe and cwd must be absolute" {
+    try expectRefused("{\"exe\": \"x.exe\", \"timeout_s\": 5}", "exe: must be an absolute Linux path");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"cwd\": \"rel\", \"timeout_s\": 5}", "cwd: must be an absolute Linux path");
+}
+
+test "exe_run args: an args entry is a string or {path: ...} only -- never a bare-looking-like-a-path string inferred" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const missing_exe = try parseObj(arena, "{\"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, missing_exe)) == .refused);
-
-    const missing_timeout = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\"}");
-    try testing.expect((try parseExeRunArgs(arena, missing_timeout)) == .refused);
-}
-
-test "parseExeRunArgs: exe and cwd must be absolute" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const rel_exe = try parseObj(arena, "{\"exe\": \"x.exe\", \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, rel_exe)) == .refused);
-
-    const rel_cwd = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"cwd\": \"rel\", \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, rel_cwd)) == .refused);
-}
-
-test "parseExeRunArgs: an args entry is a string or {path: ...} only -- never a bare-looking-like-a-path string inferred" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const ok = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"/looks/like/a/path\", {\"path\": \"/tmp\"}], \"timeout_s\": 5}");
-    const res = try parseExeRunArgs(arena, ok);
+    const res = try resolveArgs(arena, "{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"/looks/like/a/path\", {\"path\": \"/tmp\"}], \"timeout_s\": 5}");
     try testing.expect(res == .ok);
     try testing.expectEqual(@as(usize, 2), res.ok.args.len);
     try testing.expect(res.ok.args[0] == .text);
@@ -494,66 +408,54 @@ test "parseExeRunArgs: an args entry is a string or {path: ...} only -- never a 
     try testing.expect(res.ok.args[1] == .path);
     try testing.expectEqualStrings("/tmp", res.ok.args[1].path);
 
-    // A number, bool, or an object with the wrong key are all refused, never coerced.
-    const bad_number = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"args\": [42], \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, bad_number)) == .refused);
-
-    const bad_key = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"file\": \"/tmp\"}], \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, bad_key)) == .refused);
-
-    const relative_path_tag = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"path\": \"relative\"}], \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, relative_path_tag)) == .refused);
+    // A number, an object with the wrong key, a second key, or a relative path are all refused,
+    // never coerced -- each naming the element.
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [42], \"timeout_s\": 5}", "args[0]: expected a string, or an object with exactly one key, one of \"path\", got 42");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"file\": \"/tmp\"}], \"timeout_s\": 5}", "args[0].file: unknown variant tag; expected one of \"path\"");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"a\", {\"path\": \"/tmp\", \"x\": 1}], \"timeout_s\": 5}", "args[1]: expected exactly one variant key, one of \"path\", got 2 keys");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"path\": \"relative\"}], \"timeout_s\": 5}", "args[0].path: must be an absolute Linux path");
 }
 
-test "parseExeRunArgs: a caller WSLENV key is refused" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const v = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"WSLENV\", \"value\": \"FOO\"}], \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, v)) == .refused);
+test "exe_run args: a caller WSLENV key is refused, in any case" {
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"WSLENV\", \"value\": \"FOO\"}], \"timeout_s\": 5}", "env[0].key: WSLENV is reserved; the server composes it itself from every env key");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"A\", \"value\": \"b\"}, {\"key\": \"wslenv\", \"value\": \"FOO\"}], \"timeout_s\": 5}", "env[1].key: WSLENV is reserved; the server composes it itself from every env key");
 }
 
-test "parseExeRunArgs: an env entry needs exactly one of value or path, and an invalid key is refused" {
+test "exe_run args: an env entry's value is a string or {path: ...}, required, and an invalid key is refused" {
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"FOO\"}], \"timeout_s\": 5}", "env[0].value: missing required field");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"A=B\", \"value\": \"v\"}], \"timeout_s\": 5}", "env[0].key: must be non-empty and free of '=', ':', '/', and NUL");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"P\", \"value\": {\"path\": \"rel\"}}], \"timeout_s\": 5}", "env[0].value.path: must be an absolute Linux path");
+    // The pre-union shape, {key, path}, is refused by name rather than read as a missing value.
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"BAZ\", \"path\": \"/tmp\"}], \"timeout_s\": 5}", "env[0].path: unknown field");
+
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const neither = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"FOO\"}], \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, neither)) == .refused);
-
-    const both = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"FOO\", \"value\": \"a\", \"path\": \"/tmp\"}], \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, both)) == .refused);
-
-    const bad_key = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"A=B\", \"value\": \"v\"}], \"timeout_s\": 5}");
-    try testing.expect((try parseExeRunArgs(arena, bad_key)) == .refused);
-
-    const ok = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"FOO\", \"value\": \"bar\"}, {\"key\": \"BAZ\", \"path\": \"/tmp\"}], \"timeout_s\": 5}");
-    const res = try parseExeRunArgs(arena, ok);
+    const res = try resolveArgs(arena_state.allocator(), "{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"FOO\", \"value\": \"/looks/like/a/path\"}, {\"key\": \"BAZ\", \"value\": {\"path\": \"/tmp\"}}], \"timeout_s\": 5}");
     try testing.expect(res == .ok);
     try testing.expectEqual(@as(usize, 2), res.ok.env.len);
     try testing.expect(!res.ok.env[0].is_path);
+    try testing.expectEqualStrings("/looks/like/a/path", res.ok.env[0].value);
     try testing.expect(res.ok.env[1].is_path);
+    try testing.expectEqualStrings("/tmp", res.ok.env[1].value);
 }
 
-test "parseExeRunArgs: timeout_s bounds and stdout_max_bytes validation" {
+test "exe_run args: timeout_s bounds and stdout_max_bytes validation" {
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": -1}", "timeout_s: must not be negative");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 901}", "timeout_s: exceeds the 900 s cap");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": \"5\"}", "timeout_s: expected a number, got \"5\"");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": 0}", "stdout_max_bytes: must be positive");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": -1}", "stdout_max_bytes: out of range for usize: got -1");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": 1.5}", "stdout_max_bytes: expected an integer, got 1.5");
+
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    const negative = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": -1}");
-    try testing.expect((try parseExeRunArgs(arena, negative)) == .refused);
-
-    const too_long = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 901}");
-    try testing.expect((try parseExeRunArgs(arena, too_long)) == .refused);
-
-    const bad_bytes = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": 0}");
-    try testing.expect((try parseExeRunArgs(arena, bad_bytes)) == .refused);
-
-    const ok = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": 4096}");
-    const res = try parseExeRunArgs(arena, ok);
+    const res = try resolveArgs(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 900, \"stdout_max_bytes\": 4096}");
     try testing.expect(res == .ok);
     try testing.expectEqual(@as(usize, 4096), res.ok.stdout_max_bytes);
+    const defaulted = try resolveArgs(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 0}");
+    try testing.expect(defaulted == .ok);
+    try testing.expectEqual(default_stdout_max_bytes, defaulted.ok.stdout_max_bytes);
 }
 
 fn realWindowsExe(io: Io) ?[]const u8 {
@@ -577,7 +479,7 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(!is_error);
 
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
@@ -608,7 +510,7 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
     try testing.expect(out.items.len > 0);
 }
@@ -634,7 +536,7 @@ test "exe_run: refuses a shell-interpreter exe" {
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
 }
 
@@ -668,7 +570,7 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(!is_error);
 
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
@@ -679,23 +581,15 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     try testing.expectEqual(@as(usize, 0), parsed.value.still_running_windows_pids.len);
 }
 
-test "parseExeRunArgs: an unknown top-level or env-entry key is refused, naming it; the known keys still parse (A27)" {
+test "exe_run args: an unknown top-level, env-entry or path-object key is refused, naming its path; every known key still parses (A27)" {
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_byte\": 100}", "stdout_max_byte: unknown field");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"env\": [{\"key\": \"A\", \"value\": \"b\", \"is_path\": true}]}", "env[0].is_path: unknown field");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"env\": [{\"key\": \"A\", \"value\": {\"pathh\": \"/tmp\"}}]}", "env[0].value.pathh: unknown variant tag; expected one of \"path\"");
+
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const typo = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_byte\": 100}");
-    const r1 = try parseExeRunArgs(arena, typo);
-    try testing.expect(r1 == .refused);
-    try testing.expect(std.mem.indexOf(u8, r1.refused, "stdout_max_byte") != null);
-
-    const env_typo = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"env\": [{\"key\": \"A\", \"value\": \"b\", \"is_path\": true}]}");
-    const r2 = try parseExeRunArgs(arena, env_typo);
-    try testing.expect(r2 == .refused);
-    try testing.expect(std.mem.indexOf(u8, r2.refused, "is_path") != null);
-
-    const every_key = try parseObj(arena, "{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"a\"], \"cwd\": \"/tmp\", \"env\": [{\"key\": \"A\", \"value\": \"b\"}, {\"key\": \"P\", \"path\": \"/tmp\"}], \"timeout_s\": 5, \"stdout_max_bytes\": 10}");
-    try testing.expect((try parseExeRunArgs(arena, every_key)) == .ok);
+    const every_key = try resolveArgs(arena_state.allocator(), "{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"a\", {\"path\": \"/tmp\"}], \"cwd\": \"/tmp\", \"env\": [{\"key\": \"A\", \"value\": \"b\"}, {\"key\": \"P\", \"value\": {\"path\": \"/tmp\"}}], \"timeout_s\": 5, \"stdout_max_bytes\": 10}");
+    try testing.expect(every_key == .ok);
 }
 
 test "parseTasklistPids: every same-named process is reported, not just the first" {

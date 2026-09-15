@@ -144,7 +144,14 @@ in-flight calls are tracked in one group. What this server adds:
   reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled.
 - **The tool table is the schema.** Each workbench tool declares an argument struct; `tools/list` derives
   its JSON Schema from that type at comptime (a field without a default is required), and a call parses
-  into it with unknown fields refused, so validation and schema cannot disagree. Each entry also carries
+  into it with unknown fields refused, so validation and schema cannot disagree. The schema also states
+  what the parser enforces beyond kind: an integer's range, and that an optional takes `null`. A
+  `union(enum)` is a `oneOf` written externally tagged, `{"<tag>": payload}` with exactly one key, as
+  `std.json` writes one; a payload-less variant is its bare tag string, and a union may name one variant
+  whose payload is written bare (exe_run's verbatim string beside `{path: ...}`), provided that payload
+  is not itself an object or `null`, so every JSON value still selects at most one variant. The parser
+  refuses a missing, unknown or second tag and a payload key the chosen variant lacks, naming the JSON
+  path. Each entry also carries
   its description, its scope class and its annotations (`readOnlyHint`, `destructiveHint`). `edt`'s tools
   derive from `edt.verb_table` instead (below).
 - **Results are JSON in one text content block**, as trk's and Enix's are. Every output that can grow
@@ -195,7 +202,7 @@ What a root must be, per family:
 | `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file`; a `file` or `glob` containing a `..` segment; a `file` whose real path (following symlinks) leaves root |
 | `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains `..` or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
 | `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only | a relative path |
-| `exe_run` | none | `exe` and `cwd` absolute Linux paths; path-valued args and env entries tagged as paths | a relative `exe` or `cwd` |
+| `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
 | `fs_*` | none; confinement comes from the allowlist, not the caller | absolute paths | any written, removed or moved path outside an allowlisted scratch root (below) |
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
@@ -446,8 +453,8 @@ offset and never re-reads what it has seen.
 
 `exe_run(exe, args, cwd, env, timeout_s, stdout_max_bytes)` runs a Windows PE and returns
 `{exit_code, stdout, stderr, truncated, timed_out, cancelled, duration_ms, env_passed: [key],
-still_running_windows_pids: [pid]}`. An argument or `env` entry key outside the schema is refused, never
-ignored.
+still_running_windows_pids: [pid]}`. `env` is a list of `{key, value}`. An argument or `env` entry key
+outside the schema is refused, never ignored.
 
 - **The environment is exactly `env`.** The server composes `WSLENV` itself from `env`'s keys with the
   `/w` flag (the Linux-to-Windows direction; `/u` is the other way, the flag that silently dropped
@@ -456,7 +463,10 @@ ignored.
 - **Path translation is explicit, never inferred.** An `args` element or `env` value is either a string,
   passed verbatim, or `{path: "<absolute Linux path>"}`, translated to its Windows form by `wslpath -w` run
   by argv; `wslpath` is the authority because the automount root is host configuration. A string that
-  happens to look like a path is never rewritten. `cwd` is translated the same way.
+  happens to look like a path is never rewritten. One union serves both places, so an `env` path is
+  `{key, value: {path: ...}}`, and a `{key, path}` entry is refused as an unknown field. `cwd` is not
+  translated: interop carries the Linux working directory the child is started in over to the Windows
+  process.
 - **Refused:** `exe` that is not a PE (no `MZ` header), since a Linux binary through this tool is a generic
   command runner; a host without WSL interop; and (ruled, 01M2HQBJW question 3) an `exe`
   whose basename is `powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe` or `bash.exe`, because a shell
