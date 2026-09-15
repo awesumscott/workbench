@@ -189,8 +189,10 @@ pub const KillRefusal = error{
 /// pinned process. (The earlier shape read `/proc` and only then opened the pidfd, so a pid that
 /// exited and was reused in between had the NEW process's identity checked and then pinned.) The
 /// ancestor comparison needs no pidfd: every ancestor is alive by definition, so its pid cannot
-/// name anything else. Returns the open fd; the caller closes it.
-fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64) !std.posix.fd_t {
+/// name anything else. Returns the open fd; the caller closes it. Exported for a caller that must
+/// signal through the pinned fd with flags `killPidChecked` does not take (`runs_cancel`'s
+/// process-group signal).
+pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64) !std.posix.fd_t {
     if (pid <= 1) return error.RefusedPidRange;
     const ancestors = try selfAndAncestors(gpa, io);
     defer gpa.free(ancestors);
