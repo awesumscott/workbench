@@ -289,8 +289,11 @@ pub fn main(init: std.process.Init) !void {
     // 01M2JMMNH/01M2HQBYF): the call's root is `f_file`'s own directory when a single `--file` names
     // the call's one target (never alongside `--glob`), else the process cwd -- see the discovery
     // helpers above.
+    // `cwd.realPath` (not `realPathFile`) reads `/proc/self/fd/<handle>`, and `Io.Dir.cwd()`'s handle
+    // is the `AT_FDCWD` sentinel, not a real fd -- `realPathFile(io, ".", ...)` opens a real fd for
+    // "." first, which is why every other real-cwd resolution in this codebase uses that form.
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd_abs_n = cwd.realPath(io, &cwd_buf) catch |err| {
+    const cwd_abs_n = cwd.realPathFile(io, ".", &cwd_buf) catch |err| {
         const m = try std.fmt.bufPrint(&line, "edt: cannot resolve the current directory: {s}\n", .{@errorName(err)});
         try err_out.writeAll(m);
         try err_out.flush();
