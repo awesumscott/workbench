@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Scott Lowe
 //! The `git` tool family (`docs/server.md`, "Tool families -> git"): every read and write in that
 //! section's tables, run as `git` by argv (never a library, never a shell) with cwd at a validated
-//! `root` and the section's fixed environment. `tool_table` below is served through `registry.zig`,
+//! `root` and the section's fixed environment. `tool_table` below is registered by `registry.zig`,
 //! built with `mcp.def` exactly like `wait_tools`/`host_tools`.
 //!
 //! **A rev is never an option** (`docs/server.md`): every caller-supplied rev, range, `a`/`b` and

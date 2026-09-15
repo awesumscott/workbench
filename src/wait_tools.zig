@@ -15,30 +15,43 @@
 //! **Event-driven, per docs/server.md: "Files are watched with inotify where the filesystem
 //! delivers events, and polled at a fixed short interval where it does not (DrvFs under /mnt)."**
 //! `process_exits` blocks on its own pidfd (readable once, and only once, the process exits --
-//! `proc.pollPidfdOnce`). `file_exists`/`file_line` watch the target's PARENT DIRECTORY with
+//! `proc.pollPidfd`). `file_exists`/`file_line` watch the target's PARENT DIRECTORY with
 //! `inotify_add_watch` (`IN.CREATE | IN.MOVED_TO` for `file_exists`; those plus `IN.MODIFY |
 //! IN.CLOSE_WRITE` for `file_line`) rather than the file itself, so a `file_line` wait on a file
-//! that does not exist YET still wakes the instant it is created. `any_of` composes every
-//! condition's fd -- pidfds and inotify fds alike -- into ONE `poll(2)` call bounded by the
-//! deadline, so whichever fires first wakes the whole wait immediately; no fd is ever drained by a
-//! previous condition's own loop, because they all share this one call. The fixed-interval fallback
-//! (`poll_interval_ms`) applies ONLY to a condition where inotify could not be established: a path
-//! under `/mnt/` (DrvFs, server.md's own named case) is never even attempted, and a failed
-//! `inotify_add_watch` (e.g. the per-process watch-count limit) falls back silently for that ONE
-//! condition -- an `any_of` mixing an event-driven and a fallback condition still composes
+//! that does not exist YET still wakes the instant it is created. **One inotify instance per `wait`
+//! call** (`Watcher`), holding one watch per file condition, never one instance per condition
+//! (wave-2 review A26: instances count against the per-uid `fs.inotify.max_user_instances`, default
+//! 128, so a wide `any_of` or many concurrent waits starved every other program on the host); an
+//! event's watch descriptor says which condition it woke. `any_of` composes every pidfd plus that
+//! one inotify fd into ONE `poll(2)` call bounded by the deadline, so whichever fires first wakes
+//! the whole wait immediately, and takes at most `max_any_of_members` members. The fixed-interval
+//! fallback (`poll_interval_ms`) applies ONLY to a condition where inotify could not be
+//! established: a path under `/mnt/` (DrvFs, server.md's own named case) is never even attempted,
+//! and a failed `inotify_init1`/`inotify_add_watch` (e.g. the per-uid watch limit) falls back for
+//! that condition -- an `any_of` mixing an event-driven and a fallback condition still composes
 //! correctly, since the fallback just caps the shared `poll()` timeout to the tick interval instead
 //! of the full remaining deadline. `WaitResult.mode` names which path actually woke the call
 //! ("pidfd" / "inotify" / "poll" / "immediate" -- already true before the first check), so a
 //! caller (and this module's own tests) can tell the fast path was genuinely taken rather than
 //! silently falling back every time.
 //!
-//! Not wired into an MCP server yet (01M2G69M9 tracks registering it). `tool_table` is the
-//! schema-derivation input a future server reads. `void` context: no per-server state needed.
+//! **`file_line` reads only new bytes** (wave-2 review A25). Each condition keeps the byte offset it
+//! has scanned to and the file's inode, and each evaluation reads from that offset onward, carrying
+//! an unterminated last line into the next read. A file that shrank below that offset, or whose
+//! inode changed (truncated and rewritten, or replaced by rename), is rescanned from byte 0 -- so a
+//! `from: end` wait on the previous run's log still sees the new run's line. Nothing is capped at a
+//! file size: the earlier whole-file re-read stopped at 64 MiB, so a larger log, or an offset past
+//! 64 MiB, could never match. One evaluation scans at most `max_scan_bytes_per_eval` before yielding
+//! to the loop (which re-evaluates at once), so a huge backlog never outlasts the deadline or a
+//! cancellation. A line longer than `max_line_bytes` is matched against its first `max_line_bytes`.
+//!
+//! `tool_table` is registered by `registry.zig`. `void` context: no per-server state needed.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
+const native_endian = @import("builtin").cpu.arch.endian();
 const mcp = @import("mcp");
 const proc = @import("proc");
 const edt = @import("edt");
@@ -80,6 +93,19 @@ pub const max_timeout_s: f64 = 900;
 const poll_interval_ms: i64 = 20;
 /// The longest a `wait` holding a cancellation token blocks between checks of it.
 const cancel_check_ms: i64 = 100;
+
+/// `any_of`'s member cap: every member may hold a pidfd, and each is one more fd in the shared
+/// `poll(2)` and one more watch. An implementation choice, not a measured need; raise it by
+/// measuring one.
+pub const max_any_of_members: usize = 16;
+
+/// The most one `file_line` evaluation reads before returning to the wait loop, which then
+/// re-evaluates immediately -- so the deadline and cancellation are rechecked between chunks.
+const max_scan_bytes_per_eval: u64 = 16 << 20;
+
+/// A `file_line` line is matched against at most its first `max_line_bytes` bytes, so a file with
+/// no newlines cannot grow the carried partial line without bound.
+pub const max_line_bytes: usize = 1 << 20;
 
 // ---- args shapes (JSON-schema-compatible: no tagged unions -- `mcp.schemaFor` cannot derive a
 // schema for one, so `from` and each condition are plain structs with an explicit `kind` field) ---
@@ -157,70 +183,86 @@ const Cond = struct {
     path: []const u8 = "",
     contains: ?[]const u8 = null,
     regex: ?rx.Regex = null,
-    start_offset: u64 = 0,
-    /// `file_exists`/`file_line` only: an inotify fd watching the target's PARENT DIRECTORY, or -1
-    /// when inotify could not be established for this condition (a `/mnt/` path, or a failed
-    /// `inotify_add_watch`) -- that case falls back to the fixed-interval poll for THIS condition
-    /// only, never for the whole `wait` call.
-    watch_fd: std.posix.fd_t = -1,
+    /// `file_exists`/`file_line` only: this condition's watch descriptor on the call's one
+    /// `Watcher`, or -1 when inotify could not be established for it (a `/mnt/` path, or a failed
+    /// `inotify_init1`/`inotify_add_watch`) -- that case falls back to the fixed-interval poll for
+    /// THIS condition only, never for the whole `wait` call.
+    wd: i32 = -1,
+
+    /// `file_line` only: the next unread byte offset (starts at `from`).
+    scan_pos: u64 = 0,
+    /// `file_line` only: the inode last read, to notice a file replaced under the same name.
+    inode: ?std.posix.ino_t = null,
+    /// `file_line` only: the unterminated line read so far (at most `max_line_bytes`).
+    partial: std.ArrayList(u8) = .empty,
+    /// `file_line` only: the last evaluation stopped at `max_scan_bytes_per_eval` with bytes left.
+    backlog: bool = false,
 
     fn deinit(self: *Cond, gpa: Allocator) void {
         if (self.kind == .process_exits and self.pidfd >= 0) _ = linux.close(self.pidfd);
-        if (self.watch_fd >= 0) _ = linux.close(self.watch_fd);
         if (self.regex) |*r| r.deinit(gpa);
-    }
-
-    /// The fd this condition can be `poll()`-ed on, or `null` when it has none (fallback-only).
-    fn watchFd(self: *const Cond) ?std.posix.fd_t {
-        const fd = switch (self.kind) {
-            .process_exits => self.pidfd,
-            .file_exists, .file_line => self.watch_fd,
-        };
-        return if (fd >= 0) fd else null;
+        self.partial.deinit(gpa);
     }
 };
 
-/// Establishes an inotify watch on `path`'s PARENT DIRECTORY (never the file itself: watching the
-/// parent is what lets `file_line` wake on a file that does not exist yet, and directory watches
-/// already deliver CREATE/MODIFY/CLOSE_WRITE events for entries inside them, `name` filled in).
-/// Returns `null` -- meaning "the caller falls back to fixed-interval polling for this condition
-/// alone" -- for a path under `/mnt/` (DrvFs, server.md's own named non-inotify case, never even
-/// attempted) or when `inotify_init1`/`inotify_add_watch` itself fails (e.g. the per-process
-/// watch-count limit).
-fn setupInotifyWatch(gpa: Allocator, path: []const u8, mask: u32) ?std.posix.fd_t {
-    if (std.mem.startsWith(u8, path, "/mnt/")) return null;
-    const dir = std.fs.path.dirname(path) orelse return null;
+/// The ONE inotify instance a `wait` call uses for all of its file conditions (A26).
+const Watcher = struct {
+    fd: std.posix.fd_t = -1,
+    init_failed: bool = false,
 
-    const rc_init = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
-    if (std.posix.errno(rc_init) != .SUCCESS) return null;
-    const ifd: std.posix.fd_t = @intCast(rc_init);
-
-    const dir_z = gpa.dupeZ(u8, dir) catch {
-        _ = linux.close(ifd);
-        return null;
-    };
-    defer gpa.free(dir_z);
-
-    const rc_watch = linux.inotify_add_watch(ifd, dir_z.ptr, mask);
-    if (std.posix.errno(rc_watch) != .SUCCESS) {
-        _ = linux.close(ifd);
-        return null;
+    fn deinit(self: *Watcher) void {
+        if (self.fd >= 0) _ = linux.close(self.fd);
     }
-    return ifd;
-}
 
-/// Reads and discards every pending event on an inotify fd (non-blocking) so its readiness level
-/// clears -- `poll()` is level-triggered, so an undrained fd would report ready forever. The event
-/// CONTENT is never inspected: `evalOnce` always re-verifies the real filesystem state directly
-/// (`statFile`/`readWholeFile`), so an event for an unrelated file in the same directory is at
-/// worst one harmless extra recheck, never a missed or a false match.
-fn drainFd(fd: std.posix.fd_t) void {
-    var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
-    while (true) {
-        const n = std.posix.read(fd, &buf) catch return;
-        if (n == 0) return;
+    /// Adds a watch on `path`'s PARENT DIRECTORY (never the file itself: watching the parent is what
+    /// lets `file_line` wake on a file that does not exist yet, and a directory watch delivers
+    /// CREATE/MODIFY/CLOSE_WRITE for the entries inside it). `IN.MASK_ADD` merges `mask` into an
+    /// existing watch on the same directory (two conditions in one directory share one watch
+    /// descriptor) rather than replacing the first condition's mask. Returns -1 -- "this condition
+    /// falls back to fixed-interval polling" -- for a `/mnt/` path (DrvFs, never even attempted) or
+    /// when the instance or the watch cannot be created. The instance is created lazily, on the
+    /// first watch, so a wait with no file condition opens none.
+    fn add(self: *Watcher, gpa: Allocator, path: []const u8, mask: u32) i32 {
+        if (std.mem.startsWith(u8, path, "/mnt/")) return -1;
+        const dir = std.fs.path.dirname(path) orelse return -1;
+        if (self.fd < 0) {
+            if (self.init_failed) return -1;
+            const rc_init = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
+            if (std.posix.errno(rc_init) != .SUCCESS) {
+                self.init_failed = true;
+                return -1;
+            }
+            self.fd = @intCast(rc_init);
+        }
+        const dir_z = gpa.dupeZ(u8, dir) catch return -1;
+        defer gpa.free(dir_z);
+        const rc_watch = linux.inotify_add_watch(self.fd, dir_z.ptr, mask | linux.IN.MASK_ADD);
+        if (std.posix.errno(rc_watch) != .SUCCESS) return -1;
+        return @intCast(rc_watch);
     }
-}
+
+    /// Reads every pending event (non-blocking) so the fd's readiness clears -- `poll()` is
+    /// level-triggered -- recording each event's watch descriptor in `fired`. The event names are
+    /// not inspected: `evalOnce` re-verifies real filesystem state, so an event for an unrelated
+    /// entry in a watched directory costs one extra recheck, never a missed or false match.
+    fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) void {
+        if (self.fd < 0) return;
+        var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+        while (true) {
+            const n = std.posix.read(self.fd, &buf) catch return;
+            if (n == 0) return;
+            var off: usize = 0;
+            while (off + @sizeOf(linux.inotify_event) <= n) {
+                // Fields read by offset, not through a cast pointer: no alignment is assumed of
+                // where one variable-length event ends and the next begins.
+                const wd = std.mem.readInt(i32, buf[off..][0..4], native_endian);
+                const name_len = std.mem.readInt(u32, buf[off + 12 ..][0..4], native_endian);
+                fired.append(gpa, wd) catch {};
+                off += @sizeOf(linux.inotify_event) + name_len;
+            }
+        }
+    }
+};
 
 fn kindName(kind: BaseKind) []const u8 {
     return switch (kind) {
@@ -235,6 +277,7 @@ const BuildResult = union(enum) { ok: Cond, refused: []const u8 };
 fn buildCond(
     gpa: Allocator,
     io: Io,
+    watcher: *Watcher,
     kind: BaseKind,
     pid: ?i32,
     start_time: ?u64,
@@ -265,8 +308,8 @@ fn buildCond(
         .file_exists => {
             const p = path orelse return .{ .refused = "file_exists requires `path`" };
             if (!std.fs.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
-            const wfd = setupInotifyWatch(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO) orelse -1;
-            return .{ .ok = .{ .kind = .file_exists, .path = p, .watch_fd = wfd } };
+            const wd = watcher.add(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO);
+            return .{ .ok = .{ .kind = .file_exists, .path = p, .wd = wd } };
         },
         .file_line => {
             const p = path orelse return .{ .refused = "file_line requires `path`" };
@@ -283,16 +326,16 @@ fn buildCond(
                     else => return .{ .refused = "refused: invalid regex -- edt's regex subset refuses groups, alternation and {m,n} rather than mis-parse them" },
                 };
             }
+            // The inode is recorded now, with `from: end`'s size, so a replacement of the file
+            // before the first evaluation is still noticed.
+            const st: ?Io.File.Stat = Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = true }) catch null;
             const start_offset: u64 = switch (from_spec.kind) {
                 .start => 0,
                 .offset => from_spec.offset,
-                .end => blk: {
-                    const st = Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = true }) catch break :blk 0;
-                    break :blk st.size;
-                },
+                .end => if (st) |s| s.size else 0,
             };
-            const wfd = setupInotifyWatch(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE) orelse -1;
-            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = contains, .regex = compiled, .start_offset = start_offset, .watch_fd = wfd } };
+            const wd = watcher.add(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE);
+            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = contains, .regex = compiled, .scan_pos = start_offset, .inode = if (st) |s| s.inode else null, .wd = wd } };
         },
     }
 }
@@ -303,38 +346,70 @@ const Hit = union(enum) {
     file_line: ObservedFileLine,
 };
 
+const zero_timeout: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
+
+fn lineMatches(cond: *const Cond, line: []const u8) bool {
+    if (cond.contains) |c| return std.mem.indexOf(u8, line, c) != null;
+    if (cond.regex) |r| return rx.find(r, line, 0) != null;
+    return false;
+}
+
+/// Appends to the carried partial line, keeping at most `max_line_bytes` of it.
+fn appendPartial(gpa: Allocator, cond: *Cond, bytes: []const u8) !void {
+    const room = max_line_bytes -| cond.partial.items.len;
+    try cond.partial.appendSlice(gpa, bytes[0..@min(room, bytes.len)]);
+}
+
 /// One non-blocking evaluation attempt. `null` means "not yet satisfied" -- the caller's `poll()`
 /// loop tries again once something wakes it (an fd of ITS OWN or another condition's, or the
-/// fixed-interval tick). Always drains this condition's inotify fd first (if it has one): `poll()`
-/// is level-triggered, so undrained pending events would report ready forever and spin the loop.
+/// fixed-interval tick). The call's shared inotify fd is drained by the loop, not here.
 fn evalOnce(gpa: Allocator, io: Io, cond: *Cond) !?Hit {
     switch (cond.kind) {
         .process_exits => {
-            if (try proc.pollPidfdOnce(cond.pidfd, 0)) return .process_exited;
+            if (try proc.pollPidfd(io, cond.pidfd, zero_timeout)) return .process_exited;
             return null;
         },
         .file_exists => {
-            if (cond.watch_fd >= 0) drainFd(cond.watch_fd);
             _ = Io.Dir.cwd().statFile(io, cond.path, .{ .follow_symlinks = true }) catch return null;
             return .file_exists;
         },
         .file_line => {
-            if (cond.watch_fd >= 0) drainFd(cond.watch_fd);
-            const text = proc.readWholeFile(gpa, io, cond.path, 64 << 20) orelse return null;
-            defer gpa.free(text);
-            if (cond.start_offset > text.len) return null; // truncated since we captured start_offset
-            var pos: usize = cond.start_offset;
-            while (std.mem.indexOfScalarPos(u8, text, pos, '\n')) |nl| {
-                const line = text[pos..nl];
-                const hit = if (cond.contains) |c|
-                    std.mem.indexOf(u8, line, c) != null
-                else if (cond.regex) |r|
-                    rx.find(r, line, 0) != null
-                else
-                    false;
-                if (hit) return .{ .file_line = .{ .line = try gpa.dupe(u8, line), .offset = nl + 1 } };
-                pos = nl + 1;
+            cond.backlog = false;
+            var f = Io.Dir.cwd().openFile(io, cond.path, .{}) catch return null;
+            defer f.close(io);
+            const st = f.stat(io) catch return null;
+            // Truncated below what was scanned, or a different file under the same name: the
+            // content that offset described is gone, so the whole new file is unseen (A25).
+            if (st.size < cond.scan_pos or (cond.inode != null and cond.inode.? != st.inode)) {
+                cond.scan_pos = 0;
+                cond.partial.clearRetainingCapacity();
             }
+            cond.inode = st.inode;
+
+            var buf: [16 * 1024]u8 = undefined;
+            var scanned: u64 = 0;
+            while (scanned < max_scan_bytes_per_eval) {
+                const n = f.readPositional(io, &.{&buf}, cond.scan_pos) catch return null;
+                if (n == 0) return null;
+                const chunk = buf[0..n];
+                var line_start: usize = 0;
+                while (std.mem.indexOfScalarPos(u8, chunk, line_start, '\n')) |nl| {
+                    const seg = chunk[line_start..nl];
+                    const line: []const u8 = if (cond.partial.items.len == 0) seg[0..@min(seg.len, max_line_bytes)] else blk: {
+                        try appendPartial(gpa, cond, seg);
+                        break :blk cond.partial.items;
+                    };
+                    if (lineMatches(cond, line)) {
+                        return .{ .file_line = .{ .line = try gpa.dupe(u8, line), .offset = cond.scan_pos + nl + 1 } };
+                    }
+                    cond.partial.clearRetainingCapacity();
+                    line_start = nl + 1;
+                }
+                try appendPartial(gpa, cond, chunk[line_start..]);
+                cond.scan_pos += n;
+                scanned += n;
+            }
+            cond.backlog = true;
             return null;
         },
     }
@@ -367,6 +442,9 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     if (args.timeout_s < 0) return .{ .refused = refused("timeout_s must not be negative") };
     if (args.timeout_s > max_timeout_s) return .{ .refused = refused("timeout_s exceeds the 900s cap") };
 
+    var watcher: Watcher = .{};
+    defer watcher.deinit();
+
     var entries: std.ArrayList(Entry) = .empty;
     errdefer {
         for (entries.items) |*e| e.cond.deinit(gpa);
@@ -376,8 +454,9 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     switch (args.condition.kind) {
         .any_of => {
             if (args.condition.members.len == 0) return .{ .refused = refused("any_of requires at least one member") };
+            if (args.condition.members.len > max_any_of_members) return .{ .refused = refused("any_of accepts at most 16 members") };
             for (args.condition.members) |m| {
-                const built = try buildCond(gpa, io, m.kind, m.pid, m.start_time, m.path, m.contains, m.regex, m.from);
+                const built = try buildCond(gpa, io, &watcher, m.kind, m.pid, m.start_time, m.path, m.contains, m.regex, m.from);
                 switch (built) {
                     .refused => |txt| {
                         for (entries.items) |*e| e.cond.deinit(gpa);
@@ -395,7 +474,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
                 .file_line => .file_line,
                 .any_of => unreachable,
             };
-            const built = try buildCond(gpa, io, base, args.condition.pid, args.condition.start_time, args.condition.path, args.condition.contains, args.condition.regex, args.condition.from);
+            const built = try buildCond(gpa, io, &watcher, base, args.condition.pid, args.condition.start_time, args.condition.path, args.condition.contains, args.condition.regex, args.condition.from);
             switch (built) {
                 .refused => |txt| {
                     entries.deinit(gpa);
@@ -427,26 +506,35 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         }
     }
 
-    // Up to `max_poll_conditions` fds are polled together in one syscall; a condition beyond that
-    // bound (or with no fd of its own -- inotify unavailable for it) is re-checked on every tick
-    // instead, exactly like the pre-inotify fallback loop, without blocking the OTHERS from
-    // waking early on their own fds.
-    const max_poll_conditions = 8;
-    var pollfds: [max_poll_conditions]std.posix.pollfd = undefined;
-    var poll_entry: [max_poll_conditions]usize = undefined;
+    // Every pidfd plus the call's ONE inotify fd, polled together in one syscall. `max_any_of_members`
+    // bounds the pidfds, so every fd a condition has fits; a condition with no fd of its own
+    // (inotify unavailable for it) is re-checked on every fallback tick instead, without blocking
+    // the others from waking early on their own fds.
+    var pollfds: [max_any_of_members + 1]std.posix.pollfd = undefined;
+    var poll_entry: [max_any_of_members + 1]?usize = undefined; // null: the shared inotify fd
     var poll_len: usize = 0;
     var any_fallback = false;
-    for (owned, 0..) |*e, i| {
-        if (e.cond.watchFd()) |fd| {
-            if (poll_len < max_poll_conditions) {
-                pollfds[poll_len] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-                poll_entry[poll_len] = i;
-                poll_len += 1;
-                continue;
-            }
-        }
-        any_fallback = true;
+    var any_watch = false;
+    for (owned, 0..) |*e, i| switch (e.cond.kind) {
+        .process_exits => {
+            pollfds[poll_len] = .{ .fd = e.cond.pidfd, .events = std.posix.POLL.IN, .revents = 0 };
+            poll_entry[poll_len] = i;
+            poll_len += 1;
+        },
+        .file_exists, .file_line => if (e.cond.wd >= 0) {
+            any_watch = true;
+        } else {
+            any_fallback = true;
+        },
+    };
+    if (any_watch) {
+        pollfds[poll_len] = .{ .fd = watcher.fd, .events = std.posix.POLL.IN, .revents = 0 };
+        poll_entry[poll_len] = null;
+        poll_len += 1;
     }
+
+    var fired_wds: std.ArrayList(i32) = .empty;
+    defer fired_wds.deinit(gpa);
 
     while (true) {
         const now_ts = Io.Timestamp.now(io, .awake);
@@ -464,28 +552,38 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         var bound_ms: i64 = remaining_ms;
         if (any_fallback) bound_ms = @min(bound_ms, poll_interval_ms);
         if (cancel != null) bound_ms = @min(bound_ms, cancel_check_ms);
-        const timeout_ms: i32 = std.math.cast(i32, bound_ms) orelse std.math.maxInt(i32);
+        for (owned) |*e| if (e.cond.backlog) {
+            bound_ms = 0; // unread bytes are already waiting: re-evaluate without blocking
+        };
+        const bound: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(bound_ms), .clock = .awake } };
 
-        var woke_by_own_fd = [_]bool{false} ** max_poll_conditions;
+        var woke_by_own_fd = [_]bool{false} ** (max_any_of_members + 1);
+        fired_wds.clearRetainingCapacity();
         if (poll_len > 0) {
             for (pollfds[0..poll_len]) |*pfd| pfd.revents = 0;
-            const ready = std.posix.poll(pollfds[0..poll_len], timeout_ms) catch 0;
+            const ready = proc.pollDeadline(io, pollfds[0..poll_len], bound) catch 0;
             if (ready > 0) {
                 for (pollfds[0..poll_len], 0..) |pfd, slot| {
                     if (pfd.revents != 0) woke_by_own_fd[slot] = true;
                 }
             }
+            // Drained every pass, whether or not poll saw it: level-triggered readiness would
+            // otherwise spin the loop.
+            watcher.drain(&fired_wds, gpa);
         } else {
-            Io.sleep(io, .fromMilliseconds(timeout_ms), .awake) catch {};
+            Io.sleep(io, .fromMilliseconds(bound_ms), .awake) catch {};
         }
 
         for (owned, 0..) |*e, i| {
             if (try evalOnce(gpa, io, &e.cond)) |hit| {
                 var mode: []const u8 = "poll";
-                for (poll_entry[0..poll_len], 0..) |entry_idx, slot| {
-                    if (entry_idx == i and woke_by_own_fd[slot]) {
-                        mode = if (e.cond.kind == .process_exits) "pidfd" else "inotify";
-                    }
+                switch (e.cond.kind) {
+                    .process_exits => for (poll_entry[0..poll_len], 0..) |entry_idx, slot| {
+                        if (entry_idx == i and woke_by_own_fd[slot]) mode = "pidfd";
+                    },
+                    .file_exists, .file_line => if (e.cond.wd >= 0 and std.mem.indexOfScalar(i32, fired_wds.items, e.cond.wd) != null) {
+                        mode = "inotify";
+                    },
                 }
                 return .{ .ok = .{
                     .satisfied = true,
@@ -993,9 +1091,233 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
-test "setupInotifyWatch: refuses a /mnt/ path outright, without ever attempting inotify_add_watch" {
+test "Watcher.add: refuses a /mnt/ path outright, without ever creating an inotify instance" {
     const gpa = testing.allocator;
-    try testing.expect(setupInotifyWatch(gpa, "/mnt/c/whatever/path", linux.IN.CREATE) == null);
+    var w: Watcher = .{};
+    defer w.deinit();
+    try testing.expectEqual(@as(i32, -1), w.add(gpa, "/mnt/c/whatever/path", linux.IN.CREATE));
+    try testing.expectEqual(@as(std.posix.fd_t, -1), w.fd);
+}
+
+/// Absolute path of `name` inside `tmp` (caller-owned).
+fn tmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) ![]const u8 {
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    return std.fs.path.join(gpa, &.{ dir_path, name });
+}
+
+const WaitThread = struct {
+    args: WaitArgs,
+    result: ?Outcome(WaitResult) = null,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn run(self: *WaitThread) void {
+        self.result = wait(testing.allocator, testing.io, self.arena_state.allocator(), self.args, null) catch null;
+    }
+};
+
+test "wait: file_line sees a line appended past 64 MiB -- no whole-file cap (A25)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(gpa, io, &tmp, "big.log");
+    defer gpa.free(path);
+
+    // A sparse 70 MiB file ending in a newline: the earlier 64 MiB whole-file read could never
+    // reach an offset `from: end` recorded past its cap.
+    const size: u64 = 70 << 20;
+    {
+        var f = try tmp.dir.createFile(io, "big.log", .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, "\n", size - 1);
+    }
+
+    var t: WaitThread = .{ .args = .{
+        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .end } },
+        .timeout_s = 10,
+    }, .arena_state = .init(gpa) };
+    defer t.arena_state.deinit();
+    const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
+    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    {
+        var f = try tmp.dir.openFile(io, "big.log", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, "PASS\n", size);
+    }
+    th.join();
+
+    const r = t.result.?;
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.satisfied);
+    try testing.expectEqualStrings("PASS", r.ok.observed.file_line.?.line);
+    try testing.expectEqual(size + 5, r.ok.observed.file_line.?.offset);
+}
+
+test "wait: file_line after a truncate-and-rewrite sees the new content from byte 0 (A25)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(gpa, io, &tmp, "gate.log");
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "gate.log", .data = "previous run line one\nprevious run PASS\nprevious run line three\n" });
+
+    var t: WaitThread = .{ .args = .{
+        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .end } },
+        .timeout_s = 10,
+    }, .arena_state = .init(gpa) };
+    defer t.arena_state.deinit();
+    const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
+    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    // `make gate > gate.log`: same inode, truncated, and the new run is shorter than the old offset.
+    try tmp.dir.writeFile(io, .{ .sub_path = "gate.log", .data = "new PASS\n" });
+    th.join();
+
+    const r = t.result.?;
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.satisfied);
+    try testing.expectEqualStrings("new PASS", r.ok.observed.file_line.?.line);
+    try testing.expectEqual(@as(u64, 9), r.ok.observed.file_line.?.offset);
+}
+
+test "wait: file_line on a file replaced by rename (a new inode, LONGER than the old offset) rescans it from byte 0 (A25)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(gpa, io, &tmp, "run.log");
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.log", .data = "old\n" });
+
+    var t: WaitThread = .{ .args = .{
+        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .end } },
+        .timeout_s = 10,
+    }, .arena_state = .init(gpa) };
+    defer t.arena_state.deinit();
+    const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
+    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    // The match sits BEFORE the old 4-byte offset, in a file larger than it: only an inode check
+    // (not a size check) can tell this is new content.
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.log.new", .data = "PASS\nand a good deal more after it\n" });
+    try tmp.dir.rename("run.log.new", tmp.dir, "run.log", io);
+    th.join();
+
+    const r = t.result.?;
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.satisfied);
+    try testing.expectEqual(@as(u64, 5), r.ok.observed.file_line.?.offset);
+}
+
+test "wait: file_line joins a line written in two pieces, and only a complete line matches" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(gpa, io, &tmp, "pieces.log");
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pieces.log", .data = "first\nPA" });
+
+    var t: WaitThread = .{ .args = .{
+        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .start } },
+        .timeout_s = 10,
+    }, .arena_state = .init(gpa) };
+    defer t.arena_state.deinit();
+    const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
+    try Io.sleep(io, .fromMilliseconds(200), .awake);
+    {
+        var f = try tmp.dir.openFile(io, "pieces.log", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, "SS", 8); // "PASS" but still unterminated
+    }
+    try Io.sleep(io, .fromMilliseconds(200), .awake);
+    try testing.expect(t.result == null); // an incomplete line never satisfies
+    {
+        var f = try tmp.dir.openFile(io, "pieces.log", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, " ok\n", 10);
+    }
+    th.join();
+
+    const r = t.result.?;
+    try testing.expect(r == .ok);
+    try testing.expectEqualStrings("PASS ok", r.ok.observed.file_line.?.line);
+    try testing.expectEqual(@as(u64, 14), r.ok.observed.file_line.?.offset);
+}
+
+fn countInotifyInstances(io: Io) !usize {
+    var dir = try Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    var buf: [256]u8 = undefined;
+    while (try it.next(io)) |entry| {
+        const len = dir.readLink(io, entry.name, &buf) catch continue;
+        if (std.mem.eql(u8, buf[0..len], "anon_inode:inotify")) n += 1;
+    }
+    return n;
+}
+
+test "wait: an any_of of several file conditions holds ONE inotify instance, not one per member (A26)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var members: [6]AnyOfMember = undefined;
+    var paths: [6][]const u8 = undefined;
+    for (0..6) |i| {
+        const dir_name = try std.fmt.allocPrint(gpa, "d{d}", .{i});
+        defer gpa.free(dir_name);
+        try tmp.dir.createDirPath(io, dir_name);
+        const rel = try std.fmt.allocPrint(gpa, "d{d}/ready", .{i});
+        defer gpa.free(rel);
+        paths[i] = try tmpPath(gpa, io, &tmp, rel);
+        members[i] = .{ .kind = if (i % 2 == 0) .file_exists else .file_line, .path = paths[i], .contains = if (i % 2 == 0) null else "PASS", .from = if (i % 2 == 0) null else .{ .kind = .start } };
+    }
+    defer for (paths) |p| gpa.free(p);
+
+    const before = try countInotifyInstances(io);
+    var t: WaitThread = .{ .args = .{ .condition = .{ .kind = .any_of, .members = &members }, .timeout_s = 10 }, .arena_state = .init(gpa) };
+    defer t.arena_state.deinit();
+    const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
+    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    const during = try countInotifyInstances(io);
+    // Satisfy member 5 (a file_line in its own directory): the event must be attributed to it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "d5/ready", .data = "PASS\n" });
+    th.join();
+
+    try testing.expectEqual(before + 1, during);
+    const r = t.result.?;
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.satisfied);
+    try testing.expectEqualStrings("file_line", r.ok.which.?);
+    try testing.expectEqualStrings("inotify", r.ok.mode.?);
+    try testing.expectEqual(before, try countInotifyInstances(io)); // and it is closed afterwards
+}
+
+test "wait: any_of accepts max_any_of_members members and refuses one more (A26)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "exists", .data = "" });
+    const path = try tmpPath(gpa, io, &tmp, "exists");
+    defer gpa.free(path);
+
+    var members: [max_any_of_members + 1]AnyOfMember = undefined;
+    for (&members) |*m| m.* = .{ .kind = .file_exists, .path = path };
+
+    const at_cap = try wait(gpa, io, arena, .{ .condition = .{ .kind = .any_of, .members = members[0..max_any_of_members] }, .timeout_s = 1 }, null);
+    try testing.expect(at_cap == .ok);
+    try testing.expect(at_cap.ok.satisfied);
+
+    const over = try wait(gpa, io, arena, .{ .condition = .{ .kind = .any_of, .members = &members }, .timeout_s = 1 }, null);
+    try testing.expect(over == .refused);
 }
 
 test "wait: a requested cancellation ends the wait promptly with cancelled=true, and an unrequested token lets the bound decide" {

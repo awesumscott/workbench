@@ -15,9 +15,11 @@
 //! cannot re-verify identity/uid/ancestry without a second, independently-racing `/proc` scan, so
 //! `killByName` previously reported `signalled: true` for a pid that had already exited, been
 //! reused, or belonged to another uid entirely (finding 11). These refusals are now IN the
-//! primitive (`checkKillable`, applied by `killPidChecked` and `killByName`), which also signals
-//! through `pidfd_send_signal` on an fd opened at (or right before) the check, not a bare
-//! `kill(pid, ...)` by number, so the pid cannot be reused out from under the check. What remains
+//! primitive (`openCheckedPidfd`, applied by `killPidChecked` and `killByName`), which opens the
+//! pidfd FIRST, verifies identity through `/proc` AFTER, and confirms the pidfd is still unreadable
+//! (the process never exited, so its pid could not have been reused during the reads) before
+//! signalling through `pidfd_send_signal` on that fd -- never a bare `kill(pid, ...)` by number --
+//! and reports the send's errno rather than assuming delivery (wave-2 review A19). What remains
 //! genuinely a caller's own policy: `isPatternShaped`'s refusal (never a free-text pattern is the
 //! primitive's own contract), and the scope class (orchestrator-only vs subagent) that decides WHO
 //! may call any of this at all.
@@ -105,10 +107,40 @@ pub fn waitDeadline(child: *std.process.Child, io: Io, timeout: Io.Timeout) !Wai
     };
     defer _ = linux.close(fd);
 
-    if (try pollPidfdOnce(fd, timeoutMs(io, timeout))) {
+    if (try pollPidfd(io, fd, timeout)) {
         return .{ .term = try child.wait(io) };
     }
     return .timed_out;
+}
+
+pub const CancelableWaitOutcome = union(enum) {
+    term: std.process.Child.Term,
+    /// As `WaitOutcome.timed_out`: the child is untouched, still waitable and killable.
+    timed_out,
+    /// `cancel` reported a request first; the child is likewise untouched.
+    cancelled,
+};
+
+/// `waitDeadline`, also ending early when `cancel` reports a request (checked every
+/// `cancel_check_ms`). Like `waitDeadline` it never cancels a blocking `child.wait`: it polls a
+/// pidfd, and reaps only once that pidfd says the child is already dead.
+pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !CancelableWaitOutcome {
+    const pid = child.id orelse return .{ .term = try child.wait(io) };
+    const fd = openPidfd(pid) catch |e| switch (e) {
+        error.NoSuchProcess => return .{ .term = try child.wait(io) },
+        else => return e,
+    };
+    defer _ = linux.close(fd);
+
+    const deadline = timeout.toDeadline(io);
+    while (true) {
+        const remaining_ms = timeoutMs(io, deadline);
+        var tick_ms = remaining_ms;
+        if (cancel != null and (tick_ms < 0 or tick_ms > cancel_check_ms)) tick_ms = cancel_check_ms;
+        if (try pollPidfd(io, fd, msTimeout(tick_ms))) return .{ .term = try child.wait(io) };
+        if (cancel) |c| if (c.isRequested(c.ctx)) return .cancelled;
+        if (remaining_ms >= 0 and remaining_ms <= tick_ms) return .timed_out;
+    }
 }
 
 // ── kill by pid or exact name ─────────────────────────────────────────────────────────────────
@@ -128,7 +160,7 @@ pub const Pid = std.posix.pid_t;
 /// Refuses pid <= 1 (finding 3: pid -1 signals every process the caller owns via `kill(2)`'s
 /// negative-pid broadcast form, and pid 0 signals the caller's own process group -- the SERVER's
 /// group, since this always runs as this process). Everything else is signalled unconditionally,
-/// by bare pid number -- no uid/ancestor/reuse protection here; that is `checkKillable`'s job,
+/// by bare pid number -- no uid/ancestor/reuse protection here; that is `openCheckedPidfd`'s job,
 /// applied by `killPidChecked` and `killByName` below. Kept as a low-level, unchecked primitive
 /// (used directly by this module's own test fixtures) precisely because it does NOT reverify
 /// identity -- a caller wanting a safe kill uses `killPidChecked`.
@@ -149,38 +181,100 @@ pub const KillRefusal = error{
     RefusedNoSuchProcess,
 };
 
-fn checkKillable(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64) (KillRefusal || Allocator.Error)!void {
+/// Opens a pidfd on `pid` and verifies, THROUGH that pidfd's lifetime, that it may be signalled:
+/// the "every caller" refusals above. Order is the whole point (wave-2 review A19): the pidfd is
+/// opened FIRST, pinning one process; `/proc/<pid>` is read AFTER; and the pidfd is then confirmed
+/// still unreadable. A pid is not reused until its process has exited, and a pidfd turns readable
+/// the moment that happens, so an unreadable pidfd after the reads proves they described the
+/// pinned process. (The earlier shape read `/proc` and only then opened the pidfd, so a pid that
+/// exited and was reused in between had the NEW process's identity checked and then pinned.) The
+/// ancestor comparison needs no pidfd: every ancestor is alive by definition, so its pid cannot
+/// name anything else. Returns the open fd; the caller closes it.
+fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64) !std.posix.fd_t {
     if (pid <= 1) return error.RefusedPidRange;
     const ancestors = try selfAndAncestors(gpa, io);
     defer gpa.free(ancestors);
     for (ancestors) |a| if (a == pid) return error.RefusedSelfOrAncestor;
 
-    const id = identity(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
-    if (id.uid != selfUid()) return error.RefusedOtherUid;
-
-    if (want_start_time) |want| {
-        const actual = startTime(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
-        if (actual != want) return error.RefusedStartTimeMismatch;
-    }
-}
-
-pub const KillPidCheckedResult = struct { exited: bool };
-
-/// Applies `checkKillable`, then signals `pid` through a pidfd opened right after the check
-/// succeeds -- `pidfd_send_signal`, never a bare `kill(pid, ...)` by number -- so the fd, not the
-/// pid number, is what the signal actually reaches: a reuse of `pid` after the check but before an
-/// unchecked `kill()` call would hit the WRONG process; a pidfd opened from the same successful
-/// check cannot be redirected that way. Waits up to `grace` for the pidfd to become readable
-/// (the process has exited) before returning.
-pub fn killPidChecked(gpa: Allocator, io: Io, pid: Pid, signal: Signal, want_start_time: ?u64, grace: Io.Timeout) !KillPidCheckedResult {
-    try checkKillable(gpa, io, pid, want_start_time);
     const fd = openPidfd(pid) catch |e| switch (e) {
         error.NoSuchProcess => return error.RefusedNoSuchProcess,
         else => return e,
     };
+    errdefer _ = linux.close(fd);
+
+    const id = identity(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
+    if (id.uid != selfUid()) return error.RefusedOtherUid;
+    if (want_start_time) |want| {
+        const actual = startTime(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
+        if (actual != want) return error.RefusedStartTimeMismatch;
+    }
+    // Exited during the reads: what `/proc/<pid>` returned may already describe a reused pid.
+    if (try pollPidfd(io, fd, .{ .duration = .{ .raw = .zero, .clock = .awake } })) return error.RefusedNoSuchProcess;
+    return fd;
+}
+
+/// `pidfd_send_signal`'s errno: `null` when the signal was delivered.
+fn sendSignal(fd: std.posix.fd_t, signal: Signal) ?std.posix.E {
+    return switch (std.posix.errno(linux.pidfd_send_signal(fd, signalNumber(signal), null, 0))) {
+        .SUCCESS => null,
+        else => |e| e,
+    };
+}
+
+pub const KillPidCheckedResult = struct {
+    /// Null when the signal was delivered; otherwise `pidfd_send_signal`'s errno, and nothing was
+    /// delivered (`.SRCH`: the process exited between the check and the send). Never assumed.
+    send_error: ?std.posix.E = null,
+    /// The pidfd turned readable (the process exited) within `grace`.
+    exited: bool,
+    /// `cancel` reported a request before `grace` ended; `exited` is what was observed by then.
+    cancelled: bool = false,
+};
+
+/// Opens and checks a pidfd (`openCheckedPidfd`), signals through it -- `pidfd_send_signal`, never
+/// a bare `kill(pid, ...)` by number, so a reuse of `pid` cannot redirect the signal -- and waits up
+/// to `grace` (ended early by `cancel`) for the process to exit.
+pub fn killPidChecked(gpa: Allocator, io: Io, pid: Pid, signal: Signal, want_start_time: ?u64, grace: Io.Timeout, cancel: ?CancelCheck) !KillPidCheckedResult {
+    const fd = try openCheckedPidfd(gpa, io, pid, want_start_time);
     defer _ = linux.close(fd);
-    _ = std.posix.errno(linux.pidfd_send_signal(fd, signalNumber(signal), null, 0));
-    return .{ .exited = try pollPidfdOnce(fd, timeoutMs(io, grace)) };
+    if (sendSignal(fd, signal)) |e| return .{ .send_error = e, .exited = e == .SRCH };
+    var fds = [1]std.posix.fd_t{fd};
+    var exited = [1]bool{false};
+    const cancelled = try awaitExits(gpa, io, &fds, &exited, grace, cancel);
+    return .{ .exited = exited[0], .cancelled = cancelled };
+}
+
+/// Polls every `fds[i]` whose `exited[i]` is still false -- all of them in ONE `poll(2)`, so N
+/// processes share one `grace` rather than queueing for it -- until every one has exited, `grace`
+/// passes, or `cancel` reports a request (checked every `cancel_check_ms`). Sets `exited[i]` as each
+/// pidfd turns readable; returns whether it stopped for `cancel` (wave-2 review A10: a grace wait
+/// that ignored cancellation held a cancelled call for the whole grace).
+fn awaitExits(gpa: Allocator, io: Io, fds: []const std.posix.fd_t, exited: []bool, grace: Io.Timeout, cancel: ?CancelCheck) !bool {
+    const deadline = grace.toDeadline(io);
+    const pollfds = try gpa.alloc(std.posix.pollfd, fds.len);
+    defer gpa.free(pollfds);
+    const slot_of = try gpa.alloc(usize, fds.len);
+    defer gpa.free(slot_of);
+    while (true) {
+        var n: usize = 0;
+        for (fds, exited, 0..) |fd, e, i| if (!e) {
+            pollfds[n] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            slot_of[n] = i;
+            n += 1;
+        };
+        if (n == 0) return false;
+        const remaining_ms = timeoutMs(io, deadline);
+        var tick_ms = remaining_ms;
+        if (cancel != null and (tick_ms < 0 or tick_ms > cancel_check_ms)) tick_ms = cancel_check_ms;
+        if (try pollDeadline(io, pollfds[0..n], msTimeout(tick_ms)) > 0) {
+            for (pollfds[0..n], slot_of[0..n]) |pfd, i| if (pfd.revents != 0) {
+                exited[i] = true;
+            };
+        }
+        if (std.mem.indexOfScalar(bool, exited, false) == null) return false;
+        if (cancel) |c| if (c.isRequested(c.ctx)) return true;
+        if (remaining_ms >= 0 and remaining_ms <= tick_ms) return false;
+    }
 }
 
 /// True if `name` is not a plain exact basename -- contains a glob/regex metacharacter, a path
@@ -199,12 +293,23 @@ pub fn isPatternShaped(name: []const u8) bool {
 pub const KillByNameOutcome = union(enum) {
     /// `matched.len != count`: nothing was signalled.
     count_mismatch,
-    /// One of `matched` failed `checkKillable`: NOTHING was signalled, atomically -- a partial
+    /// One of `matched` failed `openCheckedPidfd`: NOTHING was signalled, atomically -- a partial
     /// kill across a mixed-eligibility match set would leave the caller unable to tell which part
     /// of `count` actually happened.
     refused: struct { pid: Pid, reason: KillRefusal },
-    signalled: struct { signalled: []Pid, exited: []Pid, still_running: []Pid },
+    signalled: struct {
+        signalled: []Pid,
+        exited: []Pid,
+        still_running: []Pid,
+        /// Matches whose `pidfd_send_signal` failed, with its errno (`.SRCH`: it exited between
+        /// the check and the send). Never in `signalled`.
+        failed: []SendFailure,
+        /// `cancel` ended the grace wait early; `exited`/`still_running` are what was seen by then.
+        cancelled: bool,
+    },
 };
+
+pub const SendFailure = struct { pid: Pid, errno: std.posix.E };
 
 pub const KillByNameResult = struct {
     /// Every exact-name match at list time, regardless of `outcome` -- "a mismatch changes
@@ -216,10 +321,11 @@ pub const KillByNameResult = struct {
 
 /// Finds every live process whose name (`ProcessInfo.name()`) equals `name` EXACTLY, checks that
 /// there are exactly `count` of them (a mismatch signals none and returns what it found), then --
-/// per finding 11/12 -- pre-checks EVERY match against `checkKillable` before signalling any of
-/// them (atomic all-or-nothing), and signals through `pidfd_send_signal` on a freshly opened pidfd
-/// per pid, never a bare `kill(pid, ...)` that a reused pid number could misdirect.
-pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal: Signal, grace: Io.Timeout) !KillByNameResult {
+/// per finding 11/12 and A19 -- opens and checks a pidfd for EVERY match (`openCheckedPidfd`)
+/// before signalling any of them (atomic all-or-nothing), and signals through `pidfd_send_signal`
+/// on those same pidfds, never a bare `kill(pid, ...)` that a reused pid number could misdirect.
+/// The grace wait polls every signalled pidfd together and ends early on `cancel`.
+pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal: Signal, grace: Io.Timeout, cancel: ?CancelCheck) !KillByNameResult {
     if (isPatternShaped(name)) return error.PatternShapedName;
 
     var matched: std.ArrayList(Pid) = .empty;
@@ -235,46 +341,76 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
         return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .count_mismatch };
     }
 
+    var fds: std.ArrayList(std.posix.fd_t) = .empty;
+    defer {
+        for (fds.items) |fd| _ = linux.close(fd);
+        fds.deinit(gpa);
+    }
     for (matched.items) |pid| {
-        checkKillable(gpa, io, pid, null) catch |e| switch (e) {
-            error.OutOfMemory => return e,
+        const fd = openCheckedPidfd(gpa, io, pid, null) catch |e| switch (e) {
             error.RefusedPidRange, error.RefusedSelfOrAncestor, error.RefusedOtherUid, error.RefusedNoSuchProcess => {
                 return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .{ .refused = .{ .pid = pid, .reason = @errorCast(e) } } };
             },
             error.RefusedStartTimeMismatch => unreachable, // never passed a start_time above
+            else => |other| return other,
+        };
+        fds.append(gpa, fd) catch |e| {
+            _ = linux.close(fd);
+            return e;
         };
     }
 
     var signalled: std.ArrayList(Pid) = .empty;
-    errdefer signalled.deinit(gpa);
-    var exited: std.ArrayList(Pid) = .empty;
-    errdefer exited.deinit(gpa);
-    var still: std.ArrayList(Pid) = .empty;
-    errdefer still.deinit(gpa);
+    defer signalled.deinit(gpa);
+    var signalled_fds: std.ArrayList(std.posix.fd_t) = .empty;
+    defer signalled_fds.deinit(gpa);
+    var failed: std.ArrayList(SendFailure) = .empty;
+    defer failed.deinit(gpa);
 
-    for (matched.items) |pid| {
-        const fd = openPidfd(pid) catch continue; // vanished between the check above and now: skip, not fatal
-        defer _ = linux.close(fd);
-        _ = std.posix.errno(linux.pidfd_send_signal(fd, signalNumber(signal), null, 0));
-        try signalled.append(gpa, pid);
-        if (try pollPidfdOnce(fd, timeoutMs(io, grace))) {
-            try exited.append(gpa, pid);
+    for (matched.items, fds.items) |pid, fd| {
+        if (sendSignal(fd, signal)) |errno| {
+            try failed.append(gpa, .{ .pid = pid, .errno = errno });
         } else {
-            try still.append(gpa, pid);
+            try signalled.append(gpa, pid);
+            try signalled_fds.append(gpa, fd);
         }
     }
 
+    const exited_flags = try gpa.alloc(bool, signalled.items.len);
+    defer gpa.free(exited_flags);
+    @memset(exited_flags, false);
+    const cancelled = try awaitExits(gpa, io, signalled_fds.items, exited_flags, grace, cancel);
+
+    var exited: std.ArrayList(Pid) = .empty;
+    defer exited.deinit(gpa);
+    var still: std.ArrayList(Pid) = .empty;
+    defer still.deinit(gpa);
+    for (signalled.items, exited_flags) |pid, e| try (if (e) &exited else &still).append(gpa, pid);
+
+    const signalled_owned = try signalled.toOwnedSlice(gpa);
+    errdefer gpa.free(signalled_owned);
+    const exited_owned = try exited.toOwnedSlice(gpa);
+    errdefer gpa.free(exited_owned);
+    const still_owned = try still.toOwnedSlice(gpa);
+    errdefer gpa.free(still_owned);
+    const failed_owned = try failed.toOwnedSlice(gpa);
+    errdefer gpa.free(failed_owned);
     return .{
         .matched = try matched.toOwnedSlice(gpa),
         .outcome = .{ .signalled = .{
-            .signalled = try signalled.toOwnedSlice(gpa),
-            .exited = try exited.toOwnedSlice(gpa),
-            .still_running = try still.toOwnedSlice(gpa),
+            .signalled = signalled_owned,
+            .exited = exited_owned,
+            .still_running = still_owned,
+            .failed = failed_owned,
+            .cancelled = cancelled,
         } },
     };
 }
 
 // ── the process table read ────────────────────────────────────────────────────────────────────
+
+/// How much of `/proc/<pid>/cmdline` `listProcesses` reads; beyond it `argv_truncated` is set.
+pub const max_cmdline_bytes: usize = 1 << 20;
 
 pub const ProcessInfo = struct {
     pid: Pid,
@@ -285,6 +421,9 @@ pub const ProcessInfo = struct {
     /// process exited between listing and reading, or belongs to another uid).
     exe: ?[]const u8,
     argv: []const []const u8,
+    /// `/proc/<pid>/cmdline` held more than `max_cmdline_bytes`: `argv` is the prefix that fit, and
+    /// its last element may itself be cut short. Reported, never a silent cut.
+    argv_truncated: bool = false,
     /// `/proc/<pid>/cwd`'s target, or null when the link could not be read.
     cwd: ?[]const u8,
     /// `/proc/<pid>/stat` field 22 (clock ticks since boot) -- the value a caller compares to guard
@@ -355,17 +494,32 @@ pub fn freeProcesses(gpa: Allocator, procs: []ProcessInfo) void {
 /// reading a non-per-pid pseudo-file (`/proc/loadavg`, `/proc/meminfo`, ...); `readProcFile` below
 /// is the per-pid convenience wrapper every reader in this module actually uses.
 pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) ?[]u8 {
+    const r = readWholeFileBounded(gpa, io, path, max_bytes) orelse return null;
+    return r.bytes;
+}
+
+pub const BoundedRead = struct {
+    /// At most `max_bytes` bytes (caller-owned).
+    bytes: []u8,
+    /// The file held more than `max_bytes`: `bytes` is a prefix, never the whole content.
+    truncated: bool,
+};
+
+/// `readWholeFile`, also saying whether the content was cut at `max_bytes` -- so a caller can report
+/// a truncation instead of passing a prefix off as the whole (the review-1 finding 23 remainder: a
+/// command line silently cut at 1 MiB). Never returns more than `max_bytes`.
+pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) ?BoundedRead {
     var f = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer f.close(io);
 
-    // Review finding 23 (NIT, the leak half): this function returns `?[]u8`, never an error union,
-    // so an `errdefer` declared here can NEVER fire -- there is no error-return path out of a
-    // function whose return type carries no error set. Every early `return null` below used to
-    // leak whatever `out` had already accumulated. Each is now paired with an explicit
-    // `out.deinit(gpa)` instead of relying on the dead `errdefer`.
+    // Review finding 23 (NIT, the leak half): this function returns an optional, never an error
+    // union, so an `errdefer` declared here can NEVER fire -- there is no error-return path out of
+    // a function whose return type carries no error set. Every early `return null` below is paired
+    // with an explicit `out.deinit(gpa)` instead of relying on a dead `errdefer`.
     var out: std.ArrayList(u8) = .empty;
     var chunk: [4096]u8 = undefined;
-    while (out.items.len < max_bytes) {
+    var truncated = false;
+    while (true) {
         const n = f.readStreaming(io, &.{&chunk}) catch |e| switch (e) {
             error.EndOfStream => break,
             else => {
@@ -374,43 +528,64 @@ pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize)
             },
         };
         if (n == 0) break;
-        out.appendSlice(gpa, chunk[0..n]) catch {
+        const room = max_bytes - out.items.len;
+        const take = @min(n, room);
+        out.appendSlice(gpa, chunk[0..take]) catch {
             out.deinit(gpa);
             return null;
         };
+        if (take < n) {
+            truncated = true;
+            break;
+        }
+        // Full: one more read decides whether anything lies beyond the bound.
+        if (out.items.len == max_bytes) {
+            var probe: [1]u8 = undefined;
+            const extra = f.readStreaming(io, &.{&probe}) catch 0;
+            truncated = extra != 0;
+            break;
+        }
     }
-    return out.toOwnedSlice(gpa) catch {
+    const bytes = out.toOwnedSlice(gpa) catch {
         out.deinit(gpa);
         return null;
     };
+    return .{ .bytes = bytes, .truncated = truncated };
+}
+
+fn procPath(buf: []u8, pid: Pid, comptime leaf: []const u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "/proc/{d}/" ++ leaf, .{pid}) catch null;
 }
 
 fn readProcFile(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ?[]u8 {
     var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/" ++ leaf, .{pid}) catch return null;
-    return readWholeFile(gpa, io, path, max_bytes);
+    return readWholeFile(gpa, io, procPath(&path_buf, pid, leaf) orelse return null, max_bytes);
 }
 
-/// One pid's ppid + uid, parsed from an already-read `/proc/<pid>/status`.
-fn parseIdentity(status: []const u8) Identity {
-    var ppid: Pid = 0;
-    var uid: std.posix.uid_t = 0;
+/// One pid's ppid + uid, parsed from an already-read `/proc/<pid>/status`. Null unless BOTH lines
+/// are present and parse: a default of 0 made an unparseable process read as a root-owned child of
+/// pid 0 (the review-1 finding 23 remainder), which every uid and ancestry decision would then
+/// have trusted.
+fn parseIdentity(status: []const u8) ?Identity {
+    var ppid: ?Pid = null;
+    var uid: ?std.posix.uid_t = null;
     var lines = std.mem.tokenizeScalar(u8, status, '\n');
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "PPid:")) {
-            ppid = std.fmt.parseInt(Pid, std.mem.trim(u8, line["PPid:".len..], " \t"), 10) catch 0;
+            ppid = std.fmt.parseInt(Pid, std.mem.trim(u8, line["PPid:".len..], " \t"), 10) catch return null;
         } else if (std.mem.startsWith(u8, line, "Uid:")) {
             var f = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t");
-            uid = if (f.next()) |first| std.fmt.parseInt(std.posix.uid_t, first, 10) catch 0 else 0;
+            const first = f.next() orelse return null;
+            uid = std.fmt.parseInt(std.posix.uid_t, first, 10) catch return null;
         }
     }
-    return .{ .ppid = ppid, .uid = uid };
+    return .{ .ppid = ppid orelse return null, .uid = uid orelse return null };
 }
 
 pub const Identity = struct { ppid: Pid, uid: std.posix.uid_t };
 
-/// Reads a single pid's ppid + uid from `/proc/<pid>/status`. Null when the pid does not exist or
-/// the file cannot be read.
+/// Reads a single pid's ppid + uid from `/proc/<pid>/status`. Null when the pid does not exist, the
+/// file cannot be read, or it lacks a parseable `PPid:`/`Uid:` line.
 pub fn identity(gpa: Allocator, io: Io, pid: Pid) ?Identity {
     const status = readProcFile(gpa, io, pid, "status", 64 * 1024) orelse return null;
     defer gpa.free(status);
@@ -521,7 +696,9 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
 
         const status = readProcFile(gpa, io, pid, "status", 64 * 1024) orelse continue;
         defer gpa.free(status);
-        const id = parseIdentity(status);
+        // Unparseable (a kernel format this parser does not know, or a torn read): skipped, never
+        // listed with an invented uid/ppid of 0.
+        const id = parseIdentity(status) orelse continue;
 
         const comm_raw = readProcFile(gpa, io, pid, "comm", 256) orelse try gpa.dupe(u8, "");
         // `defer`, not a plain free placed after: the freed-after form leaked `comm_raw` whenever
@@ -563,8 +740,12 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
             for (argv_list.items) |a| gpa.free(a);
             argv_list.deinit(gpa);
         }
-        if (readProcFile(gpa, io, pid, "cmdline", 1 << 20)) |cmdline| {
+        var argv_truncated = false;
+        var cmdline_path_buf: [64]u8 = undefined;
+        if (readWholeFileBounded(gpa, io, procPath(&cmdline_path_buf, pid, "cmdline") orelse "", max_cmdline_bytes)) |cmdline_read| {
+            const cmdline = cmdline_read.bytes;
             defer gpa.free(cmdline);
+            argv_truncated = cmdline_read.truncated;
             var parts = std.mem.splitScalar(u8, cmdline, 0);
             while (parts.next()) |part| {
                 if (part.len == 0) continue;
@@ -607,6 +788,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
             .comm = comm,
             .exe = exe,
             .argv = argv_owned,
+            .argv_truncated = argv_truncated,
         });
     }
     return out.toOwnedSlice(gpa);
@@ -636,16 +818,34 @@ pub fn openPidfd(pid: Pid) PidfdOpenError!std.posix.fd_t {
     };
 }
 
-/// Polls an already-open pidfd for readability (the process has exited), bounded by `timeout_ms`
-/// (posix `poll(2)` semantics: 0 returns immediately, -1 blocks unbounded). Self-bounding, so this
-/// needs no `Io.Select` race against a separate timer the way `waitDeadline` races `child.wait` --
-/// a raw pidfd has no Io-native, cancelable wait to race in the first place, and racing a blocking
-/// poll() against an Io sleep would leave the poll's task uncancelable, so `cancelDiscard` would
-/// block until the pid actually exits instead of at the timeout.
-pub fn pollPidfdOnce(fd: std.posix.fd_t, timeout_ms: i32) !bool {
+/// Polls an already-open pidfd for readability (the process has exited), bounded by `timeout`
+/// (`.none` blocks unbounded; a zero duration returns immediately). Self-bounding, so this needs no
+/// `Io.Select` race against a separate timer -- a raw pidfd has no Io-native, cancelable wait to
+/// race in the first place, and racing a blocking poll() against an Io sleep would leave the poll's
+/// task uncancelable, so `cancelDiscard` would block until the pid actually exits instead of at the
+/// timeout.
+pub fn pollPidfd(io: Io, fd: std.posix.fd_t, timeout: Io.Timeout) !bool {
     var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const n = try std.posix.poll(&fds, timeout_ms);
-    return n > 0;
+    return try pollDeadline(io, &fds, timeout) > 0;
+}
+
+/// `poll(2)` bounded by `timeout` measured ONCE, as an absolute deadline: an `EINTR` re-polls with
+/// the time REMAINING. `std.posix.poll` restarts an interrupted call with its full original timeout,
+/// so a process receiving signals more often than the bound (a profiler, a busy SIGCHLD stream)
+/// could hold a bounded wait open indefinitely (wave-2 review NIT). Returns the ready count; 0 when
+/// the deadline passed first.
+pub fn pollDeadline(io: Io, fds: []std.posix.pollfd, timeout: Io.Timeout) error{ SystemResources, Unexpected }!usize {
+    const deadline = timeout.toDeadline(io);
+    while (true) {
+        const ms = timeoutMs(io, deadline);
+        const rc = linux.poll(fds.ptr, @intCast(fds.len), ms);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return rc,
+            .INTR => if (ms == 0) return 0,
+            .NOMEM => return error.SystemResources,
+            else => |e| return std.posix.unexpectedErrno(e),
+        }
+    }
 }
 
 fn timeoutMs(io: Io, timeout: Io.Timeout) i32 {
@@ -655,13 +855,20 @@ fn timeoutMs(io: Io, timeout: Io.Timeout) i32 {
     } else -1;
 }
 
+/// A relative `Io.Timeout` of `ms` milliseconds; a negative `ms` (`timeoutMs`'s "unbounded") is
+/// `.none`.
+fn msTimeout(ms: i64) Io.Timeout {
+    if (ms < 0) return .none;
+    return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+}
+
 /// Blocks until `pid` exits, observed through a pidfd becoming readable (docs/server.md "wait":
 /// "the process exits (observed through a pidfd, so pid reuse cannot fake it)"), or `timeout`
 /// passes, whichever comes first. `.no_such_process` when `pid` does not exist AT CALL TIME -- the
 /// primitive half of "a `process_exits` on a pid that does not exist when the call starts is a
 /// refusal, not an instant success" (docs/server.md); turning that into the tool's actual refusal
 /// text is the caller's job, same split as the rest of this module. Convenience over
-/// `openPidfd`/`pollPidfdOnce` for a caller with only ONE condition to wait on; a caller racing
+/// `openPidfd`/`pollPidfd` for a caller with only ONE condition to wait on; a caller racing
 /// several conditions on a shared poll cadence (`wait_tools`' `any_of`) uses those two directly.
 pub fn waitPidExit(io: Io, pid: Pid, timeout: Io.Timeout) !PidWaitOutcome {
     const fd = openPidfd(pid) catch |e| switch (e) {
@@ -669,7 +876,7 @@ pub fn waitPidExit(io: Io, pid: Pid, timeout: Io.Timeout) !PidWaitOutcome {
         else => return e,
     };
     defer _ = linux.close(fd);
-    return if (try pollPidfdOnce(fd, timeoutMs(io, timeout))) .exited else .timed_out;
+    return if (try pollPidfd(io, fd, timeout)) .exited else .timed_out;
 }
 
 // ── the Windows-exe launcher ──────────────────────────────────────────────────────────────────
@@ -1363,7 +1570,15 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
     // just to learn the child's exit code would defeat the bound that made us stop in the first
     // place -- `defer child.kill(io)` above cleans it up (and, measured live 2026-09-15 against a
     // real interop child, ends the actual Windows process too -- see this task's report) either way.
-    const term: ?std.process.Child.Term = if (timed_out or truncated or cancelled) null else try child.wait(io);
+    // EOF on both pipes is not an exit (a PE can close its stdio handles and keep running), so even
+    // this wait is held to the same fixed `deadline` and `cancel` (review-1 finding 8's residue: a
+    // bare `child.wait` here was unbounded).
+    var term: ?std.process.Child.Term = null;
+    if (!(timed_out or truncated or cancelled)) switch (try waitDeadlineCancelable(&child, io, deadline, opts.cancel)) {
+        .term => |t| term = t,
+        .timed_out => timed_out = true,
+        .cancelled => cancelled = true,
+    };
 
     return .{
         .term = term,
@@ -1412,7 +1627,7 @@ test "isPatternShaped refuses glob/path/regex-shaped names and accepts a plain b
 test "killByName refuses a pattern-shaped name before ever touching /proc" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const res = killByName(gpa, io, "sleep*", 1, .term, .none);
+    const res = killByName(gpa, io, "sleep*", 1, .term, .none, null);
     try testing.expectError(error.PatternShapedName, res);
 }
 
@@ -1425,7 +1640,7 @@ test "killByName: a name matching a different count than asserted signals nothin
 
     // "sleep" matches at least our own child; asserting a deliberately wrong count (0) must
     // signal nothing and report what it actually found.
-    const res = try killByName(gpa, io, "sleep", 0, .term, .none);
+    const res = try killByName(gpa, io, "sleep", 0, .term, .none, null);
     defer gpa.free(res.matched);
     try testing.expect(res.outcome == .count_mismatch);
     try testing.expect(res.matched.len >= 1);
@@ -1452,12 +1667,15 @@ test "killByName: an exact count signals through pidfd_send_signal and reports e
     var child = try spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
     const pid = child.id.?;
 
-    const res = try killByName(gpa, io, unique_name, 1, .kill, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    const res = try killByName(gpa, io, unique_name, 1, .kill, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, null);
     defer gpa.free(res.matched);
     try testing.expect(res.outcome == .signalled);
     defer gpa.free(res.outcome.signalled.signalled);
     defer gpa.free(res.outcome.signalled.exited);
     defer gpa.free(res.outcome.signalled.still_running);
+    defer gpa.free(res.outcome.signalled.failed);
+    try testing.expectEqual(@as(usize, 0), res.outcome.signalled.failed.len);
+    try testing.expect(!res.outcome.signalled.cancelled);
 
     var found = false;
     for (res.outcome.signalled.exited) |p| if (p == pid) {
@@ -1468,11 +1686,11 @@ test "killByName: an exact count signals through pidfd_send_signal and reports e
     _ = child.kill(io); // reap (already dead; this just clears child.id)
 }
 
-test "killByName: a match that fails checkKillable (pid 1) refuses atomically, signalling nothing" {
+test "killByName: a match that fails openCheckedPidfd (pid 1) refuses atomically, signalling nothing" {
     const gpa = testing.allocator;
     const io = testing.io;
 
-    // pid 1 always exists and always fails checkKillable's pid<=1 refusal -- a fact fixed for the
+    // pid 1 always exists and always fails openCheckedPidfd's pid<=1 refusal -- a fact fixed for the
     // life of the boot, unlike a transient process COUNT, so this is not the host-load-dependent
     // class of flake a "how many X are running right now" assertion is. What varies by OS/
     // pid-namespace is pid 1's NAME (systemd/init/...), so that is read live, once, rather than
@@ -1495,7 +1713,7 @@ test "killByName: a match that fails checkKillable (pid 1) refuses atomically, s
     freeProcesses(gpa, procs);
     try testing.expect(matched_count >= 1);
 
-    const res = try killByName(gpa, io, pid1_name, matched_count, .term, .none);
+    const res = try killByName(gpa, io, pid1_name, matched_count, .term, .none, null);
     defer gpa.free(res.matched);
     try testing.expect(res.outcome == .refused);
 }
@@ -1658,18 +1876,236 @@ test "killPidChecked: refuses pid 1 and a start_time mismatch; a correct call si
     const gpa = testing.allocator;
     const io = testing.io;
 
-    try testing.expectError(error.RefusedPidRange, killPidChecked(gpa, io, 1, .term, null, .none));
+    try testing.expectError(error.RefusedPidRange, killPidChecked(gpa, io, 1, .term, null, .none, null));
 
     var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
     const pid = child.id.?;
     const real_start = startTime(gpa, io, pid).?;
 
-    try testing.expectError(error.RefusedStartTimeMismatch, killPidChecked(gpa, io, pid, .term, real_start + 999999, .none));
+    try testing.expectError(error.RefusedStartTimeMismatch, killPidChecked(gpa, io, pid, .term, real_start + 999999, .none, null));
     try testing.expect(startTime(gpa, io, pid) != null); // still alive: the mismatch signalled nothing
 
-    const res = try killPidChecked(gpa, io, pid, .kill, real_start, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    const res = try killPidChecked(gpa, io, pid, .kill, real_start, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, null);
     try testing.expect(res.exited);
+    try testing.expect(res.send_error == null);
     _ = child.kill(io); // reap (already dead; clears child.id)
+}
+
+test "killPidChecked: a process that has already exited (an unreaped zombie) is refused as gone, never reported signalled (A19)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var child = try spawn(io, gpa, .{ .argv = &.{"true"} });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+    // Not reaped: /proc/<pid> still answers (uid, ppid, start_time all readable) while the process
+    // is dead -- the state in which its identity reads can no longer be trusted to name it once it
+    // is reaped. The pidfd opened before the reads is readable, so the check must refuse.
+    const fd = try openPidfd(pid);
+    defer _ = linux.close(fd);
+    try testing.expect(try pollPidfd(io, fd, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
+    try testing.expect(identity(gpa, io, pid) != null);
+
+    try testing.expectError(error.RefusedNoSuchProcess, killPidChecked(gpa, io, pid, .term, null, .none, null));
+}
+
+test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped process) and null for a delivered one (A19)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var live = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    defer _ = live.kill(io);
+    const live_fd = try openPidfd(live.id.?);
+    defer _ = linux.close(live_fd);
+    try testing.expect(sendSignal(live_fd, .kill) == null);
+
+    var gone = try spawn(io, gpa, .{ .argv = &.{"true"} });
+    const gone_fd = try openPidfd(gone.id.?);
+    defer _ = linux.close(gone_fd);
+    _ = try gone.wait(io); // reaped: the pidfd now names no task at all
+    try testing.expectEqual(std.posix.E.SRCH, sendSignal(gone_fd, .term).?);
+}
+
+test "killPidChecked: a cancellation ends the grace wait promptly, with the process reported still running (A10)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+    // A stopped process holds a delivered SIGTERM pending until SIGCONT, so it outlives any grace.
+    // `child.kill` sends SIGTERM and waits, which a stopped child would never answer: SIGKILL it
+    // first (declared after, so it runs before).
+    try std.posix.kill(pid, std.posix.SIG.STOP);
+    defer std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+
+    var requested = std.atomic.Value(bool).init(true);
+    const check: CancelCheck = .{ .ctx = &requested, .isRequested = struct {
+        fn f(ctx: ?*anyopaque) bool {
+            const r: *std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+            return r.load(.acquire);
+        }
+    }.f };
+
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try killPidChecked(gpa, io, pid, .term, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, check);
+    const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(res.cancelled);
+    try testing.expect(!res.exited);
+    try testing.expect(elapsed_ms < 2000);
+
+    // Paired positive: without a request the same grace observes a real exit.
+    requested.store(false, .release);
+    var other = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    defer _ = other.kill(io);
+    const ok = try killPidChecked(gpa, io, other.id.?, .kill, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, check);
+    try testing.expect(ok.exited);
+    try testing.expect(!ok.cancelled);
+}
+
+test "waitDeadlineCancelable: bounded and cancelable even for a child that never exits, and still reports a real exit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    defer _ = child.kill(io);
+    const start = Io.Timestamp.now(io, .awake);
+    const w = try waitDeadlineCancelable(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } }, null);
+    try testing.expect(w == .timed_out);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 3000);
+    try testing.expect(child.id != null); // untouched: still waitable and killable
+
+    var requested = std.atomic.Value(bool).init(true);
+    const check: CancelCheck = .{ .ctx = &requested, .isRequested = struct {
+        fn f(ctx: ?*anyopaque) bool {
+            const r: *std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+            return r.load(.acquire);
+        }
+    }.f };
+    const c = try waitDeadlineCancelable(&child, io, .none, check);
+    try testing.expect(c == .cancelled);
+
+    var quick = try spawn(io, gpa, .{ .argv = &.{"true"} });
+    const q = try waitDeadlineCancelable(&quick, io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }, check);
+    // A child already dead is reaped and reported even with a request pending.
+    try testing.expect(q == .term);
+}
+
+var eintr_signals: std.atomic.Value(u32) = .init(0);
+
+fn eintrHandler(_: std.posix.SIG) callconv(.c) void {
+    _ = eintr_signals.fetchAdd(1, .monotonic);
+}
+
+test "pollDeadline: an EINTR re-polls with the REMAINING time, never restarting the full timeout" {
+    const io = testing.io;
+
+    var act: linux.Sigaction = .{ .handler = .{ .handler = eintrHandler }, .mask = linux.sigemptyset(), .flags = 0 };
+    var old: linux.Sigaction = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.sigaction(.USR1, &act, &old));
+    defer _ = linux.sigaction(.USR1, &old, null);
+
+    var pipe_fds: [2]i32 = undefined;
+    try testing.expectEqual(@as(usize, 0), linux.pipe2(&pipe_fds, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pipe_fds[0]);
+    defer _ = linux.close(pipe_fds[1]);
+
+    const Sender = struct {
+        fn run(tid: linux.pid_t) void {
+            const sleep_ts = linux.timespec{ .sec = 0, .nsec = 250 * std.time.ns_per_ms };
+            for (0..2) |_| {
+                _ = linux.nanosleep(&sleep_ts, null);
+                _ = linux.tgkill(linux.getpid(), tid, .USR1);
+            }
+        }
+    };
+    eintr_signals.store(0, .release);
+    const t = try std.Thread.spawn(.{}, Sender.run, .{linux.gettid()});
+    defer t.join();
+
+    // Nothing ever makes the read end readable: only the bound can end this. Two signals land at
+    // ~250 ms and ~500 ms inside a 600 ms bound; restarting with the full 600 ms after each would
+    // end near 1100 ms.
+    var fds = [1]std.posix.pollfd{.{ .fd = pipe_fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    const start = Io.Timestamp.now(io, .awake);
+    const n = try pollDeadline(io, &fds, .{ .duration = .{ .raw = .fromMilliseconds(600), .clock = .awake } });
+    const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expectEqual(@as(usize, 0), n);
+    try testing.expect(eintr_signals.load(.acquire) >= 1); // the interruption really happened
+    try testing.expect(elapsed_ms >= 550);
+    try testing.expect(elapsed_ms < 900);
+}
+
+test "readWholeFileBounded: content beyond the bound is reported truncated; content exactly at it is not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+
+    const big = try gpa.alloc(u8, 10_000);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big", .data = big });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact", .data = big[0..4096] });
+
+    const big_path = try std.fs.path.join(gpa, &.{ dir, "big" });
+    defer gpa.free(big_path);
+    const over = readWholeFileBounded(gpa, io, big_path, 4096).?;
+    defer gpa.free(over.bytes);
+    try testing.expect(over.truncated);
+    try testing.expectEqual(@as(usize, 4096), over.bytes.len);
+
+    const exact_path = try std.fs.path.join(gpa, &.{ dir, "exact" });
+    defer gpa.free(exact_path);
+    const at = readWholeFileBounded(gpa, io, exact_path, 4096).?;
+    defer gpa.free(at.bytes);
+    try testing.expect(!at.truncated);
+    try testing.expectEqual(@as(usize, 4096), at.bytes.len);
+}
+
+test "listProcesses: a command line longer than max_cmdline_bytes is flagged argv_truncated; an ordinary one is not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // `sleep` sums its operands and accepts "000...0" as 0, so 12 x 100 KiB zero-strings (each under
+    // the kernel's 128 KiB per-string cap, ~1.2 MiB together) still sleep 30 s.
+    const zeros = try gpa.alloc(u8, 100_000);
+    defer gpa.free(zeros);
+    @memset(zeros, '0');
+    var argv: [14][]const u8 = undefined;
+    argv[0] = "sleep";
+    argv[1] = "30";
+    for (argv[2..]) |*a| a.* = zeros;
+    var long = try spawn(io, gpa, .{ .argv = &argv });
+    defer _ = long.kill(io);
+    var short = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    defer _ = short.kill(io);
+
+    const procs = try listProcesses(gpa, io);
+    defer freeProcesses(gpa, procs);
+    var seen: u8 = 0;
+    for (procs) |p| {
+        if (p.pid == long.id.?) {
+            try testing.expect(p.argv_truncated);
+            seen += 1;
+        } else if (p.pid == short.id.?) {
+            try testing.expect(!p.argv_truncated);
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(@as(u8, 2), seen);
+}
+
+test "parseIdentity: a status missing or mangling PPid/Uid is null, never uid 0 / ppid 0" {
+    try testing.expect(parseIdentity("Name:\tx\nPPid:\t42\n") == null);
+    try testing.expect(parseIdentity("Name:\tx\nUid:\t1000\t1000\t1000\t1000\n") == null);
+    try testing.expect(parseIdentity("PPid:\tbogus\nUid:\t1000\n") == null);
+    try testing.expect(parseIdentity("PPid:\t42\nUid:\t\n") == null);
+    const ok = parseIdentity("Name:\tx\nPPid:\t42\nUid:\t1000\t1000\t1000\t1000\n").?;
+    try testing.expectEqual(@as(Pid, 42), ok.ppid);
+    try testing.expectEqual(@as(std.posix.uid_t, 1000), ok.uid);
 }
 
 test "listProcesses finds our own spawned child by exact exe basename" {

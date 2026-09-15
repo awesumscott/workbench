@@ -10,9 +10,8 @@
 //! implementation; this module keeps no local copy. `config` (the unified config module, formerly
 //! this family's own `scratch_config.zig`) discovers the allowlist for a given call.
 //!
-//! This module is a plain Zig library, NOT wired into an MCP server (that binary does not exist
-//! yet -- 01M2GTVYS stays open until it does). `tool_table` below is the schema-derivation input a
-//! future server reads, mirroring `edt.verb_table`'s role for `edt_*`: name, input fields,
+//! `tool_table` below is registered by `registry.zig` (through `scratch_tools.zig`), mirroring
+//! `edt.verb_table`'s role for `edt_*`: name, input fields,
 //! refusals, taken verbatim from `docs/server.md`'s "Scratch fs" table.
 //!
 //! Every verb takes `home` explicitly (the caller's `$HOME`, absolute) rather than reading the
