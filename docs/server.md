@@ -195,7 +195,9 @@ in-flight calls are tracked in one group. What this server adds:
   the walk refuses, it refuses because std.json refuses it too -- an error *union*, a `type`, a function,
   an opaque, an untagged union, a non-slice pointer -- so the value could never have reached the wire
   and the fix is the result type (unwrap the error union), not the walk. Each refusal's compile error
-  says which.
+  says which. **This rules a RESULT, and an on-disk RECORD's rule is its opposite** -- exact bytes,
+  never U+FFFD, because a record is read back by a program rather than by a person; "Long runs" below
+  states that half and why the two cannot be one rule.
 
 **The package.** workbench's `build.zig` exposes, with `b.addModule`, exactly the modules a second server
 needs and nothing it would re-serve:
@@ -608,6 +610,24 @@ repository key are parameters on every call.
   its lock or for the run to finish. A raw, detached `std.Thread` reaps the shim process so it can
   never zombie; the run's true outcome is `exit.json` and the lock, written and released by the shim
   itself, never this reaper's wait.
+
+  **An on-disk record carries its EXACT BYTES, never U+FFFD** -- the deliberate opposite of the
+  results contract above, and the same rule Enix's `enixdev` applies to its own run sidecar (Enix
+  tracker 01M2KK69F, this record 01M2KN4JZ). `run.json`'s argv, cwd, repo key and env names are what
+  the OS and the caller handed us, which UTF-8 need not be able to spell. A result is *read* by a
+  person or a model, so a byte it cannot show is replaced and `lossy` says so; a record is *parsed
+  back* by this module and by another program, and drives what they do -- a run's `cwd` is the tree a
+  consumer attributes that run's verdicts to -- so the same replacement would silently change what
+  the record says, with no reader able to tell. Refusing is not the alternative: a path the OS gave
+  us is not an error. So each string field stays a JSON string -- itself when it is valid UTF-8,
+  standard RFC 4648 s4 base64 otherwise, with `"<field>_encoding": "base64"` beside it (one
+  discriminator for a whole list, so its elements cannot read back under two rules). A missing or
+  unknown discriminator reads as `utf8`, so records written before it existed still parse, and an
+  all-UTF-8 record is byte-for-byte what the plain `std.json.Stringify` wrote -- nothing on disk
+  changed shape. `encodeRunRecord`/`decodeRunRecord` walk `RunRecord`'s fields at comptime and
+  `@compileError` on a type with no rule, so a field added later must state how its bytes travel;
+  every other record here (`ExitInfo`, `ProcessIdentity`, `CancelRequest`) is text-free, which
+  `writeJsonFileAtomic` asserts at comptime rather than leaving to a reader's care.
 - **`runs_shim.zig`** -- `runMain(allocator, io, run_dir)`, what a host binary's `run` mode calls (Enix:
   `enixdev run <dir>`). This process IS the run's own parent for its whole life: it takes an exclusive
   `flock` on `<run-dir>/lock` before anything else and holds it until the run's command exits and

@@ -233,6 +233,10 @@ fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, next_seq: *u64, args: 
         .exit_code = args.exit_code,
         .signal = args.signal,
     };
+    // An `Event` holds no text, so a plain `Stringify` writes it exactly whatever happens; the
+    // comptime check is what keeps that true if a field is ever added (`record.assertTextFree`,
+    // and `record.encodeRunRecord` for the rule a record WITH text follows).
+    comptime record.assertTextFree(record.Event);
     const line = try std.json.Stringify.valueAlloc(allocator, ev, .{});
     defer allocator.free(line);
     const with_nl = try std.fmt.allocPrint(allocator, "{s}\n", .{line});
