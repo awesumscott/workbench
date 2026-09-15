@@ -261,9 +261,11 @@ raise one the same way, by measuring a real need for more.
 | Tool | Inputs | Result |
 |---|---|---|
 | `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root) |
-| `edt_replace`, `edt_regex`, `edt_replace_between`, `edt_append` | `root`, `file` or `glob`, the verb's fields, `count` (required), `dry_run` | as `edt_apply` |
-| `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start_line, head, incoming}]}` |
-| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` | the resolved hunk and the remaining hunk count |
+| `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required), `dry_run` | as `edt_apply` |
+| `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
+| `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
+| `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start, end, head_preview, incoming_preview}]}` |
+| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}` |
 
 **The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
 a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
@@ -291,8 +293,9 @@ object store or discovery bound (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `
 is removed: a server launched from a hook or `git rebase --exec` would otherwise commit into that
 repository while the root check looked at another. Batch mode is appended to the SSH command git would
 run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
-substituted for it, and only when that program is `ssh`. A call that outlives its bound has its whole
-process group killed, so a hook git started ends with it. Output is read from porcelain and `-z` formats
+substituted for it, and only when that program is `ssh`. Every git invocation is bounded at 60 s
+(`git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s at 900 s (below). A call
+that outlives its bound has its whole process group killed, so a hook git started ends with it. Output is read from porcelain and `-z` formats
 only.
 
 **A rev is never an option.** Every rev, range, `from`/`to`, `a`/`b` and remote is refused when empty or
@@ -309,12 +312,12 @@ Reads:
 | `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated}` |
 | `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | commit metadata plus the stat, patch or file content, `truncated` |
 | `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call; an entry spelled as an option refuses the call |
-
-A patch or file past `max_bytes` is cut at the last whole UTF-8 character at or below it and marked
-`truncated`, however large git's output is.
 | `git_branch_list` | `root`, `remote` | `[{name, sha, upstream, ahead, behind}]` |
 | `git_worktree_list` | `root` | `[{path, head, branch, locked, prunable}]` |
 | `git_merge_base` | `root`, `a`, `b` | `{merge_base, a_is_ancestor_of_b, b_is_ancestor_of_a}` |
+
+A patch or file past `max_bytes` is cut at the last whole UTF-8 character at or below it and marked
+`truncated`, however large git's output is.
 
 Writes:
 
@@ -472,10 +475,14 @@ ignored.
 
 | Tool | Inputs | Refuses |
 |---|---|---|
-| `fs_mkdir` | `path`, `parents` | a path outside every scratch root |
-| `fs_rm` | `path`, `recursive` | outside every scratch root; a scratch root itself; a non-empty directory without `recursive` |
-| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; a `to` that is a scratch root itself; an existing `to` without `overwrite`; a `from` and `to` that are the same path or one inside the other (a `from` symlink judged by where it points) |
-| `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source); a `from` or `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other |
+| `fs_mkdir` | `path`, `parents` | a path outside every scratch root; a missing intermediate directory without `parents` (`missing_parent_without_parents`) |
+| `fs_rm` | `path`, `recursive` | outside every scratch root; a scratch root itself; a missing path; a non-empty directory without `recursive` |
+| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; a `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other, a `from` symlink judged by where it points (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a directory `from` without `recursive` (`recursive_required`); a `from` that is, or contains, a FIFO, device node or socket (`special_file_not_copyable`) |
+| `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source); a `from` or `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a cross-filesystem move of a tree containing a FIFO, device node or socket (`special_file_not_copyable`) |
+
+Every path must be absolute, and a `..` segment is refused as outside every scratch root, never resolved.
+A refusal is `isError` with `{reason, field, path, detail}`: the reason's name, the argument it is about,
+the path as given, and a readable explanation.
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes

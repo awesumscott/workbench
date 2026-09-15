@@ -334,6 +334,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &workbench_test_imports,
     });
+    // `edt_tools.zig`'s doc-parity test reads the shipped docs/server.md (01M2JS5XC).
+    workbench_test_mod.addAnonymousImport("server_md", .{ .root_source_file = b.path("docs/server.md") });
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
     test_step.dependOn(&b.addRunArtifact(workbench_test).step);
 }

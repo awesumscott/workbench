@@ -45,10 +45,9 @@ pub const Refusal = enum {
     missing_parent_without_parents,
     exists_without_overwrite,
     source_not_found,
-    /// Not in `docs/server.md`'s refusal column for `fs_cp` -- that table leaves "copy a directory
-    /// with `recursive` unset" unspecified. Refusing it as data (rather than a bare Zig error) is
-    /// the smallest in-scope call on that gap; noted in this task's report as an addition beyond
-    /// the ruled table, since narrowing or dropping it is Scott's call, not this module's.
+    /// `fs_cp` of a directory `from` with `recursive` unset. RULED to stand (orchestrator,
+    /// confirmed, Enix 01M2GTVYS): it is the table's own semantics, not a scope call, and
+    /// `docs/server.md`'s `fs_cp` row now names it.
     recursive_required,
     /// `fs_cp`'s resolved `to` equals `from`, or one lies inside the other (review finding 17): a
     /// self-destroying overwrite or an infinitely self-recursing copy, refused before either
