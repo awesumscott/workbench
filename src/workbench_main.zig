@@ -25,6 +25,10 @@ const scratch_tools = @import("scratch_tools.zig");
 const server_tools = @import("server_tools.zig");
 const build_options = @import("build_options");
 
+/// This server's name: the MCP `serverInfo.name`, and the lead of every `scope-check` deny line
+/// (`mcp.emitDecision` takes it from the caller, since that module is shared with other servers).
+const server_name = "workbench";
+
 const usage =
     \\workbench -- the cross-project MCP server (docs/server.md)
     \\
@@ -42,12 +46,12 @@ const usage =
 /// A24).
 fn scopeCheck(arena: std.mem.Allocator, io: Io, in: *Io.Reader, err_out: *Io.Writer) Io.Writer.Error!u8 {
     const body = in.allocRemaining(arena, .limited(mcp.max_request_bytes)) catch
-        return mcp.emitDecision(err_out, .{ .deny = "could not read hook input from stdin (or it exceeds the server's request size cap)" });
+        return mcp.emitDecision(err_out, server_name, .{ .deny = "could not read hook input from stdin (or it exceeds the server's request size cap)" });
     const decision = switch (mcp.parseHookInput(arena, body)) {
         .refused => |d| d,
         .ok => |hi| scope.decide(arena, io, hi.tool_name, hi.tool_input, hi.agent_id != null),
     };
-    return mcp.emitDecision(err_out, decision);
+    return mcp.emitDecision(err_out, server_name, decision);
 }
 
 fn defaultInstallPrefix(gpa: std.mem.Allocator, home: []const u8) []const u8 {
@@ -88,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
     const mode = argv[1];
 
     if (std.mem.eql(u8, mode, "serve")) {
-        var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", build_options.build_id);
+        var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, server_name, build_options.build_id);
         defer srv.deinit();
         srv.root_hint = server_tools.cwdWorkTreeTop;
         var in_buf: [65536]u8 = undefined;
@@ -203,6 +207,25 @@ test "scope-check: an orchestrator hook input larger than 1 MiB (but under the s
     var err_w: Io.Writer.Allocating = .init(gpa);
     defer err_w.deinit();
     try testing.expectEqual(@as(u8, 2), try scopeCheck(arena, testing.io, &reader, &err_w.writer));
+}
+
+test "scope-check: a subagent's denied call names workbench in the deny line; an allowed call writes nothing (01M2JS4FC)" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var denied_in: Io.Reader = .fixed("{\"tool_name\":\"mcp__workbench__server_install\",\"agent_id\":\"lane\"}");
+    var denied_err: Io.Writer.Allocating = .init(gpa);
+    defer denied_err.deinit();
+    try testing.expectEqual(@as(u8, 2), try scopeCheck(arena, testing.io, &denied_in, &denied_err.writer));
+    try testing.expect(std.mem.startsWith(u8, denied_err.written(), "workbench scope-check: denied -- "));
+
+    var allowed_in: Io.Reader = .fixed("{\"tool_name\":\"mcp__workbench__server_info\",\"agent_id\":\"lane\"}");
+    var allowed_err: Io.Writer.Allocating = .init(gpa);
+    defer allowed_err.deinit();
+    try testing.expectEqual(@as(u8, 0), try scopeCheck(arena, testing.io, &allowed_in, &allowed_err.writer));
+    try testing.expectEqual(@as(usize, 0), allowed_err.written().len);
 }
 
 test "serve: a relative root reaching the real registry (edt_replace \"main\", git_add \"\", server_info \"src\") is refused as isError and the server keeps serving (review A2)" {

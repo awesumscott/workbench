@@ -583,6 +583,172 @@ test "edt_tools: the parity checker fails a tool that drifts from its verb (its 
     try checkToolParity(.{ .verb = "append", .tool = "edt_append", .Args = AppendArgs });
 }
 
+// ---- tool/doc parity (docs/server.md's edt table names each tool's inputs) -----------------------
+//
+// The table drifted from the landed tools once (01M2JS5XC: `edt_append` listed a `count` it never
+// had, `edt_conflict_resolve` omitted `dry_run`), so the Inputs cell is checked against the same
+// `tool_parity` Args the verb parity test uses. The cell's grammar: every backticked span OUTSIDE
+// parentheses names one input by its leading identifier (`keep: head \| incoming \| both` is
+// `keep`); a parenthetical is commentary, except that one opening with "required" or "optional"
+// right after an input asserts that input's requiredness. Every tool is in exactly one row, and
+// every row names only real tools.
+
+/// The shipped `docs/server.md` (an anonymous import `build.zig` adds to the test module only).
+const server_md = @embedFile("server_md");
+
+const DocMarker = enum { none, required, optional };
+const DocField = struct { name: []const u8, marker: DocMarker };
+const DocRow = struct { tools: []const []const u8, fields: []const DocField };
+
+/// A row's cells, split on every `|` not escaped as `\|`, trimmed, without the empty outer ends.
+fn docCells(arena: Allocator, line: []const u8) ![]const []const u8 {
+    var cells: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    for (line, 0..) |c, i| {
+        if (c == '|' and (i == 0 or line[i - 1] != '\\')) {
+            if (i > start) try cells.append(arena, std.mem.trim(u8, line[start..i], " "));
+            start = i + 1;
+        }
+    }
+    return cells.toOwnedSlice(arena);
+}
+
+fn identPrefix(s: []const u8) []const u8 {
+    var n: usize = 0;
+    while (n < s.len and (std.ascii.isAlphanumeric(s[n]) or s[n] == '_')) n += 1;
+    return s[0..n];
+}
+
+/// Every backticked span of `cell` outside parentheses, by its leading identifier, with the
+/// requiredness marker of a parenthetical that directly follows it.
+fn docFields(arena: Allocator, cell: []const u8) ![]const DocField {
+    var out: std.ArrayList(DocField) = .empty;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < cell.len) : (i += 1) {
+        switch (cell[i]) {
+            '`' => {
+                const close = std.mem.indexOfScalarPos(u8, cell, i + 1, '`') orelse return error.DocUnclosedBacktick;
+                if (depth == 0) {
+                    var marker: DocMarker = .none;
+                    const rest = std.mem.trimStart(u8, cell[close + 1 ..], " ");
+                    if (std.mem.startsWith(u8, rest, "(required")) marker = .required;
+                    if (std.mem.startsWith(u8, rest, "(optional")) marker = .optional;
+                    try out.append(arena, .{ .name = identPrefix(cell[i + 1 .. close]), .marker = marker });
+                }
+                i = close;
+            },
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            else => {},
+        }
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// The table rows under `md`'s `#### edt` heading, up to the next heading.
+fn docEdtRows(arena: Allocator, md: []const u8) ![]const DocRow {
+    const heading = "\n#### edt\n";
+    const start = (std.mem.indexOf(u8, md, heading) orelse return error.DocSectionMissing) + heading.len;
+    const end = std.mem.indexOfPos(u8, md, start, "\n#") orelse md.len;
+    var rows: std.ArrayList(DocRow) = .empty;
+    var lines = std.mem.splitScalar(u8, md[start..end], '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "| `")) continue;
+        const cells = try docCells(arena, line);
+        if (cells.len < 2) return error.DocRowMalformed;
+        var tools: std.ArrayList([]const u8) = .empty;
+        for (try docFields(arena, cells[0])) |f| try tools.append(arena, f.name);
+        try rows.append(arena, .{ .tools = try tools.toOwnedSlice(arena), .fields = try docFields(arena, cells[1]) });
+    }
+    return rows.toOwnedSlice(arena);
+}
+
+fn docMismatch(comptime fmt: []const u8, args: anytype) error{DocMismatch} {
+    if (!parity_quiet) std.debug.print("edt doc parity: " ++ fmt ++ "\n", args);
+    return error.DocMismatch;
+}
+
+/// `md`'s edt table against `tool_parity`: each tool in exactly one row, whose inputs are exactly
+/// the tool's Args fields, each marked requiredness matching; no row naming a tool that is not one.
+fn checkDocParity(arena: Allocator, md: []const u8) !void {
+    const rows = try docEdtRows(arena, md);
+    for (rows) |row| for (row.tools) |t| {
+        var known = false;
+        inline for (tool_parity) |p| {
+            if (std.mem.eql(u8, p.tool, t)) known = true;
+        }
+        if (!known) return docMismatch("row names {s}, which is not an edt tool", .{t});
+    };
+    inline for (tool_parity) |p| {
+        var row: ?DocRow = null;
+        for (rows) |r| if (nameIn(r.tools, p.tool)) {
+            if (row != null) return docMismatch("{s} appears in more than one row", .{p.tool});
+            row = r;
+        };
+        const fields = (row orelse return docMismatch("{s} has no row", .{p.tool})).fields;
+        const arg_fields = std.meta.fields(p.Args);
+        for (fields) |df| {
+            var found = false;
+            inline for (arg_fields) |f| {
+                if (std.mem.eql(u8, f.name, df.name)) {
+                    found = true;
+                    const required = f.default_value_ptr == null;
+                    if ((df.marker == .required and !required) or (df.marker == .optional and required))
+                        return docMismatch("{s}.{s}: the doc marks it {s}, the tool has required={}", .{ p.tool, df.name, @tagName(df.marker), required });
+                }
+            }
+            if (!found) return docMismatch("{s}: the doc lists {s}, which the tool does not take", .{ p.tool, df.name });
+        }
+        inline for (arg_fields) |f| {
+            var listed = false;
+            for (fields) |df| {
+                if (std.mem.eql(u8, df.name, f.name)) listed = true;
+            }
+            if (!listed) return docMismatch("{s}: takes {s}, which the doc does not list", .{ p.tool, f.name });
+        }
+    }
+}
+
+test "edt_tools: docs/server.md's edt table lists exactly each tool's inputs, with matching requiredness (01M2JS5XC)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try checkDocParity(arena_state.allocator(), server_md);
+}
+
+test "edt_tools: the doc parity checker fails a table that drifts from the tools (its own paired negative)" {
+    parity_quiet = true;
+    defer parity_quiet = false;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each fixture is the real doc with ONE realistic drift, so a failure is that drift's.
+    const drifts = [_]struct { from: []const u8, to: []const u8 }{
+        // An input the tool does not take (the original edt_append drift).
+        .{ .from = "| `edt_append` | `root`, `file` or `glob`, `to`, `dry_run`", .to = "| `edt_append` | `root`, `file` or `glob`, `to`, `count` (required), `dry_run`" },
+        // An input the tool takes, missing (the original edt_conflict_resolve drift).
+        .{ .from = "`flip`, `count` (optional assertion), `dry_run` |", .to = "`flip`, `count` (optional assertion) |" },
+        // Requiredness contradicting the tool.
+        .{ .from = "| `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required)", .to = "| `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (optional)" },
+        // A tool with no row.
+        .{ .from = "| `edt_replace`, `edt_regex` |", .to = "| `edt_replace` |" },
+        // A row for a tool that does not exist.
+        .{ .from = "| `edt_replace_between` |", .to = "| `edt_replace_between`, `edt_frobnicate` |" },
+        // A tool in two rows.
+        .{ .from = "| `edt_conflict_list` |", .to = "| `edt_conflict_list`, `edt_append` |" },
+    };
+    for (drifts) |d| {
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, server_md, d.from));
+        const drifted = try std.mem.replaceOwned(u8, arena, server_md, d.from, d.to);
+        try testing.expectError(error.DocMismatch, checkDocParity(arena, drifted));
+    }
+    // A backticked span inside a parenthetical is commentary, not an input.
+    const fields = try docFields(arena, "`root`, `edits` (the plan's edit objects inline, `count` required on each), `keep: head \\| both`");
+    try testing.expectEqual(@as(usize, 3), fields.len);
+    try testing.expectEqualStrings("keep", fields[2].name);
+}
+
 test "edt_tools: a final-component symlink leaving root is refused and its target untouched; an in-root link still edits (review-2 A5)" {
     const gpa = testing.allocator;
     const io = testing.io;

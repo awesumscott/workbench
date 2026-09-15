@@ -546,11 +546,14 @@ pub fn parseHookInput(arena: Allocator, json_bytes: []const u8) union(enum) { ok
 /// its reason to `out` (the process's stderr, in real use) and returns 2, the exit code Claude Code
 /// treats as a block. The shell's `|| exit 2` wrapper covers what this function cannot see (a crash,
 /// a missing binary) -- every path `emitDecision` itself renders already denies on failure to write.
-pub fn emitDecision(out: *Io.Writer, decision: Decision) Io.Writer.Error!u8 {
+/// `server_name` leads the deny line (`<server_name> scope-check: denied -- <reason>`): this module
+/// is shared by every server built on it, so the name of the one whose hook denied comes from the
+/// caller -- a constant here named one consumer in every other consumer's denials (Enix 01M2JS4FC).
+pub fn emitDecision(out: *Io.Writer, server_name: []const u8, decision: Decision) Io.Writer.Error!u8 {
     switch (decision) {
         .allow => return 0,
         .deny => |reason| {
-            try out.print("workbench scope-check: denied -- {s}\n", .{reason});
+            try out.print("{s} scope-check: denied -- {s}\n", .{ server_name, reason });
             try out.flush();
             return 2;
         },
@@ -2383,7 +2386,7 @@ test "emitDecision: allow writes nothing and returns 0" {
     const gpa = testing.allocator;
     var writer: Io.Writer.Allocating = .init(gpa);
     defer writer.deinit();
-    const code = try emitDecision(&writer.writer, .allow);
+    const code = try emitDecision(&writer.writer, "workbench", .allow);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectEqual(@as(usize, 0), writer.written().len);
 }
@@ -2392,9 +2395,26 @@ test "emitDecision: deny writes the reason and returns 2 (the hook's block exit 
     const gpa = testing.allocator;
     var writer: Io.Writer.Allocating = .init(gpa);
     defer writer.deinit();
-    const code = try emitDecision(&writer.writer, .{ .deny = "subagent may not git_push" });
+    const code = try emitDecision(&writer.writer, "workbench", .{ .deny = "subagent may not git_push" });
     try testing.expectEqual(@as(u8, 2), code);
     try testing.expect(std.mem.indexOf(u8, writer.written(), "subagent may not git_push") != null);
+}
+
+test "emitDecision: the deny line names the CALLER's server, not a fixed one (01M2JS4FC)" {
+    const gpa = testing.allocator;
+    // Two consumers render the same deny; each line leads with its own name and never the other's.
+    const names = [_][]const u8{ "workbench", "enixdev" };
+    for (names, 0..) |name, i| {
+        var writer: Io.Writer.Allocating = .init(gpa);
+        defer writer.deinit();
+        const code = try emitDecision(&writer.writer, name, .{ .deny = "lane_remove is orchestrator-only" });
+        try testing.expectEqual(@as(u8, 2), code);
+        const want = try std.fmt.allocPrint(gpa, "{s} scope-check: denied -- lane_remove is orchestrator-only\n", .{name});
+        defer gpa.free(want);
+        try testing.expectEqualStrings(want, writer.written());
+        const other = names[1 - i];
+        try testing.expect(std.mem.indexOf(u8, writer.written(), other) == null);
+    }
 }
 
 test "parseHookInput -> emitDecision: a malformed hook call ends in a deny, exit 2, never allow/exit 0" {
@@ -2409,7 +2429,7 @@ test "parseHookInput -> emitDecision: a malformed hook call ends in a deny, exit
         .ok => Decision.allow, // unreachable for this input; written out so the type-check proves it
         .refused => |d| d,
     };
-    const code = try emitDecision(&writer.writer, decision);
+    const code = try emitDecision(&writer.writer, "workbench", decision);
     try testing.expectEqual(@as(u8, 2), code);
     try testing.expect(writer.written().len > 0);
 }
