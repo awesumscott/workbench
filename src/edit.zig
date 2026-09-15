@@ -1055,8 +1055,9 @@ pub const verb_table = [_]VerbSpec{
         \\BEFORE validation, so every existing guarantee applies unchanged: `count` is required PER FILE
         \\-- one matched file with the wrong count fails the WHOLE run, same as any other edit -- and a
         \\glob matching ZERO files is its own refusal, never a silent no-op. The walk NEVER descends into
-        \\`.git`, `.zig-cache`, `zig-out`, or `.claude/worktrees|tmp-agent|gate-preserved` -- a leading
-        \\`**` cannot reach another agent's live worktree or a build artifact, no opt-out.
+        \\`.git`, `.zig-cache` or `zig-out` (built in, no opt-out), nor into any directory the project's
+        \\`.edt-exclude.json` lists (read from the directory edt runs in) -- so a project that keeps other
+        \\agents' live worktrees under its tree lists them there, and a leading `**` cannot reach them.
         ,
     },
     .{
