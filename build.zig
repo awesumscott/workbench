@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     // importer (the same per-importer-duplication `roots`'s own module doc comment already avoids
     // for `paths`). `b.createModule`, NOT `b.addModule`: docs/server.md's package table says the
     // config SCHEMA is workbench's own and not exported to a second server (only
-    // `mcp`/`roots`/`proc`/`runs`/`edt` are) -- the `edt` CLI's own use of it below stays internal to
+    // `mcp`/`roots`/`proc`/`install`/`runs`/`edt` are) -- the `edt` CLI's own use of it below stays internal to
     // this build for the same reason. Imports `roots` for `resolveRoot` (the legacy scratch-roots
     // path).
     const config = b.createModule(.{
@@ -173,6 +173,18 @@ pub fn build(b: *std.Build) void {
     // root (which reaches the same files by relative import) both need it.
     runs.addImport("proc", proc);
     runs_test_mod.addImport("proc", proc);
+    // `install` -- the build, self-test and crash-atomic promote behind `server_install` and the
+    // binaries `server_info` reports (docs/server.md "Registration, install and updates"; Enix
+    // 01M2JYY2X). Exported: the binary name, the build and the self-test are parameters, so workbench
+    // and Enix's `enixdev` drive the same mechanism. Imports `proc` for the build's deadline wait.
+    const install = b.addModule("install", .{
+        .root_source_file = b.path("src/install.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "proc", .module = proc }},
+    });
+    const install_test = b.addTest(.{ .root_module = install });
+    test_step.dependOn(&b.addRunArtifact(install_test).step);
 
     // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
     // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a
@@ -206,7 +218,7 @@ pub fn build(b: *std.Build) void {
     // uses `edt`'s own regex subset (`edt.rx`) rather than a second matcher. Both are registered in
     // `registry.zig`; `tool_table` in each is the schema-derivation input it reads. `b.createModule`
     // for both, not `b.addModule`: docs/server.md's package table names only `mcp`/`roots`/`proc`/
-    // `runs`/`edt` as exported -- the tool IMPLEMENTATIONS are workbench's own.
+    // `install`/`runs`/`edt` as exported -- the tool IMPLEMENTATIONS are workbench's own.
     const host_tools = b.createModule(.{
         .root_source_file = b.path("src/host_tools.zig"),
         .target = target,
@@ -278,10 +290,11 @@ pub fn build(b: *std.Build) void {
     // (server_info/server_install), `git_tools` (git_*) and `exe_tools` (exe_run) --
     // `src/registry.zig` is the one place a new family's line goes.
     //
-    // build_id/source_commit are embedded at COMPILE time (docs/server.md "Server"): build_id is
-    // this configure run's own timestamp (unique per build, all "was this replaced" needs), and
-    // source_commit is `git rev-parse HEAD` in the checkout being built FROM -- "unknown" outside a
-    // git checkout (a tarball, a CI export) rather than failing the build over it.
+    // build_id/source_commit are embedded at COMPILE time: build_id is this configure run's own
+    // timestamp, now only the MCP `serverInfo.version` string (`server_info`'s build ids are SHA-256s
+    // of the binaries, the `install` module's doc comment), and source_commit is `git rev-parse HEAD`
+    // in the checkout being built FROM -- "unknown" outside a git checkout (a tarball, a CI export)
+    // rather than failing the build over it.
     const workbench_build_id = b.fmt("{d}", .{std.Io.Timestamp.now(b.graph.io, .real).nanoseconds});
     var workbench_git_code: u8 = undefined;
     const workbench_source_commit_raw = b.runAllowFail(&.{ "git", "rev-parse", "HEAD" }, &workbench_git_code, .ignore) catch b.dupe("unknown");
@@ -301,6 +314,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mcp", .module = mcp },
         .{ .name = "roots", .module = roots },
         .{ .name = "proc", .module = proc },
+        .{ .name = "install", .module = install },
         .{ .name = "config", .module = config },
         .{ .name = "host_tools", .module = host_tools },
         .{ .name = "wait_tools", .module = wait_tools },
@@ -328,6 +342,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mcp", .module = mcp },
         .{ .name = "roots", .module = roots },
         .{ .name = "proc", .module = proc },
+        .{ .name = "install", .module = install },
         .{ .name = "config", .module = config },
         .{ .name = "host_tools", .module = host_tools },
         .{ .name = "wait_tools", .module = wait_tools },

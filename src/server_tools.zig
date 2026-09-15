@@ -3,16 +3,13 @@
 //! `server_info` and `server_install` (`docs/server.md` "Server", "Registration, install and
 //! updates"): the two tools that manage the running workbench binary itself.
 //!
-//! **Build id vs. installed/prev build id.** `build_options.build_id` and
-//! `.source_commit` are embedded at COMPILE time (`build.zig`; the source commit is `git rev-parse
-//! HEAD` in the checkout being built, "unknown" outside a git checkout) -- they identify THIS
-//! running binary. The INSTALLED and PREVIOUS binaries on disk may be different builds than the one
-//! answering the call (skew is expected: "the hook runs the installed binary on every call", `docs/
-//! server.md` "Registration, install and updates"), so their ids are read from small sidecar files
-//! `install.zig` writes next to the binaries it manages (`workbench.buildid`,
-//! `workbench.prev.buildid`) rather than by re-invoking either binary -- see `install.zig`'s own doc
-//! comment for why a sidecar is the chosen shape (OPEN_QUESTION in this task's report: server.md
-//! does not spell out the mechanism, only the field).
+//! **Every build id is a SHA-256** (the `install` module's doc comment). The running server hashes
+//! `/proc/self/exe`; the INSTALLED and PREVIOUS binaries are hashed on disk, and may be different
+//! builds from the one answering the call (skew is expected: "the hook runs the installed binary on
+//! every call", `docs/server.md` "Registration, install and updates"). Each binary's source comes
+//! from the `.build.json` sidecar `install` writes beside it, reported only when the sidecar names
+//! that binary's hash. `source_commit` is compiled in (`build.zig`: `git rev-parse HEAD` in the
+//! checkout being built, "unknown" outside one) and describes THIS running binary.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,7 +17,8 @@ const Io = std.Io;
 const mcp = @import("mcp");
 const roots = @import("roots");
 const build_options = @import("build_options");
-const install = @import("install.zig");
+const install = @import("install");
+const selftest = @import("selftest.zig");
 const config = @import("config");
 const git_tools = @import("git_tools");
 
@@ -74,9 +72,39 @@ fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
 /// real `~/.local/share/workbench`.
 pub var install_prefix: []const u8 = "";
 
-fn readSidecar(io: Io, gpa: Allocator, path: []const u8) []const u8 {
-    const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256)) catch return "";
-    return std.mem.trim(u8, bytes, " \t\r\n");
+pub const binary_name = "workbench";
+
+/// The install build, run in the source checkout; `install` appends the stage prefix.
+pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=ReleaseSafe", "--prefix" };
+
+fn installTarget() install.Target {
+    return .{ .prefix = install_prefix, .binary_name = binary_name };
+}
+
+/// `install`'s self-test hook: this build's `selftest` against the candidate binary.
+fn selftestCandidate(_: ?*const anyopaque, gpa: Allocator, io: Io, binary_path: []const u8) anyerror!install.SelftestResult {
+    const r = try selftest.run(gpa, io, binary_path);
+    return .{ .ok = r.ok, .detail = r.detail };
+}
+
+pub const InstallCall = union(enum) {
+    done: install.Outcome,
+    /// `source` is neither an absolute checkout path nor "prev".
+    bad_source,
+};
+
+pub const bad_source_detail = "server_install: source must be an absolute checkout path, or \"prev\"";
+
+/// What `server_install` and the `install` mode both run: build `source` (an absolute checkout path)
+/// and promote it, or swap back to `.prev`. `arena` owns everything the outcome names.
+pub fn installFromSource(arena: Allocator, io: Io, source: []const u8) !InstallCall {
+    const request: install.Request = if (std.mem.eql(u8, source, "prev"))
+        .prev
+    else if (std.fs.path.isAbsolute(source))
+        .{ .build = .{ .argv = &build_argv, .cwd = source } }
+    else
+        return .bad_source;
+    return .{ .done = try install.installOrSwap(arena, io, installTarget(), request, .{ .run = selftestCandidate }) };
 }
 
 pub const ServerInfoArgs = struct {
@@ -88,23 +116,21 @@ pub const ServerInfoArgs = struct {
 };
 
 pub const ServerInfoResult = struct {
-    build_id: []const u8,
+    /// This process's executable and its SHA-256.
+    running: install.RunningInfo,
+    /// The commit this running binary was compiled from.
     source_commit: []const u8,
-    installed_build_id: []const u8,
-    prev_build_id: []const u8,
+    installed: install.BinaryInfo,
+    prev: install.BinaryInfo,
+    running_is_installed: bool,
+    running_is_prev: bool,
     /// Config files the last call against `args.root` read (empty when `root` is omitted, unknown,
     /// or unresolvable) -- see `recordConfigFilesRead` above for who writes this.
     config_files_read: []const []const u8 = &.{},
 };
 
 fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ServerInfoArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const bin_dir = std.fs.path.join(gpa, &.{ install_prefix, "bin" }) catch return mcp.Outcome.err("oom");
-    defer gpa.free(bin_dir);
-    const cur_sidecar = std.fs.path.join(gpa, &.{ bin_dir, "workbench.buildid" }) catch return mcp.Outcome.err("oom");
-    defer gpa.free(cur_sidecar);
-    const prev_sidecar = std.fs.path.join(gpa, &.{ bin_dir, "workbench.prev.buildid" }) catch return mcp.Outcome.err("oom");
-    defer gpa.free(prev_sidecar);
-
+    _ = gpa;
     const config_files_read: []const []const u8 = if (args.root) |r| blk: {
         // `roots.resolveRoot` asserts an absolute path. The protocol loop already refuses a
         // relative root for every tool; this handler refuses one itself too, since it is also
@@ -114,11 +140,15 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
         break :blk configFilesFor(io, arena, resolved) catch return mcp.Outcome.err("oom");
     } else &.{};
 
+    const self_exe: ?[]const u8 = std.process.executablePathAlloc(io, arena) catch null;
+    const bins = install.binaries(arena, io, installTarget(), self_exe, "/proc/self/exe") catch return mcp.Outcome.err("oom");
     return jsonOk(arena, ServerInfoResult{
-        .build_id = build_options.build_id,
+        .running = bins.running,
         .source_commit = build_options.source_commit,
-        .installed_build_id = readSidecar(io, arena, cur_sidecar),
-        .prev_build_id = readSidecar(io, arena, prev_sidecar),
+        .installed = bins.installed,
+        .prev = bins.prev,
+        .running_is_installed = bins.running_is_installed,
+        .running_is_prev = bins.running_is_prev,
         .config_files_read = config_files_read,
     });
 }
@@ -130,17 +160,21 @@ pub const ServerInstallArgs = struct {
 };
 
 fn serverInstallHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ServerInstallArgs, _: *const mcp.Cancel) mcp.Outcome {
-    // `arena`, not `gpa`: every string `install.installOrSwap` returns is used only to build this
-    // call's JSON text; `gpa` (the server's persistent allocator) would otherwise leak per call.
+    // `arena`, not `gpa`: every string the install returns is used only to build this call's JSON
+    // text; `gpa` (the server's persistent allocator) would otherwise leak per call.
     _ = gpa;
-    const res = install.installOrSwap(arena, io, .{ .prefix = install_prefix, .source = args.source }) catch |err|
+    const call = installFromSource(arena, io, args.source) catch |err|
         return mcp.Outcome.err(std.fmt.allocPrint(arena, "server_install: {s}", .{@errorName(err)}) catch "server_install: error");
-    const text = std.json.Stringify.valueAlloc(arena, res, .{}) catch return mcp.Outcome.err("oom");
-    return .{ .text = text, .is_error = !res.ok };
+    const outcome = switch (call) {
+        .bad_source => return mcp.Outcome.err(bad_source_detail),
+        .done => |o| o,
+    };
+    const text = std.json.Stringify.valueAlloc(arena, outcome, .{}) catch return mcp.Outcome.err("oom");
+    return .{ .text = text, .is_error = !outcome.succeeded() };
 }
 
 pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, ServerInfoArgs, "server_info", "Reports this running server's build id and source commit, the installed and previous binaries' build ids, and config files read.", .{ .read_only = true }, serverInfoHandler),
+    mcp.def(void, ServerInfoArgs, "server_info", "Reports this running server's build id (its SHA-256) and source commit, the installed and previous binaries' build ids and verified sources, whether the running server is either, and config files read.", .{ .read_only = true }, serverInfoHandler),
     mcp.def(void, ServerInstallArgs, "server_install", "Builds workbench from a named source checkout (or swaps back with source: \"prev\"), self-tests it, then promotes it -- never touching a running server's own file.", .{ .destructive = true }, serverInstallHandler),
 };
 
@@ -148,7 +182,7 @@ pub const tool_table = [_]mcp.Tool(void){
 
 const testing = std.testing;
 
-test "server_tools: server_info reports this build's own compiled-in id and commit, and empty sidecars when none exist" {
+test "server_tools: server_info reports the running binary's SHA-256 and compiled-in commit, nothing installed under an empty prefix, and an installed binary's hash once one is there" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -162,10 +196,67 @@ test "server_tools: server_info reports this build's own compiled-in id and comm
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    const out = serverInfoHandler({}, gpa, io, arena_state.allocator(), .{}, undefined);
+    const arena = arena_state.allocator();
+    const self_id = try install.hashFile(io, "/proc/self/exe");
+
+    const out = serverInfoHandler({}, gpa, io, arena, .{}, undefined);
     try testing.expect(!out.is_error);
-    try testing.expect(std.mem.indexOf(u8, out.text, build_options.build_id) != null);
-    try testing.expect(std.mem.indexOf(u8, out.text, "\"installed_build_id\":\"\"") != null);
+    const empty = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, out.text, .{});
+    try testing.expectEqualStrings(&self_id, empty.running.build_id.?);
+    try testing.expectEqualStrings(build_options.source_commit, empty.source_commit);
+    try testing.expect(!empty.installed.present and empty.installed.build_id == null);
+    try testing.expect(!empty.running_is_installed);
+
+    // This very test binary, installed: server_info says the running server IS the installed build.
+    const bin_dir = try std.fs.path.join(arena, &.{ install_prefix, "bin" });
+    try Io.Dir.cwd().createDirPath(io, bin_dir);
+    try Io.Dir.copyFileAbsolute("/proc/self/exe", try std.fs.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
+    const after = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, serverInfoHandler({}, gpa, io, arena, .{}, undefined).text, .{});
+    try testing.expectEqualStrings(&self_id, after.installed.build_id.?);
+    try testing.expect(after.running_is_installed);
+    try testing.expect(!after.running_is_prev);
+}
+
+test "server_tools: server_install refuses a relative source and a prev with nothing installed (isError), and swaps a prev that passes the real selftest back (not isError)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+
+    const saved = install_prefix;
+    install_prefix = buf[0..n];
+    defer install_prefix = saved;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const relative = serverInstallHandler({}, gpa, io, arena, .{ .source = "src" }, undefined);
+    try testing.expect(relative.is_error);
+    try testing.expectEqualStrings(bad_source_detail, relative.text);
+
+    const none = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    try testing.expect(none.is_error);
+    try testing.expect(std.mem.indexOf(u8, none.text, "no_prev") != null);
+
+    // The freshly built workbench as prev, a stand-in as current: the real selftest passes prev.
+    if (build_options.workbench_test_bin_path.len == 0) return error.SkipZigTest;
+    // The build hands the path relative to the build root, the test's cwd.
+    const real_bin = try Io.Dir.cwd().realPathFileAlloc(io, build_options.workbench_test_bin_path, arena);
+    const bin_dir = try std.fs.path.join(arena, &.{ install_prefix, "bin" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ bin_dir, binary_name }), .data = "BROKEN" });
+    try Io.Dir.copyFileAbsolute(real_bin, try std.fs.path.join(arena, &.{ bin_dir, binary_name ++ ".prev" }), io, .{});
+    const swapped = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    if (swapped.is_error) std.debug.print("server_install prev: {s}\n", .{swapped.text});
+    try testing.expect(!swapped.is_error);
+    try testing.expect(std.mem.indexOf(u8, swapped.text, "\"swapped\"") != null);
+
+    // Now current is the real build and prev the stand-in, which fails its selftest: refused.
+    const refused = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    try testing.expect(refused.is_error);
+    try testing.expect(std.mem.indexOf(u8, refused.text, "selftest_failed") != null);
 }
 
 test "server_tools: server_info(root) lists the config file(s) the last call against that root recorded, and empty for an untouched root" {

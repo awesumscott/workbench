@@ -86,9 +86,10 @@ new ones.
   that wrote this doc: the user-scope `session-rag` server's tool was listed by name and its schema
   fetched only on use), so an unused server costs a project a list of names, not their schemas.
 - **Updates never touch a running server.** `server_install(source)` (orchestrator-only) builds workbench
-  from the named source checkout with `-Doptimize=ReleaseSafe` into a staging binary beside the
-  installed one, runs `selftest` against the new binary, keeps the current binary as `workbench.prev`,
-  and renames the new one into place. A rename leaves every running server on its old
+  from the named source checkout as `zig build -Doptimize=ReleaseSafe --prefix <prefix>/stage`, moves
+  that build's own output to a staging name beside the installed binary (so a concurrent build writing
+  the checkout's `zig-out` can never be copied in its place), runs `selftest` against it, keeps the
+  current binary as `workbench.prev`, and renames the new one into place. A rename leaves every running server on its old
   inode, so live sessions keep working; a new session or `/mcp` reconnect starts the new build. This is
   why a single static binary replaced by rename is safe where session-rag's in-place publish over lazily
   loaded assemblies was not (finding-20260613224612). A failed self-test leaves the installed binary
@@ -97,13 +98,27 @@ new ones.
   `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
   every session in every project starts. So no step removes the current name: current is hard-linked
   to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
-  current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` -- a
-  filesystem without it refuses the swap and changes nothing. The staged binary and the build-id
-  sidecars are fsync'd before the rename that publishes them, and each sidecar is written by temp file
-  and rename. A crash can leave a sidecar naming the previous build, never a missing binary.
-- **The install build is bounded.** `zig build` gets 600 s (leaving the staging copy and the self-test
-  inside the 900 s survivable call), is killed at the bound, and has its stderr drained continuously to
-  a 64 KiB tail -- a build that prints more than a pipe holds must never block on it.
+  current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` of the
+  binaries and another of their sidecars -- a filesystem without it refuses the swap and changes
+  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them, and
+  each sidecar is written by temp file and rename. A crash can leave a sidecar describing another
+  binary, never a missing binary, and `server_info` reports that as a mismatch (below).
+- **The build id is the binary's SHA-256.** `server_info` exists to answer whether the running server is
+  the installed build, and only a value both sides compute the same way answers it: the running server
+  hashes `/proc/self/exe` (the inode it started from, even after an install renamed a new file over its
+  name) and hashes the installed and previous files on disk. A compiled-in id and an install-time id are
+  two different numbers for one build. The `.build.json` sidecar beside each binary carries what a hash
+  cannot, the build's source (commit, tree, whether tracked files were dirty), plus the id it describes,
+  and is reported only when that id matches the file's hash.
+- **The install build is bounded, and one install runs at a time.** `zig build` gets 600 s (leaving the
+  self-test inside the 900 s survivable call), runs in its own process group and is killed as a group at
+  the bound, so the compiler processes it spawned die with it, and has its stderr drained continuously
+  to a 64 KiB tail -- a build that prints more than a pipe holds must never block on it. A second
+  concurrent install or swap is refused on an exclusive lock of `<prefix>/install.lock`, since both would
+  stage to one name.
+- **The mechanism is a package module** (`install`, below), with the binary name, the build command and
+  the self-test as parameters, so a second server installs itself the same way instead of carrying a
+  copy (Enix's `enixdev`, 01M2JYY2X).
 - **Skew between the hook and a running server is expected.** The hook runs the *installed* binary on
   every call, so after an install a still-running old server's calls are checked by the new table. The
   scope table therefore keys on tool names, which are stable across builds (a rename or removal is a
@@ -167,6 +182,7 @@ needs and nothing it would re-serve:
 | `roots` | explicit-root validation and confinement (below); trk's two-way gitdir check, for servers whose parameter is a `tree` of one repository |
 | `proc` | argv spawn with explicit env and cwd; wait with a deadline; kill by pid or exact name with a count; the process table read; the Windows-exe launcher (WSLENV composition, path translation, the interpreter refusal) |
 | `runs` | the generic run substrate (below, "Long runs") |
+| `install` | the install above ("Registration, install and updates"): the bounded build, the self-test gate, the crash-atomic promote and `prev` exchange, the install lock, and the hashed binaries and sidecars `server_info` reports; the binary name, the build command and the self-test are the caller's |
 | `edt` | the strict editor, as it already is |
 
 The git, fs, wait and host-read tool implementations, the config schema and the scope table are
@@ -489,8 +505,8 @@ outside the schema is refused, never ignored.
 |---|---|---|
 | `fs_mkdir` | `path`, `parents` | a path outside every scratch root; a missing intermediate directory without `parents` (`missing_parent_without_parents`) |
 | `fs_rm` | `path`, `recursive` | outside every scratch root; a scratch root itself; a missing path; a non-empty directory without `recursive` |
-| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; a `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other, a `from` symlink judged by where it points (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a directory `from` without `recursive` (`recursive_required`); a `from` that is, or contains, a FIFO, device node or socket (`special_file_not_copyable`) |
-| `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source); a `from` or `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a cross-filesystem move of a tree containing a FIFO, device node or socket (`special_file_not_copyable`) |
+| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; a `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other, a `from` symlink judged by where it points (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a directory `from` without `recursive` (`recursive_required`); a `from` that is, or contains, a FIFO, device node or socket (`special_file_not_copyable`); a recursive overwrite that committed but could not delete the old `to`, with `detail` naming the destination and the leftover tombstone (`copied_with_residue`); a recursive overwrite that did not happen because another writer recreated `to` mid-copy and the old `to` could not be put back, with `detail` naming the tombstone that preserves it (`raced_with_residue`); a recursive overwrite that did not happen and whose put-back of the old `to` failed for any other reason, with `detail` naming that error and the tombstone that preserves it (`rollback_failed_with_residue`) |
+| `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source); a `from` or `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other (`source_dest_overlap`); an existing `to` without `overwrite`; a missing `from`; a cross-filesystem move of a tree containing a FIFO, device node or socket (`special_file_not_copyable`); a move that committed but whose cleanup failed, with `detail` naming the destination and each leftover path (`moved_with_residue`); an overwrite that did not happen because another writer recreated `to` mid-move and the old `to` could not be put back, with `detail` naming the tombstone that preserves it (`raced_with_residue`); an overwrite that did not happen and whose put-back of the old `to` failed for any other reason, with `detail` naming that error and the tombstone that preserves it (`rollback_failed_with_residue`) |
 
 Every path must be absolute, and a `..` segment is refused as outside every scratch root, never resolved.
 A refusal is `isError` with `{reason, field, path, detail}`: the reason's name, the argument it is about,
@@ -500,18 +516,34 @@ A scratch root is an absolute entry from the user config or a `scratch` entry of
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
 the link and never follows it. An overwrite never deletes the old `to` before its replacement is in place:
 the new content is built beside it (a cross-filesystem move copies to a staged sibling), the old `to` is
-renamed aside, the new one renamed in, and only then is the old one deleted; a failure puts the old `to`
-back. A cross-filesystem move likewise renames its source aside before deleting it, so an interrupted
-move never leaves a partial tree under the source's name. Results list what was created, removed, copied
-or moved. This family is
-the scratch residue of the audit's fs row after its other uses route to Enix's build, lane and gate verbs:
+renamed aside, the new one renamed in, and only then is the old one deleted; a failure before the new one
+is in puts the old `to` back. If that put-back fails, the old `to` cannot go back: its tombstone is kept,
+never deleted, since the move or copy did not happen and that tombstone holds the only copy of the old
+`to`. The refusal, shared by both verbs, is `raced_with_residue` when another writer has recreated `to`
+by then, and `rollback_failed_with_residue` for any other put-back error (a permission or read-only
+filesystem refusal, an I/O error), whose `detail` also names that error; either `detail` names the
+tombstone's exact path. When the put-back succeeds nothing is left behind, and a `to`
+recreated mid-install is refused as `exists_without_overwrite`. A cross-filesystem move likewise renames
+its source aside before deleting it, so an interrupted move never leaves a partial tree under the
+source's name. A move or copy commits
+once the complete entry is at `to`, and nothing after that point is a failed move or copy: an overwrite's
+set-aside old `to` is deleted, never restored; a move's source that vanished before it could be renamed
+aside leaves nothing to clean, so the move is ok; and any other cleanup failure is `moved_with_residue`
+or `copied_with_residue`, whose `detail` names the committed `to` and the leftover path to remove with
+`fs_rm`. For a move that path is the source's tombstone, the source itself, or the old `to`'s tombstone;
+for a copy, which only reads its source, it is always the old `to`'s tombstone. Results list what was
+created, removed, copied or moved. This family is the scratch residue of the audit's fs row after its
+other uses route to Enix's build, lane and gate verbs:
 a backup copied aside before a sabotage test, a cold-cache directory deleted after its proof, scratchpad
 hygiene.
 
 #### Server
 
-`server_info` returns the build id, the source commit, the installed and previous binaries' build ids, and
-the config files the last call on a given root read. `server_install(source)` is above.
+`server_info` returns the running binary's path and build id, the commit it was compiled from, the
+installed and previous binaries (each present or not, its build id, and its source when the sidecar names
+that binary, else `sidecar_mismatch`), whether the running binary is either, and the config files the
+last call on a given root read. `server_install(source)` is above; its result is the install's outcome,
+`installed`/`swapped` or the refusal that left the installed binaries untouched.
 
 ### Long runs: workbench hosts no supervisor; the run substrate lives in its package
 

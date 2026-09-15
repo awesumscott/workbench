@@ -1074,6 +1074,36 @@ test "loadHostScratchRoots: a non-absolute entry is a hard error naming the file
     try testing.expectError(error.HostScratchRootNotAbsolute, loadHostScratchRoots(io, gpa, home_real));
 }
 
+/// A fresh, empty directory that provably lies outside every work tree, as a real path the caller
+/// owns and must `deleteTree`. Never under `testing.tmpDir`: that lives under the invoking cwd's
+/// `.zig-cache`, so run from inside a work tree it is inside that tree too (Enix 01M2JYSYW: cwd in an
+/// Enix worktree, whose `.workbench.json` lists two scratch roots, made "host roots only" find 3).
+/// `/var/tmp` is the system's own temporary directory, outside any checkout; the premise is still
+/// ASSERTED rather than trusted, so a host where `/` or `/var` is itself a work tree fails loudly here
+/// instead of passing or failing for the wrong reason.
+fn makeDirOutsideEveryWorkTree(io: Io, gpa: Allocator) ![]const u8 {
+    var random_bytes: [9]u8 = undefined;
+    io.random(&random_bytes);
+    var name: [12]u8 = undefined;
+    _ = std.base64.url_safe.Encoder.encode(&name, &random_bytes);
+    const dir = try std.fmt.allocPrint(gpa, "/var/tmp/workbench-test-{s}", .{&name});
+    defer gpa.free(dir);
+    try Io.Dir.createDirAbsolute(io, dir, .default_dir);
+    const real = paths.resolveRoot(io, gpa, dir) catch |e| {
+        Io.Dir.cwd().deleteTree(io, dir) catch {};
+        return e;
+    };
+    errdefer {
+        Io.Dir.cwd().deleteTree(io, real) catch {};
+        gpa.free(real);
+    }
+    if (try findWorkTreeTop(io, gpa, real)) |top| {
+        std.debug.print("fixture premise violated: {s} is inside the work tree {s}\n", .{ real, top });
+        return error.FixtureInsideWorkTree;
+    }
+    return real;
+}
+
 test "scratchRootsFor: a target outside every work tree gets host roots only" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1083,9 +1113,16 @@ test "scratchRootsFor: a target outside every work tree gets host roots only" {
     const n = try tmp.dir.realPath(io, &buf);
     const home_real = buf[0..n];
     try tmp.dir.createDirPath(io, ".config/workbench");
-    try tmp.dir.createDirPath(io, "hostcache");
-    const host_root = try std.fs.path.join(gpa, &.{ home_real, "hostcache" });
+    // The host root, and so the target's parent, is outside every work tree; `home` needs no such
+    // placement, since only the target's ancestors are walked for a `.workbench.json`.
+    const outside = try makeDirOutsideEveryWorkTree(io, gpa);
+    defer {
+        Io.Dir.cwd().deleteTree(io, outside) catch {};
+        gpa.free(outside);
+    }
+    const host_root = try std.fs.path.join(gpa, &.{ outside, "hostcache" });
     defer gpa.free(host_root);
+    try Io.Dir.createDirAbsolute(io, host_root, .default_dir);
     const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{host_root});
     defer gpa.free(cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });

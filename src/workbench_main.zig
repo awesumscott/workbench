@@ -20,7 +20,6 @@ const mcp = @import("mcp");
 const registry = @import("registry.zig");
 const scope = @import("scope.zig");
 const selftest = @import("selftest.zig");
-const install = @import("install.zig");
 const scratch_tools = @import("scratch_tools.zig");
 const server_tools = @import("server_tools.zig");
 const build_options = @import("build_options");
@@ -128,13 +127,21 @@ pub fn main(init: std.process.Init) !void {
             try err_out.flush();
             std.process.exit(2);
         }
-        const res = try install.installOrSwap(arena, io, .{ .prefix = server_tools.install_prefix, .source = argv[2] });
-        if (!res.ok) {
-            try err_out.print("install FAILED: {s}\n", .{res.detail});
+        const outcome = switch (try server_tools.installFromSource(arena, io, argv[2])) {
+            .bad_source => {
+                try err_out.print("install FAILED: {s}\n", .{server_tools.bad_source_detail});
+                try err_out.flush();
+                std.process.exit(2);
+            },
+            .done => |o| o,
+        };
+        const text = try std.json.Stringify.valueAlloc(arena, outcome, .{});
+        if (!outcome.succeeded()) {
+            try err_out.print("install FAILED: {s}\n", .{text});
             try err_out.flush();
             std.process.exit(1);
         }
-        try out.print("install OK: {s} (build_id={s})\n", .{ res.detail, res.build_id });
+        try out.print("install OK: {s}\n", .{text});
         return;
     }
 
@@ -279,5 +286,4 @@ test {
     std.testing.refAllDecls(@import("scope.zig"));
     std.testing.refAllDecls(@import("registry.zig"));
     std.testing.refAllDecls(@import("selftest.zig"));
-    std.testing.refAllDecls(@import("install.zig"));
 }

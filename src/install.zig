@@ -1,80 +1,152 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Scott Lowe
-//! `install` mode and `server_install(source)` (`docs/server.md` "Registration, install and
-//! updates"): build workbench from a named source checkout with `-Doptimize=ReleaseSafe` (bounded by
-//! `build_timeout_s`) into a staging binary beside the installed one, run `selftest` against it, then
-//! promote it (`promote`). `source: "prev"` exchanges current and `.prev` without building anything
-//! (`swapPrev`) -- recovery without a shell.
+//! `install` -- the build, self-test and promote mechanism behind a server's `server_install` and
+//! `server_info` (`docs/server.md` "Registration, install and updates"). An exported package module
+//! (Enix 01M2JYY2X): workbench's own `install` mode and `server_install` drive it, and so does Enix's
+//! `enixdev`. Everything that differs between servers is a parameter: the binary's name, the build
+//! (argv, cwd, environment), and the self-test run against the staged binary. Nothing here names a
+//! server, a real prefix or a project path.
+//!
+//! Under `<prefix>`: `bin/<name>` (current), `bin/<name>.prev`, a `.build.json` sidecar beside each,
+//! `stage/` (the build's own install prefix, removed after every build) and `install.lock`.
 //!
 //! **An install never modifies a running server's file; it renames, after a self-test.** A rename
-//! leaves every already-running server on its old inode (still readable, still working) -- only a
-//! NEW session or an `/mcp` reconnect starts the promoted build. A failed self-test leaves the
-//! installed binary untouched: nothing is renamed unless the staged binary answers `initialize`,
-//! `tools/list` and a canned `scope-check` correctly.
+//! leaves every running server on its old inode; only a new session or an `/mcp` reconnect starts the
+//! promoted build. Nothing is renamed unless the staged binary passes the caller's self-test.
 //!
-//! **Crash-atomic: at every instant of an install or a swap, `workbench` exists** (wave-2 review
-//! A9). The earlier sequence renamed `current -> prev` and then `staging -> current`, so a crash
-//! between the two left no binary at all, and every new session in every project failed to start.
-//! Every step is now a single atomic filesystem operation that never removes the current name:
-//! `promote` hard-links current to `workbench.prev.new`, renames that over `.prev` (an atomic
-//! replace), then renames staging over current (another atomic replace); `swapPrev` is one
-//! `renameat2(RENAME_EXCHANGE)`. A filesystem without that exchange refuses the swap and changes
-//! nothing, rather than falling back to a multi-rename sequence with the same gap. The staged binary
-//! and each sidecar are fsync'd before the rename that publishes them, and the directory after it.
-//! The one thing a crash can still leave inconsistent is metadata: a sidecar is its own file, so a
-//! crash between a binary's rename and its sidecar's names the previous build's id until the next
-//! install -- never a missing binary.
+//! **Crash-atomic: at every instant of an install or a swap, `<name>` exists.** Renaming current to
+//! `.prev` and then staging over current left a gap in which a crash removed the binary every session
+//! starts. No step here removes the current name: `promote` hard-links current to `<name>.prev.new`,
+//! renames that over `.prev`, then renames staging over current (each an atomic replace); `swapPrev`
+//! is one `renameat2(RENAME_EXCHANGE)` for the binaries and one for the sidecars, and a filesystem
+//! without the exchange refuses the swap and changes nothing. The staged binary and each sidecar are
+//! fsync'd before the rename that publishes them, and the directory after it.
 //!
-//! **Build-id sidecars, not a re-invoked binary** (this task's OPEN_QUESTION, also noted in
-//! `server_tools.zig`): `server_info` needs to report the INSTALLED and PREVIOUS binaries' build
-//! ids without assuming they are the build currently answering the call (skew is expected -- see
-//! `server_tools.zig`'s doc comment). Rather than shelling out to `<binary> server_info` (which
-//! would recurse through this same protocol and cannot be done for `.prev`, a file with no server
-//! listening on it), `install` writes a plain-text `workbench.buildid` / `workbench.prev.buildid`
-//! sidecar next to each binary it promotes, generated here at install time (a monotonic
-//! millisecond timestamp -- unique enough to answer "is this the build I just installed", nothing
-//! more is asked of it). Each is written to a temp file and renamed into place, never truncated in
-//! place.
+//! **The build id is the binary's SHA-256.** The question `server_info` exists to answer is whether
+//! the running server is the installed build, and only a value both sides compute the same way answers
+//! it: the running process hashes `/proc/self/exe` (the inode it started from, even after an install
+//! renamed a new file over its name), and the installed and previous binaries are hashed on disk. A
+//! compiled-in id and an install-time id are two different numbers for one build. So the sidecar
+//! carries what a hash cannot -- the source the build came from -- plus the id it describes, and it is
+//! reported only when that id matches the file's hash: the crash window between a binary's rename and
+//! its sidecar's reads as `sidecar_mismatch`, never as another build's source.
+//!
+//! **The build is bounded and runs in its own process group.** It is killed at the bound as a group,
+//! so the compiler processes `zig build` spawned die with it rather than running on after the call
+//! returns; its stderr is drained continuously into a bounded tail, so a build that prints more than a
+//! pipe holds never blocks on it. The build installs into `<prefix>/stage` (its argv ends with that
+//! path, as `--prefix`'s value), so the staged file is that build's own output and no concurrent build
+//! writing the source tree's `zig-out` can be copied in its place.
+//!
+//! **One install at a time.** Every install and swap holds an exclusive `flock` on
+//! `<prefix>/install.lock`; a second is refused (`install_in_progress`), since both would stage to one
+//! name.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
 const proc = @import("proc");
-const selftest = @import("selftest.zig");
 
-pub const InstallOptions = struct {
-    /// The install prefix (`~/.local/share/workbench` in real use; a temp dir in every test --
-    /// this function never hardcodes the real path). `<prefix>/bin/` holds `workbench` (current),
-    /// `workbench.prev`, and their `.buildid` sidecars.
-    prefix: []const u8,
-    /// An absolute path to a source checkout to build `-Doptimize=ReleaseSafe` from, or the
-    /// literal string "prev" to swap current<->prev without building.
-    source: []const u8,
-};
+/// The default build bound. 600 s leaves the self-test inside the 900 s a stdio call measurably
+/// survives (Enix 01M2GTT47). An implementation choice, not a measured build time: raise it by
+/// measuring a build that needs more.
+pub const default_build_timeout_s: i64 = 600;
 
-pub const InstallResult = struct {
-    ok: bool,
-    detail: []const u8,
-    build_id: []const u8 = "",
-};
-
-/// The `zig build` bound (wave-2 review A23; docs/server.md "every verb is bounded"). 600 s leaves
-/// the staging copy and the self-test inside the 900 s survivable stdio call (01M2GTT47). An
-/// implementation choice, not a measured build time: raise it by measuring a build that needs more.
-pub const build_timeout_s: i64 = 600;
-
-/// How much of the build's stderr a failure report carries: the LAST bytes, which is where
-/// `zig build` prints the error that ended it. Everything before is drained and counted, never
-/// left in the pipe (a full pipe blocks the build forever).
+/// How much of the build's stderr a failure carries: the LAST bytes, where `zig build` prints the
+/// error that ended it.
 pub const build_stderr_tail_bytes: usize = 64 * 1024;
 
-/// A sidecar's trimmed content, always caller-owned (empty when the file is absent or unreadable).
-fn readTrim(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
-    const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256)) catch return gpa.dupe(u8, "");
-    defer gpa.free(bytes);
-    return gpa.dupe(u8, std.mem.trim(u8, bytes, " \t\r\n"));
-}
+/// What the source checkout held when a build started. Each field is null when git could not say (a
+/// tarball, an export). `dirty` covers tracked files only: an untracked file is not something a
+/// `zig build` names as an input, and a checkout can carry permanent untracked rigs.
+pub const SourceInfo = struct {
+    commit: ?[]const u8,
+    tree: ?[]const u8,
+    dirty: ?bool,
+};
+
+/// The sidecar beside each binary. `build_id` names the binary it describes, so a reader can tell
+/// whether the sidecar and the binary are still a pair.
+pub const Sidecar = struct {
+    build_id: []const u8,
+    source: SourceInfo,
+    installed_ms: i64,
+};
+
+/// The installed binary's name and the prefix it lives under.
+pub const Target = struct {
+    /// `<prefix>/bin/` holds the binaries. A caller derives it (`~/.local/share/<name>`); every test
+    /// passes a temp dir.
+    prefix: []const u8,
+    /// `workbench`, `enixdev`: names the binary, its `.prev`, their sidecars and the staged file the
+    /// build must leave at `<stage>/bin/<binary_name>`.
+    binary_name: []const u8,
+};
+
+pub const SelftestResult = struct { ok: bool, detail: []const u8 };
+
+/// The self-test a candidate binary must pass before it is promoted (or swapped back). It is handed
+/// an absolute path to an untrusted binary and must bound itself; `context` is the caller's own.
+pub const Selftest = struct {
+    context: ?*const anyopaque = null,
+    run: *const fn (context: ?*const anyopaque, gpa: Allocator, io: Io, binary_path: []const u8) anyerror!SelftestResult,
+};
+
+pub const Build = struct {
+    /// The build command. The stage prefix is appended as its last argument, so it ends with
+    /// `--prefix` (e.g. `zig build -Doptimize=ReleaseSafe --prefix`).
+    argv: []const []const u8,
+    /// The source checkout the build runs in; its git state is the sidecar's `source`.
+    cwd: []const u8,
+    /// The build's environment; null inherits the calling process's.
+    environ_map: ?*const std.process.Environ.Map = null,
+    timeout_s: i64 = default_build_timeout_s,
+};
+
+pub const Request = union(enum) {
+    /// Build, self-test the staged binary, promote it.
+    build: Build,
+    /// Self-test `.prev` and exchange it with current. Nothing is built.
+    prev,
+};
+
+/// Every name an install touches.
+pub const Paths = struct {
+    bin_dir: []const u8,
+    current: []const u8,
+    prev: []const u8,
+    staging: []const u8,
+    prev_new: []const u8,
+    cur_meta: []const u8,
+    prev_meta: []const u8,
+    stage_prefix: []const u8,
+    lock: []const u8,
+
+    /// `gpa` is an arena: the paths are never individually freed.
+    pub fn init(gpa: Allocator, target: Target) !Paths {
+        const bin_dir = try std.fs.path.join(gpa, &.{ target.prefix, "bin" });
+        const name = target.binary_name;
+        return .{
+            .bin_dir = bin_dir,
+            .current = try std.fs.path.join(gpa, &.{ bin_dir, name }),
+            .prev = try binPath(gpa, bin_dir, name, ".prev"),
+            .staging = try binPath(gpa, bin_dir, name, ".staging"),
+            .prev_new = try binPath(gpa, bin_dir, name, ".prev.new"),
+            .cur_meta = try binPath(gpa, bin_dir, name, ".build.json"),
+            .prev_meta = try binPath(gpa, bin_dir, name, ".prev.build.json"),
+            .stage_prefix = try std.fs.path.join(gpa, &.{ target.prefix, "stage" }),
+            .lock = try std.fs.path.join(gpa, &.{ target.prefix, "install.lock" }),
+        };
+    }
+
+    fn binPath(gpa: Allocator, bin_dir: []const u8, name: []const u8, suffix: []const u8) ![]const u8 {
+        const file = try std.mem.concat(gpa, u8, &.{ name, suffix });
+        return std.fs.path.join(gpa, &.{ bin_dir, file });
+    }
+};
+
+// ── filesystem primitives ────────────────────────────────────────────────────────────────────────
 
 fn fileExists(io: Io, path: []const u8) bool {
     _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
@@ -85,8 +157,29 @@ fn deleteIfExists(io: Io, path: []const u8) void {
     Io.Dir.deleteFileAbsolute(io, path) catch {};
 }
 
-fn newBuildId(gpa: Allocator, io: Io) ![]const u8 {
-    return std.fmt.allocPrint(gpa, "{d}", .{Io.Timestamp.now(io, .real).nanoseconds});
+/// The lowercase hex SHA-256 of the file at `path` -- the build id (module doc comment).
+pub fn hashFile(io: Io, path: []const u8) ![64]u8 {
+    var f = try Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var r = f.readerStreaming(io, &buf);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = r.interface.readSliceShort(&chunk) catch return r.err orelse error.ReadFailed;
+        if (n == 0) break;
+        h.update(chunk[0..n]);
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// `hashFile`, allocated; null when the file is absent or unreadable.
+pub fn hashOrNull(gpa: Allocator, io: Io, path: []const u8) ?[]const u8 {
+    if (!fileExists(io, path)) return null;
+    const h = hashFile(io, path) catch return null;
+    return gpa.dupe(u8, &h) catch null;
 }
 
 fn syncPath(io: Io, path: []const u8) !void {
@@ -98,17 +191,15 @@ fn syncPath(io: Io, path: []const u8) !void {
 fn syncDir(io: Io, dir_path: []const u8) void {
     var d = Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return;
     defer d.close(io);
-    // A directory fsync makes a completed rename durable; failing it cannot un-rename anything, so
-    // it is best-effort rather than a reason to report a successful install as failed.
-    const rc = linux.fsync(d.handle);
-    _ = std.posix.errno(rc);
+    // A directory fsync makes a completed rename durable; failing it cannot un-rename anything, so it
+    // never turns a completed install into a reported failure.
+    _ = std.posix.errno(linux.fsync(d.handle));
 }
 
-/// Writes `data` to `<path>.tmp`, fsyncs it, and renames it over `path`: a reader (or a crash)
-/// sees the old content or the new, never an empty or half-written sidecar.
+/// Writes `data` to `<path>.tmp`, fsyncs it, and renames it over `path`: a reader (or a crash) sees
+/// the old content or the new, never a truncated sidecar.
 fn writeTextAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !void {
     const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
-    defer gpa.free(tmp);
     {
         var f = try Io.Dir.createFileAbsolute(io, tmp, .{});
         defer f.close(io);
@@ -118,84 +209,14 @@ fn writeTextAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !
     try Io.Dir.renameAbsolute(tmp, path, io);
 }
 
-/// Every name an install touches, all under `<prefix>/bin`.
-const Paths = struct {
-    bin_dir: []const u8,
-    current: []const u8,
-    prev: []const u8,
-    staging: []const u8,
-    prev_new: []const u8,
-    cur_id: []const u8,
-    prev_id: []const u8,
-
-    fn init(gpa: Allocator, prefix: []const u8) !Paths {
-        const bin_dir = try std.fs.path.join(gpa, &.{ prefix, "bin" });
-        errdefer gpa.free(bin_dir);
-        const names = [_][]const u8{ "workbench", "workbench.prev", "workbench.staging", "workbench.prev.new", "workbench.buildid", "workbench.prev.buildid" };
-        var out: [names.len][]const u8 = undefined;
-        var made: usize = 0;
-        errdefer for (out[0..made]) |p| gpa.free(p);
-        for (names, 0..) |n, i| {
-            out[i] = try std.fs.path.join(gpa, &.{ bin_dir, n });
-            made += 1;
-        }
-        return .{ .bin_dir = bin_dir, .current = out[0], .prev = out[1], .staging = out[2], .prev_new = out[3], .cur_id = out[4], .prev_id = out[5] };
-    }
-
-    fn deinit(self: Paths, gpa: Allocator) void {
-        for ([_][]const u8{ self.bin_dir, self.current, self.prev, self.staging, self.prev_new, self.cur_id, self.prev_id }) |p| gpa.free(p);
-    }
-};
-
-/// Test-only crash injection: `promote`/`swapPrev` return `error.InjectedCrash` right after step
-/// `crash_after` (1-based), leaving the filesystem exactly as a process death at that instant would.
-/// 0 (every production call) never fires.
-const Fault = struct {
-    crash_after: u8 = 0,
-    fn at(self: Fault, step: u8) error{InjectedCrash}!void {
-        if (self.crash_after == step) return error.InjectedCrash;
-    }
-};
-
-/// Publishes `p.staging` as `p.current`, keeping the previous current as `p.prev`. Every step is one
-/// atomic operation, and none removes `p.current` (this module's doc comment, A9): a crash after any
-/// step leaves a runnable `workbench`, and re-running the install completes it.
-fn promote(gpa: Allocator, io: Io, p: Paths, new_id: []const u8, fault: Fault) !void {
-    try syncPath(io, p.staging);
-    // A leftover from a crash between the link and its rename below; `hardLink` refuses an
-    // existing name.
-    deleteIfExists(io, p.prev_new);
-    if (fileExists(io, p.current)) {
-        const cur_id = try readTrim(gpa, io, p.cur_id);
-        defer gpa.free(cur_id);
-        try Io.Dir.hardLink(Io.Dir.cwd(), p.current, Io.Dir.cwd(), p.prev_new, io, .{});
-        try fault.at(1);
-        try Io.Dir.renameAbsolute(p.prev_new, p.prev, io);
-        // rename(2) is a successful NO-OP when both names are links to one inode -- exactly the
-        // state a retry after a crash past this step starts from (prev already links current) --
-        // so the extra name can survive the rename and is removed explicitly.
-        deleteIfExists(io, p.prev_new);
-        try fault.at(2);
-        try writeTextAtomic(gpa, io, p.prev_id, cur_id);
-        try fault.at(3);
-    }
-    try Io.Dir.renameAbsolute(p.staging, p.current, io);
-    try fault.at(4);
-    try writeTextAtomic(gpa, io, p.cur_id, new_id);
-    syncDir(io, p.bin_dir);
-}
-
 pub const SwapError = error{
-    /// The filesystem under the prefix does not support `renameat2(RENAME_EXCHANGE)`; nothing was
-    /// changed.
+    /// The filesystem under the prefix has no `renameat2(RENAME_EXCHANGE)`; nothing was changed.
     ExchangeUnsupported,
 };
 
 fn exchange(gpa: Allocator, a: []const u8, b: []const u8) !void {
     const az = try gpa.dupeZ(u8, a);
-    defer gpa.free(az);
     const bz = try gpa.dupeZ(u8, b);
-    defer gpa.free(bz);
     const rc = linux.renameat2(linux.AT.FDCWD, az.ptr, linux.AT.FDCWD, bz.ptr, .{ .EXCHANGE = true });
     return switch (std.posix.errno(rc)) {
         .SUCCESS => {},
@@ -206,54 +227,99 @@ fn exchange(gpa: Allocator, a: []const u8, b: []const u8) !void {
     };
 }
 
-/// Makes `p.prev` current. With a current binary present the two are exchanged in ONE atomic
-/// `renameat2(RENAME_EXCHANGE)`, so both names exist at every instant; with none, `prev` is renamed
-/// into place. Returns the promoted build's id. The sidecars follow the binaries (this module's doc
-/// comment names the crash window they keep).
-fn swapPrev(gpa: Allocator, io: Io, p: Paths, fault: Fault) ![]const u8 {
-    const cur_id = try readTrim(gpa, io, p.cur_id);
-    defer gpa.free(cur_id);
-    const prev_id = try readTrim(gpa, io, p.prev_id);
-    errdefer gpa.free(prev_id);
+/// Test-only crash injection: `promote`/`swapPrev` return `error.InjectedCrash` right after step
+/// `crash_after` (1-based), leaving the filesystem as a process death at that instant would. 0, every
+/// production call, never fires.
+const Fault = struct {
+    crash_after: u8 = 0,
+    fn at(self: Fault, step: u8) error{InjectedCrash}!void {
+        if (self.crash_after == step) return error.InjectedCrash;
+    }
+};
 
+/// Publishes `p.staging` as `p.current`, keeping the previous current (and its sidecar) as `p.prev`.
+/// Every step is one atomic operation and none removes `p.current`, so a crash after any step leaves a
+/// runnable binary, and re-running the promote completes it.
+fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fault) !void {
+    try syncPath(io, p.staging);
+    // A leftover from a crash between the link and its rename below; `hardLink` refuses an existing
+    // name.
+    deleteIfExists(io, p.prev_new);
+    if (fileExists(io, p.current)) {
+        const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch null;
+        try Io.Dir.hardLink(Io.Dir.cwd(), p.current, Io.Dir.cwd(), p.prev_new, io, .{});
+        try fault.at(1);
+        try Io.Dir.renameAbsolute(p.prev_new, p.prev, io);
+        // rename(2) is a successful no-op when both names link one inode -- the state a retry after a
+        // crash past this step starts from -- so the extra name can survive and is removed here.
+        deleteIfExists(io, p.prev_new);
+        try fault.at(2);
+        if (cur_meta) |m| try writeTextAtomic(gpa, io, p.prev_meta, m) else deleteIfExists(io, p.prev_meta);
+        try fault.at(3);
+    }
+    try Io.Dir.renameAbsolute(p.staging, p.current, io);
+    try fault.at(4);
+    try writeTextAtomic(gpa, io, p.cur_meta, sidecar_json);
+    syncDir(io, p.bin_dir);
+}
+
+/// Makes `p.prev` current. With a current binary present the two are exchanged in ONE
+/// `renameat2(RENAME_EXCHANGE)`, so both names exist at every instant; with none, `prev` is renamed
+/// into place. The sidecars follow the binaries -- exchanged, never rewritten from each other's
+/// content, so each keeps the provenance of the binary it was written for.
+fn swapPrev(gpa: Allocator, io: Io, p: Paths, fault: Fault) !void {
+    const cur_meta_exists = fileExists(io, p.cur_meta);
+    const prev_meta_exists = fileExists(io, p.prev_meta);
     if (fileExists(io, p.current)) {
         try exchange(gpa, p.current, p.prev);
         try fault.at(1);
-        try writeTextAtomic(gpa, io, p.prev_id, cur_id);
+        if (cur_meta_exists and prev_meta_exists) {
+            try exchange(gpa, p.cur_meta, p.prev_meta);
+        } else if (prev_meta_exists) {
+            try Io.Dir.renameAbsolute(p.prev_meta, p.cur_meta, io);
+        } else if (cur_meta_exists) {
+            try Io.Dir.renameAbsolute(p.cur_meta, p.prev_meta, io);
+        }
         try fault.at(2);
     } else {
         try Io.Dir.renameAbsolute(p.prev, p.current, io);
         try fault.at(1);
-        deleteIfExists(io, p.prev_id);
+        if (prev_meta_exists) {
+            try Io.Dir.renameAbsolute(p.prev_meta, p.cur_meta, io);
+        } else {
+            deleteIfExists(io, p.cur_meta);
+        }
     }
-    try writeTextAtomic(gpa, io, p.cur_id, prev_id);
     syncDir(io, p.bin_dir);
-    return prev_id;
 }
+
+// ── the bounded build ────────────────────────────────────────────────────────────────────────────
 
 pub const BoundedRun = struct {
     /// Null when `timed_out`: the child was killed at the bound and its exit is not a result.
     term: ?std.process.Child.Term,
     timed_out: bool,
-    /// The LAST `tail_bytes` of stderr (caller-owned).
+    /// The LAST `tail_bytes` of stderr.
     stderr_tail: []u8,
     /// How many earlier stderr bytes were read and discarded to keep `stderr_tail` bounded.
     stderr_dropped: u64,
 };
 
-/// Runs `argv` in `cwd`, draining stderr continuously into a bounded tail and killing the child at
-/// `timeout` (wave-2 review A23). The earlier shape stopped reading stderr at 1 MiB and then waited
-/// unbounded, so a build printing more than 1 MiB blocked on its full pipe while this process
-/// blocked in `wait` -- a permanent deadlock with no bound at all.
-pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const u8, timeout: Io.Timeout, tail_bytes: usize) !BoundedRun {
+/// Runs `argv` in `cwd` in its OWN process group, draining stderr into a bounded tail, and kills the
+/// whole group at `timeout` (module doc comment). `gpa` is an arena: `stderr_tail` is never freed
+/// here.
+pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const u8, environ_map: ?*const std.process.Environ.Map, timeout: Io.Timeout, tail_bytes: usize) !BoundedRun {
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .cwd = .{ .path = cwd },
+        .environ_map = environ_map,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .pipe,
+        .pgid = 0,
     });
     defer child.kill(io); // a no-op once `wait` has reaped it
+    const pgid = child.id.?;
 
     const deadline = timeout.toDeadline(io);
     var dropped: u64 = 0;
@@ -287,7 +353,6 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
         }
         break :blk try mr.toOwnedSlice(0);
     };
-    errdefer gpa.free(tail);
 
     // stderr at EOF does not mean the process has exited: the wait is bounded by the same deadline.
     var term: ?std.process.Child.Term = null;
@@ -295,236 +360,704 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
         .term => |t| term = t,
         .timed_out => timed_out = true,
     };
+    // `child.kill` (the defer) signals only the leader; the group kill reaches what it spawned.
+    if (timed_out) std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
     return .{ .term = term, .timed_out = timed_out, .stderr_tail = tail, .stderr_dropped = dropped };
 }
 
-/// Builds `opts.source`, self-tests the result, and promotes it -- or, when `opts.source` is
-/// "prev", swaps current and `.prev` back after self-testing `.prev`. Never touches the installed
-/// binary unless the self-test passes.
-pub fn installOrSwap(gpa: Allocator, io: Io, opts: InstallOptions) !InstallResult {
-    const p = try Paths.init(gpa, opts.prefix);
-    defer p.deinit(gpa);
-    try Io.Dir.cwd().createDirPath(io, p.bin_dir);
+// ── source provenance ────────────────────────────────────────────────────────────────────────────
 
-    if (std.mem.eql(u8, opts.source, "prev")) {
-        if (!fileExists(io, p.prev)) return .{ .ok = false, .detail = "server_install: source \"prev\" refused -- no workbench.prev is installed" };
-        const st = try selftest.run(gpa, io, p.prev);
-        if (!st.ok) return .{ .ok = false, .detail = st.detail };
-        const id = swapPrev(gpa, io, p, .{}) catch |e| switch (e) {
-            error.ExchangeUnsupported => return .{ .ok = false, .detail = "server_install: source \"prev\" refused -- the install prefix's filesystem does not support an atomic exchange (renameat2 RENAME_EXCHANGE); nothing was changed" },
-            else => return e,
-        };
-        return .{ .ok = true, .detail = "swapped to prev", .build_id = id };
+/// One line of `git <args>` output in `cwd`, trimmed; null when git fails or cannot run.
+pub fn gitLine(gpa: Allocator, io: Io, cwd: []const u8, args: []const []const u8) ?[]const u8 {
+    const argv = std.mem.concat(gpa, []const u8, &.{ &.{"git"}, args }) catch return null;
+    const r = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = cwd } }) catch return null;
+    switch (r.term) {
+        .exited => |c| if (c != 0) return null,
+        else => return null,
     }
-
-    if (!std.fs.path.isAbsolute(opts.source))
-        return .{ .ok = false, .detail = "server_install: source must be an absolute checkout path, or \"prev\"" };
-
-    deleteIfExists(io, p.staging);
-
-    const build = runBounded(gpa, io, &.{ "zig", "build", "-Doptimize=ReleaseSafe" }, opts.source, .{ .duration = .{ .raw = .fromSeconds(build_timeout_s), .clock = .awake } }, build_stderr_tail_bytes) catch |e|
-        return .{ .ok = false, .detail = try std.fmt.allocPrint(gpa, "server_install: could not run zig build: {s}", .{@errorName(e)}) };
-    defer gpa.free(build.stderr_tail);
-    if (build.timed_out) return .{ .ok = false, .detail = try std.fmt.allocPrint(gpa, "server_install: zig build exceeded its {d}s bound and was killed; stderr tail ({d} earlier bytes dropped): {s}", .{ build_timeout_s, build.stderr_dropped, build.stderr_tail }) };
-    const build_ok = switch (build.term.?) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!build_ok) return .{ .ok = false, .detail = try std.fmt.allocPrint(gpa, "server_install: zig build failed; stderr tail ({d} earlier bytes dropped): {s}", .{ build.stderr_dropped, build.stderr_tail }) };
-
-    const built = try std.fs.path.join(gpa, &.{ opts.source, "zig-out", "bin", "workbench" });
-    defer gpa.free(built);
-    Io.Dir.copyFileAbsolute(built, p.staging, io, .{}) catch |e|
-        return .{ .ok = false, .detail = try std.fmt.allocPrint(gpa, "server_install: could not stage the built binary: {s}", .{@errorName(e)}) };
-
-    const st = try selftest.run(gpa, io, p.staging);
-    if (!st.ok) {
-        deleteIfExists(io, p.staging);
-        return .{ .ok = false, .detail = st.detail };
-    }
-
-    const new_id = try newBuildId(gpa, io);
-    try promote(gpa, io, p, new_id, .{});
-    return .{ .ok = true, .detail = "installed", .build_id = new_id };
+    return std.mem.trim(u8, r.stdout, " \t\r\n");
 }
 
-// ── tests ──────────────────────────────────────────────────────────────────────────────────────
+pub fn sourceInfo(gpa: Allocator, io: Io, root: []const u8) SourceInfo {
+    const status = gitLine(gpa, io, root, &.{ "status", "--porcelain", "--untracked-files=no" });
+    return .{
+        .commit = gitLine(gpa, io, root, &.{ "rev-parse", "HEAD" }),
+        .tree = gitLine(gpa, io, root, &.{ "rev-parse", "HEAD^{tree}" }),
+        .dirty = if (status) |s| s.len != 0 else null,
+    };
+}
+
+// ── installOrSwap ────────────────────────────────────────────────────────────────────────────────
+
+pub const BuildFailure = struct {
+    timed_out: bool,
+    /// The build's exit code; null when it timed out, died on a signal, or could not be started.
+    exit_code: ?u8,
+    /// The build's stderr tail -- or, when the caller could not prepare the build or it could not be
+    /// started, why.
+    stderr_tail: []const u8,
+    stderr_dropped: u64,
+};
+
+pub const Installed = struct {
+    /// The promoted binary's path and SHA-256.
+    path: []const u8,
+    build_id: []const u8,
+    source: SourceInfo,
+    /// The binary now at `.prev` (the one that was current), or null on a first install.
+    prev_build_id: ?[]const u8,
+};
+
+pub const Swapped = struct {
+    path: []const u8,
+    /// The binary now current (the one that was `.prev`).
+    build_id: []const u8,
+    prev_build_id: ?[]const u8,
+};
+
+pub const Outcome = union(enum) {
+    installed: Installed,
+    swapped: Swapped,
+    /// The build failed, exceeded its bound, or could not be started; nothing under the prefix changed.
+    build_failed: BuildFailure,
+    /// The build succeeded but did not leave `<stage>/bin/<name>` where the promote needs it.
+    stage_failed: []const u8,
+    /// The staged (or `.prev`) binary failed the self-test; the installed binaries are untouched.
+    selftest_failed: []const u8,
+    /// A `prev` request with no `<name>.prev` installed.
+    no_prev,
+    /// A `prev` request on a filesystem without `RENAME_EXCHANGE`; nothing was changed.
+    exchange_unsupported,
+    /// Another install holds `<prefix>/install.lock`.
+    install_in_progress,
+
+    /// True for the two outcomes that changed the installed binary.
+    pub fn succeeded(self: Outcome) bool {
+        return switch (self) {
+            .installed, .swapped => true,
+            else => false,
+        };
+    }
+};
+
+/// Builds, self-tests the result, and promotes it -- or, for `.prev`, self-tests `.prev` and swaps it
+/// back. Never touches an installed binary unless the self-test passes. `gpa` is an arena the caller
+/// owns: nothing allocated here is individually freed.
+pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, selftest: Selftest) !Outcome {
+    const p = try Paths.init(gpa, target);
+    try Io.Dir.cwd().createDirPath(io, p.bin_dir);
+
+    var lock_file = try Io.Dir.createFileAbsolute(io, p.lock, .{ .truncate = false });
+    defer lock_file.close(io);
+    if (!try lock_file.tryLock(io, .exclusive)) return .install_in_progress;
+    defer lock_file.unlock(io);
+
+    const build = switch (request) {
+        .prev => {
+            if (!fileExists(io, p.prev)) return .no_prev;
+            const st = try selftest.run(selftest.context, gpa, io, p.prev);
+            if (!st.ok) return .{ .selftest_failed = st.detail };
+            swapPrev(gpa, io, p, .{}) catch |e| switch (e) {
+                error.ExchangeUnsupported => return .exchange_unsupported,
+                else => return e,
+            };
+            return .{ .swapped = .{
+                .path = p.current,
+                .build_id = hashOrNull(gpa, io, p.current) orelse return error.PromotedBinaryUnreadable,
+                .prev_build_id = hashOrNull(gpa, io, p.prev),
+            } };
+        },
+        .build => |b| b,
+    };
+
+    const source = sourceInfo(gpa, io, build.cwd);
+
+    deleteIfExists(io, p.staging);
+    Io.Dir.cwd().deleteTree(io, p.stage_prefix) catch {};
+    defer Io.Dir.cwd().deleteTree(io, p.stage_prefix) catch {};
+
+    const argv = try std.mem.concat(gpa, []const u8, &.{ build.argv, &.{p.stage_prefix} });
+    const run = runBounded(gpa, io, argv, build.cwd, build.environ_map, .{ .duration = .{ .raw = .fromSeconds(build.timeout_s), .clock = .awake } }, build_stderr_tail_bytes) catch |e|
+        return .{ .build_failed = .{ .timed_out = false, .exit_code = null, .stderr_tail = try std.fmt.allocPrint(gpa, "could not run the build ({s}): {t}", .{ build.argv[0], e }), .stderr_dropped = 0 } };
+    const exit_code: ?u8 = if (run.term) |t| switch (t) {
+        .exited => |c| c,
+        else => null,
+    } else null;
+    if (run.timed_out or exit_code == null or exit_code.? != 0) {
+        return .{ .build_failed = .{ .timed_out = run.timed_out, .exit_code = exit_code, .stderr_tail = run.stderr_tail, .stderr_dropped = run.stderr_dropped } };
+    }
+
+    const built = try std.fs.path.join(gpa, &.{ p.stage_prefix, "bin", target.binary_name });
+    Io.Dir.renameAbsolute(built, p.staging, io) catch |e|
+        return .{ .stage_failed = try std.fmt.allocPrint(gpa, "the build exited 0 but {s} could not be staged: {t}", .{ built, e }) };
+
+    const st = try selftest.run(selftest.context, gpa, io, p.staging);
+    if (!st.ok) {
+        deleteIfExists(io, p.staging);
+        return .{ .selftest_failed = st.detail };
+    }
+
+    const new_id = try gpa.dupe(u8, &(try hashFile(io, p.staging)));
+    const sidecar = try std.json.Stringify.valueAlloc(gpa, Sidecar{
+        .build_id = new_id,
+        .source = source,
+        .installed_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
+    }, .{});
+    try promote(gpa, io, p, sidecar, .{});
+    return .{ .installed = .{
+        .path = p.current,
+        .build_id = new_id,
+        .source = source,
+        .prev_build_id = hashOrNull(gpa, io, p.prev),
+    } };
+}
+
+// ── what server_info reads ───────────────────────────────────────────────────────────────────────
+
+pub const BinaryInfo = struct {
+    path: []const u8,
+    present: bool,
+    /// The SHA-256 of the file as it is on disk now; null when absent or unreadable.
+    build_id: ?[]const u8,
+    /// The build's source, from the sidecar -- only when the sidecar names this very binary.
+    source: ?SourceInfo,
+    installed_ms: ?i64,
+    /// A sidecar exists but describes a different binary (or cannot be parsed): a crash between a
+    /// binary's rename and its sidecar's, or a hand-copied binary. The source is then unknown, never
+    /// borrowed.
+    sidecar_mismatch: bool,
+};
+
+pub fn binaryInfo(gpa: Allocator, io: Io, path: []const u8, meta_path: []const u8) BinaryInfo {
+    const id = hashOrNull(gpa, io, path);
+    var info: BinaryInfo = .{ .path = path, .present = fileExists(io, path), .build_id = id, .source = null, .installed_ms = null, .sidecar_mismatch = false };
+    const bytes = Io.Dir.cwd().readFileAlloc(io, meta_path, gpa, .limited(64 * 1024)) catch return info;
+    const meta = std.json.parseFromSliceLeaky(Sidecar, gpa, bytes, .{ .ignore_unknown_fields = true }) catch {
+        info.sidecar_mismatch = true;
+        return info;
+    };
+    if (id != null and std.mem.eql(u8, meta.build_id, id.?)) {
+        info.source = meta.source;
+        info.installed_ms = meta.installed_ms;
+    } else {
+        info.sidecar_mismatch = true;
+    }
+    return info;
+}
+
+pub const RunningInfo = struct {
+    /// The running executable's path and SHA-256.
+    path: ?[]const u8,
+    build_id: ?[]const u8,
+};
+
+pub const Binaries = struct {
+    running: RunningInfo,
+    installed: BinaryInfo,
+    prev: BinaryInfo,
+    running_is_installed: bool,
+    running_is_prev: bool,
+};
+
+fn eqlOpt(a: ?[]const u8, b: ?[]const u8) bool {
+    return a != null and b != null and std.mem.eql(u8, a.?, b.?);
+}
+
+/// The running, installed and previous binaries, each by hash. `self_exe` is the path to report for
+/// the running binary and `self_exe_open` the path to hash: `/proc/self/exe` in real use, which opens
+/// the inode this process started from even after a rename replaced its name. A test passes a file of
+/// its choosing for both.
+pub fn binaries(gpa: Allocator, io: Io, target: Target, self_exe: ?[]const u8, self_exe_open: []const u8) !Binaries {
+    const p = try Paths.init(gpa, target);
+    const running_id: ?[]const u8 = if (hashFile(io, self_exe_open)) |h| try gpa.dupe(u8, &h) else |_| null;
+    const installed = binaryInfo(gpa, io, p.current, p.cur_meta);
+    const prev = binaryInfo(gpa, io, p.prev, p.prev_meta);
+    return .{
+        .running = .{ .path = self_exe, .build_id = running_id },
+        .installed = installed,
+        .prev = prev,
+        .running_is_installed = eqlOpt(running_id, installed.build_id),
+        .running_is_prev = eqlOpt(running_id, prev.build_id),
+    };
+}
+
+// ── tests: every one inside a tmpDir prefix ──────────────────────────────────────────────────────
 
 const testing = std.testing;
 
-test "install: rename, prev, swap-back, all inside a temp prefix -- never the real ~/.local/share/workbench" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try tmp.dir.realPath(io, &buf);
-    const prefix = buf[0..n];
-
-    // "prev" with nothing installed yet is refused, not a crash.
-    const none = try installOrSwap(gpa, io, .{ .prefix = prefix, .source = "prev" });
-    try testing.expect(!none.ok);
-}
-
-/// A fresh `<tmp>/bin` holding current ("OLD", id "old-id"), prev ("OLDER", id "older-id") and a
-/// staged "NEW" -- stand-in binaries, since `promote`/`swapPrev` only ever rename and link them.
+/// A fresh `<tmp>/<name>/bin` holding current ("OLD"), prev ("OLDER") and a staged "NEW", each with a
+/// sidecar naming its content's hash -- stand-in binaries, since `promote`/`swapPrev` only rename and
+/// link them.
 fn fixturePaths(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) !Paths {
     try tmp.dir.createDirPath(io, name);
     const root = try tmp.dir.realPathFileAlloc(io, name, gpa);
-    defer gpa.free(root);
-    const p = try Paths.init(gpa, root);
-    errdefer p.deinit(gpa);
+    const p = try Paths.init(gpa, .{ .prefix = root, .binary_name = "srv" });
     try Io.Dir.cwd().createDirPath(io, p.bin_dir);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "OLD" });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_id, .data = "old-id" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_meta, .data = try sidecarFor(gpa, io, p.current, "old") });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev, .data = "OLDER" });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_id, .data = "older-id" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_meta, .data = try sidecarFor(gpa, io, p.prev, "older") });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.staging, .data = "NEW" });
     return p;
 }
 
-fn readAll(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
-    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256));
+/// A sidecar naming `path`'s current hash, with `commit` as its source commit.
+fn sidecarFor(gpa: Allocator, io: Io, path: []const u8, commit: []const u8) ![]const u8 {
+    const h = try hashFile(io, path);
+    return std.json.Stringify.valueAlloc(gpa, Sidecar{ .build_id = &h, .source = .{ .commit = commit, .tree = null, .dirty = false }, .installed_ms = 1 }, .{});
 }
 
 fn expectContent(gpa: Allocator, io: Io, path: []const u8, want: []const u8) !void {
-    const got = try readAll(gpa, io, path);
-    defer gpa.free(got);
+    const got = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     try testing.expectEqualStrings(want, got);
 }
 
-test "promote: a crash after ANY step leaves a workbench binary, and re-running completes the install (A9)" {
-    const gpa = testing.allocator;
+/// The sidecar at `meta` names the binary at `bin` and records `commit`.
+fn expectPair(gpa: Allocator, io: Io, bin: []const u8, meta: []const u8, commit: []const u8) !void {
+    const info = binaryInfo(gpa, io, bin, meta);
+    try testing.expect(!info.sidecar_mismatch);
+    try testing.expectEqualStrings(commit, info.source.?.commit.?);
+}
+
+test "Paths: every name derives from the binary name and the prefix" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const p = try Paths.init(arena_state.allocator(), .{ .prefix = "/p", .binary_name = "enixdev" });
+    try testing.expectEqualStrings("/p/bin/enixdev", p.current);
+    try testing.expectEqualStrings("/p/bin/enixdev.prev", p.prev);
+    try testing.expectEqualStrings("/p/bin/enixdev.staging", p.staging);
+    try testing.expectEqualStrings("/p/bin/enixdev.prev.new", p.prev_new);
+    try testing.expectEqualStrings("/p/bin/enixdev.build.json", p.cur_meta);
+    try testing.expectEqualStrings("/p/bin/enixdev.prev.build.json", p.prev_meta);
+    try testing.expectEqualStrings("/p/stage", p.stage_prefix);
+    try testing.expectEqualStrings("/p/install.lock", p.lock);
+}
+
+test "promote: a crash after ANY step leaves a binary, and re-running completes the install with binaries and sidecars paired" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     var step: u8 = 1;
     while (step <= 4) : (step += 1) {
-        const name = try std.fmt.allocPrint(gpa, "crash{d}", .{step});
-        defer gpa.free(name);
-        const p = try fixturePaths(gpa, io, &tmp, name);
-        defer p.deinit(gpa);
+        const p = try fixturePaths(gpa, io, &tmp, try std.fmt.allocPrint(gpa, "crash{d}", .{step}));
+        const new_meta = try sidecarFor(gpa, io, p.staging, "new");
 
-        try testing.expectError(error.InjectedCrash, promote(gpa, io, p, "new-id", .{ .crash_after = step }));
+        try testing.expectError(error.InjectedCrash, promote(gpa, io, p, new_meta, .{ .crash_after = step }));
 
         // The invariant the whole shape exists for: some complete binary is always installed.
-        const cur = try readAll(gpa, io, p.current);
-        defer gpa.free(cur);
+        const cur = try Io.Dir.cwd().readFileAlloc(io, p.current, gpa, .limited(64));
         try testing.expect(std.mem.eql(u8, cur, "OLD") or std.mem.eql(u8, cur, "NEW"));
         try testing.expect(fileExists(io, p.prev));
 
         if (step < 4) {
-            // The retry an operator runs after the crash (staging is still there to promote).
-            try promote(gpa, io, p, "new-id", .{});
+            try promote(gpa, io, p, new_meta, .{});
             try expectContent(gpa, io, p.current, "NEW");
             try expectContent(gpa, io, p.prev, "OLD");
-            try expectContent(gpa, io, p.cur_id, "new-id");
-            try expectContent(gpa, io, p.prev_id, "old-id");
+            try expectPair(gpa, io, p.current, p.cur_meta, "new");
+            try expectPair(gpa, io, p.prev, p.prev_meta, "old");
             try testing.expect(!fileExists(io, p.staging));
             try testing.expect(!fileExists(io, p.prev_new));
+        } else {
+            // Crashed between the binary's rename and its sidecar's: the sidecar no longer describes
+            // the binary, and binaryInfo says so rather than report OLD's source for NEW.
+            const info = binaryInfo(gpa, io, p.current, p.cur_meta);
+            try testing.expect(info.sidecar_mismatch);
+            try testing.expect(info.source == null);
         }
     }
 }
 
-test "promote: an uninterrupted install makes staging current and the old current prev, with no leftovers" {
-    const gpa = testing.allocator;
+test "promote: an uninterrupted install makes staging current and the old current prev, with no leftovers; a first install creates no prev" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const p = try fixturePaths(gpa, io, &tmp, "clean");
-    defer p.deinit(gpa);
 
-    try promote(gpa, io, p, "new-id", .{});
+    const p = try fixturePaths(gpa, io, &tmp, "clean");
+    try promote(gpa, io, p, try sidecarFor(gpa, io, p.staging, "new"), .{});
     try expectContent(gpa, io, p.current, "NEW");
     try expectContent(gpa, io, p.prev, "OLD");
-    try expectContent(gpa, io, p.cur_id, "new-id");
-    try expectContent(gpa, io, p.prev_id, "old-id");
-    for ([_][]const u8{ p.staging, p.prev_new }) |gone| try testing.expect(!fileExists(io, gone));
-    const cur_tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{p.cur_id});
-    defer gpa.free(cur_tmp);
-    try testing.expect(!fileExists(io, cur_tmp));
+    try expectPair(gpa, io, p.current, p.cur_meta, "new");
+    try expectPair(gpa, io, p.prev, p.prev_meta, "old");
+    for ([_][]const u8{ p.staging, p.prev_new, try std.fmt.allocPrint(gpa, "{s}.tmp", .{p.cur_meta}) }) |gone| try testing.expect(!fileExists(io, gone));
+
+    const first = try fixturePaths(gpa, io, &tmp, "first");
+    for ([_][]const u8{ first.current, first.cur_meta, first.prev, first.prev_meta }) |f| try Io.Dir.deleteFileAbsolute(io, f);
+    try promote(gpa, io, first, try sidecarFor(gpa, io, first.staging, "new"), .{});
+    try expectContent(gpa, io, first.current, "NEW");
+    try testing.expect(!fileExists(io, first.prev));
+    try testing.expect(!fileExists(io, first.prev_meta));
 }
 
-test "promote: a first install (no current yet) publishes staging and creates no prev" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const p = try fixturePaths(gpa, io, &tmp, "first");
-    defer p.deinit(gpa);
-    for ([_][]const u8{ p.current, p.cur_id, p.prev, p.prev_id }) |f| try Io.Dir.deleteFileAbsolute(io, f);
-
-    try promote(gpa, io, p, "new-id", .{});
-    try expectContent(gpa, io, p.current, "NEW");
-    try testing.expect(!fileExists(io, p.prev));
-}
-
-test "swapPrev: a crash after the exchange leaves BOTH binaries, and an uninterrupted swap exchanges binaries and ids (A9)" {
-    const gpa = testing.allocator;
+test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an uninterrupted swap exchanges binaries and sidecars and inverts itself" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     var step: u8 = 1;
     while (step <= 2) : (step += 1) {
-        const name = try std.fmt.allocPrint(gpa, "swapcrash{d}", .{step});
-        defer gpa.free(name);
-        const p = try fixturePaths(gpa, io, &tmp, name);
-        defer p.deinit(gpa);
+        const p = try fixturePaths(gpa, io, &tmp, try std.fmt.allocPrint(gpa, "swapcrash{d}", .{step}));
         try testing.expectError(error.InjectedCrash, swapPrev(gpa, io, p, .{ .crash_after = step }));
         try expectContent(gpa, io, p.current, "OLDER");
         try expectContent(gpa, io, p.prev, "OLD");
+        // After step 1 the sidecars have not followed yet; the hash check reports it. After step 2
+        // they have.
+        if (step == 1) try testing.expect(binaryInfo(gpa, io, p.current, p.cur_meta).sidecar_mismatch);
+        if (step == 2) try expectPair(gpa, io, p.current, p.cur_meta, "older");
     }
 
     const p = try fixturePaths(gpa, io, &tmp, "swapclean");
-    defer p.deinit(gpa);
-    const id = try swapPrev(gpa, io, p, .{});
-    defer gpa.free(id);
-    try testing.expectEqualStrings("older-id", id);
+    try swapPrev(gpa, io, p, .{});
     try expectContent(gpa, io, p.current, "OLDER");
     try expectContent(gpa, io, p.prev, "OLD");
-    try expectContent(gpa, io, p.cur_id, "older-id");
-    try expectContent(gpa, io, p.prev_id, "old-id");
+    try expectPair(gpa, io, p.current, p.cur_meta, "older");
+    try expectPair(gpa, io, p.prev, p.prev_meta, "old");
 
-    // Swapping again is the exact inverse.
-    const back = try swapPrev(gpa, io, p, .{});
-    defer gpa.free(back);
-    try testing.expectEqualStrings("old-id", back);
+    try swapPrev(gpa, io, p, .{});
     try expectContent(gpa, io, p.current, "OLD");
     try expectContent(gpa, io, p.prev, "OLDER");
+    try expectPair(gpa, io, p.current, p.cur_meta, "old");
+    try expectPair(gpa, io, p.prev, p.prev_meta, "older");
 }
 
-test "runBounded: a child writing far more than the tail to stderr is drained to completion, keeping only the tail (A23)" {
-    const gpa = testing.allocator;
+test "swapPrev: the sidecars are exchanged whole, so fields beyond the build id travel with their binary" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "whole");
+    const cur_before = try Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(1 << 16));
+    const prev_before = try Io.Dir.cwd().readFileAlloc(io, p.prev_meta, gpa, .limited(1 << 16));
+    try swapPrev(gpa, io, p, .{});
+    try expectContent(gpa, io, p.prev_meta, cur_before);
+    try expectContent(gpa, io, p.cur_meta, prev_before);
+}
+
+test "runBounded: a child writing far more than the tail to stderr is drained to completion, keeping only the tail" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(cwd);
 
-    // 4 MiB on stderr: well past a pipe's 64 KiB and past the old 1 MiB read cap that deadlocked.
-    const res = try runBounded(gpa, io, &.{ "dd", "if=/dev/zero", "of=/dev/stderr", "bs=65536", "count=64", "status=none" }, cwd, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }, 1024);
-    defer gpa.free(res.stderr_tail);
+    // 4 MiB on stderr: far past a pipe's 64 KiB.
+    const res = try runBounded(gpa, io, &.{ "dd", "if=/dev/zero", "of=/dev/stderr", "bs=65536", "count=64", "status=none" }, cwd, null, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }, 1024);
     try testing.expect(!res.timed_out);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term.?);
     try testing.expectEqual(@as(usize, 1024), res.stderr_tail.len);
     try testing.expectEqual(@as(u64, 64 * 65536 - 1024), res.stderr_dropped);
 }
 
-test "runBounded: a child outliving the bound is killed and reported timed_out promptly (A23)" {
-    const gpa = testing.allocator;
+test "runBounded: a child outliving the bound is reported timed_out promptly, and the grandchild it spawned dies with its process group" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(cwd);
 
+    // The shape of `zig build`: a parent that spawned a long-running child of its own.
     const start = Io.Timestamp.now(io, .awake);
-    const res = try runBounded(gpa, io, &.{ "sleep", "30" }, cwd, .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } }, 1024);
-    defer gpa.free(res.stderr_tail);
+    // The pid is written through a temp name and renamed, so the file is whole or absent. The bound
+    // leaves a loaded host (a parallel test run) ample time to reach the `wait`.
+    const res = try runBounded(gpa, io, &.{ "sh", "-c", "sleep 30 & echo $! > grandchild.tmp && mv grandchild.tmp grandchild.pid; wait" }, cwd, null, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } }, 1024);
     const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
     try testing.expect(res.timed_out);
     try testing.expect(res.term == null);
-    try testing.expect(elapsed_ms < 5000);
+    try testing.expect(elapsed_ms < 10_000);
+
+    const pid_text = tmp.dir.readFileAlloc(io, "grandchild.pid", gpa, .limited(64)) catch |e| {
+        std.debug.print("the fixture never recorded its grandchild's pid ({t}) -- the shell did not reach `sleep &` within the bound\n", .{e});
+        return e;
+    };
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \n"), 10);
+    // SIGKILL is delivered asynchronously; give the kernel a bounded moment to finish the exit.
+    var alive = true;
+    var last_stat: []const u8 = "";
+    var tries: u32 = 0;
+    while (tries < 100) : (tries += 1) {
+        const stat = procStat(gpa, io, pid) catch {
+            alive = false;
+            break;
+        };
+        last_stat = stat;
+        // A killed grandchild is reparented and reaped by whoever inherits it, so the first poll
+        // often finds it as a zombie (Z, or X while being reaped): dead, nothing of it runs. A stat
+        // naming no state is a broken probe, never evidence either way.
+        const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse {
+            std.debug.print("/proc/{d}/stat names no state: \"{s}\"\n", .{ pid, stat });
+            return error.UnparsableProcStat;
+        };
+        if (close_paren + 2 >= stat.len) return error.UnparsableProcStat;
+        if (stat[close_paren + 2] == 'Z' or stat[close_paren + 2] == 'X') {
+            alive = false;
+            break;
+        }
+        try Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
+    if (alive) {
+        std.debug.print("grandchild pid {d} still running 2 s after the group kill; last stat: \"{s}\"\n", .{ pid, last_stat });
+        return error.GrandchildSurvived;
+    }
+}
+
+/// `/proc/<pid>/stat`, read as a stream. procfs reports every file's size as 0, and `readFileAlloc`
+/// on it returns an EMPTY slice (measured: a live `sleep`, and a killed zombie, both read back ""),
+/// so a state check built on it never sees a state at all. That was the grandchild test's
+/// intermittent "still running" failure: the group kill had worked, the first poll found the
+/// not-yet-reaped zombie, and the empty read was taken for a live process.
+fn procStat(gpa: Allocator, io: Io, pid: std.posix.pid_t) ![]const u8 {
+    var f = try Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(gpa, "/proc/{d}/stat", .{pid}), .{});
+    defer f.close(io);
+    var buf: [4096]u8 = undefined;
+    var r = f.readerStreaming(io, &buf);
+    return r.interface.allocRemaining(gpa, .limited(4096)) catch return r.err orelse error.ReadFailed;
+}
+
+test "procStat: a live process's stat names its state (the grandchild check depends on it)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const stat = try procStat(arena_state.allocator(), testing.io, std.os.linux.getpid());
+    const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return error.TestUnexpectedResult;
+    try testing.expect(close_paren + 2 < stat.len);
+    try testing.expect(std.mem.indexOfScalar(u8, "RS", stat[close_paren + 2]) != null);
+}
+
+/// A throwaway source checkout with one commit.
+fn fixtureCheckout(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
+    try tmp.dir.createDirPath(io, "src");
+    const root = try tmp.dir.realPathFileAlloc(io, "src", gpa);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(gpa, &.{ root, "README" }), .data = "fixture\n" });
+    const git_id = [_][]const u8{ "-c", "user.email=install-test@example.com", "-c", "user.name=install test", "-c", "commit.gpgsign=false" };
+    for ([_][]const []const u8{
+        &.{ "init", "-q" },
+        &.{ "add", "README" },
+        &(git_id ++ [_][]const u8{ "commit", "-q", "-m", "base" }),
+    }) |args| {
+        if (gitLine(gpa, io, root, args) == null) return error.FixtureGitFailed;
+    }
+    return root;
+}
+
+/// A builder standing in for `zig build --prefix <stage>`: records the environment variable
+/// `BUILD_MARK` it was given, then installs a stand-in binary whose content is `content` at
+/// `<stage>/bin/srv`. `exit_code` nonzero fails the "build" after printing to stderr instead.
+fn fakeBuilder(gpa: Allocator, io: Io, dir: []const u8, content: []const u8, exit_code: u8) ![]const []const u8 {
+    const script = try std.fs.path.join(gpa, &.{ dir, try std.fmt.allocPrint(gpa, "fake-build-{s}-{d}.sh", .{ content, exit_code }) });
+    const body = try std.fmt.allocPrint(gpa,
+        \\#!/bin/sh
+        \\printf '%s\n' "$BUILD_MARK" > "{s}/build-env"
+        \\if [ {d} -ne 0 ]; then echo "error: fake compile failure" >&2; exit {d}; fi
+        \\mkdir -p "$1/bin" && printf '{s}' > "$1/bin/srv"
+        \\
+    , .{ dir, exit_code, exit_code, content });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data = body });
+    return gpa.dupe([]const u8, &.{ "sh", script });
+}
+
+/// A stand-in self-test: passes a binary whose content starts with "GOOD", and records every path it
+/// was asked about in the `Probe` it is handed.
+const Probe = struct {
+    seen: std.ArrayList([]const u8) = .empty,
+    gpa: Allocator,
+
+    fn selftest(self: *Probe) Selftest {
+        return .{ .context = self, .run = run };
+    }
+
+    fn run(context: ?*const anyopaque, gpa: Allocator, io: Io, binary_path: []const u8) anyerror!SelftestResult {
+        const self: *Probe = @ptrCast(@alignCast(@constCast(context.?)));
+        try self.seen.append(self.gpa, try self.gpa.dupe(u8, binary_path));
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, binary_path, gpa, .limited(64));
+        if (std.mem.startsWith(u8, bytes, "GOOD")) return .{ .ok = true, .detail = "good" };
+        return .{ .ok = false, .detail = try std.fmt.allocPrint(gpa, "not a good binary: {s}", .{bytes}) };
+    }
+};
+
+test "installOrSwap build: runs the build with the caller's environment and cwd, self-tests the STAGED binary, promotes it with its hash and source; a second install keeps the first as prev" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const src = try fixtureCheckout(gpa, io, &tmp);
+    var env: std.process.Environ.Map = .init(gpa);
+    try env.put("PATH", "/usr/bin:/bin:/usr/local/bin");
+    try env.put("BUILD_MARK", "caller-env");
+    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const p = try Paths.init(gpa, target);
+    var probe: Probe = .{ .gpa = gpa };
+
+    const first = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "GOOD-1", 0), .cwd = src, .environ_map = &env } }, probe.selftest());
+    try testing.expect(first == .installed);
+    try testing.expect(first.succeeded());
+    // The self-test ran against the staged name, before the promote.
+    try testing.expectEqual(@as(usize, 1), probe.seen.items.len);
+    try testing.expectEqualStrings(p.staging, probe.seen.items[0]);
+    try expectContent(gpa, io, p.current, "GOOD-1");
+    try testing.expectEqualStrings(&(try hashFile(io, p.current)), first.installed.build_id);
+    try testing.expect(first.installed.prev_build_id == null);
+    try testing.expectEqual(@as(?bool, false), first.installed.source.dirty);
+    try testing.expectEqualStrings(gitLine(gpa, io, src, &.{ "rev-parse", "HEAD" }).?, first.installed.source.commit.?);
+    try expectContent(gpa, io, try std.fs.path.join(gpa, &.{ home, "build-env" }), "caller-env\n");
+    try expectPair(gpa, io, p.current, p.cur_meta, first.installed.source.commit.?);
+    // The stage is gone; nothing but the promoted names remain.
+    try testing.expect(!fileExists(io, p.stage_prefix));
+    try testing.expect(!fileExists(io, p.staging));
+
+    const second = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "GOOD-2", 0), .cwd = src, .environ_map = &env } }, probe.selftest());
+    try testing.expect(second == .installed);
+    try testing.expectEqualStrings(first.installed.build_id, second.installed.prev_build_id.?);
+    try expectContent(gpa, io, p.prev, "GOOD-1");
+    try expectPair(gpa, io, p.prev, p.prev_meta, first.installed.source.commit.?);
+    try expectPair(gpa, io, p.current, p.cur_meta, first.installed.source.commit.?);
+}
+
+test "installOrSwap build: a failed build, an unstartable build, a build that stages nothing and a staged binary that fails its self-test all leave the installed binary untouched" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const src = try fixtureCheckout(gpa, io, &tmp);
+    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const p = try Paths.init(gpa, target);
+    try Io.Dir.cwd().createDirPath(io, p.bin_dir);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "INSTALLED" });
+    var probe: Probe = .{ .gpa = gpa };
+
+    const failed = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "GOOD", 3), .cwd = src } }, probe.selftest());
+    try testing.expect(failed == .build_failed);
+    try testing.expect(!failed.succeeded());
+    try testing.expectEqual(@as(?u8, 3), failed.build_failed.exit_code);
+    try testing.expect(std.mem.indexOf(u8, failed.build_failed.stderr_tail, "fake compile failure") != null);
+    try expectContent(gpa, io, p.current, "INSTALLED");
+
+    const unstartable = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = &.{"/nonexistent/zig"}, .cwd = src } }, probe.selftest());
+    try testing.expect(unstartable == .build_failed);
+    try testing.expect(std.mem.indexOf(u8, unstartable.build_failed.stderr_tail, "could not run the build") != null);
+
+    const nothing = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = &.{ "sh", "-c", "exit 0", "sh" }, .cwd = src } }, probe.selftest());
+    try testing.expect(nothing == .stage_failed);
+
+    const refused = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "BAD", 0), .cwd = src } }, probe.selftest());
+    try testing.expect(refused == .selftest_failed);
+    try testing.expect(std.mem.indexOf(u8, refused.selftest_failed, "BAD") != null);
+    try expectContent(gpa, io, p.current, "INSTALLED");
+    try testing.expect(!fileExists(io, p.staging));
+    try testing.expect(!fileExists(io, p.prev));
+    // None of the four got as far as a self-test except the last.
+    try testing.expectEqual(@as(usize, 1), probe.seen.items.len);
+}
+
+test "installOrSwap prev: no prev refuses; a held install lock refuses a concurrent install and changes nothing; a self-tested prev swaps back; a prev that fails its self-test does not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const p = try Paths.init(gpa, target);
+    var probe: Probe = .{ .gpa = gpa };
+
+    try testing.expect(try installOrSwap(gpa, io, target, .prev, probe.selftest()) == .no_prev);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "BROKEN" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev, .data = "GOOD-PREV" });
+    const good_id = try hashFile(io, p.prev);
+
+    {
+        var holder = try Io.Dir.createFileAbsolute(io, p.lock, .{ .truncate = false });
+        defer holder.close(io);
+        try holder.lock(io, .exclusive);
+        defer holder.unlock(io);
+        try testing.expect(try installOrSwap(gpa, io, target, .prev, probe.selftest()) == .install_in_progress);
+        try expectContent(gpa, io, p.current, "BROKEN");
+        try testing.expectEqual(@as(usize, 0), probe.seen.items.len);
+    }
+
+    const swapped = try installOrSwap(gpa, io, target, .prev, probe.selftest());
+    try testing.expect(swapped == .swapped);
+    try testing.expectEqualStrings(&good_id, swapped.swapped.build_id);
+    try testing.expectEqualStrings(p.prev, probe.seen.items[0]);
+    try expectContent(gpa, io, p.prev, "BROKEN");
+
+    // Swapping to a prev that fails its self-test is refused, and nothing moves.
+    const refused = try installOrSwap(gpa, io, target, .prev, probe.selftest());
+    try testing.expect(refused == .selftest_failed);
+    try expectContent(gpa, io, p.current, "GOOD-PREV");
+}
+
+test "binaries: the running binary's hash, the installed and prev builds with verified sources, and whether the running one is either" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const p = try Paths.init(gpa, target);
+
+    // Nothing installed: every field says so, nothing fabricated.
+    const running = try std.fs.path.join(gpa, &.{ home, "running" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = running, .data = "RUNNING" });
+    const empty = try binaries(gpa, io, target, running, running);
+    try testing.expect(!empty.installed.present);
+    try testing.expect(empty.installed.build_id == null);
+    try testing.expect(!empty.installed.sidecar_mismatch);
+    try testing.expect(!empty.running_is_installed);
+    try testing.expectEqualStrings(&(try hashFile(io, running)), empty.running.build_id.?);
+
+    // The running binary is installed; an older build is prev.
+    try Io.Dir.cwd().createDirPath(io, p.bin_dir);
+    try Io.Dir.copyFileAbsolute(running, p.current, io, .{});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_meta, .data = try sidecarFor(gpa, io, p.current, "cur") });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev, .data = "OLDER" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_meta, .data = try sidecarFor(gpa, io, p.prev, "older") });
+
+    const info = try binaries(gpa, io, target, running, running);
+    try testing.expect(info.running_is_installed);
+    try testing.expect(!info.running_is_prev);
+    try testing.expectEqualStrings("cur", info.installed.source.?.commit.?);
+    try testing.expectEqualStrings("older", info.prev.source.?.commit.?);
+
+    // A sidecar that names another binary, and one that does not parse, both report a mismatch and
+    // no source.
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_meta, .data = try sidecarFor(gpa, io, p.prev, "older") });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_meta, .data = "{not json" });
+    const mismatched = try binaries(gpa, io, target, running, running);
+    try testing.expect(mismatched.installed.sidecar_mismatch and mismatched.installed.source == null);
+    try testing.expect(mismatched.prev.sidecar_mismatch and mismatched.prev.source == null);
+
+    // A different binary is running (a session started before the install): neither.
+    const other = try std.fs.path.join(gpa, &.{ home, "other" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = other, .data = "OTHER" });
+    const skew = try binaries(gpa, io, target, other, other);
+    try testing.expect(!skew.running_is_installed and !skew.running_is_prev);
 }
