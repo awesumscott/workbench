@@ -18,6 +18,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const edt = @import("edt");
 
 /// Resolve `abs_path` (must already be absolute) to the canonical form every containment check
 /// compares against: lexically normalize `.`/`..` first (so a `..` chain under a not-yet-existing
@@ -81,21 +82,77 @@ fn resolveExistingAncestorReal(io: Io, gpa: Allocator, dir_abs: []const u8) ![]c
     }
 }
 
+/// A configured root `containingRoot` matched, and whether `resolved_abs` IS that root (no further
+/// segments) or lies properly inside it (further segments beyond the root's own boundary).
+/// `fs_rm`'s "refuses a scratch root itself" rule keys on this bit; every other verb only cares
+/// whether a match happened at all.
+pub const Containment = struct {
+    /// The matching entry from `roots` (borrowed) -- a literal absolute path, or a glob-segment
+    /// pattern (`docs/server.md`, "Config": `/tmp/claude-*/*/*/scratchpad`).
+    root: []const u8,
+    is_root_itself: bool,
+};
+
 /// Does `resolved_abs` (as returned by `resolveForContainment`/`resolveRoot`) lie at or inside one
-/// of `roots` (each already resolved the same way)? Segment-aligned: `/a/scratch-evil` is never
-/// "inside" `/a/scratch` even though it shares that literal byte prefix (the root-prefix trick
-/// `docs/server.md` names explicitly). Returns the matching root (borrowed from `roots`), or null.
-pub fn containingRoot(resolved_abs: []const u8, roots: []const []const u8) ?[]const u8 {
+/// of `roots` (each already resolved/normalized the same way)? Two matching shapes per root entry:
+///
+///   * a LITERAL root (no `*`): segment-aligned byte comparison -- `/a/scratch-evil` is never
+///     "inside" `/a/scratch` even though it shares that literal byte prefix (the root-prefix trick
+///     `docs/server.md` names explicitly).
+///   * a GLOB-SEGMENT root (contains `*`, e.g. the harness scratchpad's
+///     `/tmp/claude-*/*/*/scratchpad`, `docs/server.md`'s "Config"): each `/`-separated pattern
+///     segment is matched independently against the resolved path's corresponding segment by
+///     `edt.edit.globSegMatch` (`*` matches WITHIN one segment, never across a `/` -- reused from
+///     `edt`'s own `--glob` rule, docs/design.md, rather than a second matcher). The match is
+///     applied to the resolved path's LEADING segments: a shorter path than the pattern never
+///     matches, so this cannot reopen the prefix-sibling hole (`.../scratchpad-evil`'s final
+///     segment fails the exact-match `globSegMatch("scratchpad", "scratchpad-evil")`).
+///
+/// Returns the matching root's `Containment` (see its doc comment for `is_root_itself`), or null.
+pub fn containingRoot(gpa: Allocator, resolved_abs: []const u8, roots: []const []const u8) !?Containment {
     for (roots) |root| {
-        if (std.mem.eql(u8, resolved_abs, root)) return root;
-        if (resolved_abs.len > root.len and
-            std.mem.startsWith(u8, resolved_abs, root) and
-            resolved_abs[root.len] == '/')
-        {
-            return root;
+        if (std.mem.indexOfScalar(u8, root, '*') == null) {
+            if (std.mem.eql(u8, resolved_abs, root)) return .{ .root = root, .is_root_itself = true };
+            if (resolved_abs.len > root.len and
+                std.mem.startsWith(u8, resolved_abs, root) and
+                resolved_abs[root.len] == '/')
+            {
+                return .{ .root = root, .is_root_itself = false };
+            }
+            continue;
+        }
+        if (try globRootMatch(gpa, resolved_abs, root)) |is_root_itself| {
+            return .{ .root = root, .is_root_itself = is_root_itself };
         }
     }
     return null;
+}
+
+fn splitAbsSegs(gpa: Allocator, abs: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    var it = std.mem.splitScalar(u8, abs, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue; // the leading "" before an absolute path's first '/'
+        try out.append(gpa, seg);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Does glob-segment `pattern` match `resolved_abs`'s LEADING segments? Null if it does not match
+/// at all (including when `pattern` has more segments than `resolved_abs`); otherwise true iff
+/// `resolved_abs` has EXACTLY the pattern's segment count (the pattern names the root itself),
+/// false iff it has further segments (something properly inside the root).
+fn globRootMatch(gpa: Allocator, resolved_abs: []const u8, pattern: []const u8) !?bool {
+    const path_segs = try splitAbsSegs(gpa, resolved_abs);
+    defer gpa.free(path_segs);
+    const pat_segs = try splitAbsSegs(gpa, pattern);
+    defer gpa.free(pat_segs);
+    if (pat_segs.len > path_segs.len) return null;
+    for (pat_segs, 0..) |ps, i| {
+        if (!edt.edit.globSegMatch(ps, path_segs[i])) return null;
+    }
+    return path_segs.len == pat_segs.len;
 }
 
 // ---- tests --------------------------------------------------------------------------------------
@@ -171,17 +228,52 @@ test "resolveForContainment: never dereferences the target's OWN final symlink c
 }
 
 test "containingRoot: the root-prefix-sibling trick is refused" {
+    const gpa = testing.allocator;
     const roots = [_][]const u8{"/a/scratch"};
-    try testing.expect(containingRoot("/a/scratch-evil/file", &roots) == null);
-    try testing.expect(containingRoot("/a/scratch/file", &roots) != null);
+    try testing.expect(try containingRoot(gpa, "/a/scratch-evil/file", &roots) == null);
+    try testing.expect(try containingRoot(gpa, "/a/scratch/file", &roots) != null);
 }
 
-test "containingRoot: a path equal to the root itself is contained" {
+test "containingRoot: a path equal to the root itself is contained, and marked is_root_itself" {
+    const gpa = testing.allocator;
     const roots = [_][]const u8{"/a/scratch"};
-    try testing.expectEqualStrings("/a/scratch", containingRoot("/a/scratch", &roots).?);
+    const c = (try containingRoot(gpa, "/a/scratch", &roots)).?;
+    try testing.expectEqualStrings("/a/scratch", c.root);
+    try testing.expect(c.is_root_itself);
+
+    const inside = (try containingRoot(gpa, "/a/scratch/file", &roots)).?;
+    try testing.expect(!inside.is_root_itself);
 }
 
 test "containingRoot: unrelated path is refused" {
+    const gpa = testing.allocator;
     const roots = [_][]const u8{ "/a/scratch", "/b/cache" };
-    try testing.expect(containingRoot("/c/other", &roots) == null);
+    try testing.expect(try containingRoot(gpa, "/c/other", &roots) == null);
+}
+
+test "containingRoot: a glob-segment root (the harness scratchpad shape) matches its leading segments" {
+    const gpa = testing.allocator;
+    const roots = [_][]const u8{"/tmp/claude-*/*/*/scratchpad"};
+
+    // Inside: enough segments beyond the pattern's own boundary.
+    const inside = (try containingRoot(gpa, "/tmp/claude-1000/abc/def/scratchpad/file.txt", &roots)).?;
+    try testing.expect(!inside.is_root_itself);
+
+    // The scratchpad directory itself: exactly the pattern's segment count.
+    const itself = (try containingRoot(gpa, "/tmp/claude-1000/abc/def/scratchpad", &roots)).?;
+    try testing.expect(itself.is_root_itself);
+}
+
+test "containingRoot: a glob segment's `*` never spans a `/` -- a short path is outside" {
+    const gpa = testing.allocator;
+    const roots = [_][]const u8{"/tmp/claude-*/*/*/scratchpad"};
+    // Only 3 segments after "tmp" instead of the pattern's 4: no `*` may absorb the missing "/".
+    try testing.expect(try containingRoot(gpa, "/tmp/claude-1000/abc/scratchpad", &roots) == null);
+}
+
+test "containingRoot: a glob root's final segment is exact -- a sibling suffix is outside" {
+    const gpa = testing.allocator;
+    const roots = [_][]const u8{"/tmp/claude-*/*/*/scratchpad"};
+    try testing.expect(try containingRoot(gpa, "/tmp/claude-1000/abc/def/scratchpad-evil", &roots) == null);
+    try testing.expect(try containingRoot(gpa, "/tmp/claude-1000/abc/def/scratchpad-evil/file", &roots) == null);
 }

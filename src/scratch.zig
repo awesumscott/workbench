@@ -100,7 +100,7 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
 
     const resolved = try paths.resolveForContainment(io, gpa, args.path);
     defer gpa.free(resolved);
-    if (paths.containingRoot(resolved, roots) == null)
+    if (try paths.containingRoot(gpa, resolved, roots) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "path", args.path, "path resolves outside every allowlisted scratch root") };
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -184,10 +184,10 @@ pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
 
     const resolved = try paths.resolveForContainment(io, gpa, args.path);
     defer gpa.free(resolved);
-    const matched_root = paths.containingRoot(resolved, roots) orelse
+    const containment = try paths.containingRoot(gpa, resolved, roots) orelse
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "path", args.path, "path resolves outside every allowlisted scratch root") };
 
-    if (std.mem.eql(u8, resolved, matched_root))
+    if (containment.is_root_itself)
         return .{ .refused = try makeRefused(gpa, .is_scratch_root, "path", args.path, "refusing to remove a scratch root itself") };
 
     const st = Io.Dir.cwd().statFile(io, args.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -312,7 +312,7 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
     defer config.freeScratchRoots(gpa, roots);
     const resolved_to = try paths.resolveForContainment(io, gpa, args.to);
     defer gpa.free(resolved_to);
-    if (paths.containingRoot(resolved_to, roots) == null)
+    if (try paths.containingRoot(gpa, resolved_to, roots) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "to", args.to, "to resolves outside every allowlisted scratch root") };
 
     const to_exists = try existsNoFollow(io, args.to);
@@ -358,14 +358,14 @@ pub fn mv(io: Io, gpa: Allocator, home: []const u8, args: MvArgs) !MvOutcome {
     defer config.freeScratchRoots(gpa, roots_from);
     const resolved_from = try paths.resolveForContainment(io, gpa, args.from);
     defer gpa.free(resolved_from);
-    if (paths.containingRoot(resolved_from, roots_from) == null)
+    if (try paths.containingRoot(gpa, resolved_from, roots_from) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "from", args.from, "from resolves outside every allowlisted scratch root") };
 
     const roots_to = try config.scratchRootsFor(io, gpa, args.to, home);
     defer config.freeScratchRoots(gpa, roots_to);
     const resolved_to = try paths.resolveForContainment(io, gpa, args.to);
     defer gpa.free(resolved_to);
-    if (paths.containingRoot(resolved_to, roots_to) == null)
+    if (try paths.containingRoot(gpa, resolved_to, roots_to) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "to", args.to, "to resolves outside every allowlisted scratch root") };
 
     const to_exists = try existsNoFollow(io, args.to);
@@ -658,6 +658,97 @@ test "fs_rm: removes a symlink inside a root that points outside it, and never f
     }
     try testing.expect(!try existsNoFollow(io, link_path)); // the link is gone
     try testing.expect(try existsNoFollow(io, victim)); // its target is untouched
+}
+
+// ---- glob-segment host scratch roots (docs/server.md, "Config": the harness scratchpad shape,
+// `/tmp/claude-*/*/*/scratchpad`) -- fixture built under testing.tmpDir with an equivalent pattern,
+// never a real /tmp path.
+
+const GlobTestEnv = struct {
+    tmp: testing.TmpDir,
+    home: []const u8,
+    /// `<home>/claude-1000/sess/iter/scratchpad` -- matches `<home>/claude-*/*/*/scratchpad`
+    /// exactly (4 segments beyond `home`, same as the pattern).
+    scratchpad: []const u8,
+    /// A sibling whose final segment fails the pattern's exact (non-wildcard) last segment.
+    scratchpad_evil: []const u8,
+    /// One segment short of the pattern -- no `*` may absorb the missing `/`.
+    too_short: []const u8,
+
+    fn deinit(self: *GlobTestEnv, gpa: Allocator) void {
+        gpa.free(self.home);
+        gpa.free(self.scratchpad);
+        gpa.free(self.scratchpad_evil);
+        gpa.free(self.too_short);
+        self.tmp.cleanup();
+    }
+};
+
+fn setupGlobTestEnv(gpa: Allocator, io: Io) !GlobTestEnv {
+    var tmp = testing.tmpDir(.{});
+    errdefer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home = try gpa.dupe(u8, buf[0..n]);
+    errdefer gpa.free(home);
+
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.createDirPath(io, "claude-1000/sess/iter/scratchpad");
+    try tmp.dir.createDirPath(io, "claude-1000/sess/iter/scratchpad-evil");
+
+    const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}/claude-*/*/*/scratchpad\"]}}", .{home});
+    defer gpa.free(cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
+
+    const scratchpad = try std.fs.path.join(gpa, &.{ home, "claude-1000/sess/iter/scratchpad" });
+    errdefer gpa.free(scratchpad);
+    const scratchpad_evil = try std.fs.path.join(gpa, &.{ home, "claude-1000/sess/iter/scratchpad-evil" });
+    errdefer gpa.free(scratchpad_evil);
+    const too_short = try std.fs.path.join(gpa, &.{ home, "claude-1000/sess/scratchpad" });
+    errdefer gpa.free(too_short);
+
+    return .{ .tmp = tmp, .home = home, .scratchpad = scratchpad, .scratchpad_evil = scratchpad_evil, .too_short = too_short };
+}
+
+test "fs_mkdir: a glob-segment host scratch root allows a path inside it, refuses a too-short one" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupGlobTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const inside = try std.fs.path.join(gpa, &.{ env.scratchpad, "newdir" });
+    defer gpa.free(inside);
+    const good_outcome = try mkdir(io, gpa, env.home, .{ .path = inside });
+    switch (good_outcome) {
+        .ok => |o| {
+            for (o.created) |c| gpa.free(c);
+            gpa.free(o.created);
+        },
+        .refused => |r| {
+            r.deinit(gpa);
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    // One segment short of the pattern: no `*` may span the missing `/`.
+    const bad_outcome = try mkdir(io, gpa, env.home, .{ .path = env.too_short });
+    try expectRefused(bad_outcome, .outside_scratch_roots);
+    freeRefused(gpa, bad_outcome);
+}
+
+test "fs_rm: a glob-segment scratchpad root itself is refused; a scratchpad-evil sibling is outside" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupGlobTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const root_outcome = try rm(io, gpa, env.home, .{ .path = env.scratchpad });
+    try expectRefused(root_outcome, .is_scratch_root);
+    freeRefused(gpa, root_outcome);
+
+    const evil_outcome = try rm(io, gpa, env.home, .{ .path = env.scratchpad_evil });
+    try expectRefused(evil_outcome, .outside_scratch_roots);
+    freeRefused(gpa, evil_outcome);
 }
 
 test "fs_cp: `to` outside every scratch root is refused; inside succeeds" {
