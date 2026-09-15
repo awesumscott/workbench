@@ -4,8 +4,7 @@
 //! one tool per `edt.verb_table` entry ("apply", "replace", "regex", "replace_between", "append"),
 //! plus `edt_conflict_list`/`edt_conflict_resolve` for the "conflict" verb, which server.md's own
 //! edt table splits into two tools (its `mode` param becomes the tool identity instead of an
-//! argument) -- see this file's own parity test for exactly how that split is checked, and this
-//! task's report for why it is a THIRD declared difference beyond the two server.md names outright.
+//! argument) -- `tool_parity` in this file's tests holds that split as data.
 //!
 //! **The strictness contract is unchanged; this file is only edt's front end** (01M29TNCR): a count
 //! mismatch, a zero-match glob, `flip` without `keep: both`, and unbalanced/nested conflict markers
@@ -14,17 +13,18 @@
 //! strictness these already enforce.
 //!
 //! **Declared differences from the CLI** (docs/server.md "edt"): `apply`'s plan is the call's
-//! `edits` array inline (not a `--plan <file.json>` path), and `count` is REQUIRED on every tool
-//! that has one (the CLI defaults it to 1). `append` has no `count` field at all -- its own
-//! `verb_table` entry never had one (there is no anchor to assert a count against), so there is
-//! nothing to make required.
+//! `edits` array inline (not a `--plan <file.json>` path), and an edit's `count` is REQUIRED (the
+//! CLI defaults it to 1); conflict's `count` stays an optional assertion. `append` has no `count`
+//! field at all -- its own `verb_table` entry never had one (there is no anchor to assert a count
+//! against). The parity test walks `edt.verb_table` and checks every tool against these as data.
 //!
 //! **The root rule** (docs/server.md "Paths", the `edt_*` row): every `file`/`glob` is validated
 //! against a `root` parameter via the `roots` module before this file ever calls into `edt` --
 //! `root` itself must be an absolute, existing directory; a `file`/`glob` must be relative, contain
-//! no `..` segment, and (for `file` only -- a glob's matched files are discovered by walking `root`
-//! itself, so they cannot escape it the way a literal `file` argument can) its real path following
-//! symlinks must not leave `root`.
+//! no `..` segment, and (for `file` only) its real path following symlinks -- the final component
+//! included, since `edt` opens the file by path and so writes through a final-component link --
+//! must not leave `root`. A glob needs no such check: its walk matches regular files only and never
+//! enters a symlinked directory, so a symlink is never a glob match.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -146,8 +146,13 @@ fn checkRelPath(arena: Allocator, io: Io, root_real: []const u8, value: []const 
     }
     if (!check_symlink_escape) return null;
     const joined = try std.fs.path.join(arena, &.{ root_real, value });
-    const resolved = roots.resolveForContainment(io, arena, joined) catch |e| switch (e) {
+    // `resolveForWriteThrough`, never `resolveForContainment` (review-2 finding A5): `edt` reads and
+    // writes `file` by path, which follows a symlink at the FINAL component too, so the check must
+    // follow it as well or `docs/x.md -> /elsewhere/CLAUDE.md` is judged inside root and written
+    // outside it.
+    const resolved = roots.resolveForWriteThrough(io, arena, joined) catch |e| switch (e) {
         error.DotDotSegment => return try std.fmt.allocPrint(arena, "{s}: a '..' segment is refused", .{field}),
+        error.DanglingSymlink => return try std.fmt.allocPrint(arena, "{s}: a symlink whose target does not exist is refused (its real path cannot be checked against root)", .{field}),
         else => |other| return other,
     };
     const one_root = [_][]const u8{root_real};
@@ -392,97 +397,271 @@ pub const tool_table = [_]mcp.Tool(void){
 
 const testing = std.testing;
 
-fn StructFieldSet(comptime T: type) type {
-    return struct {
-        fn has(comptime name: []const u8) bool {
-            return @hasField(T, name);
-        }
-        fn isRequired(comptime name: []const u8) bool {
-            const info = @typeInfo(T).@"struct";
-            inline for (info.fields) |f| {
-                if (std.mem.eql(u8, f.name, name)) return f.default_value_ptr == null;
-            }
-            unreachable;
-        }
-        fn count() usize {
-            return @typeInfo(T).@"struct".fields.len;
-        }
+// ---- verb/tool parity (docs/server.md "edt": "a new verb cannot ship without its tool") ----------
+//
+// Driven by `edt.verb_table` itself, never a hand-listed copy of it (review-2 finding A30: the
+// pre-fix test hard-coded 7 names and hand-picked fields, so a new verb or param shipped without
+// failing it). `tool_parity` is the ONLY hand-written part, and it holds nothing but the mapping
+// from verb to tool and the declared differences, as data:
+//   * every tool adds `root` (docs/server.md "Paths": the explicit-root rule);
+//   * `apply`'s `plan` (a file path) is `edits` (the plan's edit objects inline), and each
+//     `EditIn` carries `edt.Edit`'s fields exactly, with `count` required;
+//   * `count` is required over MCP where the verb has it optional -- except `conflict`, whose
+//     `count` is an optional assertion on both surfaces;
+//   * `conflict` splits into `edt_conflict_list`/`edt_conflict_resolve`: `mode` becomes the tool's
+//     identity, and the list tool omits the resolve-only params.
+
+const ParityDiff = struct {
+    /// Verb params this tool does not carry.
+    omit: []const []const u8 = &.{},
+    /// A verb param carried under another name, with a different shape (only `plan` -> `edits`).
+    rename_from: ?[]const u8 = null,
+    rename_to: ?[]const u8 = null,
+    /// Verb params that are optional on the CLI and required over MCP.
+    make_required: []const []const u8 = &.{},
+};
+
+const ToolParity = struct {
+    verb: []const u8,
+    tool: []const u8,
+    Args: type,
+    diff: ParityDiff = .{},
+};
+
+const tool_parity = [_]ToolParity{
+    .{ .verb = "apply", .tool = "edt_apply", .Args = ApplyArgs, .diff = .{ .rename_from = "plan", .rename_to = "edits" } },
+    .{ .verb = "replace", .tool = "edt_replace", .Args = SimpleArgs, .diff = .{ .make_required = &.{"count"} } },
+    .{ .verb = "regex", .tool = "edt_regex", .Args = SimpleArgs, .diff = .{ .make_required = &.{"count"} } },
+    .{ .verb = "replace_between", .tool = "edt_replace_between", .Args = ReplaceBetweenArgs, .diff = .{ .make_required = &.{"count"} } },
+    .{ .verb = "append", .tool = "edt_append", .Args = AppendArgs },
+    .{ .verb = "conflict", .tool = "edt_conflict_list", .Args = ConflictListArgs, .diff = .{ .omit = &.{ "mode", "hunk", "keep", "flip", "dry_run" } } },
+    .{ .verb = "conflict", .tool = "edt_conflict_resolve", .Args = ConflictResolveArgs, .diff = .{ .omit = &.{"mode"} } },
+};
+
+fn nameIn(list: []const []const u8, name: []const u8) bool {
+    for (list) |s| if (std.mem.eql(u8, s, name)) return true;
+    return false;
+}
+
+fn verbSpec(name: []const u8) ?edt.edit.VerbSpec {
+    for (edt.verb_table) |v| if (std.mem.eql(u8, v.name, name)) return v;
+    return null;
+}
+
+fn paramIn(spec: edt.edit.VerbSpec, name: []const u8) ?edt.edit.Param {
+    for (spec.params) |p| if (std.mem.eql(u8, p.name, name)) return p;
+    return null;
+}
+
+/// Does an Args field of type `T` carry a verb param of `kind`? Optionality is requiredness, which
+/// is checked separately, so an optional wrapper is looked through.
+fn kindMatches(kind: edt.edit.ParamKind, comptime T: type) bool {
+    const Inner = switch (@typeInfo(T)) {
+        .optional => |o| o.child,
+        else => T,
+    };
+    return switch (kind) {
+        .string => Inner == []const u8,
+        .usize => Inner == usize,
+        .bool => Inner == bool,
+        .keep_enum => Inner == edt.Keep,
+        .conflict_mode => false, // never a field: it is the tool identity
     };
 }
 
-test "edt_tools: one tool per edt.verb_table entry (conflict splits into list/resolve, server.md's own split)" {
-    // 5 ordinary verbs + conflict's 2-way split = 7 tools, matching docs/server.md's edt table
-    // exactly (7 rows) even though edt.verb_table itself has 6 entries (conflict is one CLI verb
-    // with a `mode` sub-dispatch). This is a THIRD declared difference beyond the two server.md
-    // names ("apply's plan is inline" and "count is required") -- flagged in this task's report as
-    // an ambiguity between the literal "one tool per verb_table entry" instruction and server.md's
-    // own 7-row table, which this file follows since the task names it authoritative ("exactly per
-    // server.md's edt table").
-    try testing.expectEqual(@as(usize, 7), tool_table.len);
-    const names = [_][]const u8{ "edt_apply", "edt_replace", "edt_regex", "edt_replace_between", "edt_append", "edt_conflict_list", "edt_conflict_resolve" };
-    for (tool_table, names) |t, n| try testing.expectEqualStrings(n, t.name);
+/// Set only by the checker's own negative test, whose failures are expected and need no report.
+var parity_quiet = false;
+
+fn parityFail(comptime fmt: []const u8, args: anytype) error{ParityMismatch} {
+    if (!parity_quiet) std.debug.print("edt parity: " ++ fmt ++ "\n", args);
+    return error.ParityMismatch;
 }
 
-test "edt_tools: edt_apply's Args carry `edits` (not `plan`) and every field required by verb_table.apply.params is required here too" {
-    try testing.expect(!@hasField(ApplyArgs, "plan"));
-    try testing.expect(@hasField(ApplyArgs, "edits"));
-    const S = StructFieldSet(ApplyArgs);
-    try testing.expect(S.isRequired("edits")); // the declared plan->edits difference
-    try testing.expect(!S.isRequired("dry_run")); // matches apply's own dry_run (optional)
-}
+/// One tool against its verb: every verb param present (renamed/omitted only as declared), with
+/// matching kind and requiredness; every Args field accounted for; every declared difference
+/// naming a real param, so stale difference data fails too.
+fn checkToolParity(comptime p: ToolParity) !void {
+    const spec = verbSpec(p.verb) orelse return parityFail("{s}: verb {s} is not in verb_table", .{ p.tool, p.verb });
+    const fields = std.meta.fields(p.Args);
 
-test "edt_tools: edt_replace/edt_regex/edt_replace_between carry every verb_table param except plan-N/A, with count made REQUIRED (the declared difference)" {
-    inline for (.{ "replace", "regex" }) |verb_name| {
-        const S = StructFieldSet(SimpleArgs);
-        const spec = edt.helpFor(verb_name) != null;
-        try testing.expect(spec);
-        try testing.expect(S.has("file"));
-        try testing.expect(S.has("glob"));
-        try testing.expect(S.has("find"));
-        try testing.expect(S.isRequired("find")); // matches verb_table: find required
-        try testing.expect(!S.isRequired("file"));
-        try testing.expect(!S.isRequired("glob"));
-        try testing.expect(!S.isRequired("to"));
-        try testing.expect(S.isRequired("count")); // the declared count-required difference
-        try testing.expect(!S.isRequired("dry_run"));
+    for (spec.params) |param| {
+        const omitted = nameIn(p.diff.omit, param.name);
+        const renamed = p.diff.rename_from != null and std.mem.eql(u8, p.diff.rename_from.?, param.name);
+        const want_name = if (renamed) p.diff.rename_to.? else param.name;
+        var found = false;
+        inline for (fields) |f| {
+            if (std.mem.eql(u8, f.name, want_name)) {
+                found = true;
+                if (omitted) return parityFail("{s}: carries {s}, which its declared differences omit", .{ p.tool, f.name });
+                const required = f.default_value_ptr == null;
+                const want_required = param.required or nameIn(p.diff.make_required, param.name);
+                if (required != want_required) return parityFail("{s}.{s}: required={} but the verb and declared differences say {}", .{ p.tool, f.name, required, want_required });
+                if (!renamed and !kindMatches(param.kind, f.type)) return parityFail("{s}.{s}: type {s} does not carry verb param kind {s}", .{ p.tool, f.name, @typeName(f.type), @tagName(param.kind) });
+            }
+        }
+        if (!found and !omitted) return parityFail("{s}: missing verb {s}'s param {s}", .{ p.tool, p.verb, want_name });
     }
-    const RB = StructFieldSet(ReplaceBetweenArgs);
-    try testing.expect(RB.has("until"));
-    try testing.expect(RB.isRequired("until")); // matches verb_table: until required
-    try testing.expect(RB.isRequired("count")); // the declared difference
+
+    inline for (fields) |f| {
+        const is_root = std.mem.eql(u8, f.name, "root");
+        const is_rename_target = p.diff.rename_to != null and std.mem.eql(u8, p.diff.rename_to.?, f.name);
+        const is_param = paramIn(spec, f.name) != null;
+        if (!is_root and !is_rename_target and !is_param) return parityFail("{s}.{s}: not a param of verb {s} and not a declared difference", .{ p.tool, f.name, p.verb });
+        if (is_root and (f.type != []const u8 or f.default_value_ptr != null)) return parityFail("{s}.root must be a required string", .{p.tool});
+    }
+    if (!@hasField(p.Args, "root")) return parityFail("{s}: has no root", .{p.tool});
+
+    for (p.diff.omit) |o| if (paramIn(spec, o) == null) return parityFail("{s}: declared omission {s} is not a param of {s}", .{ p.tool, o, p.verb });
+    for (p.diff.make_required) |r| {
+        const param = paramIn(spec, r) orelse return parityFail("{s}: declared make_required {s} is not a param of {s}", .{ p.tool, r, p.verb });
+        if (param.required) return parityFail("{s}: declared make_required {s} is already required on the CLI", .{ p.tool, r });
+    }
+    if (p.diff.rename_from) |from| if (paramIn(spec, from) == null) return parityFail("{s}: declared rename {s} is not a param of {s}", .{ p.tool, from, p.verb });
 }
 
-test "edt_tools: edt_append has no count field at all (append's own verb_table entry has none)" {
-    try testing.expect(!@hasField(AppendArgs, "count"));
-    const S = StructFieldSet(AppendArgs);
-    try testing.expect(S.has("file"));
-    try testing.expect(S.has("glob"));
-    try testing.expect(S.has("to"));
-    try testing.expect(!S.isRequired("file"));
-    try testing.expect(!S.isRequired("glob"));
-    try testing.expect(!S.isRequired("to"));
+test "edt_tools: every verb_table verb has a tool, every tool is a verb's, and each tool's params equal its verb's apart from the declared differences (review-2 A30)" {
+    // Every verb has at least one tool.
+    for (edt.verb_table) |v| {
+        var has = false;
+        inline for (tool_parity) |p| {
+            if (std.mem.eql(u8, p.verb, v.name)) has = true;
+        }
+        if (!has) return parityFail("verb {s} has no tool", .{v.name});
+    }
+    // `tool_parity` and the real `tool_table` name the same tools, once each, with the same Args
+    // (compared through the schema `mcp.def` derived from them).
+    try testing.expectEqual(tool_parity.len, tool_table.len);
+    inline for (tool_parity) |p| {
+        var hits: usize = 0;
+        for (tool_table) |t| {
+            if (std.mem.eql(u8, t.name, p.tool)) {
+                hits += 1;
+                try testing.expectEqualStrings(mcp.schemaFor(p.Args), t.schema);
+            }
+        }
+        if (hits != 1) return parityFail("{s} appears {d} times in tool_table", .{ p.tool, hits });
+        try checkToolParity(p);
+    }
 }
 
-test "edt_tools: edt_conflict_list/edt_conflict_resolve together carry conflict's params minus `mode` (implicit in tool identity)" {
-    const L = StructFieldSet(ConflictListArgs);
-    try testing.expect(L.has("file"));
-    try testing.expect(L.isRequired("file"));
-    try testing.expect(L.has("count"));
-    try testing.expect(!L.isRequired("count")); // "count (optional assertion)" per server.md
-    try testing.expect(!@hasField(ConflictListArgs, "mode"));
-
-    const R = StructFieldSet(ConflictResolveArgs);
-    inline for (.{ "file", "hunk", "keep", "flip", "count", "dry_run" }) |f| try testing.expect(R.has(f));
-    try testing.expect(R.isRequired("file"));
-    try testing.expect(!R.isRequired("hunk"));
-    try testing.expect(!R.isRequired("keep"));
-    try testing.expect(!R.isRequired("flip"));
-    try testing.expect(!R.isRequired("count"));
-    try testing.expect(!R.isRequired("dry_run"));
-    try testing.expect(!@hasField(ConflictResolveArgs, "mode"));
+test "edt_tools: EditIn carries edt.Edit's fields exactly, with count made required (the declared inline-plan difference)" {
+    const edit_fields = std.meta.fields(edt.Edit);
+    const in_fields = std.meta.fields(EditIn);
+    try testing.expectEqual(edit_fields.len, in_fields.len);
+    inline for (edit_fields, in_fields) |ef, inf| {
+        try testing.expectEqualStrings(ef.name, inf.name);
+        try testing.expect(ef.type == inf.type);
+        const edit_required = ef.default_value_ptr == null;
+        const in_required = inf.default_value_ptr == null;
+        if (std.mem.eql(u8, ef.name, "count")) {
+            try testing.expect(!edit_required and in_required);
+        } else {
+            try testing.expectEqual(edit_required, in_required);
+        }
+    }
 }
 
-test "edt_tools: root rule refuses an absolute file, a '..' segment, and a symlink escape; a clean call under testing.tmpDir applies" {
+test "edt_tools: the parity checker fails a tool that drifts from its verb (its own paired negative)" {
+    // A30's rule 5: the check must be ABLE to fail. Each fixture is one realistic drift.
+    parity_quiet = true;
+    defer parity_quiet = false;
+    const MissingCount = struct { root: []const u8, file: ?[]const u8 = null, glob: ?[]const u8 = null, find: []const u8, to: []const u8 = "", dry_run: bool = false };
+    const OptionalCount = struct { root: []const u8, file: ?[]const u8 = null, glob: ?[]const u8 = null, find: []const u8, to: []const u8 = "", count: ?usize = null, dry_run: bool = false };
+    const ExtraField = struct { root: []const u8, file: ?[]const u8 = null, glob: ?[]const u8 = null, to: []const u8 = "", dry_run: bool = false, force: bool = false };
+    const WrongKind = struct { root: []const u8, file: ?[]const u8 = null, glob: ?[]const u8 = null, to: usize = 0, dry_run: bool = false };
+    const NoRoot = struct { file: ?[]const u8 = null, glob: ?[]const u8 = null, to: []const u8 = "", dry_run: bool = false };
+    try testing.expectError(error.ParityMismatch, checkToolParity(.{ .verb = "replace", .tool = "t", .Args = MissingCount, .diff = .{ .make_required = &.{"count"} } }));
+    try testing.expectError(error.ParityMismatch, checkToolParity(.{ .verb = "replace", .tool = "t", .Args = OptionalCount, .diff = .{ .make_required = &.{"count"} } }));
+    try testing.expectError(error.ParityMismatch, checkToolParity(.{ .verb = "append", .tool = "t", .Args = ExtraField }));
+    try testing.expectError(error.ParityMismatch, checkToolParity(.{ .verb = "append", .tool = "t", .Args = WrongKind }));
+    try testing.expectError(error.ParityMismatch, checkToolParity(.{ .verb = "append", .tool = "t", .Args = NoRoot }));
+    // Stale difference data: omitting a param the verb does not have.
+    try testing.expectError(error.ParityMismatch, checkToolParity(.{ .verb = "append", .tool = "t", .Args = AppendArgs, .diff = .{ .omit = &.{"count"} } }));
+    // A verb with no tool at all.
+    try testing.expectError(error.ParityMismatch, checkToolParity(.{ .verb = "no_such_verb", .tool = "t", .Args = AppendArgs }));
+    // Paired positive: the real append tool passes.
+    try checkToolParity(.{ .verb = "append", .tool = "edt_append", .Args = AppendArgs });
+}
+
+test "edt_tools: a final-component symlink leaving root is refused and its target untouched; an in-root link still edits (review-2 A5)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const base = buf[0..n];
+    try tmp.dir.createDirPath(io, "root/docs");
+    try tmp.dir.createDirPath(io, "outside");
+    const victim_body = "before\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\nafter\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/CLAUDE.md", .data = victim_body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/real.md", .data = "hello world" });
+    const root = try std.fs.path.join(gpa, &.{ base, "root" });
+    defer gpa.free(root);
+    const victim = try std.fs.path.join(gpa, &.{ base, "outside", "CLAUDE.md" });
+    defer gpa.free(victim);
+    const out_link = try std.fs.path.join(gpa, &.{ root, "docs", "x.md" });
+    defer gpa.free(out_link);
+    try Io.Dir.symLinkAbsolute(io, victim, out_link, .{});
+    const in_link = try std.fs.path.join(gpa, &.{ root, "docs", "in.md" });
+    defer gpa.free(in_link);
+    try Io.Dir.cwd().symLink(io, "../real.md", in_link, .{});
+    const dangling = try std.fs.path.join(gpa, &.{ root, "docs", "dangling.md" });
+    defer gpa.free(dangling);
+    try Io.Dir.cwd().symLink(io, "../../outside/not-yet.md", dangling, .{});
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Every file-taking write tool refuses the escaping link before `edt` ever opens it.
+    const outs = [_]mcp.Outcome{
+        edtApplyHandler({}, gpa, io, arena, .{ .root = root, .edits = &.{.{ .file = "docs/x.md", .find = "ours", .replace = "PWNED", .count = 1 }} }, undefined),
+        runSimple(io, arena, root, "docs/x.md", null, "ours", null, "PWNED", 1, false, .replace),
+        runSimple(io, arena, root, "docs/x.md", null, null, null, "PWNED", null, false, .append),
+        edtConflictResolveHandler({}, gpa, io, arena, .{ .root = root, .file = "docs/x.md", .hunk = 0, .keep = .head }, undefined),
+    };
+    for (outs) |out| {
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.indexOf(u8, out.text, "leaves root") != null);
+    }
+    // A dangling link is refused too: writing through it would create its target wherever it points.
+    {
+        const out = runSimple(io, arena, root, "docs/dangling.md", null, null, null, "PWNED", null, false, .append);
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.indexOf(u8, out.text, "does not exist") != null);
+    }
+    // A glob never matches a symlink, so `**/*.md` reaches only the regular file real.md.
+    {
+        const out = runSimple(io, arena, root, null, "**/*.md", "o", null, "0", 2, false, .replace);
+        try testing.expect(!out.is_error);
+    }
+    const victim_now = try Io.Dir.cwd().readFileAlloc(io, victim, gpa, .limited(4096));
+    defer gpa.free(victim_now);
+    try testing.expectEqualStrings(victim_body, victim_now);
+    try testing.expect(!try existsNoFollowAbs(io, base, "outside/not-yet.md"));
+
+    // Paired positive: a link whose real path stays inside root still edits (its target).
+    {
+        const out = runSimple(io, arena, root, "docs/in.md", null, "w0rld", null, "there", 1, false, .replace);
+        try testing.expect(!out.is_error);
+        const content = try tmp.dir.readFileAlloc(io, "root/real.md", gpa, .limited(4096));
+        defer gpa.free(content);
+        try testing.expectEqualStrings("hell0 there", content);
+    }
+}
+
+fn existsNoFollowAbs(io: Io, base: []const u8, rel: []const u8) !bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ base, rel });
+    _ = Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean call under testing.tmpDir applies" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

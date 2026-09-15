@@ -88,19 +88,23 @@ pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const 
 /// absolute, gpa-owned strings. An absent file means no project scratch roots -- not an error. A
 /// malformed file (bad JSON, `scratch` of the wrong shape) IS an error. Caller owns the returned
 /// slice and every string in it.
-/// A project `scratch` entry is well-formed iff it is a NON-EMPTY, RELATIVE path with no `..`
-/// segment and no bare `.` -- `""` or `"."` would (once joined onto `tree_top_abs`) make the WHOLE
-/// work tree itself a scratch root, and an absolute entry or one containing `..` escapes the tree
-/// this config file lives in and is tracked by (review finding 5, 01M2JCA4H).
+/// A project `scratch` entry is well-formed iff it is a RELATIVE path with no `..` segment that
+/// still names at least one directory segment once normalized. It is judged on that normalized
+/// form, never the raw bytes: `""`, `"."`, `"./"`, `".//"` and `"././"` all normalize to the tree
+/// top, so any of them (once joined onto `tree_top_abs`) would make the WHOLE work tree a scratch
+/// root -- the pre-fix check refused only the literal `""` and `"."` (review-2 finding A11). An
+/// absolute entry or one containing `..` escapes the tree this config file lives in and is tracked
+/// by (review finding 5, 01M2JCA4H).
 fn validProjectScratchEntry(entry: []const u8) bool {
-    if (entry.len == 0) return false;
     if (std.fs.path.isAbsolute(entry)) return false;
-    if (std.mem.eql(u8, entry, ".")) return false;
+    var named_segments: usize = 0;
     var it = std.mem.splitScalar(u8, entry, '/');
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return false;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        named_segments += 1;
     }
-    return true;
+    return named_segments > 0;
 }
 
 pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8) ![]const []const u8 {
@@ -933,7 +937,9 @@ test "loadProjectScratchRoots: an unrelated key (edt/git/scope) does not refuse 
 test "loadProjectScratchRoots: an empty, `.`, `..`, or absolute entry is a hard error, never a silently widened root (review finding 5)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const bad_entries = [_][]const u8{ "", ".", "..", "../..", "sub/../..", "/etc" };
+    // "./", ".//", "././" and "./." are review-2 finding A11: each normalizes to the tree top just
+    // as "." does, but the pre-fix check compared only the literal string ".".
+    const bad_entries = [_][]const u8{ "", ".", "./", ".//", "././", "./.", "..", "../..", "sub/../..", "/etc" };
     for (bad_entries) |entry| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -945,6 +951,30 @@ test "loadProjectScratchRoots: an empty, `.`, `..`, or absolute entry is a hard 
         try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
 
         try testing.expectError(error.ProjectScratchRootInvalid, loadProjectScratchRoots(io, gpa, root_real));
+    }
+}
+
+test "loadProjectScratchRoots: a `./`-prefixed or doubled-slash entry that still names a directory is accepted (the A11 refusal's paired positive)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const good_entries = [_][]const u8{ "./zig-out", ".//zig-out/", "zig-out/./bin", ".claude/tmp-agent" };
+    for (good_entries) |entry| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = try tmp.dir.realPath(io, &buf);
+        const root_real = buf[0..n];
+        const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{entry});
+        defer gpa.free(cfg);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
+
+        const roots = try loadProjectScratchRoots(io, gpa, root_real);
+        defer freeScratchRoots(gpa, roots);
+        try testing.expectEqual(@as(usize, 1), roots.len);
+        // Never the tree top itself: the resolved root lies strictly inside it.
+        const resolved = try paths.resolveRoot(io, gpa, roots[0]);
+        defer gpa.free(resolved);
+        try testing.expect(resolved.len > root_real.len and std.mem.startsWith(u8, resolved, root_real) and resolved[root_real.len] == '/');
     }
 }
 

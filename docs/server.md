@@ -180,8 +180,11 @@ What a root must be, per family:
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
 `edt` and git, and to the configured scratch roots for fs. Confinement is checked on real paths: the
-deepest existing ancestor of a target is resolved, so a symlink inside root that points out of it is
-refused. It guards against mistakes, not an adversary: a symlink swapped between the check and the write
+deepest existing ancestor of a target is resolved, so a target reached through a symlinked directory that
+points out of root is refused. A target's own final component is resolved only when the write goes
+through it: `edt` opens its `file` by path, so a `file` that is itself a symlink is judged by where it
+points (a link out of root, or a dangling one, is refused), while `fs_rm` and `fs_mv` act on the link's own
+entry, which lives inside root, and never follow it. It guards against mistakes, not an adversary: a symlink swapped between the check and the write
 is not closed, and does not need to be for the failure this rule exists for (a lane's write landing in the
 wrong tree).
 
@@ -199,7 +202,9 @@ wrong tree).
     (including the first try) and `delay_s` 0–60, so a tracked file cannot make `git_push` unbounded.
   - `git.commit.refuse_trailers`: trailer keys a commit message may not carry (Enix: `Co-Authored-By`,
     `Claude-Session`), turning a rule a harness prompt contradicts into a refusal.
-  - `scratch`: work-tree-relative scratch directories (Enix: `.claude/tmp-agent`, `zig-out`).
+  - `scratch`: work-tree-relative scratch directories (Enix: `.claude/tmp-agent`, `zig-out`). An entry is
+    judged on its normalized form: one that is absolute, contains `..`, or names the tree top itself
+    (`""`, `.`, `./`) is refused, since it would make the whole work tree a scratch root.
   - `scope.subagent_main_checkout_writes`: `allow` (the default) or `deny` (below, "Scope").
 - **Discovery walks up from the call's explicit path, never from cwd, and stops at the first work tree
   top level.** From `root` (or from an fs target's deepest existing ancestor), the server walks up to the
@@ -241,11 +246,14 @@ way, by measuring a real need for more.
 **The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
 a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
 CLI, and the tool calls `edt.apply`, `edt.simpleEdit`, `edt.conflictList` and `edt.conflictResolve`
-directly. One tool per `verb_table` entry, with its description taken from the verb's help text. The two
+directly. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
+exception is `conflict`, whose `mode` becomes the identity of two tools, list and resolve. The two
 surfaces differ in exactly two declared ways, both removals of a shell-era affordance: `apply`'s plan is a
-file path on the CLI and an inline object over MCP, and `count` defaults to 1 on the CLI and is required
-over MCP. A test asserts one tool per verb and that each tool's parameters equal its verb's apart from
-those two differences, so a new verb cannot ship without its tool. Before calling the module, the server
+file path on the CLI and an inline object over MCP, and an edit's `count` defaults to 1 on the CLI and is
+required over MCP (conflict's `count` is an optional assertion on both). A test walks `verb_table` and
+asserts that every verb has a tool and that each tool's parameters equal its verb's in name, kind and
+requiredness, apart from `root` and those declared differences, which it holds as data, so a new verb or
+parameter cannot ship without its tool. Before calling the module, the server
 applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
 
 #### git
@@ -418,12 +426,17 @@ offset and never re-reads what it has seen.
 |---|---|---|
 | `fs_mkdir` | `path`, `parents` | a path outside every scratch root |
 | `fs_rm` | `path`, `recursive` | outside every scratch root; a scratch root itself; a non-empty directory without `recursive` |
-| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; an existing `to` without `overwrite` |
-| `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source) |
+| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; a `to` that is a scratch root itself; an existing `to` without `overwrite`; a `from` and `to` that are the same path or one inside the other (a `from` symlink judged by where it points) |
+| `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source); a `from` or `to` that is a scratch root itself; a `from` and `to` that are the same path or one inside the other |
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
-the link and never follows it. Results list what was created, removed, copied or moved. This family is
+the link and never follows it. An overwrite never deletes the old `to` before its replacement is in place:
+the new content is built beside it (a cross-filesystem move copies to a staged sibling), the old `to` is
+renamed aside, the new one renamed in, and only then is the old one deleted; a failure puts the old `to`
+back. A cross-filesystem move likewise renames its source aside before deleting it, so an interrupted
+move never leaves a partial tree under the source's name. Results list what was created, removed, copied
+or moved. This family is
 the scratch residue of the audit's fs row after its other uses route to Enix's build, lane and gate verbs:
 a backup copied aside before a sabotage test, a cold-cache directory deleted after its proof, scratchpad
 hygiene.
