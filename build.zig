@@ -283,18 +283,20 @@ pub fn build(b: *std.Build) void {
     // (server_info/server_install), `git_tools` (git_*) and `exe_tools` (exe_run) --
     // `src/registry.zig` is the one place a new family's line goes.
     //
-    // build_id/source_commit are embedded at COMPILE time: build_id is this configure run's own
-    // timestamp, now only the MCP `serverInfo.version` string (`server_info`'s build ids are SHA-256s
-    // of the binaries, the `install` module's doc comment), and source_commit is `git rev-parse HEAD`
-    // in the checkout being built FROM -- "unknown" outside a git checkout (a tarball, a CI export)
-    // rather than failing the build over it.
-    const workbench_build_id = b.fmt("{d}", .{std.Io.Timestamp.now(b.graph.io, .real).nanoseconds});
+    // version/source_commit are embedded at COMPILE time, and both are functions of the source alone,
+    // so a configure with no source change writes the same options file and every compile importing
+    // it stays cached. `version` is the package's `build.zig.zon` `.version`, sent as the MCP
+    // `serverInfo.version` (docs/server.md "Versioning and pinning"); the binary's build id is
+    // `server_info`'s SHA-256 and nothing else (the `install` module's doc comment). source_commit is
+    // `git rev-parse HEAD` in the checkout being built FROM -- "unknown" outside a git checkout (a
+    // tarball, a CI export) rather than failing the build over it.
+    const workbench_version: []const u8 = @import("build.zig.zon").version;
     var workbench_git_code: u8 = undefined;
     const workbench_source_commit_raw = b.runAllowFail(&.{ "git", "rev-parse", "HEAD" }, &workbench_git_code, .ignore) catch b.dupe("unknown");
     const workbench_source_commit = std.mem.trim(u8, workbench_source_commit_raw, " \t\r\n");
 
     const workbench_opts = b.addOptions();
-    workbench_opts.addOption([]const u8, "build_id", workbench_build_id);
+    workbench_opts.addOption([]const u8, "version", workbench_version);
     workbench_opts.addOption([]const u8, "source_commit", workbench_source_commit);
     // Empty in the real executable (never read outside a `test` block, see `selftest.zig`); the
     // TEST module below overrides it with the actually-built exe's own path, mirroring `runs`'s
@@ -326,7 +328,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(workbench_exe);
 
     const workbench_test_opts = b.addOptions();
-    workbench_test_opts.addOption([]const u8, "build_id", workbench_build_id);
+    workbench_test_opts.addOption([]const u8, "version", workbench_version);
     workbench_test_opts.addOption([]const u8, "source_commit", workbench_source_commit);
     workbench_test_opts.addOptionPath("workbench_test_bin_path", workbench_exe.getEmittedBin());
 
@@ -352,6 +354,8 @@ pub fn build(b: *std.Build) void {
     });
     // `edt_tools.zig`'s doc-parity test reads the shipped docs/server.md (01M2JS5XC).
     workbench_test_mod.addAnonymousImport("server_md", .{ .root_source_file = b.path("docs/server.md") });
+    // `workbench_main.zig`'s serverInfo.version test parses the manifest itself (01M2K2W12).
+    workbench_test_mod.addAnonymousImport("build_zon", .{ .root_source_file = b.path("build.zig.zon") });
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
     test_step.dependOn(&b.addRunArtifact(workbench_test).step);
 }

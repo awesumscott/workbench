@@ -28,6 +28,12 @@ const build_options = @import("build_options");
 /// (`mcp.emitDecision` takes it from the caller, since that module is shared with other servers).
 const server_name = "workbench";
 
+/// This server's MCP `serverInfo.version`: the package's `build.zig.zon` `.version`, a function of
+/// the source, so a configure with no source change recompiles nothing. It names a release, never a
+/// build: the build id is `server_info`'s SHA-256 of the binary (docs/server.md "Registration,
+/// install and updates"), and a second compiled-in id would be a second number for one build.
+const server_version = build_options.version;
+
 const usage =
     \\workbench -- the cross-project MCP server (docs/server.md)
     \\
@@ -91,7 +97,7 @@ pub fn main(init: std.process.Init) !void {
     const mode = argv[1];
 
     if (std.mem.eql(u8, mode, "serve")) {
-        var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, server_name, build_options.build_id);
+        var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, server_name, server_version);
         defer srv.deinit();
         srv.root_hint = server_tools.cwdWorkTreeTop;
         var in_buf: [65536]u8 = undefined;
@@ -153,6 +159,61 @@ pub fn main(init: std.process.Init) !void {
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+/// The `serverInfo.version` in one `initialize` response line, owned by `gpa`.
+fn initializeServerVersion(gpa: std.mem.Allocator, line: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+    defer parsed.deinit();
+    const info = parsed.value.object.get("result").?.object.get("serverInfo").?.object;
+    try testing.expectEqualStrings(server_name, info.get("name").?.string);
+    return gpa.dupe(u8, info.get("version").?.string);
+}
+
+const initialize_request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n";
+
+test "serve: initialize's serverInfo.version is build.zig.zon's .version, in-process and from the built binary (01M2K2W12)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // The expected value comes from the package manifest itself, parsed here, not from build.zig's
+    // reading of it -- so a build.zig that sends anything else (the old configure timestamp) fails.
+    const Manifest = struct { version: []const u8 };
+    const manifest = try std.zon.parse.fromSliceAlloc(Manifest, gpa, @embedFile("build_zon"), null, .{ .ignore_unknown_fields = true });
+    defer std.zon.parse.free(gpa, manifest);
+    _ = try std.SemanticVersion.parse(manifest.version);
+
+    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, server_name, server_version);
+    defer srv.deinit();
+    var reader: Io.Reader = .fixed(initialize_request);
+    var writer: Io.Writer.Allocating = .init(gpa);
+    defer writer.deinit();
+    try srv.serve(&reader, &writer.writer);
+    const in_process = try initializeServerVersion(gpa, std.mem.trim(u8, writer.written(), "\n"));
+    defer gpa.free(in_process);
+    try testing.expectEqualStrings(manifest.version, in_process);
+
+    // The shipped executable's own options module, not the test build's.
+    const bin = build_options.workbench_test_bin_path;
+    if (bin.len == 0) return error.SkipZigTest;
+    var child = try std.process.spawn(io, .{ .argv = &.{ bin, "serve" }, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore });
+    defer child.kill(io);
+    {
+        var in_buf: [256]u8 = undefined;
+        var in_w = child.stdin.?.writerStreaming(io, &in_buf);
+        try in_w.interface.writeAll(initialize_request);
+        try in_w.interface.flush();
+        child.stdin.?.close(io);
+        child.stdin = null;
+    }
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = try out_r.interface.allocRemaining(gpa, .limited(1 << 20));
+    defer gpa.free(out);
+    _ = try child.wait(io);
+    const from_binary = try initializeServerVersion(gpa, std.mem.trim(u8, out, "\n"));
+    defer gpa.free(from_binary);
+    try testing.expectEqualStrings(manifest.version, from_binary);
+}
 
 test "serve: tools/list includes every registered family, and an edt tool call applies a real edit under testing.tmpDir while a count mismatch refuses" {
     const gpa = testing.allocator;
