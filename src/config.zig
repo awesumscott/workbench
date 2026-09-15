@@ -125,9 +125,14 @@ pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8)
         if (!validProjectScratchEntry(entry)) return error.ProjectScratchRootInvalid;
     }
     const out = try gpa.alloc([]const u8, parsed.value.scratch.len);
-    errdefer gpa.free(out);
-    for (parsed.value.scratch, 0..) |entry, i| {
-        out[i] = try std.fs.path.join(gpa, &.{ tree_top_abs, entry });
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |r| gpa.free(r);
+        gpa.free(out);
+    }
+    for (parsed.value.scratch) |entry| {
+        out[filled] = try std.fs.path.join(gpa, &.{ tree_top_abs, entry });
+        filled += 1;
     }
     return out;
 }
@@ -154,8 +159,15 @@ pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]con
         if (!std.fs.path.isAbsolute(entry)) return error.HostScratchRootNotAbsolute;
     }
     const out = try gpa.alloc([]const u8, parsed.value.scratch.len);
-    errdefer gpa.free(out);
-    for (parsed.value.scratch, 0..) |entry, i| out[i] = try gpa.dupe(u8, entry);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |r| gpa.free(r);
+        gpa.free(out);
+    }
+    for (parsed.value.scratch) |entry| {
+        out[filled] = try gpa.dupe(u8, entry);
+        filled += 1;
+    }
     return out;
 }
 
@@ -188,8 +200,10 @@ pub fn scratchRootsFor(io: Io, gpa: Allocator, target_abs_path: []const u8, home
         for (out.items) |r| gpa.free(r);
         out.deinit(gpa);
     }
-    for (host_roots) |r| try out.append(gpa, try paths.resolveRoot(io, gpa, r));
-    for (project_roots) |r| try out.append(gpa, try paths.resolveRoot(io, gpa, r));
+    // Capacity first, so an append can never fail while holding a resolved root it has not stored.
+    try out.ensureTotalCapacity(gpa, host_roots.len + project_roots.len);
+    for (host_roots) |r| out.appendAssumeCapacity(try paths.resolveRoot(io, gpa, r));
+    for (project_roots) |r| out.appendAssumeCapacity(try paths.resolveRoot(io, gpa, r));
     return out.toOwnedSlice(gpa);
 }
 
@@ -313,11 +327,11 @@ pub fn ConfigResult(comptime T: type) type {
 }
 
 fn problem(gpa: Allocator, file: []const u8, key: []const u8, comptime fmt: []const u8, args: anytype) !ConfigProblem {
-    return .{
-        .file = try gpa.dupe(u8, file),
-        .key = try gpa.dupe(u8, key),
-        .detail = try std.fmt.allocPrint(gpa, fmt, args),
-    };
+    const file_dup = try gpa.dupe(u8, file);
+    errdefer gpa.free(file_dup);
+    const key_dup = try gpa.dupe(u8, key);
+    errdefer gpa.free(key_dup);
+    return .{ .file = file_dup, .key = key_dup, .detail = try std.fmt.allocPrint(gpa, fmt, args) };
 }
 
 /// One object-valued JSON field, checked against `allowed` keys before anything else is read from
@@ -368,24 +382,21 @@ fn stringArray(gpa: Allocator, file: []const u8, path: []const u8, v: Value) !un
         .array => |a| a,
         else => return .{ .invalid = try problem(gpa, file, path, "must be an array of strings", .{}) },
     };
-    var out = try gpa.alloc([]const u8, arr.items.len);
+    // Validated BEFORE any allocation, so the refusal owns nothing to free and the allocation below
+    // is followed only by error returns, which its `errdefer` covers. (Freeing a half-built slice by
+    // hand and then `try problem(...)` double-freed it through that errdefer when `problem` failed.)
+    for (arr.items) |item| {
+        if (item != .string) return .{ .invalid = try problem(gpa, file, path, "every entry must be a string", .{}) };
+    }
+    const out = try gpa.alloc([]const u8, arr.items.len);
     var filled: usize = 0;
     errdefer {
         for (out[0..filled]) |s| gpa.free(s);
         gpa.free(out);
     }
-    for (arr.items, 0..) |item, i| {
-        switch (item) {
-            .string => |s| {
-                out[i] = try gpa.dupe(u8, s);
-                filled += 1;
-            },
-            else => {
-                for (out[0..filled]) |s| gpa.free(s);
-                gpa.free(out);
-                return .{ .invalid = try problem(gpa, file, path, "every entry must be a string", .{}) };
-            },
-        }
+    for (arr.items) |item| {
+        out[filled] = try gpa.dupe(u8, item.string);
+        filled += 1;
     }
     return .{ .ok = out };
 }
@@ -431,8 +442,15 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
     };
     if (try checkKnownKeys(gpa, cfg_path, "", top, &.{ "edt", "git", "scratch", "scope" })) |p| return .{ .invalid = p };
 
-    var edt_exclude: []const []const u8 = &.{};
-    errdefer freeStrings(gpa, edt_exclude);
+    // Every field is built straight into `cfg`, and ONE cleanup frees it on every exit but the `.ok`
+    // return. A refusal is `return .{ .invalid = ... }` -- a SUCCESSFUL return of the union -- so an
+    // `errdefer` never runs for it, and everything parsed before a refusal leaked (01M2JST1S).
+    // `ProjectConfig.deinit` is safe on a partially built value: every field not yet set is its
+    // empty default.
+    var cfg: ProjectConfig = .{};
+    var ok = false;
+    defer if (!ok) cfg.deinit(gpa);
+
     if (top.get("edt")) |edt_v| {
         const edt_obj = switch (try getObject(gpa, cfg_path, "edt", edt_v)) {
             .invalid => |p| return .{ .invalid = p },
@@ -440,23 +458,13 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
         };
         if (try checkKnownKeys(gpa, cfg_path, "edt", edt_obj, &.{"exclude"})) |p| return .{ .invalid = p };
         if (edt_obj.get("exclude")) |ex_v| {
-            edt_exclude = switch (try stringArray(gpa, cfg_path, "edt.exclude", ex_v)) {
+            cfg.edt_exclude = switch (try stringArray(gpa, cfg_path, "edt.exclude", ex_v)) {
                 .invalid => |p| return .{ .invalid = p },
                 .ok => |s| s,
             };
         }
     }
 
-    var git: GitConfig = .{};
-    errdefer {
-        freeStrings(gpa, git.push.remotes);
-        for (git.push.retry) |e| {
-            gpa.free(e.remote);
-            gpa.free(e.retry.retry_on);
-        }
-        gpa.free(git.push.retry);
-        freeStrings(gpa, git.commit.refuse_trailers);
-    }
     if (top.get("git")) |git_v| {
         const git_obj = switch (try getObject(gpa, cfg_path, "git", git_v)) {
             .invalid => |p| return .{ .invalid = p },
@@ -472,7 +480,7 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
             if (try checkKnownKeys(gpa, cfg_path, "git.push", push_obj, &.{ "remotes", "retry" })) |p| return .{ .invalid = p };
 
             if (push_obj.get("remotes")) |remotes_v| {
-                git.push.remotes = switch (try stringArray(gpa, cfg_path, "git.push.remotes", remotes_v)) {
+                cfg.git.push.remotes = switch (try stringArray(gpa, cfg_path, "git.push.remotes", remotes_v)) {
                     .invalid => |p| return .{ .invalid = p },
                     .ok => |s| s,
                 };
@@ -482,8 +490,11 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                     .invalid => |p| return .{ .invalid = p },
                     .ok => |o| o,
                 };
+                // `defer`, not `errdefer`, for the same reason as `cfg`'s cleanup: a refusal inside the
+                // loop is a successful return. On the `.ok` path `toOwnedSlice` has emptied the list
+                // into `cfg`, so this frees nothing there.
                 var entries: std.ArrayList(RemoteRetryEntry) = .empty;
-                errdefer {
+                defer {
                     for (entries.items) |e| {
                         gpa.free(e.remote);
                         gpa.free(e.retry.retry_on);
@@ -528,28 +539,29 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                             .array => |a| a,
                             else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "retry_on", "must be an array of \"network\"/\"auth\"", .{}) },
                         };
-                        var buf = try gpa.alloc(RetryOn, ro_arr.items.len);
-                        for (ro_arr.items, 0..) |item, i| {
+                        // Validated before the allocation, so every refusal here owns nothing yet.
+                        for (ro_arr.items) |item| {
                             const s = switch (item) {
                                 .string => |s| s,
-                                else => {
-                                    gpa.free(buf);
-                                    return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "retry_on", "every entry must be a string", .{}) };
-                                },
+                                else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "retry_on", "every entry must be a string", .{}) },
                             };
-                            buf[i] = std.meta.stringToEnum(RetryOn, s) orelse {
-                                gpa.free(buf);
+                            if (std.meta.stringToEnum(RetryOn, s) == null)
                                 return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "retry_on", "unknown retry class '{s}' (want \"network\" or \"auth\")", .{s}) };
-                            };
                         }
+                        const buf = try gpa.alloc(RetryOn, ro_arr.items.len);
+                        for (ro_arr.items, buf) |item, *slot| slot.* = std.meta.stringToEnum(RetryOn, item.string).?;
                         retry_on = buf;
                     }
-                    try entries.append(gpa, .{
+                    // Only error returns follow `retry_on`'s allocation in this iteration, so `errdefer`
+                    // is exact here; once appended, `entries`' own cleanup owns it.
+                    errdefer gpa.free(retry_on);
+                    try entries.ensureUnusedCapacity(gpa, 1);
+                    entries.appendAssumeCapacity(.{
                         .remote = try gpa.dupe(u8, remote_name),
                         .retry = .{ .attempts = attempts, .retry_on = retry_on, .delay_s = delay_s },
                     });
                 }
-                git.push.retry = try entries.toOwnedSlice(gpa);
+                cfg.git.push.retry = try entries.toOwnedSlice(gpa);
             }
         }
 
@@ -560,7 +572,7 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
             };
             if (try checkKnownKeys(gpa, cfg_path, "git.commit", commit_obj, &.{"refuse_trailers"})) |p| return .{ .invalid = p };
             if (commit_obj.get("refuse_trailers")) |rt_v| {
-                git.commit.refuse_trailers = switch (try stringArray(gpa, cfg_path, "git.commit.refuse_trailers", rt_v)) {
+                cfg.git.commit.refuse_trailers = switch (try stringArray(gpa, cfg_path, "git.commit.refuse_trailers", rt_v)) {
                     .invalid => |p| return .{ .invalid = p },
                     .ok => |s| s,
                 };
@@ -568,7 +580,6 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
         }
     }
 
-    var scope: ScopeConfig = .{};
     if (top.get("scope")) |scope_v| {
         const scope_obj = switch (try getObject(gpa, cfg_path, "scope", scope_v)) {
             .invalid => |p| return .{ .invalid = p },
@@ -580,7 +591,7 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                 .string => |s| s,
                 else => return .{ .invalid = try problem(gpa, cfg_path, "scope.subagent_main_checkout_writes", "must be \"allow\" or \"deny\"", .{}) },
             };
-            scope.subagent_main_checkout_writes = std.meta.stringToEnum(ScopeWrites, s) orelse
+            cfg.scope.subagent_main_checkout_writes = std.meta.stringToEnum(ScopeWrites, s) orelse
                 return .{ .invalid = try problem(gpa, cfg_path, "scope.subagent_main_checkout_writes", "must be \"allow\" or \"deny\", got '{s}'", .{s}) };
         }
     }
@@ -591,12 +602,13 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
     // own parse, which returns error.UnexpectedToken for a shape it cannot parse as
     // `[]const []const u8`; surfaced here as a document-level problem since that error carries no
     // key of its own beyond "scratch").
-    const scratch = loadProjectScratchRoots(io, gpa, tree_top_abs) catch |e| switch (e) {
+    cfg.scratch = loadProjectScratchRoots(io, gpa, tree_top_abs) catch |e| switch (e) {
         error.ProjectScratchRootInvalid => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "entry must be a non-empty, relative path with no '..' segment and not absolute", .{}) },
         else => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "invalid: {s}", .{@errorName(e)}) },
     };
 
-    return .{ .ok = .{ .edt_exclude = edt_exclude, .git = git, .scratch = scratch, .scope = scope } };
+    ok = true;
+    return .{ .ok = cfg };
 }
 
 /// Read `<home_abs>/.config/workbench/config.json` as the full host schema, strictly: today, only
@@ -656,10 +668,13 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
         for (out.items) |s| gpa.free(s);
         out.deinit(gpa);
     }
+    // Capacity first (the result never exceeds `entries`), so an append can never fail while
+    // holding a duped entry it has not stored.
+    try out.ensureTotalCapacity(gpa, entries.len);
     for (entries) |e| {
         if (std.mem.indexOfScalar(u8, e, '/') == null) {
             // Bare (unanchored) entry: unaffected by root.
-            try out.append(gpa, try gpa.dupe(u8, e));
+            out.appendAssumeCapacity(try gpa.dupe(u8, e));
             continue;
         }
         const rel = rel_root orelse {
@@ -668,13 +683,13 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
             continue;
         };
         if (rel.len == 0) {
-            try out.append(gpa, try gpa.dupe(u8, e));
+            out.appendAssumeCapacity(try gpa.dupe(u8, e));
             continue;
         }
         const prefix = try std.fmt.allocPrint(gpa, "{s}/", .{rel});
         defer gpa.free(prefix);
         if (std.mem.startsWith(u8, e, prefix)) {
-            try out.append(gpa, try gpa.dupe(u8, e[prefix.len..]));
+            out.appendAssumeCapacity(try gpa.dupe(u8, e[prefix.len..]));
         } else if (std.mem.eql(u8, e, rel)) {
             continue; // the entry names call_root_abs itself: nothing narrower to exclude under it
         } else {
@@ -1343,6 +1358,185 @@ test "loadProjectConfig: an invalid scratch entry still names the file (via the 
     try testing.expect(result == .invalid);
     defer result.invalid.deinit(gpa);
     try testing.expectEqualStrings("scratch", result.invalid.key);
+}
+
+/// Fragments for the refusal-leak tests below: each is valid and allocates, so a refusal placed
+/// AFTER them in parse order (edt, git.push.remotes, git.push.retry, git.commit, scope, scratch)
+/// has something to leak.
+const leak_edt = "\"edt\":{\"exclude\":[\"a\",\"b/c\"]}";
+const leak_remotes = "\"remotes\":[\"origin\",\"bigdumpers\"]";
+const leak_retry_ok = "\"first\":{\"attempts\":2,\"retry_on\":[\"network\"],\"delay_s\":1}";
+const leak_push = "\"push\":{" ++ leak_remotes ++ ",\"retry\":{" ++ leak_retry_ok ++ "}}";
+const leak_git = "\"git\":{" ++ leak_push ++ ",\"commit\":{\"refuse_trailers\":[\"X-One\"]}}";
+const leak_bad_remote = "{" ++ leak_edt ++ ",\"git\":{\"push\":{" ++ leak_remotes ++ ",\"retry\":{" ++ leak_retry_ok ++ ",\"bad\":";
+
+/// Every refusal `loadProjectConfig` can return, each with as much valid, allocated state parsed
+/// before it as its position allows, and the key the refusal must name (so each case provably
+/// reached the refusal it is written for, not an earlier one).
+const refusal_cases = [_]struct { json: []const u8, key: []const u8 }{
+    .{ .json = "{ not json", .key = "" },
+    .{ .json = "[1]", .key = "" },
+    .{ .json = "{" ++ leak_edt ++ ",\"nope\":1}", .key = "nope" },
+    .{ .json = "{\"edt\":1}", .key = "edt" },
+    .{ .json = "{\"edt\":{\"x\":1}}", .key = "edt.x" },
+    .{ .json = "{\"edt\":{\"exclude\":[\"a\",2]}}", .key = "edt.exclude" },
+    .{ .json = "{\"edt\":{\"exclude\":3}}", .key = "edt.exclude" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":7}", .key = "git" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{\"x\":1}}", .key = "git.x" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{\"push\":1}}", .key = "git.push" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{\"push\":{\"x\":1}}}", .key = "git.push.x" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{\"push\":{\"remotes\":[\"origin\",2]}}}", .key = "git.push.remotes" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{\"push\":{" ++ leak_remotes ++ ",\"retry\":5}}}", .key = "git.push.retry" },
+    .{ .json = leak_bad_remote ++ "3}}}}", .key = "git.push.retry.bad" },
+    .{ .json = leak_bad_remote ++ "{\"tries\":1}}}}}", .key = "git.push.retry.bad.tries" },
+    .{ .json = leak_bad_remote ++ "{\"attempts\":0}}}}}", .key = "git.push.retry.bad.attempts" },
+    .{ .json = leak_bad_remote ++ "{\"attempts\":\"x\"}}}}}", .key = "git.push.retry.bad.attempts" },
+    .{ .json = leak_bad_remote ++ "{\"delay_s\":\"x\"}}}}}", .key = "git.push.retry.bad.delay_s" },
+    .{ .json = leak_bad_remote ++ "{\"delay_s\":999}}}}}", .key = "git.push.retry.bad.delay_s" },
+    .{ .json = leak_bad_remote ++ "{\"retry_on\":1}}}}}", .key = "git.push.retry.bad.retry_on" },
+    .{ .json = leak_bad_remote ++ "{\"retry_on\":[\"auth\",1]}}}}}", .key = "git.push.retry.bad.retry_on" },
+    .{ .json = leak_bad_remote ++ "{\"retry_on\":[\"auth\",\"bogus\"]}}}}}", .key = "git.push.retry.bad.retry_on" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{" ++ leak_push ++ ",\"commit\":1}}", .key = "git.commit" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{" ++ leak_push ++ ",\"commit\":{\"x\":1}}}", .key = "git.commit.x" },
+    .{ .json = "{" ++ leak_edt ++ ",\"git\":{" ++ leak_push ++ ",\"commit\":{\"refuse_trailers\":[\"A\",1]}}}", .key = "git.commit.refuse_trailers" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":1}", .key = "scope" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"x\":1}}", .key = "scope.x" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"subagent_main_checkout_writes\":1}}", .key = "scope.subagent_main_checkout_writes" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"subagent_main_checkout_writes\":\"maybe\"}}", .key = "scope.subagent_main_checkout_writes" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scratch\":[\"/etc\"]}", .key = "scratch" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scratch\":5}", .key = "scratch" },
+};
+
+/// The paired positive: every fragment the refusal cases lean on, parsed to `.ok`.
+const refusal_positive = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"subagent_main_checkout_writes\":\"deny\"},\"scratch\":[\"zig-out\",\"zig-out/bin\"]}";
+
+test "loadProjectConfig: EVERY refusal frees what was parsed before it -- each kind, leak-checked on its own allocator (01M2JST1S)" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(testing.allocator, io, &tmp);
+    defer testing.allocator.free(root);
+
+    for (refusal_cases) |c| {
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = c.json });
+        // One leak-checking allocator per case (the one `testing.allocator` is), so a leak fails
+        // naming the case that leaked rather than the whole loop.
+        var da: std.heap.DebugAllocator(.{}) = .init;
+        const gpa = da.allocator();
+        const result = try loadProjectConfig(io, gpa, root);
+        const key_ok = switch (result) {
+            .ok => |cfg| blk: {
+                cfg.deinit(gpa);
+                break :blk false;
+            },
+            .invalid => |p| blk: {
+                defer p.deinit(gpa);
+                break :blk std.mem.eql(u8, p.key, c.key);
+            },
+        };
+        const leaked = da.deinit() == .leak;
+        if (!key_ok or leaked) {
+            std.debug.print("refusal case {s}: key_ok={} leaked={}\n", .{ c.json, key_ok, leaked });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Paired positive: the same fragments, with no refusal, parse `.ok` and free cleanly.
+    try tmp.dir.createDirPath(io, "zig-out");
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = refusal_positive });
+    const gpa = testing.allocator;
+    const result = try loadProjectConfig(io, gpa, root);
+    try testing.expect(result == .ok);
+    defer result.ok.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), result.ok.edt_exclude.len);
+    try testing.expectEqual(@as(usize, 2), result.ok.git.push.remotes.len);
+    try testing.expectEqual(@as(u32, 2), result.ok.git.push.retryFor("first").?.attempts);
+    try testing.expectEqual(@as(usize, 1), result.ok.git.commit.refuse_trailers.len);
+    try testing.expectEqual(@as(usize, 2), result.ok.scratch.len);
+    try testing.expectEqual(ScopeWrites.deny, result.ok.scope.subagent_main_checkout_writes);
+}
+
+fn loadProjectConfigAndFree(gpa: Allocator, io: Io, root: []const u8) !void {
+    switch (try loadProjectConfig(io, gpa, root)) {
+        .ok => |cfg| cfg.deinit(gpa),
+        .invalid => |p| p.deinit(gpa),
+    }
+}
+
+test "loadProjectConfig: an allocation failure at ANY point, on a refusal or an ok parse, frees everything and surfaces OutOfMemory" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(testing.allocator, io, &tmp);
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "zig-out");
+
+    // Every refusal kind, then the ok parse: a failure injected while building a refusal's own
+    // problem must not double-free or leak what the refusal path already released.
+    for (refusal_cases) |c| {
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = c.json });
+        try testing.checkAllAllocationFailures(testing.allocator, loadProjectConfigAndFree, .{ io, root });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = refusal_positive });
+    try testing.checkAllAllocationFailures(testing.allocator, loadProjectConfigAndFree, .{ io, root });
+}
+
+fn loadHostConfigAndFree(gpa: Allocator, io: Io, home: []const u8) !void {
+    switch (try loadHostConfig(io, gpa, home)) {
+        .ok => |cfg| cfg.deinit(gpa),
+        .invalid => |p| p.deinit(gpa),
+    }
+}
+
+fn scratchRootsForAndFree(gpa: Allocator, io: Io, target: []const u8, home: []const u8) !void {
+    freeScratchRoots(gpa, try scratchRootsFor(io, gpa, target, home));
+}
+
+fn rebaseExcludesAndFree(gpa: Allocator, entries: []const []const u8, config_dir: []const u8, call_root: []const u8) !void {
+    const out = try rebaseExcludesForRoot(gpa, entries, config_dir, call_root);
+    for (out) |s| gpa.free(s);
+    gpa.free(out);
+}
+
+test "loadHostConfig: an allocation failure at ANY point, on an ok parse or a refusal, frees everything and surfaces OutOfMemory" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try realTmpPath(testing.allocator, io, &tmp);
+    defer testing.allocator.free(home);
+    try tmp.dir.createDirPath(io, ".config/workbench");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = "{\"scratch\": [\"/host/a\", \"/host/b\"]}" });
+    try testing.checkAllAllocationFailures(testing.allocator, loadHostConfigAndFree, .{ io, home });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = "{\"scratch\": [\"/host/a\", \"relative\"]}" });
+    try testing.checkAllAllocationFailures(testing.allocator, loadHostConfigAndFree, .{ io, home });
+}
+
+test "scratchRootsFor: an allocation failure at ANY point frees everything and surfaces OutOfMemory" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try realTmpPath(testing.allocator, io, &tmp);
+    defer testing.allocator.free(home);
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDirPath(io, "p1");
+    try tmp.dir.createDirPath(io, "p2");
+
+    // Host roots (real directories, so they resolve) UNION two project roots.
+    const host_cfg = try std.fmt.allocPrint(testing.allocator, "{{\"scratch\": [\"{s}/p1\", \"{s}/p2\"]}}", .{ home, home });
+    defer testing.allocator.free(host_cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = host_cfg });
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{\"scratch\": [\"p1\", \"p2\"]}" });
+    const target = try std.fs.path.join(testing.allocator, &.{ home, "p1", "x" });
+    defer testing.allocator.free(target);
+    try testing.checkAllAllocationFailures(testing.allocator, scratchRootsForAndFree, .{ io, target, home });
+}
+
+test "rebaseExcludesForRoot: an allocation failure at ANY point frees everything and surfaces OutOfMemory" {
+    // Bare, rebased and dropped entries together.
+    const entries = [_][]const u8{ "node_modules", ".claude/worktrees", ".claude/tmp", "zig-out/bin" };
+    try testing.checkAllAllocationFailures(testing.allocator, rebaseExcludesAndFree, .{ @as([]const []const u8, &entries), "/repo", "/repo/.claude" });
 }
 
 test "loadHostConfig: absent file -> defaults; a scratch entry parses; an unknown top-level key (git is a PROJECT fact) is refused" {
