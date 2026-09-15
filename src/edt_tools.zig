@@ -38,19 +38,17 @@ const server_tools = @import("server_tools.zig");
 // ---- the exclude-config seam (docs/server.md "Config": `edt.exclude`) --------------------------
 //
 // `.workbench.json`'s unified `edt.exclude` key (Enix 01M2G69M9's "config-git" lane, `config.zig`)
-// is the primary source: discovered by walking up from the call's root to its enclosing work tree
-// top (`config.findWorkTreeTop`), read strictly (`config.loadProjectConfig`), and rebased onto the
-// call's own root (`config.rebaseExcludesForRoot`) per server.md's anchored-entry rule. When both
-// files exist, `.workbench.json` WINS outright -- it is not merged with the legacy file.
+// is the ONLY source: discovered by walking up from the call's root to its enclosing work tree top
+// (`config.findWorkTreeTop`), read strictly (`config.loadProjectConfig`), and rebased onto the
+// call's own root (`config.rebaseExcludesForRoot`) per server.md's anchored-entry rule.
 //
-// **Legacy fallback, read-only.** When no `.workbench.json` exists at the discovered work tree top,
-// this seam falls back to edt's own pre-unification `.edt-exclude.json` (`edt.loadExcludeConfig`,
-// read from the call's root directory, never rebased -- unchanged from edt's CLI behaviour).
-// OPEN_QUESTION (flagged in this task's report): neither `docs/server.md`'s "Config" section nor
-// Enix task 01M2HQBYF rules whether a LONE `.edt-exclude.json` should keep being honoured once
-// `.workbench.json` support lands, or whether the migration is meant to be a hard cutover the day
-// this seam merges. This fallback is the conservative reading -- it never breaks Enix's own tree,
-// which carries only `.edt-exclude.json` today -- but it is a judgment call, not a ruling.
+// **Hard cutover, no legacy fallback** (Enix 01M2JMMNH, the orchestrator's ruling built with
+// 01M2HQBYF part 2): edt's own pre-unification `.edt-exclude.json` is no longer read anywhere, by
+// either the CLI or these MCP tools -- a lone `.edt-exclude.json` with no `.workbench.json` present
+// is silently ignored (empty excludes), not honoured. server.md's "Config" already ruled ONE
+// per-project file for exactly this reason: two config files for tools shipped from one repository
+// is two discovery rules to keep aligned and two places an agent must know to look. Enix's own
+// migration off `.edt-exclude.json` lands in the same change as this cutover (01M2HQBYF part 2).
 //
 // **Every config problem is a strict refusal naming the file and key** (docs/server.md "Config":
 // "strict on every read"), never a silently empty exclude list -- see `loadExcludesOrRefuse` below.
@@ -83,7 +81,7 @@ fn oneFile(gpa: Allocator, path: []const u8) []const []const u8 {
     return arr;
 }
 
-fn configOrLegacyExcludes(io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult {
+fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = dir.realPath(io, &buf) catch |e| return .{ .invalid = .{ .file = "", .key = "", .detail = @errorName(e) } };
     const root_real = buf[0..n];
@@ -94,31 +92,23 @@ fn configOrLegacyExcludes(io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult
     const workbench_path = std.fs.path.join(gpa, &.{ tree_top, config.project_config_filename }) catch
         return .{ .invalid = .{ .file = "", .key = "", .detail = "oom" } };
 
-    if (fileExists(io, workbench_path)) {
-        const result = config.loadProjectConfig(io, gpa, tree_top) catch |e|
-            return .{ .invalid = .{ .file = workbench_path, .key = "", .detail = @errorName(e) } };
-        switch (result) {
-            .invalid => |p| return .{ .invalid = .{ .file = p.file, .key = p.key, .detail = p.detail } },
-            .ok => |c| {
-                const rebased = config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real) catch
-                    return .{ .invalid = .{ .file = workbench_path, .key = "edt.exclude", .detail = "oom" } };
-                return .{ .ok = .{ .excludes = rebased, .files_read = oneFile(gpa, workbench_path) } };
-            },
-        }
+    // No `.workbench.json` at the discovered tree top: no project facts at all (never a fallback to
+    // a lone `.edt-exclude.json` -- the hard cutover above).
+    if (!fileExists(io, workbench_path)) return .{ .ok = .{ .excludes = &.{}, .files_read = &.{} } };
+
+    const result = config.loadProjectConfig(io, gpa, tree_top) catch |e|
+        return .{ .invalid = .{ .file = workbench_path, .key = "", .detail = @errorName(e) } };
+    switch (result) {
+        .invalid => |p| return .{ .invalid = .{ .file = p.file, .key = p.key, .detail = p.detail } },
+        .ok => |c| {
+            const rebased = config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real) catch
+                return .{ .invalid = .{ .file = workbench_path, .key = "edt.exclude", .detail = "oom" } };
+            return .{ .ok = .{ .excludes = rebased, .files_read = oneFile(gpa, workbench_path) } };
+        },
     }
-
-    // No `.workbench.json` at this tree: fall back to the legacy, read-only `.edt-exclude.json`
-    // (the CALL's own root directory, matching edt's pre-unification CLI behaviour exactly).
-    const legacy_path = std.fs.path.join(gpa, &.{ root_real, edt.edit.exclude_config_filename }) catch
-        return .{ .invalid = .{ .file = "", .key = "", .detail = "oom" } };
-    if (!fileExists(io, legacy_path)) return .{ .ok = .{ .excludes = &.{}, .files_read = &.{} } };
-
-    const legacy = edt.loadExcludeConfig(io, gpa, dir) catch |e|
-        return .{ .invalid = .{ .file = legacy_path, .key = "", .detail = @errorName(e) } };
-    return .{ .ok = .{ .excludes = legacy, .files_read = oneFile(gpa, legacy_path) } };
 }
 
-pub var extra_excludes_loader: ExcludeLoader = configOrLegacyExcludes;
+pub var extra_excludes_loader: ExcludeLoader = configExcludes;
 
 // ---- shared plumbing ----------------------------------------------------------------------------
 
@@ -615,7 +605,7 @@ test "edt_tools: a real .workbench.json's edt.exclude is honoured by a glob edit
     try testing.expectEqualStrings("old", excluded); // untouched: never walked
 }
 
-test "edt_tools: .workbench.json WINS outright over a legacy .edt-exclude.json when both exist; the legacy file alone still works as a read-only fallback" {
+test "edt_tools: a LONE legacy .edt-exclude.json is NOT honoured -- the hard cutover (01M2JMMNH)" {
     // NOTE on `count`: per `edit.zig`'s own doc comment, a glob edit's `count` is asserted PER FILE
     // matched, never as a total-files-matched count -- both fixture files carry exactly one "old"
     // each, so `count: 1` always SUCCEEDS regardless of how many files the glob actually reaches.
@@ -630,47 +620,23 @@ test "edt_tools: .workbench.json WINS outright over a legacy .edt-exclude.json w
     const root = buf[0..n];
     try tmp.dir.createDir(io, ".git", .default_dir);
     try writeExcludeFixture(io, &tmp);
-    // Legacy file excludes `excluded_dir`; `.workbench.json` exists too but with an EMPTY exclude
-    // list -- if `.workbench.json` truly wins outright (never merged with the legacy file), the
-    // glob reaches BOTH files.
-    try tmp.dir.writeFile(io, .{ .sub_path = edt.edit.exclude_config_filename, .data = "{\"exclude\":[\"excluded_dir\"]}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"edt\":{\"exclude\":[]}}" });
+    // ONLY the legacy file exists, naming the exact filename edt's own pre-unification format used
+    // (".edt-exclude.json") -- never read again by either the CLI or these MCP tools post-cutover.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".edt-exclude.json", .data = "{\"exclude\":[\"excluded_dir\"]}" });
 
-    {
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        const out = runSimple(io, arena_state.allocator(), root, null, "**/*.zig", "old", null, "new", 1, false, .replace);
-        try testing.expect(!out.is_error);
-    }
-    {
-        const kept = try tmp.dir.readFileAlloc(io, "keep/a.zig", gpa, .limited(64));
-        defer gpa.free(kept);
-        try testing.expectEqualStrings("new", kept);
-        // The legacy file's exclusion did NOT apply: .workbench.json (even with an empty list)
-        // wins outright, so excluded_dir/b.zig was reached too.
-        const formerly_excluded = try tmp.dir.readFileAlloc(io, "excluded_dir/b.zig", gpa, .limited(64));
-        defer gpa.free(formerly_excluded);
-        try testing.expectEqualStrings("new", formerly_excluded);
-    }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const out = runSimple(io, arena_state.allocator(), root, null, "**/*.zig", "old", null, "new", 1, false, .replace);
+    try testing.expect(!out.is_error);
 
-    // Now remove `.workbench.json` and reset both files: the SAME legacy file, alone, still
-    // excludes `excluded_dir` (the read-only fallback this task's report flags as an OPEN_QUESTION
-    // rather than a ruling).
-    try tmp.dir.deleteFile(io, ".workbench.json");
-    try tmp.dir.writeFile(io, .{ .sub_path = "keep/a.zig", .data = "old" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "excluded_dir/b.zig", .data = "old" });
-    {
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        const out = runSimple(io, arena_state.allocator(), root, null, "**/*.zig", "old", null, "new", 1, false, .replace);
-        try testing.expect(!out.is_error);
-    }
-    const kept2 = try tmp.dir.readFileAlloc(io, "keep/a.zig", gpa, .limited(64));
-    defer gpa.free(kept2);
-    try testing.expectEqualStrings("new", kept2);
-    const still_excluded = try tmp.dir.readFileAlloc(io, "excluded_dir/b.zig", gpa, .limited(64));
-    defer gpa.free(still_excluded);
-    try testing.expectEqualStrings("old", still_excluded); // the legacy fallback excluded it
+    const kept = try tmp.dir.readFileAlloc(io, "keep/a.zig", gpa, .limited(64));
+    defer gpa.free(kept);
+    try testing.expectEqualStrings("new", kept);
+    // The legacy file's exclusion did NOT apply: both files were reached, proving the cutover --
+    // pre-cutover this same fixture left `excluded_dir/b.zig` at "old" (never walked).
+    const formerly_excluded = try tmp.dir.readFileAlloc(io, "excluded_dir/b.zig", gpa, .limited(64));
+    defer gpa.free(formerly_excluded);
+    try testing.expectEqualStrings("new", formerly_excluded);
 }
 
 test "edt_tools: a malformed .workbench.json refuses the call, naming the file and the offending key" {

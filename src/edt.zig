@@ -31,7 +31,6 @@ pub const apply = edit.apply;
 pub const simpleEdit = edit.simpleEdit;
 pub const conflictList = edit.conflictList;
 pub const conflictResolve = edit.conflictResolve;
-pub const loadExcludeConfig = edit.loadExcludeConfig;
 
 // `edit`'s own `test` blocks (and, transitively via ITS test blocks referencing `rx`, `rx.zig`'s)
 // are only collected into a test binary when something in a TEST-reachable path references the

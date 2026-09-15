@@ -18,13 +18,65 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // `zig build test` runs ALL unit tests: the library's own root (edit.zig + rx.zig, via edt.zig's
+    // `refAllDecls` forcer -- see edt.zig's own comment for why a plain @import is not enough to pull
+    // in an imported file's `test` blocks) plus main.zig's own small CLI-parsing test, and every
+    // other module's own inline tests below.
+    const test_step = b.step("test", "Run edt's unit tests");
+    const unit = b.addTest(.{ .root_module = edt });
+    test_step.dependOn(&b.addRunArtifact(unit).step);
+
+    // `roots` also carries the explicit-root confinement primitives (docs/server.md "Paths"; moved
+    // here from the scratch-fs lane's own scratch_paths.zig, 01M2JCA4H), whose glob-segment root
+    // matching reuses `edt`'s `globSegMatch` rather than duplicating it. Declared early (ahead of
+    // `mcp`/`proc`/`runs` below, which do not need it) because `config` -- and, through it, the
+    // `edt` CLI's own `.workbench.json` discovery -- needs it before either can be built.
+    const roots = b.addModule("roots", .{
+        .root_source_file = b.path("src/roots.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "edt", .module = edt }},
+    });
+    const roots_test = b.addTest(.{ .root_module = roots });
+    test_step.dependOn(&b.addRunArtifact(roots_test).step);
+
+    // `config` -- docs/server.md's "Config: one file per project, found from the call's root": THE
+    // ONE parser for `.workbench.json` and `~/.config/workbench/config.json` (Enix 01M2G69M9).
+    // Migrated from the scratch-fs lane's own pre-unification `scratch_config.zig` (01M2GTVYS) plus
+    // the full schema (`edt.exclude`, `git.push.*`, `git.commit.refuse_trailers`,
+    // `scope.subagent_main_checkout_writes`) that doc always called for. A proper module (not a
+    // relative sibling file) because it now has several consumers -- `scratch`, `git_tools`, the
+    // `edt` CLI itself (below) and `workbench_exe_mod` (the edt_* exclude seam and the scope
+    // main-checkout policy) -- and a relative import would recompile and re-run its tests once per
+    // importer (the same per-importer-duplication `roots`'s own module doc comment already avoids
+    // for `paths`). `b.createModule`, NOT `b.addModule`: docs/server.md's package table says the
+    // config SCHEMA is workbench's own and not exported to a second server (only
+    // `mcp`/`roots`/`proc`/`runs`/`edt` are) -- the `edt` CLI's own use of it below stays internal to
+    // this build for the same reason. Imports `roots` for `resolveRoot` (the legacy scratch-roots
+    // path).
+    const config = b.createModule(.{
+        .root_source_file = b.path("src/config.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "roots", .module = roots },
+        },
+    });
+    const config_test = b.addTest(.{ .root_module = config });
+    test_step.dependOn(&b.addRunArtifact(config_test).step);
+
     // The `edt` executable. main.zig is a thin shell over edit.zig's verb logic, reached through the
-    // `edt` module (`@import("edt")`).
+    // `edt` module (`@import("edt")`), plus `config` for the CLI's own `.workbench.json` `edt.exclude`
+    // discovery (docs/server.md "Config"; the hard cutover off `.edt-exclude.json`, Enix 01M2JMMNH) --
+    // `config` stays a `b.createModule` internal dependency, not re-exported by the `edt` module.
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "edt", .module = edt }},
+        .imports = &.{
+            .{ .name = "edt", .module = edt },
+            .{ .name = "config", .module = config },
+        },
     });
     const exe = b.addExecutable(.{ .name = "edt", .root_module = exe_mod });
     // Install edt. Default lands in `zig-out/bin/edt`. To deploy onto your PATH, use Zig's built-in
@@ -39,18 +91,14 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run.addArgs(args);
     b.step("run", "Run the edt CLI (pass args after --)").dependOn(&run.step);
 
-    // `zig build test` runs ALL unit tests: the library's own root (edit.zig + rx.zig, via edt.zig's
-    // `refAllDecls` forcer -- see edt.zig's own comment for why a plain @import is not enough to pull
-    // in an imported file's `test` blocks) plus main.zig's own small CLI-parsing test.
-    const test_step = b.step("test", "Run edt's unit tests");
-    const unit = b.addTest(.{ .root_module = edt });
-    test_step.dependOn(&b.addRunArtifact(unit).step);
-
     const main_test_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "edt", .module = edt }},
+        .imports = &.{
+            .{ .name = "edt", .module = edt },
+            .{ .name = "config", .module = config },
+        },
     });
     const main_test = b.addTest(.{ .root_module = main_test_mod });
     test_step.dependOn(&b.addRunArtifact(main_test).step);
@@ -101,6 +149,7 @@ pub fn build(b: *std.Build) void {
     // the explicit-root confinement primitives (docs/server.md "Paths"); and the process/Windows-exe
     // primitives. Each is a self-contained module with its own inline tests (mirroring `edt`'s and
     // `runs`'s shape: no forcer needed since nothing here re-exports tests from a second file).
+    // (`roots` itself is declared earlier, ahead of `config`/the `edt` CLI -- see there.)
     const mcp = b.addModule("mcp", .{
         .root_source_file = b.path("src/mcp.zig"),
         .target = target,
@@ -109,18 +158,6 @@ pub fn build(b: *std.Build) void {
     const mcp_test = b.addTest(.{ .root_module = mcp });
     test_step.dependOn(&b.addRunArtifact(mcp_test).step);
 
-    // `roots` also carries the explicit-root confinement primitives (docs/server.md "Paths"; moved
-    // here from the scratch-fs lane's own scratch_paths.zig, 01M2JCA4H), whose glob-segment root
-    // matching reuses `edt`'s `globSegMatch` rather than duplicating it.
-    const roots = b.addModule("roots", .{
-        .root_source_file = b.path("src/roots.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "edt", .module = edt }},
-    });
-    const roots_test = b.addTest(.{ .root_module = roots });
-    test_step.dependOn(&b.addRunArtifact(roots_test).step);
-
     const proc = b.addModule("proc", .{
         .root_source_file = b.path("src/proc.zig"),
         .target = target,
@@ -128,29 +165,6 @@ pub fn build(b: *std.Build) void {
     });
     const proc_test = b.addTest(.{ .root_module = proc });
     test_step.dependOn(&b.addRunArtifact(proc_test).step);
-
-    // `config` -- docs/server.md's "Config: one file per project, found from the call's root": THE
-    // ONE parser for `.workbench.json` and `~/.config/workbench/config.json` (Enix 01M2G69M9).
-    // Migrated from the scratch-fs lane's own pre-unification `scratch_config.zig` (01M2GTVYS) plus
-    // the full schema (`edt.exclude`, `git.push.*`, `git.commit.refuse_trailers`,
-    // `scope.subagent_main_checkout_writes`) that doc always called for. A proper module (not a
-    // relative sibling file) because it now has several consumers -- `scratch`, `git_tools`, and
-    // `workbench_exe_mod` itself (the edt_* exclude seam and the scope main-checkout policy) -- and a
-    // relative import would recompile and re-run its tests once per importer (the same
-    // per-importer-duplication `roots`'s own module doc comment already avoids for `paths`).
-    // `b.createModule`, NOT `b.addModule`: docs/server.md's package table says the config SCHEMA is
-    // workbench's own and not exported to a second server (only `mcp`/`roots`/`proc`/`runs`/`edt`
-    // are). Imports `roots` for `resolveRoot` (the legacy scratch-roots path).
-    const config = b.createModule(.{
-        .root_source_file = b.path("src/config.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "roots", .module = roots },
-        },
-    });
-    const config_test = b.addTest(.{ .root_module = config });
-    test_step.dependOn(&b.addRunArtifact(config_test).step);
 
     // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
     // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a

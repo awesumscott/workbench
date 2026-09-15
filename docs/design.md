@@ -324,49 +324,61 @@ show up. That decision was explicitly deferred to this extraction by the pre-ext
 from Enix's own `docs/design/process/enixedit.md`), which had already isolated the exclude set as one
 named constant for exactly this reason.
 
-**The chosen mechanism: an optional per-repo JSON config file, `.edt-exclude.json`, read from the
-directory a `--glob` call runs against** (ordinarily the repo root, since that is where a glob-edit is
-already relative to; this module does no ancestor-directory walk of its own — a caller wanting
-`trk`'s `.tracker/`-style upward search composes that on top). Shape:
-`{"exclude": ["<pattern>", ...]}`, where each pattern uses the exact bare-vs-slash matching rule
-`isExcludedDir` already applies to the built-in defaults (a bare name like `zig-out` is
+**The mechanism: `.workbench.json`'s unified `edt.exclude` key** (docs/server.md "Config"). Originally
+(pre-extraction, and through this tool's own first extraction pass) a dedicated per-repo
+`.edt-exclude.json`, read only from the directory a `--glob` call ran against; **hard-cut-over to the
+one per-project `.workbench.json` (Enix 01M2JMMNH, built with 01M2HQBYF part 2) — a lone
+`.edt-exclude.json` with no `.workbench.json` present is no longer read at all, by the CLI or the MCP
+`edt_*` tools.** The cutover, not a coexisting fallback, because `.edt-exclude.json` read only at the
+invocation directory was already broken two ways a fallback would have perpetuated: a project keeping
+two config files means two discovery rules to align and two places an agent must know to look, and a
+glob run from a subdirectory (`.claude/` itself, say) read no config at all and so walked the very
+`worktrees/` directory the entry exists to prune.
+
+**Discovery**: walk up from the call's own root — the directory a `--glob` call runs against, or a
+single `--file`'s own directory when the call names exactly one target — to the first enclosing work
+tree's top level (`config.zig`'s `findWorkTreeTop`; never above it, never from a bare process cwd
+untethered to the call), and read `.workbench.json` there (`config.loadProjectConfig`). An **anchored**
+(`/`-bearing) entry is anchored at that discovered tree top and **rebased** onto the call's own root
+when the root is a subdirectory of it (`config.rebaseExcludesForRoot`; `.claude/worktrees` at the tree
+top becomes `worktrees` for a call rooted at `.claude/`), and drops entirely if the rebase would place
+it outside the call's own root. A **bare** entry is untouched by rebasing — see "Matching semantics"
+below. `edit.zig` itself does no discovery or config-file parsing at all: it only takes the caller's
+already-resolved `extra_excludes` list, the same module boundary the pre-extraction design drew for
+`.edt-exclude.json` — only the caller doing the discovery changed.
+
+Shape: `{"edt": {"exclude": ["<pattern>", ...]}}`, where each pattern uses the exact bare-vs-slash
+matching rule `isExcludedDir` already applies to the built-in defaults (a bare name like `zig-out` is
 depth-independent; a `/`-bearing entry like `.claude/worktrees` is root-anchored, mirroring
-`.gitignore`'s own anchoring rule). **JSON because it is the format this tool already parses**
-(`apply --plan` already runs its plan file through `std.json.parseFromSlice`) — reusing it for the
-exclude config adds no new dependency and no bespoke syntax, which is the simplicity argument for
-picking it over, say, a line-oriented `.gitignore`-alike format this tool would otherwise need its own
-parser for. An absent config file is not an error — it means "no project-specific excludes beyond the
-built-in defaults", which is both the correct behaviour for a repo that has never configured this tool
-and the only value that keeps the built-in default set's own tests meaningful in isolation. A
-malformed config (present but not valid JSON, or valid JSON in the wrong shape) IS a hard error: a
-config that exists but cannot be read must never be silently treated as "no excludes", which would be
-exactly the silent-wrong-answer failure class this whole tool exists to refuse elsewhere.
+`.gitignore`'s own anchoring rule). An absent `.workbench.json` (or one present with no `edt.exclude`
+key) is not an error — it means "no project-specific excludes beyond the built-in defaults", which is
+both the correct behaviour for a repo that has never configured this tool and the only value that keeps
+the built-in default set's own tests meaningful in isolation. A malformed config (present but not valid
+JSON, an unknown key, or a value of the wrong shape) IS a hard error naming the file and the exact
+dotted key (`config.zig`'s `ConfigProblem`): a config that exists but cannot be read must never be
+silently treated as "no excludes", which would be exactly the silent-wrong-answer failure class this
+whole tool exists to refuse elsewhere.
 
 **Enix's own project-specific entries — `.claude/worktrees`, `.claude/tmp-agent`,
-`.claude/gate-preserved` — moved out of this tool's built-in defaults and into Enix's own
-`.edt-exclude.json` at its repo root**, shipped in the same commit that removed them from here, so
-Enix's own glob-edit behaviour is unchanged by the extraction. `--file` still reaches any individual
-path inside an excluded directory directly if a caller genuinely needs to; there is still no opt-out
-flag for the excluded set itself, matching the pre-extraction ruling that a permissive escape hatch on
-a strictness tool is exactly the kind of addition to avoid absent a demonstrated need.
-
-**Superseded in part by `server.md` ("Config"): the file and its discovery, not the matching rule.** The
-entries live under `edt.exclude` in the one per-project `.workbench.json`, found by walking up from the
-directory the edit runs against to the enclosing work tree's top level (never above it, never from a
-process cwd), with a root-anchored entry rebased onto that directory. `.edt-exclude.json` read only at
-the invocation directory was rejected on two counts: a project would keep two config files with two
-discovery rules for tools shipped from one repository, and a glob run from a subdirectory (`.claude/`
-itself) read no config and so walked the very `worktrees/` directory the entry exists to prune. The
-module statement above stands: `edit.zig` still takes `extra_excludes` and does no walk of its own; the
-discovery is the caller's layer, shared by the CLI and the server.
+`.claude/gate-preserved`** — moved out of this tool's built-in defaults at the original extraction, into
+Enix's own `.edt-exclude.json` at its repo root, and now into Enix's own `.workbench.json` `edt.exclude`
+in this cutover's same commit (01M2HQBYF part 2), so Enix's own glob-edit behaviour is unchanged
+end-to-end. `--file` still reaches any individual path inside an excluded directory directly if a
+caller genuinely needs to; there is still no opt-out flag for the excluded set itself, matching the
+pre-extraction ruling that a permissive escape hatch on a strictness tool is exactly the kind of
+addition to avoid absent a demonstrated need.
 
 Asserted in `src/edit.zig`: `globFiles`/`isExcludedDir` tests proving the two-direction property
 directly — the SAME fixture directory (`.claude/worktrees`, `.claude/tmp-agent`,
 `.claude/gate-preserved` planted inside it) is fully walkable with no `extra_excludes` supplied, and
-fully pruned once the Enix-shaped entries are supplied as `extra_excludes` — plus `loadExcludeConfig`
-tests for the absent-file (empty, no error) and present-file (parses the list) cases, and an
-`isExcludedDir` test proving an extra entry obeys the exact same bare-vs-slash anchoring rule as a
-built-in one.
+fully pruned once the Enix-shaped entries are supplied as `extra_excludes` — plus an `isExcludedDir`
+test proving an extra entry obeys the exact same bare-vs-slash anchoring rule as a built-in one. The
+config-file half (absent/present/malformed `.workbench.json`, and the anchor-rebase rule) is asserted
+in `src/config.zig`'s own `loadProjectConfig`/`rebaseExcludesForRoot` tests; the cutover itself — a
+`.workbench.json` exclude honoured, a LONE `.edt-exclude.json` silently ignored, a malformed
+`.workbench.json` refused naming the file and key, and anchoring correctly rebased for a subdirectory
+call — is asserted end-to-end in `src/main.zig` (the CLI's own `loadExtraExcludesOutcome`/
+`resolveCallRoot` tests) and `src/edt_tools.zig` (the MCP seam's own tests).
 
 ### Matching semantics: `.gitignore`'s own anchoring rule
 

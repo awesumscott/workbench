@@ -332,7 +332,9 @@ pub const ApplyError = error{
 pub const ApplyOptions = struct {
     dry_run: bool = false,
     /// Project-specific glob-exclude patterns, unioned with `default_excluded_dirs` for every
-    /// `--glob` edit in this call -- ordinarily the result of `loadExcludeConfig`. Empty (the
+    /// `--glob` edit in this call -- ordinarily `.workbench.json`'s `edt.exclude`, discovered and
+    /// rebased by the caller (`config.zig`'s `findWorkTreeTop`/`loadProjectConfig`/
+    /// `rebaseExcludesForRoot`; this module does no config discovery of its own). Empty (the
     /// default) means "no project config", not "no excludes": `default_excluded_dirs` always applies.
     extra_excludes: []const []const u8 = &.{},
 };
@@ -805,47 +807,16 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 /// GENERIC vs. PROJECT-SPECIFIC (01M2GMJN0, the extraction out of Enix): only the VCS/build-cache
 /// names that are true of essentially every repo are built in here. A caller-shaped set (an agent
 /// harness's own worktree/scratch dirs, say) is NOT this tool's business to hardcode -- it belongs in
-/// the project config `loadExcludeConfig` reads, unioned with this list at glob time. Enix's own
-/// entries (`.claude/worktrees`, `.claude/tmp-agent`, `.claude/gate-preserved`) moved there in the
-/// same commit that removed them from here.
+/// the project's `.workbench.json` `edt.exclude` (`config.zig`'s `loadProjectConfig`), unioned with
+/// this list at glob time. Enix's own entries (`.claude/worktrees`, `.claude/tmp-agent`,
+/// `.claude/gate-preserved`) moved there in the same commit that removed them from here, and later
+/// into `.workbench.json` in the hard cutover off this module's own now-removed `.edt-exclude.json`
+/// (Enix 01M2JMMNH/01M2HQBYF; see docs/design.md's "`--glob` exclusions" section).
 pub const default_excluded_dirs = [_][]const u8{
     ".git",
     ".zig-cache",
     "zig-out",
 };
-
-/// The project config file `loadExcludeConfig` looks for, in the directory `--glob` runs against
-/// (ordinarily the repo root a caller invokes `edt` from -- this module does no upward directory
-/// walk of its own; a caller wanting trk's `.tracker/`-style ancestor search composes that itself
-/// before calling in). JSON, matching the format `apply --plan` already parses with
-/// `std.json.parseFromSlice` -- the simplest format this tool already has a parser for, so the
-/// config path adds no new dependency or bespoke syntax.
-pub const exclude_config_filename = ".edt-exclude.json";
-
-/// The on-disk shape of `exclude_config_filename`: `{"exclude": ["<pattern>", ...]}`, where each
-/// pattern uses the exact bare-vs-slash matching rule `isExcludedDir` already applies to
-/// `default_excluded_dirs` (a bare name is depth-independent; a `/`-bearing entry is root-anchored).
-pub const ExcludeFile = struct { exclude: []const []const u8 = &.{} };
-
-/// Read `exclude_config_filename` from `dir` and return its `exclude` list as a caller-owned slice
-/// (each string `gpa`-duped so the result outlives the parse arena); an absent file is not an error
-/// -- it returns an empty slice, meaning "no project-specific excludes", which is the correct
-/// behaviour both for a repo that has no config yet and for one that deliberately wants none beyond
-/// `default_excluded_dirs`. A malformed config (bad JSON, wrong shape) IS an error: a config that
-/// exists but cannot be read must never be silently treated as "no excludes", which would be the
-/// silent-wrong-answer failure class this whole tool exists to refuse.
-pub fn loadExcludeConfig(io: Io, gpa: Allocator, dir: Io.Dir) ![]const []const u8 {
-    const text = dir.readFileAlloc(io, exclude_config_filename, gpa, .limited(1 << 20)) catch |err| switch (err) {
-        error.FileNotFound => return &.{},
-        else => return err,
-    };
-    defer gpa.free(text);
-    const parsed = try std.json.parseFromSlice(ExcludeFile, gpa, text, .{});
-    defer parsed.deinit();
-    const out = try gpa.alloc([]const u8, parsed.value.exclude.len);
-    for (parsed.value.exclude, 0..) |p, i| out[i] = try gpa.dupe(u8, p);
-    return out;
-}
 
 /// One `/`- or `\`-separated path segment at a time, skipping empty ones so a leading `./`, a
 /// trailing `/`, a `//`, and a Windows-shaped `annex\prism\zig-out` all iterate identically.
@@ -899,8 +870,8 @@ fn matchesSegsAt(path: []const u8, pat: []const u8) bool {
 ///     the only way a nested instance of such an entry exists is inside another checkout, which is
 ///     itself under the root-level entry and therefore already pruned before the walk gets there.
 ///
-/// `extra` is the caller-supplied union partner -- `default_excluded_dirs` plus whatever
-/// `loadExcludeConfig` read from the project's config file (empty when there is none), checked with
+/// `extra` is the caller-supplied union partner -- `default_excluded_dirs` plus whatever the caller
+/// read from the project's `.workbench.json` `edt.exclude` (empty when there is none), checked with
 /// the exact same bare-vs-slash matching rule so a project entry is indistinguishable from a built-in
 /// one once loaded.
 fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
@@ -1061,8 +1032,10 @@ pub const verb_table = [_]VerbSpec{
         \\-- one matched file with the wrong count fails the WHOLE run, same as any other edit -- and a
         \\glob matching ZERO files is its own refusal, never a silent no-op. The walk NEVER descends into
         \\`.git`, `.zig-cache` or `zig-out` (built in, no opt-out), nor into any directory the project's
-        \\`.edt-exclude.json` lists (read from the directory edt runs in) -- so a project that keeps other
-        \\agents' live worktrees under its tree lists them there, and a leading `**` cannot reach them.
+        \\`.workbench.json` `edt.exclude` lists (discovered by walking up from the call's own root --
+        \\the cwd, or a single --file's own directory -- to the enclosing work tree's top level) -- so a
+        \\project that keeps other agents' live worktrees under its tree lists them there, and a leading
+        \\`**` cannot reach them.
         ,
     },
     .{
@@ -1608,45 +1581,14 @@ test "globFiles: 01M2GMJN0 -- a project's extra_excludes (e.g. an agent harness'
         const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &.{});
         try testing.expectEqual(@as(usize, 4), files.len);
     }
-    // DIRECTION 2: with the project's extra_excludes supplied (what loadExcludeConfig returns when
-    // the config file is present), all three are pruned and only the real source file remains.
+    // DIRECTION 2: with the project's extra_excludes supplied (what `.workbench.json`'s `edt.exclude`
+    // resolves to via `config.zig`'s `loadProjectConfig`/`rebaseExcludesForRoot` when the config file
+    // is present), all three are pruned and only the real source file remains.
     {
         const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &extra);
         try testing.expectEqual(@as(usize, 1), files.len);
         try testing.expectEqualStrings("real.zig", files[0]);
     }
-}
-
-test "loadExcludeConfig: absent file -> empty (no project excludes), never an error" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const got = try loadExcludeConfig(io, gpa, tmp.dir);
-    defer gpa.free(got);
-    try testing.expectEqual(@as(usize, 0), got.len);
-}
-
-test "loadExcludeConfig: present file -> parses the exclude list" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{
-        .sub_path = exclude_config_filename,
-        .data =
-        \\{"exclude": [".claude/worktrees", ".claude/tmp-agent", ".claude/gate-preserved"]}
-        ,
-    });
-    const got = try loadExcludeConfig(io, gpa, tmp.dir);
-    defer {
-        for (got) |p| gpa.free(p);
-        gpa.free(got);
-    }
-    try testing.expectEqual(@as(usize, 3), got.len);
-    try testing.expectEqualStrings(".claude/worktrees", got[0]);
-    try testing.expectEqualStrings(".claude/tmp-agent", got[1]);
-    try testing.expectEqualStrings(".claude/gate-preserved", got[2]);
 }
 
 test "isExcludedDir: segment-aligned match only -- a directory merely PREFIXED by an excluded name is not excluded" {

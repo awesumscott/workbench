@@ -64,16 +64,20 @@ capture groups, alternation, and `{m,n}`.
 ## Project-specific glob excludes
 
 `--glob` always prunes `.git`, `.zig-cache`, and `zig-out`. A repo can add its own excludes (an agent
-harness's own worktree/scratch directories, say) via an optional `.edt-exclude.json` at the directory
-`edt` is invoked from:
+harness's own worktree/scratch directories, say) via the `edt.exclude` key of an optional
+`.workbench.json` at its work tree top (docs/server.md "Config"):
 
 ```json
-{ "exclude": [".claude/worktrees", ".claude/tmp-agent", ".claude/gate-preserved"] }
+{ "edt": { "exclude": [".claude/worktrees", ".claude/tmp-agent", ".claude/gate-preserved"] } }
 ```
 
-Matching follows `.gitignore`'s own anchoring rule: a bare name matches at any depth, a `/`-bearing
-entry is anchored to the config file's directory. No config file means no project-specific excludes —
-see `docs/design.md`'s "`--glob` exclusions" section for the full design and the two-direction test.
+Discovered by walking up from the call's own root (the `--glob` directory, or a single `--file`'s own
+directory) to the enclosing work tree's top level. Matching follows `.gitignore`'s own anchoring rule: a
+bare name matches at any depth, a `/`-bearing entry is anchored to the config file's directory and
+rebased onto the call's own root when that root is a subdirectory. No config file means no
+project-specific excludes — see `docs/design.md`'s "`--glob` exclusions" section for the full design and
+the two-direction test. (A dedicated `.edt-exclude.json` predated this unification; a lone one is no
+longer read at all.)
 
 ## Design
 
