@@ -3,7 +3,7 @@
 `[candidate]` · promotion trigger: workbench is registered at user scope and an Enix orchestrator session
 edits, commits and pushes only through `mcp__workbench__*` tools, confirmed by re-mining that session's
 Bash calls. This repository's `design.md` is `edt`'s design, which this server carries unchanged. The
-sibling server is Enix's `enix-mcp.md` (Enix repo): its protocol-loop, tree-parameter, scope-hook and run
+sibling server is Enix's `enixdev.md` (Enix repo): its protocol-loop, tree-parameter, scope-hook and run
 supervisor sections are the direct counterpart and are cited here, not restated. trk's MCP front end is
 trk's `design.md` ("MCP front end") and Enix's `issue-tracker.md`. The evidence is the Enix
 orchestrator-Bash audit (`2026-09-14-orchestrator-bash`, 16,814 orchestrator and 90,571 lane Bash calls);
@@ -46,8 +46,9 @@ Forces:
 - **Each server imports the code of the tools it carries and never shells out to a house binary**
   (01M29TM00), so `edt`'s schema cannot drift from `edt`'s verb table.
 - **Enix's server depends on this repository's primitives by package** (01M2HJBXC). A relative `.path`
-  dependency resolves wrongly from every `.claude/worktrees` lane, so the dependency is a URL and a hash,
-  and a URL needs a host, which is Scott's call (01M2HPM6T).
+  dependency resolves wrongly from every `.claude/worktrees` lane, so the dependency is a URL and a hash.
+  Zig 0.16 accepts an absolute local directory as that URL (measured, 01M2HJBXC), and this repository's
+  remote is `https://git.bigdumpers.com/the.doc/workbench` (01M2HPM6T); either is a valid `.url`.
 
 ## The chosen shape
 
@@ -65,9 +66,8 @@ new ones.
 ### Registration, install and updates
 
 - **The server runs an installed binary at `~/.local/share/workbench/bin/workbench`**, off `PATH`, outside
-  `zig-out` and outside any deletable cache: the session-rag precedent and the same shape `enix-mcp.md`
-  recommends (its location is Scott's fork 01M2HJCM5 question 2; workbench's is 01M2HQBJW question 1, and
-  one answer should bind both). Not `~/.local/bin`, where a human's `zig build --prefix ~/.local` would
+  `zig-out` and outside any deletable cache: the session-rag precedent and the same shape `enixdev.md`
+  uses (both ruled: 01M2HJCM5 question 2 and 01M2HQBJW question 1). Not `~/.local/bin`, where a human's `zig build --prefix ~/.local` would
   replace the live server's successor without a self-test.
 - **Registration is one user-scope entry**, `claude mcp add --scope user workbench -- <that path> serve`,
   which Claude Code stores in `~/.claude.json` (a file Claude Code itself rewrites, so it is never a
@@ -97,13 +97,13 @@ new ones.
   know, with the reason "restart the session or /mcp reconnect", while passing an orchestrator's call.
 - **Recovery without a shell** is `workbench.prev`: `server_install` accepts `source: "prev"` to swap
   back, and when the server cannot start at all, recovery needs a human or a shell-holding lane, the same
-  residual `enix-mcp.md` records for the switch decision (01M2GTWS2).
+  residual `enixdev.md` records for the switch decision (01M2GTWS2).
 
 ### The protocol loop, and the package it ships in
 
 The protocol is trk's (`initialize`, `ping`, `tools/list`, `tools/call`; newline-delimited JSON-RPC 2.0;
 id-less notifications ignored; a refused argument is a result with `isError`, and only an unknown tool or
-a malformed request is a JSON-RPC error), with the concurrency `enix-mcp.md` ("The protocol loop") argues
+a malformed request is a JSON-RPC error), with the concurrency `enixdev.md` ("The protocol loop") argues
 for: each `tools/call` runs as its own `std.Io` task, response lines serialize behind one writer lock, and
 in-flight calls are tracked in one group. What this server adds:
 
@@ -358,7 +358,7 @@ offset and never re-reads what it has seen.
   by argv; `wslpath` is the authority because the automount root is host configuration. A string that
   happens to look like a path is never rewritten. `cwd` is translated the same way.
 - **Refused:** `exe` that is not a PE (no `MZ` header), since a Linux binary through this tool is a generic
-  command runner; a host without WSL interop; and, pending Scott's fork 01M2HQBJW question 3, an `exe`
+  command runner; a host without WSL interop; and (ruled, 01M2HQBJW question 3) an `exe`
   whose basename is `powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe` or `bash.exe`, because a shell
   with a command argument is the rejected generic command tool one interop hop away.
 - **Bounded like every other verb.** At `timeout_s` the server terminates the interop child and reports
@@ -393,7 +393,7 @@ the config files the last call on a given root read. `server_install(source)` is
 reads, fs verbs and `server_info` finish in milliseconds to seconds. `git_push` is bounded by its attempts
 and per-attempt timeout. `wait` and `exe_run` take a required, capped `timeout_s` and return at the bound
 with what they observed. Nothing a workbench call starts outlives the call: `exe_run` terminates its child
-at the bound, and a supervisor's whole reason to exist (`enix-mcp.md`, "Runs") is a process that must
+at the bound, and a supervisor's whole reason to exist (`enixdev.md`, "Runs") is a process that must
 outlive the server instance that started it. The Windows executables that are long-lived by nature (the
 enixnet serve) are a project's runs, started by that project's server.
 
@@ -415,7 +415,7 @@ key are parameters on every call.
   never zombie; the run's true outcome is `exit.json` and the lock, written and released by the shim
   itself, never this reaper's wait.
 - **`runs_shim.zig`** -- `runMain(allocator, io, run_dir)`, what a host binary's `run` mode calls (Enix:
-  `enix-mcp run <dir>`). This process IS the run's own parent for its whole life: it takes an exclusive
+  `enixdev run <dir>`). This process IS the run's own parent for its whole life: it takes an exclusive
   `flock` on `<run-dir>/lock` before anything else and holds it until the run's command exits and
   `exit.json` is written atomically (temp file + `File.Atomic.link`, `std.Io.Dir.createFileAtomic`).
   **Liveness is the held lock, never a pid** -- a lock is released by the kernel the instant its
@@ -450,7 +450,7 @@ key are parameters on every call.
 
 **Deliberately NOT built here, because it is Enix-specific or a future consumer's own concern**:
 deriving gate frames from `gate-report.tsv`/`gate-check.sh` lines, admitting boot runs one per host,
-the serve's stop sentinel, and the supervisor PROCESS itself (`enix-mcp supervise`) -- including its
+the serve's stop sentinel, and the supervisor PROCESS itself (`enixdev supervise`) -- including its
 own lock-guarded on-demand start and idle exit, which is that process's lifecycle policy, not a
 primitive `runs` hands it. `runs` gives a supervisor the flock primitive and the record format it
 needs to build that policy on top; it does not build the policy. The next project with a long-lived
@@ -483,15 +483,15 @@ names.
 | fs | every tool | |
 | server | `server_info` | `server_install` |
 
-The subagent column is Scott's fork (01M2HQBJW question 2), recommended here.
+The subagent column is ruled as written (01M2HQBJW question 2).
 
 - **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
   `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage` or
   `git_commit` whose root is a main checkout (its `.git` a directory) is denied: in a fan-out project a
-  lane writing main is the false-green `enix-mcp.md`'s own argument-aware rule exists for. The default is
+  lane writing main is the false-green `enixdev.md`'s own argument-aware rule exists for. The default is
   `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project
   without it a subagent editing the only checkout is the normal case.
-- **Enforcement is `enix-mcp.md`'s** ("Verb scope"): a PreToolUse hook keyed on `agent_id`, asking the
+- **Enforcement is `enixdev.md`'s** ("Verb scope"): a PreToolUse hook keyed on `agent_id`, asking the
   installed binary rather than restating the table, failing closed. workbench ships the decision as its
   own mode, so the hook is one line with no script to drift: matcher `mcp__workbench__.*`, command
   `"$HOME/.local/share/workbench/bin/workbench" scope-check || exit 2`. `scope-check` passes any call
@@ -501,7 +501,7 @@ The subagent column is Scott's fork (01M2HQBJW question 2), recommended here.
   missing too, since they are one file. Because the matcher names only this server's tools, a broken hook
   can lock out workbench but never Bash or any other tool, which is the lockout claude-harness's
   `install.sh` records for hooks that match `Bash`.
-- **The hook's one trust assumption** is `enix-mcp.md`'s: a subagent kind the harness failed to label
+- **The hook's one trust assumption** is `enixdev.md`'s: a subagent kind the harness failed to label
   with `agent_id` would be over-permitted.
 - **Destructive refusals are server-side and apply to every caller**, orchestrator included, because they
   are about the operation rather than the caller: no force push and no push to a remote the repository
@@ -635,11 +635,9 @@ option was steelmanned. Recorded: what died, what changed, what survived.
 
 ## Open questions
 
-- **Scott's forks** (01M2HQBJW): the install and registration shape; the subagent column of the scope
-  table; whether `exe_run` refuses shell interpreters for every caller.
-- **Carried decisions this doc depends on but does not make:** workbench's remote, which is only ever the
-  value of a consumer's `.url` (01M2HPM6T); when the orchestrator loses Bash, and whether a server that
-  fails at session start is an acceptable recovery case (01M2GTWS2); whether lanes lose Bash (01M2GTTDV),
-  which changes how complete the subagent-callable tools must be and flips no row.
+- **Carried decision this doc depends on but does not make:** whether a server that fails at session start
+  is an acceptable recovery case once Bash is removed from every agent. Bash is removed from orchestrator and
+  subagents together by one switch, once subagents can finish all their work through tools (ruled:
+  01M2GTTDV, 01M2GTWS2), so the subagent column above is a subagent's complete toolset.
 - **Measured when built:** whether terminating a WSL interop child ends its Windows process (it decides
   whether `exe_run`'s bound needs `tasklist.exe`/`taskkill.exe`, not the verb's shape).
