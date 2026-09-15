@@ -78,8 +78,14 @@ fn rootArgOf(v: std.json.Value) ?[]const u8 {
 
 /// The whole scope decision for one call. `is_subagent` is `agent_id != null` -- a call WITHOUT an
 /// agent_id (the orchestrator) passes untouched, matching `docs/server.md`'s hook contract exactly.
-pub fn decide(arena: Allocator, io: Io, tool_name: []const u8, tool_input: std.json.Value, is_subagent: bool) mcp.Decision {
+/// The prefix Claude Code puts on this server's tools in a PreToolUse hook's `tool_name`
+/// (`mcp__<server>__<tool>`); the hook matcher in docs/server.md is `mcp__workbench__.*`.
+pub const tool_name_prefix = "mcp__workbench__";
+
+pub fn decide(arena: Allocator, io: Io, raw_tool_name: []const u8, tool_input: std.json.Value, is_subagent: bool) mcp.Decision {
     if (!is_subagent) return .allow;
+    // The scope table keys on the bare tool name; a hook delivers the prefixed form.
+    const tool_name = if (std.mem.startsWith(u8, raw_tool_name, tool_name_prefix)) raw_tool_name[tool_name_prefix.len..] else raw_tool_name;
 
     const scope = scopeOf(tool_name) orelse {
         return .{ .deny = std.fmt.allocPrint(arena, "{s}: unknown tool -- restart the session or /mcp reconnect", .{tool_name}) catch "unknown tool -- restart the session or /mcp reconnect" };
@@ -138,6 +144,21 @@ test "scope: a subagent calling an orchestrator-only tool is denied with a reaso
 
     const allowed = decide(arena, io, "server_info", .null, true);
     try testing.expect(allowed == .allow);
+}
+
+test "scope: the prefixed name a PreToolUse hook delivers (mcp__workbench__<tool>) is decided like the bare name" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(decide(arena, io, "mcp__workbench__server_info", .null, true) == .allow);
+    const denied = decide(arena, io, "mcp__workbench__server_install", .null, true);
+    try testing.expect(denied == .deny);
+    try testing.expect(std.mem.indexOf(u8, denied.deny, "orchestrator-only") != null);
+    // Another server's prefix is not stripped, so it stays unknown to this table.
+    try testing.expect(decide(arena, io, "mcp__other__server_info", .null, true) == .deny);
 }
 
 test "scope: an unknown tool name is denied for a subagent" {
