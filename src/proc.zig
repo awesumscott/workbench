@@ -1928,6 +1928,41 @@ test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped proc
     try testing.expectEqual(std.posix.E.SRCH, sendSignal(gone_fd, .term).?);
 }
 
+/// Blocks until our child `pid` has actually entered a stop, as the kernel reports it to its parent
+/// (`waitid(WSTOPPED | WNOWAIT)`, which leaves the report and the child untouched). `kill(SIGSTOP)`
+/// only makes a stop PENDING: the child stops when it next runs its signal delivery. Until then a
+/// SIGTERM sent to it is simply the lower-numbered pending signal, dequeued first, and kills it
+/// (measured 2026-09-15, Enix 01M2K803M: 23 of 400 runs under a parallel `zig build test`, every one
+/// reaped as CLD_KILLED by signal 15). Once stopped, a SIGTERM stays pending until SIGCONT.
+fn waitUntilStopped(pid: Pid) !void {
+    while (true) {
+        var info = std.mem.zeroes(linux.siginfo_t);
+        const rc = linux.waitid(.PID, pid, &info, linux.W.STOPPED | linux.W.NOWAIT, null);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return testing.expectEqual(@intFromEnum(linux.CLD.STOPPED), info.code),
+            .INTR => continue,
+            else => |e| return std.posix.unexpectedErrno(e),
+        }
+    }
+}
+
+/// A `CancelCheck` that counts its calls and reports a request from call `request_from` on (0:
+/// never), so a test can place the request strictly AFTER a wait has run a tick with none pending.
+const CountingCancel = struct {
+    calls: std.atomic.Value(u32) = .init(0),
+    request_from: u32,
+
+    fn check(self: *CountingCancel) CancelCheck {
+        return .{ .ctx = self, .isRequested = struct {
+            fn f(ctx: ?*anyopaque) bool {
+                const c: *CountingCancel = @ptrCast(@alignCast(ctx.?));
+                const n = c.calls.fetchAdd(1, .monotonic) + 1;
+                return c.request_from != 0 and n >= c.request_from;
+            }
+        }.f };
+    }
+};
+
 test "killPidChecked: a cancellation ends the grace wait promptly, with the process reported still running (A10)" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1935,32 +1970,31 @@ test "killPidChecked: a cancellation ends the grace wait promptly, with the proc
     var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
     defer _ = child.kill(io);
     const pid = child.id.?;
-    // A stopped process holds a delivered SIGTERM pending until SIGCONT, so it outlives any grace.
-    // `child.kill` sends SIGTERM and waits, which a stopped child would never answer: SIGKILL it
-    // first (declared after, so it runs before).
+    // A stopped process holds a delivered SIGTERM pending until SIGCONT, so it outlives any grace
+    // -- but only once the stop has TAKEN EFFECT, which `waitUntilStopped` proves. `child.kill`
+    // sends SIGTERM and waits, which a stopped child would never answer: SIGKILL it first (declared
+    // after, so it runs before).
     try std.posix.kill(pid, std.posix.SIG.STOP);
     defer std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    try waitUntilStopped(pid);
 
-    var requested = std.atomic.Value(bool).init(true);
-    const check: CancelCheck = .{ .ctx = &requested, .isRequested = struct {
-        fn f(ctx: ?*anyopaque) bool {
-            const r: *std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
-            return r.load(.acquire);
-        }
-    }.f };
-
+    // No request on the first check: that call proves the grace wait is armed and has polled a full
+    // tick. The request arrives on the second, and must end the wait there.
+    var cancel: CountingCancel = .{ .request_from = 2 };
     const start = Io.Timestamp.now(io, .awake);
-    const res = try killPidChecked(gpa, io, pid, .term, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, check);
+    const res = try killPidChecked(gpa, io, pid, .term, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, cancel.check());
     const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
-    try testing.expect(res.cancelled);
+    try testing.expect(res.send_error == null);
     try testing.expect(!res.exited);
+    try testing.expect(res.cancelled);
+    try testing.expectEqual(2, cancel.calls.load(.monotonic));
     try testing.expect(elapsed_ms < 2000);
 
     // Paired positive: without a request the same grace observes a real exit.
-    requested.store(false, .release);
+    var never: CountingCancel = .{ .request_from = 0 };
     var other = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
     defer _ = other.kill(io);
-    const ok = try killPidChecked(gpa, io, other.id.?, .kill, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, check);
+    const ok = try killPidChecked(gpa, io, other.id.?, .kill, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, never.check());
     try testing.expect(ok.exited);
     try testing.expect(!ok.cancelled);
 }
