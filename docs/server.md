@@ -109,7 +109,10 @@ new ones.
   name) and hashes the installed and previous files on disk. A compiled-in id and an install-time id are
   two different numbers for one build. The `.build.json` sidecar beside each binary carries what a hash
   cannot, the build's source (commit, tree, whether tracked files were dirty), plus the id it describes,
-  and is reported only when that id matches the file's hash.
+  and is reported only when that id matches the file's hash. So the binary compiles in no build id:
+  `initialize`'s `serverInfo.version` is the package's `build.zig.zon` `.version` (below), which names a
+  release rather than a build. A configure-time id also changed the options module on every `zig build`
+  configure and recompiled everything importing it; the version is a function of the source.
 - **The install build is bounded, and one install runs at a time.** `zig build` gets 600 s (leaving the
   self-test inside the 900 s survivable call), runs in its own process group and is killed as a group at
   the bound, so the compiler processes it spawned die with it, and has its stderr drained continuously
