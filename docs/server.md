@@ -86,9 +86,10 @@ new ones.
   that wrote this doc: the user-scope `session-rag` server's tool was listed by name and its schema
   fetched only on use), so an unused server costs a project a list of names, not their schemas.
 - **Updates never touch a running server.** `server_install(source)` (orchestrator-only) builds workbench
-  from the named source checkout with `-Doptimize=ReleaseSafe` into a staging binary beside the
-  installed one, runs `selftest` against the new binary, keeps the current binary as `workbench.prev`,
-  and renames the new one into place. A rename leaves every running server on its old
+  from the named source checkout as `zig build -Doptimize=ReleaseSafe --prefix <prefix>/stage`, moves
+  that build's own output to a staging name beside the installed binary (so a concurrent build writing
+  the checkout's `zig-out` can never be copied in its place), runs `selftest` against it, keeps the
+  current binary as `workbench.prev`, and renames the new one into place. A rename leaves every running server on its old
   inode, so live sessions keep working; a new session or `/mcp` reconnect starts the new build. This is
   why a single static binary replaced by rename is safe where session-rag's in-place publish over lazily
   loaded assemblies was not (finding-20260613224612). A failed self-test leaves the installed binary
@@ -97,13 +98,27 @@ new ones.
   `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
   every session in every project starts. So no step removes the current name: current is hard-linked
   to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
-  current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` -- a
-  filesystem without it refuses the swap and changes nothing. The staged binary and the build-id
-  sidecars are fsync'd before the rename that publishes them, and each sidecar is written by temp file
-  and rename. A crash can leave a sidecar naming the previous build, never a missing binary.
-- **The install build is bounded.** `zig build` gets 600 s (leaving the staging copy and the self-test
-  inside the 900 s survivable call), is killed at the bound, and has its stderr drained continuously to
-  a 64 KiB tail -- a build that prints more than a pipe holds must never block on it.
+  current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` of the
+  binaries and another of their sidecars -- a filesystem without it refuses the swap and changes
+  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them, and
+  each sidecar is written by temp file and rename. A crash can leave a sidecar describing another
+  binary, never a missing binary, and `server_info` reports that as a mismatch (below).
+- **The build id is the binary's SHA-256.** `server_info` exists to answer whether the running server is
+  the installed build, and only a value both sides compute the same way answers it: the running server
+  hashes `/proc/self/exe` (the inode it started from, even after an install renamed a new file over its
+  name) and hashes the installed and previous files on disk. A compiled-in id and an install-time id are
+  two different numbers for one build. The `.build.json` sidecar beside each binary carries what a hash
+  cannot, the build's source (commit, tree, whether tracked files were dirty), plus the id it describes,
+  and is reported only when that id matches the file's hash.
+- **The install build is bounded, and one install runs at a time.** `zig build` gets 600 s (leaving the
+  self-test inside the 900 s survivable call), runs in its own process group and is killed as a group at
+  the bound, so the compiler processes it spawned die with it, and has its stderr drained continuously
+  to a 64 KiB tail -- a build that prints more than a pipe holds must never block on it. A second
+  concurrent install or swap is refused on an exclusive lock of `<prefix>/install.lock`, since both would
+  stage to one name.
+- **The mechanism is a package module** (`install`, below), with the binary name, the build command and
+  the self-test as parameters, so a second server installs itself the same way instead of carrying a
+  copy (Enix's `enixdev`, 01M2JYY2X).
 - **Skew between the hook and a running server is expected.** The hook runs the *installed* binary on
   every call, so after an install a still-running old server's calls are checked by the new table. The
   scope table therefore keys on tool names, which are stable across builds (a rename or removal is a
@@ -167,6 +182,7 @@ needs and nothing it would re-serve:
 | `roots` | explicit-root validation and confinement (below); trk's two-way gitdir check, for servers whose parameter is a `tree` of one repository |
 | `proc` | argv spawn with explicit env and cwd; wait with a deadline; kill by pid or exact name with a count; the process table read; the Windows-exe launcher (WSLENV composition, path translation, the interpreter refusal) |
 | `runs` | the generic run substrate (below, "Long runs") |
+| `install` | the install above ("Registration, install and updates"): the bounded build, the self-test gate, the crash-atomic promote and `prev` exchange, the install lock, and the hashed binaries and sidecars `server_info` reports; the binary name, the build command and the self-test are the caller's |
 | `edt` | the strict editor, as it already is |
 
 The git, fs, wait and host-read tool implementations, the config schema and the scope table are
@@ -523,8 +539,11 @@ hygiene.
 
 #### Server
 
-`server_info` returns the build id, the source commit, the installed and previous binaries' build ids, and
-the config files the last call on a given root read. `server_install(source)` is above.
+`server_info` returns the running binary's path and build id, the commit it was compiled from, the
+installed and previous binaries (each present or not, its build id, and its source when the sidecar names
+that binary, else `sidecar_mismatch`), whether the running binary is either, and the config files the
+last call on a given root read. `server_install(source)` is above; its result is the install's outcome,
+`installed`/`swapped` or the refusal that left the installed binaries untouched.
 
 ### Long runs: workbench hosts no supervisor; the run substrate lives in its package
 
