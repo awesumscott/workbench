@@ -141,7 +141,7 @@ pub fn main(init: std.process.Init) !void {
             },
             .done => |o| o,
         };
-        const text = try std.json.Stringify.valueAlloc(arena, outcome, .{});
+        const text = try server_tools.installText(arena, outcome);
         if (!outcome.succeeded()) {
             try err_out.print("install FAILED: {s}\n", .{text});
             try err_out.flush();

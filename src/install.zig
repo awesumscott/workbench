@@ -351,7 +351,13 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
             dropped += len - tail_bytes;
             r.toss(len - tail_bytes);
         }
-        break :blk try mr.toOwnedSlice(0);
+        const kept = try mr.toOwnedSlice(0);
+        // A tail whose start the bound cut inside a UTF-8 character begins past that character's
+        // orphaned continuation bytes (counted as dropped), so the cut itself never reads as `lossy`.
+        var orphans: usize = 0;
+        if (dropped > 0) while (orphans < kept.len and orphans < 3 and (kept[orphans] & 0xC0) == 0x80) : (orphans += 1) {};
+        dropped += orphans;
+        break :blk kept[orphans..];
     };
 
     // stderr at EOF does not mean the process has exited: the wait is bounded by the same deadline.
@@ -397,6 +403,9 @@ pub const BuildFailure = struct {
     /// started, why.
     stderr_tail: []const u8,
     stderr_dropped: u64,
+    /// For a JSON front end: `stderr_tail` was not valid UTF-8 and has U+FFFD in place of each
+    /// invalid sequence (workbench's `mcp.jsonText` sets it; this module never does).
+    lossy: bool = false,
 };
 
 pub const Installed = struct {
@@ -406,6 +415,8 @@ pub const Installed = struct {
     source: SourceInfo,
     /// The binary now at `.prev` (the one that was current), or null on a first install.
     prev_build_id: ?[]const u8,
+    /// For a JSON front end: `path` (under the install prefix) was not valid UTF-8 (as `BuildFailure`).
+    lossy: bool = false,
 };
 
 pub const Swapped = struct {
@@ -413,6 +424,8 @@ pub const Swapped = struct {
     /// The binary now current (the one that was `.prev`).
     build_id: []const u8,
     prev_build_id: ?[]const u8,
+    /// For a JSON front end: `path` was not valid UTF-8 (as `BuildFailure`).
+    lossy: bool = false,
 };
 
 pub const Outcome = union(enum) {
@@ -760,6 +773,28 @@ test "runBounded: a child writing far more than the tail to stderr is drained to
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term.?);
     try testing.expectEqual(@as(usize, 1024), res.stderr_tail.len);
     try testing.expectEqual(@as(u64, 64 * 65536 - 1024), res.stderr_dropped);
+}
+
+test "01M2JST7B: runBounded's tail, cut inside a UTF-8 character, starts past the orphaned bytes and counts them dropped; an uncut tail is whole" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const bound: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } };
+
+    // "x€" then ten 'y': 14 bytes; an 11-byte tail starts on the euro sign's last byte.
+    const script = "printf 'x\\342\\202\\254yyyyyyyyyy' >&2";
+    const cut = try runBounded(gpa, io, &.{ "sh", "-c", script }, cwd, null, bound, 11);
+    try testing.expectEqualStrings("yyyyyyyyyy", cut.stderr_tail);
+    try testing.expectEqual(@as(u64, 4), cut.stderr_dropped);
+
+    // The paired positive: a bound the whole output fits in keeps the euro sign.
+    const whole = try runBounded(gpa, io, &.{ "sh", "-c", script }, cwd, null, bound, 14);
+    try testing.expectEqualStrings("x\xe2\x82\xacyyyyyyyyyy", whole.stderr_tail);
+    try testing.expectEqual(@as(u64, 0), whole.stderr_dropped);
 }
 
 test "runBounded: a child outliving the bound is reported timed_out promptly, and the grandchild it spawned dies with its process group" {

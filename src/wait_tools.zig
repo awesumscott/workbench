@@ -70,15 +70,10 @@ fn refused(detail: []const u8) Refused {
     return .{ .detail = detail };
 }
 
-fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.ok(text);
-}
-
-fn jsonErr(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.err(text);
-}
+// A matched line is whatever bytes the file holds, so results go through `mcp.jsonText`
+// (`ObservedFileLine.lossy`).
+const jsonOk = mcp.jsonOk;
+const jsonErr = mcp.jsonErr;
 
 /// docs/server.md: "every `timeout_s` is required, and is capped at 900 s, the measured survivable
 /// stdio call (01M2GTT47), raised only by measuring a longer one."
@@ -149,7 +144,13 @@ pub const WaitArgs = struct {
     timeout_s: f64,
 };
 
-pub const ObservedFileLine = struct { line: []const u8, offset: u64 };
+pub const ObservedFileLine = struct {
+    line: []const u8,
+    offset: u64,
+    /// `line` was not valid UTF-8 and has U+FFFD in place of each invalid sequence (`mcp.jsonText`).
+    /// A character cut in half by the 1 MiB line bound is dropped, not replaced.
+    lossy: bool = false,
+};
 
 pub const Observed = struct {
     process_exited: ?bool = null,
@@ -379,7 +380,8 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond) !?Hit {
                         break :blk cond.partial.items;
                     };
                     if (lineMatches(cond, line)) {
-                        return .{ .file_line = .{ .line = try gpa.dupe(u8, line), .offset = cond.scan_pos + nl + 1 } };
+                        const whole = if (line.len >= max_line_bytes) mcp.utf8CutTail(line) else line;
+                        return .{ .file_line = .{ .line = try gpa.dupe(u8, whole), .offset = cond.scan_pos + nl + 1 } };
                     }
                     cond.partial.clearRetainingCapacity();
                     line_start = nl + 1;
@@ -701,6 +703,51 @@ test "wait: file_exists is satisfied once the file appears" {
     }, null);
     try testing.expect(now_there == .ok);
     try testing.expect(now_there.ok.satisfied);
+}
+
+test "01M2JST7B: wait's observed file_line is a lossy JSON string for a Latin-1 line; a UTF-8 line and a line the 1 MiB bound cut mid-character are not lossy" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: mcp.Cancel = .{};
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long = try gpa.alloc(u8, max_line_bytes + 3);
+    defer gpa.free(long);
+    @memset(long[0 .. max_line_bytes - 1], 'L');
+    @memcpy(long[max_line_bytes - 1 ..], "\xe2\x82\xac\n"); // the bound falls after the euro sign's first byte
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "PASS caf\xe9\nOK caf\xc3\xa9\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "long.txt", .data = long });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const log_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    defer gpa.free(log_path);
+    const long_path = try std.fs.path.join(gpa, &.{ dir_path, "long.txt" });
+    defer gpa.free(long_path);
+
+    const Observe = struct {
+        fn line(a: Allocator, g: Allocator, i: Io, c: *mcp.Cancel, path: []const u8, contains: []const u8) !std.json.Value {
+            const out = waitHandler({}, g, i, a, .{ .condition = .{ .file_line = .{ .path = path, .contains = contains, .from = .start } }, .timeout_s = 2.0 }, c);
+            try testing.expect(!out.is_error);
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.text, .{});
+            return v.object.get("observed").?.object.get("file_line").?;
+        }
+    };
+
+    const latin = try Observe.line(arena, gpa, io, &cancel, log_path, "PASS");
+    try testing.expectEqualStrings("PASS caf\u{FFFD}", latin.object.get("line").?.string);
+    try testing.expect(latin.object.get("lossy").?.bool);
+
+    const utf8 = try Observe.line(arena, gpa, io, &cancel, log_path, "OK");
+    try testing.expectEqualStrings("OK caf\xc3\xa9", utf8.object.get("line").?.string);
+    try testing.expect(!utf8.object.get("lossy").?.bool);
+
+    const cut = try Observe.line(arena, gpa, io, &cancel, long_path, "LLL");
+    try testing.expectEqual(max_line_bytes - 1, cut.object.get("line").?.string.len);
+    try testing.expect(!cut.object.get("lossy").?.bool);
 }
 
 test "wait: file_line honours from:end -- a line already in the file does not satisfy it" {

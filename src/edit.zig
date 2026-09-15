@@ -358,6 +358,9 @@ pub const ApplyResult = struct {
     /// Paths actually written to disk, in the order `validate` folded them. Empty whenever `!ok` or
     /// `dry_run` -- this list is the ONLY thing that ever touched the filesystem for this call.
     files_written: []const []const u8,
+    /// A file name a glob expanded to, or a note, was not valid UTF-8 and has U+FFFD in place of each
+    /// invalid sequence -- set by the MCP front end's `mcp.jsonText`, never by this module.
+    lossy: bool = false,
 };
 
 /// Apply a plan atomically: expand every `glob` edit, validate every edit's anchor count (chaining
@@ -600,6 +603,7 @@ fn previewAlloc(gpa: Allocator, s: []const u8) ![]const u8 {
     var sp = false;
     for (s) |c| {
         if (n + 4 >= buf.len) {
+            n = withoutCutUtf8Tail(buf[0..n]).len; // the ellipsis never follows half a character
             buf[n] = '.';
             buf[n + 1] = '.';
             buf[n + 2] = '.';
@@ -622,7 +626,23 @@ fn previewAlloc(gpa: Allocator, s: []const u8) ![]const u8 {
     return gpa.dupe(u8, buf[0..n]);
 }
 
-pub const HunkPreview = struct { index: usize, start: usize, end: usize, head_preview: []const u8, incoming_preview: []const u8 };
+/// `bytes`, which a length bound cut at its end, without a trailing multi-byte UTF-8 sequence the cut
+/// left incomplete.
+fn withoutCutUtf8Tail(bytes: []const u8) []const u8 {
+    var i = bytes.len;
+    var seen: usize = 0;
+    while (i > 0 and seen < 4) : (seen += 1) {
+        i -= 1;
+        if ((bytes[i] & 0xC0) == 0x80) continue;
+        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return bytes;
+        return if (i + len > bytes.len) bytes[0..i] else bytes;
+    }
+    return bytes;
+}
+
+/// `lossy`: a preview was not valid UTF-8 (the file's own bytes, in another encoding) and has U+FFFD
+/// in place of each invalid sequence -- set by the MCP front end's `mcp.jsonText`, never by this module.
+pub const HunkPreview = struct { index: usize, start: usize, end: usize, head_preview: []const u8, incoming_preview: []const u8, lossy: bool = false };
 
 pub const ConflictListResult = struct { hunks: []const HunkPreview };
 

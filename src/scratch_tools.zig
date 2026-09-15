@@ -24,14 +24,21 @@ const scratch = @import("scratch");
 
 pub var home_dir: []const u8 = "";
 
-fn jsonOk(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.ok(text);
-}
+const jsonOk = mcp.jsonOk;
 
-fn jsonErr(arena: Allocator, value: anytype) mcp.Outcome {
-    const text = std.json.Stringify.valueAlloc(arena, value, .{}) catch return mcp.Outcome.err("oom");
-    return mcp.Outcome.err(text);
+/// A refusal on the wire: `{reason, field, path, detail, lossy}` (docs/server.md "Scratch fs").
+const RefusalJson = struct {
+    reason: []const u8,
+    field: []const u8,
+    path: []const u8,
+    detail: []const u8,
+    /// A residue `detail` names the resolved destination and tombstones, whose real path (through a
+    /// symlink) can hold bytes that are not UTF-8; each invalid sequence is then U+FFFD.
+    lossy: bool = false,
+};
+
+fn refusal(arena: Allocator, r: scratch.Refused) mcp.Outcome {
+    return mcp.jsonErr(arena, RefusalJson{ .reason = @tagName(r.reason), .field = r.field, .path = r.path, .detail = r.detail });
 }
 
 // Every scratch.* call below is given `arena`, not `gpa`: the Ok/Refused payload is used only to
@@ -45,7 +52,7 @@ fn fsMkdirHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scrat
     const res = scratch.mkdir(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_mkdir: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
-        .refused => |r| jsonErr(arena, .{ .reason = @tagName(r.reason), .field = r.field, .path = r.path, .detail = r.detail }),
+        .refused => |r| refusal(arena, r),
     };
 }
 
@@ -54,7 +61,7 @@ fn fsRmHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.
     const res = scratch.rm(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_rm: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
-        .refused => |r| jsonErr(arena, .{ .reason = @tagName(r.reason), .field = r.field, .path = r.path, .detail = r.detail }),
+        .refused => |r| refusal(arena, r),
     };
 }
 
@@ -63,7 +70,7 @@ fn fsCpHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.
     const res = scratch.cp(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_cp: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
-        .refused => |r| jsonErr(arena, .{ .reason = @tagName(r.reason), .field = r.field, .path = r.path, .detail = r.detail }),
+        .refused => |r| refusal(arena, r),
     };
 }
 
@@ -72,7 +79,7 @@ fn fsMvHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.
     const res = scratch.mv(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_mv: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
-        .refused => |r| jsonErr(arena, .{ .reason = @tagName(r.reason), .field = r.field, .path = r.path, .detail = r.detail }),
+        .refused => |r| refusal(arena, r),
     };
 }
 
@@ -119,4 +126,22 @@ test "scratch_tools: fs_mkdir under a fixture HOME creates inside its scratch ro
     // (isError), never a silent success against an unconfigured location.
     try testing.expect(out.is_error);
     try testing.expect(std.mem.indexOf(u8, out.text, "outside_scratch_roots") != null);
+}
+
+test "01M2JST7B: a refusal whose detail names a non-UTF-8 real path is a lossy JSON string; a UTF-8 one is not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct {
+        fn detail(a: Allocator, d: []const u8) !std.json.Value {
+            const out = refusal(a, .{ .reason = .copied_with_residue, .field = "to", .path = "/s/link/x", .detail = d });
+            try testing.expect(out.is_error);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, out.text, .{});
+        }
+    };
+    const latin = try Case.detail(arena, "the copy committed -- /s/caf\xe9/x holds the complete copy");
+    try testing.expectEqualStrings("the copy committed -- /s/caf\u{FFFD}/x holds the complete copy", latin.object.get("detail").?.string);
+    try testing.expect(latin.object.get("lossy").?.bool);
+    const utf8 = try Case.detail(arena, "the copy committed -- /s/caf\xc3\xa9/x holds the complete copy");
+    try testing.expect(!utf8.object.get("lossy").?.bool);
 }
