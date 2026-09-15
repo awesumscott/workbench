@@ -286,7 +286,7 @@ fn existsNoFollow(io: Io, abs_path: []const u8) !bool {
 /// following the symlink case), so an overwrite can recreate it cleanly. Used only where the
 /// underlying write primitive (`copyFileAbsolute`'s own `.replace`, `renameAbsolute`'s own
 /// destination-replace) does not already do this atomically itself.
-fn removeAny(io: Io, abs_path: []const u8) !void {
+fn removeAny(io: Io, abs_path: []const u8) RemoveError!void {
     const st = try Io.Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = false });
     switch (st.kind) {
         .directory => try Io.Dir.cwd().deleteTree(io, abs_path),
@@ -530,7 +530,7 @@ fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []co
 /// and a partial `*.wbtomb-*` -- never a partial tree still under the source's own name, which a
 /// retried `fs_mv(overwrite)` would move over the complete copy. On failure the staged copy is
 /// removed and the source is untouched.
-fn moveAcrossDevices(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8) !void {
+fn moveAcrossDevices(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8, remove_source: RemoveSource) !void {
     const st = try Io.Dir.cwd().statFile(io, from_abs, .{ .follow_symlinks = false });
     const staged = try siblingName(io, gpa, to_abs, "wbtmp");
     defer gpa.free(staged);
@@ -547,14 +547,14 @@ fn moveAcrossDevices(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []con
     const tomb = try siblingName(io, gpa, from_abs, "wbtomb");
     defer gpa.free(tomb);
     try renameViaSyscall(from_abs, tomb, true);
-    try removeAny(io, tomb);
+    try remove_source(io, tomb);
 }
 
 /// Move the dirent at `from_abs` to `to_abs` (which must not exist): `primary_rename` with
 /// `RENAME_NOREPLACE`, falling back to `moveAcrossDevices` when it reports EXDEV.
-fn moveEntry(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8, primary_rename: PrimaryRename) !void {
-    primary_rename(from_abs, to_abs, true) catch |e| switch (e) {
-        error.RenameAcrossMountPoints => try moveAcrossDevices(io, gpa, from_abs, to_abs),
+fn moveEntry(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8, seams: MvSeams) !void {
+    seams.primary_rename(from_abs, to_abs, true) catch |e| switch (e) {
+        error.RenameAcrossMountPoints => try moveAcrossDevices(io, gpa, from_abs, to_abs, seams.remove_source),
         else => |other| return other,
     };
 }
@@ -564,11 +564,24 @@ fn moveEntry(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8, p
 const PrimaryRename = *const fn (from_abs: []const u8, to_abs: []const u8, noreplace: bool) RenameError!void;
 const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, NameTooLong, Unexpected };
 
+/// The removal of a cross-device move's tombstoned source, as a seam: production passes `removeAny`;
+/// a test passes one that deletes part of the tree and then fails -- nothing in `testing.tmpDir`
+/// makes a real `deleteTree` fail partway, and a delete that fails partway is the only way a test
+/// can observe that the source was renamed aside BEFORE the delete began (review-2 A29).
+const RemoveSource = *const fn (io: Io, abs_path: []const u8) RemoveError!void;
+const RemoveError = Io.Dir.StatFileError || Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError;
+
+/// Every filesystem step `mv` takes through a seam rather than directly; `.{}` is production.
+const MvSeams = struct {
+    primary_rename: PrimaryRename = renameViaSyscall,
+    remove_source: RemoveSource = removeAny,
+};
+
 pub fn mv(io: Io, gpa: Allocator, home: []const u8, args: MvArgs) !MvOutcome {
-    return mvWith(io, gpa, home, args, renameViaSyscall);
+    return mvWith(io, gpa, home, args, .{});
 }
 
-fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, primary_rename: PrimaryRename) !MvOutcome {
+fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams) !MvOutcome {
     if (!std.fs.path.isAbsolute(args.from))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "from", args.from, "from must be absolute") };
     if (!std.fs.path.isAbsolute(args.to))
@@ -642,7 +655,7 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, primary_rename
     // `RENAME_NOREPLACE` unconditionally (review finding 20): `to_abs` does not exist right now
     // (never did, or was just set aside), and NOREPLACE catches the residual race (another writer
     // recreating it in between) as `error.PathAlreadyExists` rather than silently clobbering it.
-    moveEntry(io, gpa, resolved_from, resolved_to, primary_rename) catch |e| {
+    moveEntry(io, gpa, resolved_from, resolved_to, seams) catch |e| {
         if (tomb) |t| renameViaSyscall(t, resolved_to, true) catch {};
         switch (e) {
             error.SpecialFileNotCopyable => return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from contains a FIFO, device node, or socket -- not movable across filesystems") },
@@ -1435,7 +1448,7 @@ test "moveAcrossDevices: recreates a directory by content and removes the origin
     const to = try std.fs.path.join(gpa, &.{ root_real, "to" });
     defer gpa.free(to);
 
-    try moveAcrossDevices(io, gpa, from, to);
+    try moveAcrossDevices(io, gpa, from, to, removeAny);
     try testing.expect(!try existsNoFollow(io, from));
     const moved_inner = try std.fs.path.join(gpa, &.{ to, "x.txt" });
     defer gpa.free(moved_inner);
@@ -1698,7 +1711,7 @@ test "fs_mv: a failed cross-device overwrite keeps the old `to` and the source, 
     try writeSmall(io, old_file, "old");
 
     // Before the fix: `removeAny(to)` ran first, so old.txt was gone before the copy ever failed.
-    const outcome = try mvWith(io, gpa, env.home, .{ .from = src, .to = to, .overwrite = true }, renameReportingExdev);
+    const outcome = try mvWith(io, gpa, env.home, .{ .from = src, .to = to, .overwrite = true }, .{ .primary_rename = renameReportingExdev });
     try expectRefused(outcome, .special_file_not_copyable);
     freeRefused(gpa, outcome);
     const old_body = try readSmall(io, gpa, old_file);
@@ -1712,7 +1725,7 @@ test "fs_mv: a failed cross-device overwrite keeps the old `to` and the source, 
     // Paired positive: without the FIFO the same cross-device overwrite completes -- the new tree
     // replaces the old one, the source is gone, and neither staged copy nor tombstone remains.
     try Io.Dir.deleteFileAbsolute(io, fifo);
-    try expectOk(gpa, try mvWith(io, gpa, env.home, .{ .from = src, .to = to, .overwrite = true }, renameReportingExdev));
+    try expectOk(gpa, try mvWith(io, gpa, env.home, .{ .from = src, .to = to, .overwrite = true }, .{ .primary_rename = renameReportingExdev }));
     const new_file = try std.fs.path.join(gpa, &.{ to, "a.txt" });
     defer gpa.free(new_file);
     const new_body = try readSmall(io, gpa, new_file);
@@ -1721,6 +1734,102 @@ test "fs_mv: a failed cross-device overwrite keeps the old `to` and the source, 
     try testing.expect(!try existsNoFollow(io, old_file));
     try testing.expect(!try existsNoFollow(io, src));
     try expectNoStagingDebris(io, env.root_a);
+    try expectNoStagingDebris(io, env.root_b);
+}
+
+/// A `RemoveSource` that deletes ONE entry of the directory at `abs_path` and then fails: the
+/// stand-in for a source delete interrupted partway (EIO, a crash), leaving a partial tree under
+/// whatever name it was handed.
+fn removeOneEntryThenFail(io: Io, abs_path: []const u8) RemoveError!void {
+    var d = Io.Dir.openDirAbsolute(io, abs_path, .{ .iterate = true }) catch return error.Unexpected;
+    defer d.close(io);
+    var it = d.iterate();
+    const ent = (it.next(io) catch return error.Unexpected) orelse return error.Unexpected;
+    try d.deleteFile(io, ent.name);
+    return error.AccessDenied;
+}
+
+const tomb_test_files = [_][]const u8{ "a.txt", "b.txt", "c.txt" };
+
+/// A directory at `dir_abs` holding `tomb_test_files`, each file's content its own name.
+fn makeTombTestTree(io: Io, gpa: Allocator, dir_abs: []const u8) !void {
+    try Io.Dir.createDirAbsolute(io, dir_abs, .default_dir);
+    for (tomb_test_files) |name| {
+        const f = try std.fs.path.join(gpa, &.{ dir_abs, name });
+        defer gpa.free(f);
+        try writeSmall(io, f, name);
+    }
+}
+
+/// Fails unless `dir_abs` holds every `tomb_test_files` entry with its full content.
+fn expectTombTestTreeComplete(io: Io, gpa: Allocator, dir_abs: []const u8) !void {
+    for (tomb_test_files) |name| {
+        const f = try std.fs.path.join(gpa, &.{ dir_abs, name });
+        defer gpa.free(f);
+        const body = try readSmall(io, gpa, f);
+        defer gpa.free(body);
+        try testing.expectEqualStrings(name, body);
+    }
+}
+
+test "fs_mv: a cross-device move whose source delete fails partway reports it, with the destination complete and the partial source only under a tombstone (review-2 A29)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    defer gpa.free(src);
+    try makeTombTestTree(io, gpa, src);
+    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    defer gpa.free(to);
+
+    try testing.expectError(error.AccessDenied, mvWith(io, gpa, env.home, .{ .from = src, .to = to }, .{
+        .primary_rename = renameReportingExdev,
+        .remove_source = removeOneEntryThenFail,
+    }));
+
+    // Before the fix (deleting `from` in place): the partial tree is still named `src`, where a
+    // retried `fs_mv(overwrite)` would move it over the complete copy.
+    try testing.expect(!try existsNoFollow(io, src));
+    // root-a now holds exactly one entry: the source's tombstone, partially deleted.
+    var tomb: ?[]u8 = null;
+    defer if (tomb) |t| gpa.free(t);
+    {
+        var d = try Io.Dir.openDirAbsolute(io, env.root_a, .{ .iterate = true });
+        defer d.close(io);
+        var it = d.iterate();
+        while (try it.next(io)) |ent| {
+            if (tomb != null or !std.mem.startsWith(u8, ent.name, "src.wbtomb-")) {
+                std.debug.print("unexpected entry in {s}: {s}\n", .{ env.root_a, ent.name });
+                return error.TestUnexpectedResult;
+            }
+            tomb = try std.fs.path.join(gpa, &.{ env.root_a, ent.name });
+        }
+    }
+    const tomb_abs = tomb orelse return error.TestUnexpectedResult;
+    {
+        var d = try Io.Dir.openDirAbsolute(io, tomb_abs, .{ .iterate = true });
+        defer d.close(io);
+        var it = d.iterate();
+        var remaining: usize = 0;
+        while (try it.next(io)) |_| remaining += 1;
+        // The remover really ran on the tombstone, and really left it partial.
+        try testing.expectEqual(tomb_test_files.len - 1, remaining);
+    }
+    try expectTombTestTreeComplete(io, gpa, to);
+    try expectNoStagingDebris(io, env.root_b);
+
+    // Paired positive: with the production remover the same cross-device move leaves neither the
+    // source nor a tombstone, and the destination complete.
+    try Io.Dir.cwd().deleteTree(io, tomb_abs);
+    try makeTombTestTree(io, gpa, src);
+    const to2 = try std.fs.path.join(gpa, &.{ env.root_b, "dst2" });
+    defer gpa.free(to2);
+    try expectOk(gpa, try mvWith(io, gpa, env.home, .{ .from = src, .to = to2 }, .{ .primary_rename = renameReportingExdev }));
+    try testing.expect(!try existsNoFollow(io, src));
+    try expectNoStagingDebris(io, env.root_a);
+    try expectTombTestTreeComplete(io, gpa, to2);
     try expectNoStagingDebris(io, env.root_b);
 }
 
