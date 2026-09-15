@@ -23,6 +23,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const linux = std.os.linux;
 
 const paths = @import("roots");
 pub const config = @import("scratch_config.zig");
@@ -39,6 +40,10 @@ pub const Refusal = enum {
     outside_scratch_roots,
     is_scratch_root,
     not_empty_without_recursive,
+    /// `fs_mkdir` with `parents=false` and a missing INTERMEDIATE directory -- distinct from
+    /// `not_empty_without_recursive` (review finding 24: the pre-fix code reused that reason here,
+    /// even though nothing about a missing parent is a non-empty directory).
+    missing_parent_without_parents,
     exists_without_overwrite,
     source_not_found,
     /// Not in `docs/server.md`'s refusal column for `fs_cp` -- that table leaves "copy a directory
@@ -46,6 +51,15 @@ pub const Refusal = enum {
     /// the smallest in-scope call on that gap; noted in this task's report as an addition beyond
     /// the ruled table, since narrowing or dropping it is Scott's call, not this module's.
     recursive_required,
+    /// `fs_cp`'s resolved `to` equals `from`, or one lies inside the other (review finding 17): a
+    /// self-destroying overwrite or an infinitely self-recursing copy, refused before either
+    /// primitive (`removeAny`/`copyTree`) ever touches the filesystem.
+    source_dest_overlap,
+    /// `fs_cp`'s `from` (or, while walking a recursive copy, something found inside it) is not a
+    /// regular file, directory, or symlink (review finding 18): a FIFO blocks forever, and a
+    /// device node like `/dev/zero` fills the destination filesystem reading "content" that never
+    /// ends.
+    special_file_not_copyable,
 };
 
 pub const Refused = struct {
@@ -169,7 +183,7 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
     }
 
     if (!args.parents and first_missing != prefixes.items.len - 1) {
-        return .{ .refused = try makeRefused(gpa, .not_empty_without_recursive, "path", args.path, "an intermediate directory is missing; pass parents=true") };
+        return .{ .refused = try makeRefused(gpa, .missing_parent_without_parents, "path", args.path, "an intermediate directory is missing; pass parents=true") };
     }
 
     var created: std.ArrayList([]const u8) = .empty;
@@ -283,30 +297,32 @@ fn removeAny(io: Io, abs_path: []const u8) !void {
 }
 
 /// Recreate the symlink at `from_abs` (found while walking a source tree) at `dest_abs`, exactly
-/// as `fs_rm` treats a symlink: the dirent is the thing being copied, never what it points to. A
-/// relative link target is rebased onto `from_abs`'s own directory, since `symLinkAbsolute`
-/// requires an absolute target and a relative one copied byte-for-byte would resolve against the
-/// DESTINATION's directory instead, silently changing what it points to.
-fn copySymlinkEntry(io: Io, gpa: Allocator, from_abs: []const u8, dest_abs: []const u8) !void {
+/// as `fs_rm` treats a symlink: the dirent is the thing being copied, never what it points to.
+///
+/// **Copies the link's target text VERBATIM (review finding 19)** -- the pre-fix version rebased a
+/// RELATIVE target onto `from_abs`'s own directory, turning it into an ABSOLUTE path back into the
+/// SOURCE tree: `libfoo.so -> libfoo.so.1` became `libfoo.so -> /src/.../libfoo.so.1` at the
+/// destination, so a write through the copy modified the original, and (combined with review
+/// finding 1, before that fix) planted an absolute link pointing outward. A relative target copied
+/// byte-for-byte instead resolves relative to the symlink's OWN (new) directory at the
+/// destination -- exactly where it needs to, since the whole tree moved together -- and an
+/// already-absolute target is preserved exactly as it was, matching `cp -a`'s own default.
+fn copySymlinkEntry(io: Io, from_abs: []const u8, dest_abs: []const u8) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try Io.Dir.readLinkAbsolute(io, from_abs, &buf);
-    const raw = buf[0..n];
-    if (std.fs.path.isAbsolute(raw)) {
-        try Io.Dir.symLinkAbsolute(io, raw, dest_abs, .{});
-    } else {
-        const base_dir = std.fs.path.dirname(from_abs) orelse "/";
-        const abs_target = try std.fs.path.join(gpa, &.{ base_dir, raw });
-        defer gpa.free(abs_target);
-        const resolved_target = try std.fs.path.resolve(gpa, &.{abs_target});
-        defer gpa.free(resolved_target);
-        try Io.Dir.symLinkAbsolute(io, resolved_target, dest_abs, .{});
-    }
+    // NOT `symLinkAbsolute`: it asserts its TARGET argument is absolute too, which a verbatim-copy
+    // of a genuinely relative link (the common case, and the exact one review finding 19 is about)
+    // never is. `Dir.symLink` places no such requirement on the target -- only `dest_abs` (this
+    // symlink's OWN path) needs to be absolute, which it already is.
+    try Io.Dir.cwd().symLink(io, buf[0..n], dest_abs, .{});
 }
 
 /// Recursive copy for `fs_cp`'s `recursive: true`: directories are recreated, symlinks are
-/// recreated as symlinks (never followed while descending -- the safe `cp -r` default), and
-/// everything else is copied by content. `dst_abs` must not already exist (the caller removes an
-/// existing destination first when overwriting).
+/// recreated as symlinks (never followed while descending -- the safe `cp -r` default), regular
+/// files are copied by content, and anything else (a FIFO, a device node, a socket) is refused
+/// (review finding 18) rather than read as content -- `/dev/zero` inside a recursive source would
+/// otherwise fill the destination filesystem, and a FIFO would block this call forever. `dst_abs`
+/// must not already exist (the caller removes an existing destination first when overwriting).
 fn copyTree(io: Io, gpa: Allocator, src_abs: []const u8, dst_abs: []const u8) !void {
     try Io.Dir.createDirAbsolute(io, dst_abs, .default_dir);
     var src_dir = try Io.Dir.openDirAbsolute(io, src_abs, .{ .iterate = true });
@@ -321,15 +337,25 @@ fn copyTree(io: Io, gpa: Allocator, src_abs: []const u8, dst_abs: []const u8) !v
             .sym_link => {
                 const src_path = try std.fs.path.join(gpa, &.{ src_abs, entry.path });
                 defer gpa.free(src_path);
-                try copySymlinkEntry(io, gpa, src_path, dest_path);
+                try copySymlinkEntry(io, src_path, dest_path);
             },
-            else => {
+            .file => {
                 const src_path = try std.fs.path.join(gpa, &.{ src_abs, entry.path });
                 defer gpa.free(src_path);
                 try Io.Dir.copyFileAbsolute(src_path, dest_path, io, .{ .replace = false });
             },
+            else => return error.SpecialFileNotCopyable,
         }
     }
+}
+
+/// True if `b` is equal to `a`, or lies inside it (a further path segment beyond `a`'s own
+/// boundary) -- the same segment-aligned comparison `containingRoot` uses for the root-prefix
+/// trick, applied here between `from` and `to` (review finding 17) so `/root/scratch-evil` is never
+/// mistaken for being inside `/root/scratch`.
+fn isPathOrAncestor(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    return b.len > a.len and std.mem.startsWith(u8, b, a) and b[a.len] == '/';
 }
 
 pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
@@ -338,7 +364,14 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
     if (!std.fs.path.isAbsolute(args.to))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "to", args.to, "to must be absolute") };
 
-    // `from` is a read: no allowlist check (docs/server.md, "Scratch fs").
+    // `from` is a read: no allowlist check (docs/server.md, "Scratch fs") -- but it IS resolved the
+    // same way `to` is (review finding 17), so the two can be compared canonically below.
+    const resolved_from = switch (try resolveOrRefuse(io, gpa, args.from, "from")) {
+        .resolved => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer gpa.free(resolved_from);
+
     const roots = try config.scratchRootsFor(io, gpa, args.to, home);
     defer config.freeScratchRoots(gpa, roots);
     const resolved_to = switch (try resolveOrRefuse(io, gpa, args.to, "to")) {
@@ -349,9 +382,19 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
     if (try paths.containingRoot(gpa, resolved_to, roots) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "to", args.to, "to resolves outside every allowlisted scratch root") };
 
+    // Review finding 17 (BUG-adjacent RISK): `to == from`, `to` inside `from`, or `from` inside
+    // `to` are all refused BEFORE either `removeAny` or `copyTree` ever runs. Without this,
+    // `fs_cp(from=/s/a, to=/s/a, overwrite, recursive)` deletes its own source via `removeAny`
+    // then fails to find it; `fs_cp(from=/s/a, to=/s/a/sub, recursive)` has `copyTree` create the
+    // destination INSIDE the source it is still walking, descending into its own growing copy
+    // until `NameTooLong`.
+    if (isPathOrAncestor(resolved_from, resolved_to) or isPathOrAncestor(resolved_to, resolved_from))
+        return .{ .refused = try makeRefused(gpa, .source_dest_overlap, "to", args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
+
     // `to` acts on `resolved_to` (the CHECKED path) from here on, never the raw `args.to` (review
-    // finding 1) -- `from` stays the raw `args.from` throughout, since it is an unrestricted read
-    // with no containment check to keep it consistent with.
+    // finding 1) -- `from` stays the raw `args.from` for the actual read operations below, since it
+    // is an unrestricted read with no containment check to keep it consistent with (the RESOLVED
+    // form above exists only for the overlap comparison).
     const to_exists = try existsNoFollow(io, resolved_to);
     if (to_exists and !args.overwrite)
         return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to already exists; pass overwrite=true") };
@@ -361,11 +404,46 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
         else => return err,
     };
 
+    // Review finding 18: `from` itself (after following any symlink AT the top level, per the
+    // `follow_symlinks = true` stat above -- matching "from is a read") must resolve to a regular
+    // file or a directory; a FIFO, device node, or socket is refused rather than read as content.
+    if (from_st.kind != .directory and from_st.kind != .file)
+        return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from is not a regular file or directory") };
+
     if (from_st.kind == .directory) {
         if (!args.recursive)
             return .{ .refused = try makeRefused(gpa, .recursive_required, "from", args.from, "from is a directory; pass recursive=true") };
-        if (to_exists) try removeAny(io, resolved_to);
-        try copyTree(io, gpa, args.from, resolved_to);
+        if (to_exists) {
+            // Copy to a TEMPORARY SIBLING of `to`, then atomically replace it (review finding 17's
+            // second half) -- never remove-then-copy: a `copyTree` failure partway through used to
+            // leave `to` half-applied (the old destination already gone, the new one incomplete).
+            // A rename onto an existing directory happens to already replace it atomically on
+            // Linux when the two are both empty-or-nonexistent-target/source-is-dir cases align,
+            // but the general cross-kind case does not -- clearing the OLD `to` right before the
+            // rename (after the new copy has already fully succeeded) is what `fs_mv`'s own
+            // finding-20 fix also relies on, applied here so a cp overwrite gets the same
+            // all-or-nothing property a move does.
+            const tmp_to = try std.fmt.allocPrint(gpa, "{s}.wbtmp-{d}", .{ resolved_to, Io.Timestamp.now(io, .awake).nanoseconds });
+            defer gpa.free(tmp_to);
+            if (try existsNoFollow(io, tmp_to)) try removeAny(io, tmp_to);
+            copyTree(io, gpa, args.from, tmp_to) catch |e| switch (e) {
+                error.SpecialFileNotCopyable => {
+                    removeAny(io, tmp_to) catch {};
+                    return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from contains a FIFO, device node, or socket -- not copyable") };
+                },
+                else => |other| return other,
+            };
+            try removeAny(io, resolved_to);
+            try Io.Dir.renameAbsolute(tmp_to, resolved_to, io);
+        } else {
+            copyTree(io, gpa, args.from, resolved_to) catch |e| switch (e) {
+                error.SpecialFileNotCopyable => {
+                    removeAny(io, resolved_to) catch {};
+                    return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from contains a FIFO, device node, or socket -- not copyable") };
+                },
+                else => |other| return other,
+            };
+        }
     } else {
         try Io.Dir.copyFileAbsolute(args.from, resolved_to, io, .{ .replace = args.overwrite });
     }
@@ -383,6 +461,47 @@ pub const MvArgs = struct {
 
 pub const MvOk = struct { moved: []const PathPair };
 pub const MvOutcome = Outcome(MvOk);
+
+/// `renameat2(2)` by argv-free syscall, translating the errnos this module's two mv paths care
+/// about. `noreplace` sets `RENAME_NOREPLACE`, closing the exists-check-then-rename TOCTOU (review
+/// finding 20): the kernel refuses the whole operation atomically if `to_abs` exists, rather than
+/// this call trusting a separate `existsNoFollow` probe to still be true by the time it runs.
+fn renameViaSyscall(from_abs: []const u8, to_abs: []const u8, noreplace: bool) !void {
+    var from_buf = try std.posix.toPosixPath(from_abs);
+    var to_buf = try std.posix.toPosixPath(to_abs);
+    const rc = linux.renameat2(std.posix.AT.FDCWD, &from_buf, std.posix.AT.FDCWD, &to_buf, .{ .NOREPLACE = noreplace });
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        .EXIST => error.PathAlreadyExists,
+        .XDEV => error.RenameAcrossMountPoints,
+        .NOENT => error.SourceNotFound,
+        .NOTEMPTY => error.DirNotEmpty,
+        .ISDIR => error.IsDir,
+        .NOTDIR => error.NotDir,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
+/// EXDEV fallback (review finding 20): `renameat2` cannot move a dirent between filesystems, and
+/// this server's own scratch roots span tmpfs (the harness scratchpad) and ext4 (`~/.cache/enix`,
+/// `.claude/tmp-agent`), so a cross-root move is not a hypothetical. Re-creates the entry at
+/// `to_abs` by content -- never following a symlink source into its target, matching `fs_rm`'s and
+/// `copyTree`'s own rule, and refusing the same special-file kinds `fs_cp` refuses (review finding
+/// 18) -- and removes the original ONLY once that copy has fully succeeded, so a failure partway
+/// through leaves the source intact rather than losing data.
+fn moveAcrossDevices(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8) !void {
+    const st = try Io.Dir.cwd().statFile(io, from_abs, .{ .follow_symlinks = false });
+    switch (st.kind) {
+        .directory => try copyTree(io, gpa, from_abs, to_abs),
+        .sym_link => try copySymlinkEntry(io, from_abs, to_abs),
+        .file => try Io.Dir.copyFileAbsolute(from_abs, to_abs, io, .{ .replace = false }),
+        else => return error.SpecialFileNotCopyable,
+    }
+    switch (st.kind) {
+        .directory => try Io.Dir.cwd().deleteTree(io, from_abs),
+        else => try Io.Dir.deleteFileAbsolute(io, from_abs),
+    }
+}
 
 pub fn mv(io: Io, gpa: Allocator, home: []const u8, args: MvArgs) !MvOutcome {
     if (!std.fs.path.isAbsolute(args.from))
@@ -420,11 +539,28 @@ pub fn mv(io: Io, gpa: Allocator, home: []const u8, args: MvArgs) !MvOutcome {
     if (!try existsNoFollow(io, resolved_from))
         return .{ .refused = try makeRefused(gpa, .source_not_found, "from", args.from, "no such file or directory") };
 
-    // POSIX rename() atomically replaces an existing destination and creates a fresh one
-    // otherwise, for either case -- the exists+overwrite check above has already refused the one
-    // case this wouldn't be safe for. Operates on the dirent, never following a symlink at either
-    // end, exactly matching fs_rm's own rule for free.
-    try Io.Dir.renameAbsolute(resolved_from, resolved_to, io);
+    if (args.overwrite and to_exists) {
+        // Review finding 20: plain POSIX `rename()` cannot atomically replace a destination of a
+        // DIFFERENT kind (a file onto a directory: EISDIR; a directory onto a file: ENOTDIR) or a
+        // non-empty directory (ENOTEMPTY). `overwrite=true` already means "replace whatever is
+        // there", so clearing the old `to` first (now that we know the new one is coming) is what
+        // DEFINES that case instead of leaving it a bare, kind-dependent Zig error.
+        try removeAny(io, resolved_to);
+    }
+
+    // `RENAME_NOREPLACE` unconditionally from here on (review finding 20): `to_exists` was either
+    // already false, or the destination was just cleared above -- either way `to_abs` should not
+    // exist right now, and NOREPLACE catches the residual race (another writer recreating it in
+    // between) as `error.PathAlreadyExists` rather than silently clobbering it.
+    renameViaSyscall(resolved_from, resolved_to, true) catch |e| switch (e) {
+        error.RenameAcrossMountPoints => moveAcrossDevices(io, gpa, resolved_from, resolved_to) catch |e2| switch (e2) {
+            error.SpecialFileNotCopyable => return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from is a FIFO, device node, or socket -- not movable across filesystems") },
+            else => |other| return other,
+        },
+        error.PathAlreadyExists => return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to was (re)created by another writer during this move") },
+        error.SourceNotFound => return .{ .refused = try makeRefused(gpa, .source_not_found, "from", args.from, "no such file or directory") },
+        else => |other| return other,
+    };
 
     const moved = try gpa.alloc(PathPair, 1);
     moved[0] = .{ .from = try gpa.dupe(u8, args.from), .to = try gpa.dupe(u8, args.to) };
@@ -488,6 +624,16 @@ fn setupTestEnv(gpa: Allocator, io: Io) !TestEnv {
 fn touchFile(io: Io, abs_path: []const u8) !void {
     var f = try Io.Dir.createFileAbsolute(io, abs_path, .{});
     f.close(io);
+}
+
+/// A FIFO at `abs_path`, for review finding 18's "refuses a special file" tests -- `Io.Dir` has no
+/// wrapper for `mknod(2)`, so this goes straight to the raw syscall.
+fn makeFifo(abs_path: []const u8) !void {
+    var buf = try std.posix.toPosixPath(abs_path);
+    switch (std.posix.errno(linux.mknod(&buf, linux.S.IFIFO | 0o600, 0))) {
+        .SUCCESS => {},
+        else => |e| return std.posix.unexpectedErrno(e),
+    }
 }
 
 fn expectRefused(outcome: anytype, reason: Refusal) !void {
@@ -616,6 +762,31 @@ test "fs_mkdir: a symlinked ancestor pointing outside every root is refused" {
     const outcome = try mkdir(io, gpa, env.home, .{ .path = via_link });
     try expectRefused(outcome, .outside_scratch_roots);
     freeRefused(gpa, outcome);
+}
+
+test "fs_mkdir: a missing intermediate directory without parents is its OWN refusal reason, not a reused not_empty_without_recursive (review finding 24)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const deep = try std.fs.path.join(gpa, &.{ env.root_a, "missing-parent", "leaf" });
+    defer gpa.free(deep);
+    const bad_outcome = try mkdir(io, gpa, env.home, .{ .path = deep, .parents = false });
+    try expectRefused(bad_outcome, .missing_parent_without_parents);
+    freeRefused(gpa, bad_outcome);
+
+    const good_outcome = try mkdir(io, gpa, env.home, .{ .path = deep, .parents = true });
+    switch (good_outcome) {
+        .ok => |o| {
+            for (o.created) |c| gpa.free(c);
+            gpa.free(o.created);
+        },
+        .refused => |r| {
+            r.deinit(gpa);
+            return error.TestUnexpectedResult;
+        },
+    }
 }
 
 test "fs_rm: a scratch root itself is refused; something inside it is removed" {
@@ -1028,6 +1199,228 @@ test "fs_mv: an existing `to` without overwrite is refused; with overwrite it re
     try testing.expect(!try existsNoFollow(io, src));
 }
 
+// ---- review findings 17-20 (fs_cp self-destroy/special-files/symlink-rewrite, fs_mv EXDEV/kinds)
+
+test "fs_cp: to == from is refused outright, never deleting the source (review finding 17)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const dir = try std.fs.path.join(gpa, &.{ env.root_a, "d" });
+    defer gpa.free(dir);
+    try Io.Dir.createDirAbsolute(io, dir, .default_dir);
+    const f = try std.fs.path.join(gpa, &.{ dir, "f.txt" });
+    defer gpa.free(f);
+    try touchFile(io, f);
+
+    // Before the fix: `removeAny(to)` deleted `dir` (== `from`) first, then `copyTree` failed to
+    // find a source that no longer existed -- the source was gone either way.
+    const outcome = try cp(io, gpa, env.home, .{ .from = dir, .to = dir, .recursive = true, .overwrite = true });
+    try expectRefused(outcome, .source_dest_overlap);
+    freeRefused(gpa, outcome);
+    try testing.expect(try existsNoFollow(io, f)); // untouched
+}
+
+test "fs_cp: to inside from is refused outright, never descending into its own growing copy (review finding 17)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const from = try std.fs.path.join(gpa, &.{ env.root_a, "a" });
+    defer gpa.free(from);
+    try Io.Dir.createDirAbsolute(io, from, .default_dir);
+    const to = try std.fs.path.join(gpa, &.{ from, "sub" });
+    defer gpa.free(to);
+
+    const outcome = try cp(io, gpa, env.home, .{ .from = from, .to = to, .recursive = true });
+    try expectRefused(outcome, .source_dest_overlap);
+    freeRefused(gpa, outcome);
+}
+
+test "fs_cp: refuses a FIFO instead of reading it as content (review finding 18)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const fifo = try std.fs.path.join(gpa, &.{ env.root_a, "fifo" });
+    defer gpa.free(fifo);
+    try makeFifo(fifo);
+
+    const to = try std.fs.path.join(gpa, &.{ env.root_b, "copy" });
+    defer gpa.free(to);
+    const outcome = try cp(io, gpa, env.home, .{ .from = fifo, .to = to });
+    try expectRefused(outcome, .special_file_not_copyable);
+    freeRefused(gpa, outcome);
+}
+
+test "fs_cp: a FIFO found while walking a recursive copy is refused too, leaving no half-applied destination (review finding 18)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const src = try std.fs.path.join(gpa, &.{ env.root_a, "srcdir" });
+    defer gpa.free(src);
+    try Io.Dir.createDirAbsolute(io, src, .default_dir);
+    const fifo = try std.fs.path.join(gpa, &.{ src, "fifo" });
+    defer gpa.free(fifo);
+    try makeFifo(fifo);
+
+    const to = try std.fs.path.join(gpa, &.{ env.root_b, "destdir" });
+    defer gpa.free(to);
+    const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true });
+    try expectRefused(outcome, .special_file_not_copyable);
+    freeRefused(gpa, outcome);
+    try testing.expect(!try existsNoFollow(io, to)); // no debris left behind
+}
+
+test "fs_cp: a RELATIVE symlink is copied verbatim, so it resolves inside the COPY, never back into the source (review finding 19)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const src = try std.fs.path.join(gpa, &.{ env.root_a, "srcdir" });
+    defer gpa.free(src);
+    try Io.Dir.createDirAbsolute(io, src, .default_dir);
+    const target = try std.fs.path.join(gpa, &.{ src, "real.txt" });
+    defer gpa.free(target);
+    try touchFile(io, target);
+    const link = try std.fs.path.join(gpa, &.{ src, "link.txt" });
+    defer gpa.free(link);
+    try Io.Dir.cwd().symLink(io, "real.txt", link, .{}); // a RELATIVE target (symLinkAbsolute asserts an absolute target)
+
+    const to = try std.fs.path.join(gpa, &.{ env.root_b, "destdir" });
+    defer gpa.free(to);
+    const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true });
+    switch (outcome) {
+        .ok => |o| {
+            for (o.copied) |e| {
+                gpa.free(e.from);
+                gpa.free(e.to);
+            }
+            gpa.free(o.copied);
+        },
+        .refused => |r| {
+            r.deinit(gpa);
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const copied_link = try std.fs.path.join(gpa, &.{ to, "link.txt" });
+    defer gpa.free(copied_link);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try Io.Dir.readLinkAbsolute(io, copied_link, &buf);
+    // Before the fix, this was rewritten into an ABSOLUTE path back at `src` (env.root_a/srcdir).
+    try testing.expectEqualStrings("real.txt", buf[0..n]);
+    // And it genuinely resolves inside the copy, not merely unchanged text.
+    const copied_target = try std.fs.path.join(gpa, &.{ to, "real.txt" });
+    defer gpa.free(copied_target);
+    try testing.expect(try existsNoFollow(io, copied_target));
+}
+
+test "moveAcrossDevices: recreates a directory by content and removes the original only after (review finding 20's EXDEV fallback mechanism)" {
+    // A real cross-filesystem EXDEV needs two actual separate mounts, which `testing.tmpDir`
+    // cannot provide -- exercised directly (white-box) to prove the fallback mechanism
+    // `renameViaSyscall`'s `error.RenameAcrossMountPoints` branch calls is itself correct.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+
+    const from = try std.fs.path.join(gpa, &.{ root_real, "from" });
+    defer gpa.free(from);
+    try Io.Dir.createDirAbsolute(io, from, .default_dir);
+    const inner = try std.fs.path.join(gpa, &.{ from, "x.txt" });
+    defer gpa.free(inner);
+    try touchFile(io, inner);
+
+    const to = try std.fs.path.join(gpa, &.{ root_real, "to" });
+    defer gpa.free(to);
+
+    try moveAcrossDevices(io, gpa, from, to);
+    try testing.expect(!try existsNoFollow(io, from));
+    const moved_inner = try std.fs.path.join(gpa, &.{ to, "x.txt" });
+    defer gpa.free(moved_inner);
+    try testing.expect(try existsNoFollow(io, moved_inner));
+}
+
+test "fs_mv: overwrite replaces across DIFFERENT kinds -- a directory replacing a file, and a file replacing a non-empty directory (review finding 20: plain rename() cannot do either)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    {
+        const src_dir = try std.fs.path.join(gpa, &.{ env.root_a, "srcdir" });
+        defer gpa.free(src_dir);
+        try Io.Dir.createDirAbsolute(io, src_dir, .default_dir);
+        const inner = try std.fs.path.join(gpa, &.{ src_dir, "x.txt" });
+        defer gpa.free(inner);
+        try touchFile(io, inner);
+
+        const to = try std.fs.path.join(gpa, &.{ env.root_b, "target1" });
+        defer gpa.free(to);
+        try touchFile(io, to); // an existing FILE at `to`
+
+        const outcome = try mv(io, gpa, env.home, .{ .from = src_dir, .to = to, .overwrite = true });
+        switch (outcome) {
+            .ok => |o| {
+                for (o.moved) |e| {
+                    gpa.free(e.from);
+                    gpa.free(e.to);
+                }
+                gpa.free(o.moved);
+            },
+            .refused => |r| {
+                r.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expect(!try existsNoFollow(io, src_dir));
+        const moved_inner = try std.fs.path.join(gpa, &.{ to, "x.txt" });
+        defer gpa.free(moved_inner);
+        try testing.expect(try existsNoFollow(io, moved_inner));
+    }
+
+    {
+        const src_file = try std.fs.path.join(gpa, &.{ env.root_a, "src2.txt" });
+        defer gpa.free(src_file);
+        try touchFile(io, src_file);
+
+        const to_dir = try std.fs.path.join(gpa, &.{ env.root_b, "target2" });
+        defer gpa.free(to_dir);
+        try Io.Dir.createDirAbsolute(io, to_dir, .default_dir);
+        const inner2 = try std.fs.path.join(gpa, &.{ to_dir, "y.txt" });
+        defer gpa.free(inner2);
+        try touchFile(io, inner2); // a NON-EMPTY directory at `to`
+
+        const outcome = try mv(io, gpa, env.home, .{ .from = src_file, .to = to_dir, .overwrite = true });
+        switch (outcome) {
+            .ok => |o| {
+                for (o.moved) |e| {
+                    gpa.free(e.from);
+                    gpa.free(e.to);
+                }
+                gpa.free(o.moved);
+            },
+            .refused => |r| {
+                r.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expect(!try existsNoFollow(io, src_file));
+        const st = try Io.Dir.cwd().statFile(io, to_dir, .{ .follow_symlinks = false });
+        try testing.expect(st.kind == .file); // `to_dir` is now the moved FILE, not a directory
+    }
+}
+
 // ---- tool table (schema-derivation input for the future MCP server) --------------------------
 
 pub const ToolField = struct {
@@ -1095,6 +1488,34 @@ pub const tool_table = [_]ToolSpec{
         },
     },
 };
+
+test "tool_table: field names and requiredness match each verb's actual Args struct (review finding 24 -- tool_table hand-copies the Args structs with no test comparing them)" {
+    const Case = struct { name: []const u8, Args: type };
+    const cases = [_]Case{
+        .{ .name = "fs_mkdir", .Args = MkdirArgs },
+        .{ .name = "fs_rm", .Args = RmArgs },
+        .{ .name = "fs_cp", .Args = CpArgs },
+        .{ .name = "fs_mv", .Args = MvArgs },
+    };
+    inline for (cases) |case| {
+        var spec: ?ToolSpec = null;
+        for (tool_table) |s| {
+            if (std.mem.eql(u8, s.name, case.name)) spec = s;
+        }
+        const found = spec orelse return error.ToolNotFoundInTable;
+        const struct_fields = std.meta.fields(case.Args);
+        try testing.expectEqual(struct_fields.len, found.fields.len);
+        inline for (struct_fields, found.fields) |sf, tf| {
+            try testing.expectEqualStrings(sf.name, tf.name);
+            // A field with a default value in the real Args struct is optional over MCP; one with
+            // none is required -- `edt_*`'s own rule (docs/server.md "edt": "a field without a
+            // default is required"), applied here so a new struct field can't silently drift from
+            // `tool_table`'s hand-copied `required` flag.
+            const has_default = sf.default_value_ptr != null;
+            try testing.expectEqual(!has_default, tf.required);
+        }
+    }
+}
 
 test "tool_table: one entry per scratch-fs verb, matching docs/server.md's table" {
     try testing.expectEqual(@as(usize, 4), tool_table.len);

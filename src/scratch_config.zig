@@ -19,13 +19,14 @@
 //!     "no implicit env, no cwd dependency" rule (`docs/server.md`, "Paths") and making the host
 //!     config path fully test-injectable.
 //!
-//! One documented gap: `docs/server.md` says the host config's scratch roots carry "the glob
-//! segments design.md defines" (e.g. `/tmp/claude-*/*/*/scratchpad`) so one entry matches every
-//! session's scratchpad. This module treats every configured root -- host or project -- as a
-//! LITERAL absolute path; no segment-glob matching is implemented. Untested and unimplemented, not
-//! silently wrong: a literal entry works exactly as configured, and a wildcard entry simply never
-//! matches, which is a visible under-allow (an fs call refused that a fuller config module would
-//! have permitted), never a silent over-allow.
+//! **Glob-segment host scratch roots (`docs/server.md`'s "the glob segments design.md defines",
+//! e.g. `/tmp/claude-*/*/*/scratchpad`) ARE supported** -- this module does no glob matching
+//! itself (every root read here, host or project, passes through unchanged, `*` and all), but
+//! `roots.containingRoot` (moved there 01M2JCA4H, alongside the rest of the containment
+//! primitives) treats a `*`-bearing root as a glob-segment pattern rather than a literal path. This
+//! comment previously said glob roots were unimplemented; that stopped being true once
+//! `containingRoot` gained that support (2f160d9) and this module was never updated to say so --
+//! see `scratch.zig`'s own glob-segment tests for the matching behavior in action.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
