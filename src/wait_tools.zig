@@ -107,40 +107,41 @@ const max_scan_bytes_per_eval: u64 = 16 << 20;
 /// no newlines cannot grow the carried partial line without bound.
 pub const max_line_bytes: usize = 1 << 20;
 
-// ---- args shapes (JSON-schema-compatible: no tagged unions -- `mcp.schemaFor` cannot derive a
-// schema for one, so `from` and each condition are plain structs with an explicit `kind` field) ---
+// ---- args shapes: tagged unions, so each condition's own required fields are required in its schema
+// docs/server.md's notation is the wire form `mcp` gives a union: `{"file_line": {...}}`, `from:
+// "start" | "end" | {"offset": N}`, `{"any_of": [{"process_exits": {...}}, ...]}`.
 
-pub const FileLineFrom = struct {
-    kind: enum { start, end, offset },
-    /// Meaningful only when `kind == .offset`.
-    offset: u64 = 0,
+pub const FileLineFrom = union(enum) { start, end, offset: u64 };
+
+pub const ProcessExits = struct { pid: i32, start_time: ?u64 = null };
+
+pub const FileExists = struct { path: []const u8 };
+
+pub const FileLine = struct {
+    path: []const u8,
+    /// Exactly one of `contains` and `regex` (refused in `buildCond` otherwise).
+    contains: ?[]const u8 = null,
+    regex: ?[]const u8 = null,
+    from: FileLineFrom,
 };
-
-const BaseKind = enum { process_exits, file_exists, file_line };
 
 /// `any_of`'s members: "a list of the above" (docs/server.md) -- the three conditions listed BEFORE
 /// `any_of` in that table, not `any_of` itself, so this type is deliberately non-recursive: a
-/// self-referential `members: []const WaitCondition` would make `mcp.schemaFor`'s comptime schema
+/// self-referential `any_of: []const WaitCondition` would make `mcp.schemaFor`'s comptime schema
 /// derivation recurse forever trying to describe its own member type.
-pub const AnyOfMember = struct {
-    kind: BaseKind,
-    pid: ?i32 = null,
-    start_time: ?u64 = null,
-    path: ?[]const u8 = null,
-    contains: ?[]const u8 = null,
-    regex: ?[]const u8 = null,
-    from: ?FileLineFrom = null,
+pub const AnyOfMember = union(enum) {
+    process_exits: ProcessExits,
+    file_exists: FileExists,
+    file_line: FileLine,
 };
 
-pub const WaitCondition = struct {
-    kind: enum { process_exits, file_exists, file_line, any_of },
-    pid: ?i32 = null,
-    start_time: ?u64 = null,
-    path: ?[]const u8 = null,
-    contains: ?[]const u8 = null,
-    regex: ?[]const u8 = null,
-    from: ?FileLineFrom = null,
-    members: []const AnyOfMember = &.{},
+const BaseKind = std.meta.Tag(AnyOfMember);
+
+pub const WaitCondition = union(enum) {
+    process_exits: ProcessExits,
+    file_exists: FileExists,
+    file_line: FileLine,
+    any_of: []const AnyOfMember,
 };
 
 pub const WaitArgs = struct {
@@ -264,36 +265,17 @@ const Watcher = struct {
     }
 };
 
-fn kindName(kind: BaseKind) []const u8 {
-    return switch (kind) {
-        .process_exits => "process_exits",
-        .file_exists => "file_exists",
-        .file_line => "file_line",
-    };
-}
-
 const BuildResult = union(enum) { ok: Cond, refused: []const u8 };
 
-fn buildCond(
-    gpa: Allocator,
-    io: Io,
-    watcher: *Watcher,
-    kind: BaseKind,
-    pid: ?i32,
-    start_time: ?u64,
-    path: ?[]const u8,
-    contains: ?[]const u8,
-    regex_pat: ?[]const u8,
-    from: ?FileLineFrom,
-) !BuildResult {
-    switch (kind) {
-        .process_exits => {
-            const p = pid orelse return .{ .refused = "process_exits requires `pid`" };
+fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !BuildResult {
+    switch (member) {
+        .process_exits => |pe| {
+            const p = pe.pid;
             const fd = proc.openPidfd(p) catch |e| switch (e) {
                 error.NoSuchProcess => return .{ .refused = "refused: no such process; it may already have exited" },
                 else => return e,
             };
-            if (start_time) |want| {
+            if (pe.start_time) |want| {
                 const actual = proc.startTime(gpa, io, p) orelse {
                     _ = std.os.linux.close(fd);
                     return .{ .refused = "refused: no such process" };
@@ -305,22 +287,19 @@ fn buildCond(
             }
             return .{ .ok = .{ .kind = .process_exits, .pid = p, .pidfd = fd } };
         },
-        .file_exists => {
-            const p = path orelse return .{ .refused = "file_exists requires `path`" };
+        .file_exists => |fe| {
+            const p = fe.path;
             if (!std.fs.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
             const wd = watcher.add(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO);
             return .{ .ok = .{ .kind = .file_exists, .path = p, .wd = wd } };
         },
-        .file_line => {
-            const p = path orelse return .{ .refused = "file_line requires `path`" };
+        .file_line => |fl| {
+            const p = fl.path;
             if (!std.fs.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
-            const has_contains = contains != null;
-            const has_regex = regex_pat != null;
-            if (has_contains == has_regex) return .{ .refused = "file_line requires exactly one of `contains` or `regex`" };
-            const from_spec = from orelse return .{ .refused = "file_line requires `from`" };
+            if ((fl.contains != null) == (fl.regex != null)) return .{ .refused = "file_line requires exactly one of `contains` or `regex`" };
 
             var compiled: ?rx.Regex = null;
-            if (regex_pat) |pat| {
+            if (fl.regex) |pat| {
                 compiled = rx.compile(gpa, pat) catch |e| switch (e) {
                     error.OutOfMemory => return e,
                     else => return .{ .refused = "refused: invalid regex -- edt's regex subset refuses groups, alternation and {m,n} rather than mis-parse them" },
@@ -329,13 +308,13 @@ fn buildCond(
             // The inode is recorded now, with `from: end`'s size, so a replacement of the file
             // before the first evaluation is still noticed.
             const st: ?Io.File.Stat = Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = true }) catch null;
-            const start_offset: u64 = switch (from_spec.kind) {
+            const start_offset: u64 = switch (fl.from) {
                 .start => 0,
-                .offset => from_spec.offset,
+                .offset => |off| off,
                 .end => if (st) |s| s.size else 0,
             };
             const wd = watcher.add(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE);
-            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = contains, .regex = compiled, .scan_pos = start_offset, .inode = if (st) |s| s.inode else null, .wd = wd } };
+            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = fl.contains, .regex = compiled, .scan_pos = start_offset, .inode = if (st) |s| s.inode else null, .wd = wd } };
         },
     }
 }
@@ -451,38 +430,36 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         entries.deinit(gpa);
     }
 
-    switch (args.condition.kind) {
-        .any_of => {
-            if (args.condition.members.len == 0) return .{ .refused = refused("any_of requires at least one member") };
-            if (args.condition.members.len > max_any_of_members) return .{ .refused = refused("any_of accepts at most 16 members") };
-            for (args.condition.members) |m| {
-                const built = try buildCond(gpa, io, &watcher, m.kind, m.pid, m.start_time, m.path, m.contains, m.regex, m.from);
-                switch (built) {
-                    .refused => |txt| {
-                        for (entries.items) |*e| e.cond.deinit(gpa);
-                        entries.deinit(gpa);
-                        return .{ .refused = refused(txt) };
-                    },
-                    .ok => |c| try entries.append(gpa, .{ .name = kindName(m.kind), .cond = c }),
-                }
-            }
+    // A lone condition is a one-member list, so every condition is built the same way.
+    var single: [1]AnyOfMember = undefined;
+    const members: []const AnyOfMember = switch (args.condition) {
+        .any_of => |list| blk: {
+            if (list.len == 0) return .{ .refused = refused("any_of requires at least one member") };
+            if (list.len > max_any_of_members) return .{ .refused = refused("any_of accepts at most 16 members") };
+            break :blk list;
         },
-        .process_exits, .file_exists, .file_line => {
-            const base: BaseKind = switch (args.condition.kind) {
-                .process_exits => .process_exits,
-                .file_exists => .file_exists,
-                .file_line => .file_line,
-                .any_of => unreachable,
-            };
-            const built = try buildCond(gpa, io, &watcher, base, args.condition.pid, args.condition.start_time, args.condition.path, args.condition.contains, args.condition.regex, args.condition.from);
-            switch (built) {
-                .refused => |txt| {
-                    entries.deinit(gpa);
-                    return .{ .refused = refused(txt) };
-                },
-                .ok => |c| try entries.append(gpa, .{ .name = kindName(base), .cond = c }),
-            }
+        .process_exits => |pe| blk: {
+            single[0] = .{ .process_exits = pe };
+            break :blk &single;
         },
+        .file_exists => |fe| blk: {
+            single[0] = .{ .file_exists = fe };
+            break :blk &single;
+        },
+        .file_line => |fl| blk: {
+            single[0] = .{ .file_line = fl };
+            break :blk &single;
+        },
+    };
+    for (members) |m| {
+        switch (try buildCond(gpa, io, &watcher, m)) {
+            .refused => |txt| {
+                for (entries.items) |*e| e.cond.deinit(gpa);
+                entries.deinit(gpa);
+                return .{ .refused = refused(txt) };
+            },
+            .ok => |c| try entries.append(gpa, .{ .name = @tagName(m), .cond = c }),
+        }
     }
     const owned = try entries.toOwnedSlice(gpa);
     defer freeEntries(gpa, owned);
@@ -647,7 +624,7 @@ test "wait: process_exits on a pid that never existed is a REFUSAL, not an insta
     const arena = arena_state.allocator();
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .process_exits, .pid = 2_000_000_000 },
+        .condition = .{ .process_exits = .{ .pid = 2_000_000_000 } },
         .timeout_s = 0.2,
     }, null);
     try testing.expect(result == .refused);
@@ -664,7 +641,7 @@ test "wait: process_exits returns satisfied when the process exits before the bo
     const pid = child.id.?;
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .process_exits, .pid = pid },
+        .condition = .{ .process_exits = .{ .pid = pid } },
         .timeout_s = 1.5,
     }, null);
     try testing.expect(result == .ok);
@@ -687,7 +664,7 @@ test "wait: process_exits times out (data, not an error) when the process outliv
     const pid = child.id.?;
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .process_exits, .pid = pid },
+        .condition = .{ .process_exits = .{ .pid = pid } },
         .timeout_s = 0.2,
     }, null);
     try testing.expect(result == .ok);
@@ -711,7 +688,7 @@ test "wait: file_exists is satisfied once the file appears" {
 
     // Not there yet: a short wait times out.
     const not_yet = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_exists, .path = file_path },
+        .condition = .{ .file_exists = .{ .path = file_path } },
         .timeout_s = 0.15,
     }, null);
     try testing.expect(not_yet == .ok);
@@ -719,7 +696,7 @@ test "wait: file_exists is satisfied once the file appears" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = "marker", .data = "x" });
     const now_there = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_exists, .path = file_path },
+        .condition = .{ .file_exists = .{ .path = file_path } },
         .timeout_s = 1.0,
     }, null);
     try testing.expect(now_there == .ok);
@@ -742,14 +719,14 @@ test "wait: file_line honours from:end -- a line already in the file does not sa
     defer gpa.free(file_path);
 
     const from_end = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .end } },
+        .condition = .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .end } },
         .timeout_s = 0.2,
     }, null);
     try testing.expect(from_end == .ok);
     try testing.expect(from_end.ok.timed_out); // the stale line must NOT satisfy it
 
     const from_start = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
         .timeout_s = 1.0,
     }, null);
     try testing.expect(from_start == .ok);
@@ -772,7 +749,7 @@ test "wait: file_line's observed.offset handoff means a second wait never re-rea
     defer gpa.free(file_path);
 
     const first = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .contains = "hello", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = file_path, .contains = "hello", .from = .start } },
         .timeout_s = 1.0,
     }, null);
     try testing.expect(first == .ok);
@@ -782,7 +759,7 @@ test "wait: file_line's observed.offset handoff means a second wait never re-rea
 
     // Second wait, passed that exact offset, on the SAME unchanged file: must NOT re-match.
     const second = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .contains = "hello", .from = .{ .kind = .offset, .offset = off } },
+        .condition = .{ .file_line = .{ .path = file_path, .contains = "hello", .from = .{ .offset = off } } },
         .timeout_s = 0.2,
     }, null);
     try testing.expect(second == .ok);
@@ -808,13 +785,10 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
     const pid = child.id.?;
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{
-            .kind = .any_of,
-            .members = &.{
-                .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
-                .{ .kind = .process_exits, .pid = pid },
-            },
-        },
+        .condition = .{ .any_of = &.{
+            .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
+            .{ .process_exits = .{ .pid = pid } },
+        } },
         .timeout_s = 1.5,
     }, null);
     try testing.expect(result == .ok);
@@ -844,13 +818,10 @@ test "wait: any_of returns via file_line when the write wins the race" {
     const pid = child.id.?;
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{
-            .kind = .any_of,
-            .members = &.{
-                .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
-                .{ .kind = .process_exits, .pid = pid },
-            },
-        },
+        .condition = .{ .any_of = &.{
+            .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
+            .{ .process_exits = .{ .pid = pid } },
+        } },
         .timeout_s = 1.0,
     }, null);
     try testing.expect(result == .ok);
@@ -867,13 +838,13 @@ test "wait: refuses timeout_s beyond the 900s cap, and a negative timeout_s" {
     const arena = arena_state.allocator();
 
     const too_long = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_exists, .path = "/nonexistent-xyz" },
+        .condition = .{ .file_exists = .{ .path = "/nonexistent-xyz" } },
         .timeout_s = 901,
     }, null);
     try testing.expect(too_long == .refused);
 
     const negative = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_exists, .path = "/nonexistent-xyz" },
+        .condition = .{ .file_exists = .{ .path = "/nonexistent-xyz" } },
         .timeout_s = -1,
     }, null);
     try testing.expect(negative == .refused);
@@ -887,22 +858,79 @@ test "wait: file_line refuses a relative path, and requiring exactly one of cont
     const arena = arena_state.allocator();
 
     const rel = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = "relative.txt", .contains = "x", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = "relative.txt", .contains = "x", .from = .start } },
         .timeout_s = 0.1,
     }, null);
     try testing.expect(rel == .refused);
 
     const neither = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = "/tmp/x", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = "/tmp/x", .from = .start } },
         .timeout_s = 0.1,
     }, null);
     try testing.expect(neither == .refused);
 
     const both = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = "/tmp/x", .contains = "a", .regex = "b", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = "/tmp/x", .contains = "a", .regex = "b", .from = .start } },
         .timeout_s = 0.1,
     }, null);
     try testing.expect(both == .refused);
+}
+
+test "wait args on the wire: each condition's own fields are required by the schema AND the parser (pid, path, from), in docs/server.md's notation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The schema: `condition` is a oneOf, and each payload requires exactly its own condition's
+    // fields -- a flat struct of every condition's fields could only advertise them all optional.
+    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool_table[0].schema, .{});
+    const forms = schema.object.get("properties").?.object.get("condition").?.object.get("oneOf").?.array.items;
+    const Want = struct { tag: []const u8, required: []const []const u8 };
+    const wants = [_]Want{
+        .{ .tag = "process_exits", .required = &.{"pid"} },
+        .{ .tag = "file_exists", .required = &.{"path"} },
+        .{ .tag = "file_line", .required = &.{ "path", "from" } },
+    };
+    for (wants, forms[0..3]) |want, form| {
+        const payload = form.object.get("properties").?.object.get(want.tag).?.object;
+        const req = payload.get("required").?.array.items;
+        try testing.expectEqual(want.required.len, req.len);
+        for (want.required, req) |w, r| try testing.expectEqualStrings(w, r.string);
+    }
+
+    const Case = struct { json: []const u8, err: []const u8 };
+    const refusals = [_]Case{
+        .{ .json = "{\"condition\":{\"process_exits\":{}},\"timeout_s\":1}", .err = "condition.process_exits.pid: missing required field" },
+        .{ .json = "{\"condition\":{\"file_line\":{\"path\":\"/x\",\"contains\":\"a\"}},\"timeout_s\":1}", .err = "condition.file_line.from: missing required field" },
+        .{ .json = "{\"condition\":{\"kind\":\"file_exists\",\"path\":\"/x\"},\"timeout_s\":1}", .err = "condition: expected exactly one variant key, one of \"process_exits\", \"file_exists\", \"file_line\", \"any_of\", got 2 keys" },
+        .{ .json = "{\"condition\":{\"file_line\":{\"path\":\"/x\",\"contains\":\"a\",\"from\":{\"kind\":\"end\"}}},\"timeout_s\":1}", .err = "condition.file_line.from.kind: unknown variant tag; expected one of \"offset\"" },
+        .{ .json = "{\"condition\":{\"any_of\":[{\"any_of\":[]}]},\"timeout_s\":1}", .err = "condition.any_of[0].any_of: unknown variant tag; expected one of \"process_exits\", \"file_exists\", \"file_line\"" },
+    };
+    for (refusals) |c| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, c.json, .{});
+        switch (try mcp.parseArgsStrict(WaitArgs, arena, v)) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |msg| try testing.expectEqualStrings(c.err, msg),
+        }
+    }
+
+    // Paired positive: every form at once.
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"condition\":{\"any_of\":[{\"file_line\":{\"path\":\"/x\",\"regex\":\"a\",\"from\":{\"offset\":3}}},{\"file_exists\":{\"path\":\"/y\"}},{\"process_exits\":{\"pid\":1,\"start_time\":null}}]},\"timeout_s\":1}", .{});
+    const args = switch (try mcp.parseArgsStrict(WaitArgs, arena, v)) {
+        .ok => |a| a,
+        .err => |msg| {
+            std.debug.print("unexpected refusal: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    };
+    const members = args.condition.any_of;
+    try testing.expectEqual(@as(usize, 3), members.len);
+    try testing.expectEqual(@as(u64, 3), members[0].file_line.from.offset);
+    try testing.expectEqualStrings("a", members[0].file_line.regex.?);
+    try testing.expectEqualStrings("/y", members[1].file_exists.path);
+    try testing.expectEqual(@as(i32, 1), members[2].process_exits.pid);
+    const end = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"condition\":{\"file_line\":{\"path\":\"/x\",\"contains\":\"a\",\"from\":\"end\"}},\"timeout_s\":1}", .{});
+    try testing.expect((try mcp.parseArgsStrict(WaitArgs, arena, end)).ok.condition.file_line.from == .end);
 }
 
 test "wait: file_line with edt's regex subset matches, and an unsupported pattern is refused" {
@@ -921,14 +949,14 @@ test "wait: file_line with edt's regex subset matches, and an unsupported patter
     defer gpa.free(file_path);
 
     const matched = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .regex = "count=[0-9]+", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = file_path, .regex = "count=[0-9]+", .from = .start } },
         .timeout_s = 1.0,
     }, null);
     try testing.expect(matched == .ok);
     try testing.expect(matched.ok.satisfied);
 
     const bad_pattern = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .regex = "(grouped)+", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = file_path, .regex = "(grouped)+", .from = .start } },
         .timeout_s = 0.1,
     }, null);
     try testing.expect(bad_pattern == .refused);
@@ -942,7 +970,7 @@ test "wait: any_of requires at least one member" {
     const arena = arena_state.allocator();
 
     const r = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .any_of, .members = &.{} },
+        .condition = .{ .any_of = &.{} },
         .timeout_s = 0.1,
     }, null);
     try testing.expect(r == .refused);
@@ -974,7 +1002,7 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     defer _ = writer.kill(io);
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
         .timeout_s = 5.0,
     }, null);
     try testing.expect(result == .ok);
@@ -1004,7 +1032,7 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     defer _ = writer.kill(io);
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_exists, .path = file_path },
+        .condition = .{ .file_exists = .{ .path = file_path } },
         .timeout_s = 5.0,
     }, null);
     try testing.expect(result == .ok);
@@ -1039,13 +1067,10 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
     defer _ = writer.kill(io);
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{
-            .kind = .any_of,
-            .members = &.{
-                .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
-                .{ .kind = .process_exits, .pid = pid },
-            },
-        },
+        .condition = .{ .any_of = &.{
+            .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
+            .{ .process_exits = .{ .pid = pid } },
+        } },
         .timeout_s = 3.0,
     }, null);
     try testing.expect(result == .ok);
@@ -1082,7 +1107,7 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     defer _ = writer.kill(io);
 
     const result = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_line, .path = file_path, .contains = "PASS", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
         .timeout_s = 5.0,
     }, null);
     try testing.expect(result == .ok);
@@ -1134,7 +1159,7 @@ test "wait: file_line sees a line appended past 64 MiB -- no whole-file cap (A25
     }
 
     var t: WaitThread = .{ .args = .{
-        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .end } },
+        .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .end } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
@@ -1166,7 +1191,7 @@ test "wait: file_line after a truncate-and-rewrite sees the new content from byt
     try tmp.dir.writeFile(io, .{ .sub_path = "gate.log", .data = "previous run line one\nprevious run PASS\nprevious run line three\n" });
 
     var t: WaitThread = .{ .args = .{
-        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .end } },
+        .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .end } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
@@ -1193,7 +1218,7 @@ test "wait: file_line on a file replaced by rename (a new inode, LONGER than the
     try tmp.dir.writeFile(io, .{ .sub_path = "run.log", .data = "old\n" });
 
     var t: WaitThread = .{ .args = .{
-        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .end } },
+        .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .end } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
@@ -1221,7 +1246,7 @@ test "wait: file_line joins a line written in two pieces, and only a complete li
     try tmp.dir.writeFile(io, .{ .sub_path = "pieces.log", .data = "first\nPA" });
 
     var t: WaitThread = .{ .args = .{
-        .condition = .{ .kind = .file_line, .path = path, .contains = "PASS", .from = .{ .kind = .start } },
+        .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .start } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
@@ -1274,12 +1299,12 @@ test "wait: an any_of of several file conditions holds ONE inotify instance, not
         const rel = try std.fmt.allocPrint(gpa, "d{d}/ready", .{i});
         defer gpa.free(rel);
         paths[i] = try tmpPath(gpa, io, &tmp, rel);
-        members[i] = .{ .kind = if (i % 2 == 0) .file_exists else .file_line, .path = paths[i], .contains = if (i % 2 == 0) null else "PASS", .from = if (i % 2 == 0) null else .{ .kind = .start } };
+        members[i] = if (i % 2 == 0) .{ .file_exists = .{ .path = paths[i] } } else .{ .file_line = .{ .path = paths[i], .contains = "PASS", .from = .start } };
     }
     defer for (paths) |p| gpa.free(p);
 
     const before = try countInotifyInstances(io);
-    var t: WaitThread = .{ .args = .{ .condition = .{ .kind = .any_of, .members = &members }, .timeout_s = 10 }, .arena_state = .init(gpa) };
+    var t: WaitThread = .{ .args = .{ .condition = .{ .any_of = &members }, .timeout_s = 10 }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
     const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
     try Io.sleep(io, .fromMilliseconds(300), .awake);
@@ -1310,13 +1335,13 @@ test "wait: any_of accepts max_any_of_members members and refuses one more (A26)
     defer gpa.free(path);
 
     var members: [max_any_of_members + 1]AnyOfMember = undefined;
-    for (&members) |*m| m.* = .{ .kind = .file_exists, .path = path };
+    for (&members) |*m| m.* = .{ .file_exists = .{ .path = path } };
 
-    const at_cap = try wait(gpa, io, arena, .{ .condition = .{ .kind = .any_of, .members = members[0..max_any_of_members] }, .timeout_s = 1 }, null);
+    const at_cap = try wait(gpa, io, arena, .{ .condition = .{ .any_of = members[0..max_any_of_members] }, .timeout_s = 1 }, null);
     try testing.expect(at_cap == .ok);
     try testing.expect(at_cap.ok.satisfied);
 
-    const over = try wait(gpa, io, arena, .{ .condition = .{ .kind = .any_of, .members = &members }, .timeout_s = 1 }, null);
+    const over = try wait(gpa, io, arena, .{ .condition = .{ .any_of = &members }, .timeout_s = 1 }, null);
     try testing.expect(over == .refused);
 }
 
@@ -1338,7 +1363,7 @@ test "wait: a requested cancellation ends the wait promptly with cancelled=true,
     var requested: mcp.Cancel = .{};
     requested.state.store(.stop, .release);
     const cut = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_exists, .path = never },
+        .condition = .{ .file_exists = .{ .path = never } },
         .timeout_s = 30,
     }, &requested);
     try testing.expect(cut == .ok);
@@ -1350,7 +1375,7 @@ test "wait: a requested cancellation ends the wait promptly with cancelled=true,
     // Not requested: the same condition runs to its (short) bound and reports a timeout instead.
     var idle: mcp.Cancel = .{};
     const bounded = try wait(gpa, io, arena, .{
-        .condition = .{ .kind = .file_exists, .path = never },
+        .condition = .{ .file_exists = .{ .path = never } },
         .timeout_s = 0.3,
     }, &idle);
     try testing.expect(bounded == .ok);
