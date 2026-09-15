@@ -290,13 +290,13 @@ pub fn main(init: std.process.Init) !void {
     // the call's one target (never alongside `--glob`), else the process cwd -- see the discovery
     // helpers above.
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd_abs_raw = cwd.realPath(io, &cwd_buf) catch |err| {
+    const cwd_abs_n = cwd.realPath(io, &cwd_buf) catch |err| {
         const m = try std.fmt.bufPrint(&line, "edt: cannot resolve the current directory: {s}\n", .{@errorName(err)});
         try err_out.writeAll(m);
         try err_out.flush();
         std.process.exit(2);
     };
-    const cwd_abs = try gpa.dupe(u8, cwd_abs_raw);
+    const cwd_abs = try gpa.dupe(u8, cwd_buf[0..cwd_abs_n]);
     const single_file = if (f_glob == null) f_file else null;
     const call_root_abs = try resolveCallRoot(gpa, cwd_abs, single_file);
     const extra_excludes = try loadExtraExcludes(io, gpa, err_out, call_root_abs);
