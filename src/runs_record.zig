@@ -10,7 +10,10 @@
 //!
 //! Layout, every file written atomically or append-only:
 //!   run.json      -- immutable once written: argv, cwd, an env-name summary (not values -- see
-//!                     `StartOptions.env`), created_ms, repo_key, format_version.
+//!                     `StartOptions.env`), created_ms, repo_key, format_version. Its strings are
+//!                     the caller's and the OS's EXACT bytes, base64 with a discriminator beside
+//!                     them when they are not valid UTF-8 (`encoding_suffix`); every other record
+//!                     here is text-free, which `writeJsonFileAtomic` enforces.
 //!   lock          -- the flock target. Held exclusively by the shim for the run's whole life;
 //!                     see `runs_shim.zig` for why this -- not a pid -- is the liveness signal.
 //!   events.jsonl  -- append-only, one JSON object per line, monotonic `seq` (`runs_record.Event`).
@@ -120,8 +123,10 @@ pub fn readCancelRequest(allocator: Allocator, io: Io, dir: Io.Dir) !?CancelRequ
     return readSmallJson(CancelRequest, allocator, io, dir, "cancel.json");
 }
 
-/// `T` holds no strings, so the parsed value is copied out and the parse freed here.
+/// `T` holds no strings (`assertTextFree`), so the parsed value is copied out and the parse freed
+/// here -- and no field of it can be `Stringify`'s integer array on the way in.
 fn readSmallJson(comptime T: type, allocator: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8) !?T {
+    comptime assertTextFree(T);
     const text = dir.readFileAlloc(io, sub_path, allocator, .limited(1 << 16)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
@@ -181,17 +186,17 @@ fn nowMs(io: Io) i64 {
     return Io.Timestamp.now(io, .real).toMilliseconds();
 }
 
-fn writeJsonFileAlloc(allocator: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, value: anytype) !void {
-    const bytes = try std.json.Stringify.valueAlloc(allocator, value, .{});
-    defer allocator.free(bytes);
-    var f = try dir.createFile(io, sub_path, .{});
-    defer f.close(io);
-    try f.writeStreamingAll(io, bytes);
-}
-
 /// Atomically materializes `value` as JSON at `sub_path` (temp file + rename): the shape
 /// `exit.json` needs, since a reader must never observe a half-written file.
+///
+/// Only for a record that carries NO text -- `ExitInfo`, `ProcessIdentity`, `CancelRequest`, whose
+/// fields are integers, enums and bools. `assertTextFree` makes that structural: a string field
+/// added to one of them would reach `std.json.Stringify`, which writes bytes that are not valid
+/// UTF-8 as an ARRAY OF INTEGERS that the matching `parseFromSlice` cannot read back into a
+/// `[]const u8` -- the whole record silently lost. That is the defect `run.json` carried
+/// (`encodeRunRecord`); the compile error points a future field at the codec instead.
 pub fn writeJsonFileAtomic(allocator: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, value: anytype) !void {
+    comptime assertTextFree(@TypeOf(value));
     const bytes = try std.json.Stringify.valueAlloc(allocator, value, .{});
     defer allocator.free(bytes);
     var af = try dir.createFileAtomic(io, sub_path, .{ .replace = false });
@@ -200,12 +205,198 @@ pub fn writeJsonFileAtomic(allocator: Allocator, io: Io, dir: Io.Dir, sub_path: 
     try af.link(io);
 }
 
+/// The key beside a string field that says how its bytes are carried: `"<field>_encoding"`, present
+/// only when that field needed base64.
+///
+/// **An on-disk record carries its EXACT BYTES, never U+FFFD.** This is the deliberate OPPOSITE of
+/// the results contract (docs/server.md, "Every string in a result is valid UTF-8"): a result is
+/// read by a person or a model, so an unreadable byte is replaced by U+FFFD and the record says
+/// `lossy: true`; a run record is read back by this module's own parser and by another program
+/// (Enix's `enixdev`) and DRIVES behaviour -- the run's cwd is the tree a gate's verdicts are
+/// attributed to -- so the same rewrite would silently change what the record SAYS, and no
+/// `lossy` flag can undo it. Refusing is not the alternative either: a path or an argv the OS
+/// handed us is not an error.
+///
+/// The spelling is fixed by the format, not by an import: Enix's `tools/enixdev/supervise.zig`
+/// writes and reads its own sidecar under exactly this rule (`encodeRunMeta`/`decodeRunMeta`,
+/// tracker 01M2KK69F) and reads these files through `readRunRecord`.
+pub const encoding_suffix = "_encoding";
+
+/// The one encoding a discriminator can name; standard RFC 4648 s4 (padded, not URL-safe), the same
+/// `base64` `mcp.Encoding` spells on the wire. Anything else -- absent, null, non-string, a
+/// spelling this build does not know -- reads as utf8.
+pub const base64_discriminator = "base64";
+
+fn base64Encode(allocator: Allocator, bytes: []const u8) ![]const u8 {
+    const enc = std.base64.standard.Encoder;
+    const buf = try allocator.alloc(u8, enc.calcSize(bytes.len));
+    return enc.encode(buf, bytes);
+}
+
+/// `rec` as the bytes `run.json` holds. A plain `std.json.Stringify` writes a string that is not
+/// valid UTF-8 as an ARRAY OF INTEGERS, which `decodeRunRecord` -- this record's only reader --
+/// cannot read back into a `[]const u8`, so a run whose argv, cwd, repo key or env name carried
+/// non-UTF-8 bytes lost its WHOLE record: `status`/`list` error on it and a consumer deriving a
+/// verdict from `cwd` silently sees nothing (tracker 01M2KN4JZ). Every string here is therefore
+/// carried as itself when it is valid UTF-8 and as base64 otherwise, with
+/// `"<field>_encoding": "base64"` beside it. A record whose strings are all valid UTF-8 is
+/// byte-for-byte what the plain `Stringify` wrote: no discriminator is emitted, and nothing already
+/// on disk changes shape.
+pub fn encodeRunRecord(allocator: Allocator, rec: RunRecord) ![]u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer };
+    try js.beginObject();
+    inline for (@typeInfo(RunRecord).@"struct".fields) |f| {
+        try js.objectField(f.name);
+        switch (f.type) {
+            []const u8, ?[]const u8 => {
+                const maybe: ?[]const u8 = @field(rec, f.name);
+                if (maybe) |s| {
+                    if (std.unicode.utf8ValidateSlice(s)) {
+                        try js.write(s);
+                    } else {
+                        try js.write(try base64Encode(scratch, s));
+                        try js.objectField(f.name ++ encoding_suffix);
+                        try js.write(base64_discriminator);
+                    }
+                } else try js.write(null);
+            },
+            []const []const u8 => {
+                // ONE discriminator for the whole list: a single non-UTF-8 element puts every
+                // element in base64, so the list reads back under one rule rather than a per-element
+                // sidecar array that could disagree with it in length.
+                var any_binary = false;
+                for (@field(rec, f.name)) |s| {
+                    if (!std.unicode.utf8ValidateSlice(s)) any_binary = true;
+                }
+                try js.beginArray();
+                for (@field(rec, f.name)) |s| try js.write(if (any_binary) try base64Encode(scratch, s) else s);
+                try js.endArray();
+                if (any_binary) {
+                    try js.objectField(f.name ++ encoding_suffix);
+                    try js.write(base64_discriminator);
+                }
+            },
+            u32, i64 => try js.write(@field(rec, f.name)),
+            // A new `RunRecord` field must state how its bytes travel, rather than silently falling
+            // back to the lossy default this codec exists to replace.
+            else => @compileError("RunRecord." ++ f.name ++ ": the byte-exact codec has no rule for " ++ @typeName(f.type)),
+        }
+    }
+    try js.endObject();
+    return out.toOwnedSlice();
+}
+
+/// Writes `run.json`. Not atomic: `start` creates the run directory and writes this file before the
+/// shim -- the only other party -- exists, so there is no reader to observe a partial write.
+pub fn writeRunRecord(allocator: Allocator, io: Io, dir: Io.Dir, rec: RunRecord) !void {
+    const bytes = try encodeRunRecord(allocator, rec);
+    defer allocator.free(bytes);
+    var f = try dir.createFile(io, "run.json", .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, bytes);
+}
+
 pub fn readRunRecord(allocator: Allocator, io: Io, dir: Io.Dir) !std.json.Parsed(RunRecord) {
     const text = try dir.readFileAlloc(io, "run.json", allocator, .limited(1 << 20));
     defer allocator.free(text);
-    // `.alloc_always`: RunRecord's string fields (argv, cwd, repo_key, env_names) must outlive
-    // `text`, which is freed on return -- see `Kind`'s doc comment for why this matters.
-    return std.json.parseFromSlice(RunRecord, allocator, text, .{ .allocate = .alloc_always });
+    return decodeRunRecord(allocator, text);
+}
+
+/// `encodeRunRecord`'s inverse, returning the same `std.json.Parsed(RunRecord)` the plain
+/// `parseFromSlice` did: every string is owned by the returned arena, so it outlives the read buffer
+/// (see `Kind`'s doc comment for why that matters), and one `deinit` still frees the lot.
+///
+/// A field whose `"<field>_encoding"` is missing, or holds anything this build does not know, reads
+/// as utf8 -- so every record written before the discriminator existed still parses exactly as it
+/// did. A field absent from the object keeps its declared default; a field that HAS no default is
+/// still required, as it was before.
+pub fn decodeRunRecord(allocator: Allocator, text: []const u8) !std.json.Parsed(RunRecord) {
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    errdefer allocator.destroy(arena);
+    arena.* = .init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    // `.alloc_always`: every string must be copied out of `text`, which the caller frees.
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always });
+    const obj = switch (parsed) {
+        .object => |o| o,
+        else => return error.UnexpectedToken,
+    };
+    var rec: RunRecord = .{ .repo_key = "", .argv = &.{}, .created_ms = 0 };
+    inline for (@typeInfo(RunRecord).@"struct".fields) |f| {
+        const is_base64 = isBase64(obj.get(f.name ++ encoding_suffix));
+        if (obj.get(f.name)) |v| switch (f.type) {
+            []const u8 => switch (v) {
+                .string => |s| @field(rec, f.name) = try decodeStringField(a, s, is_base64),
+                else => return error.UnexpectedToken,
+            },
+            ?[]const u8 => switch (v) {
+                .string => |s| @field(rec, f.name) = try decodeStringField(a, s, is_base64),
+                .null => @field(rec, f.name) = null,
+                else => return error.UnexpectedToken,
+            },
+            []const []const u8 => switch (v) {
+                .array => |arr| {
+                    var list: std.ArrayList([]const u8) = .empty;
+                    for (arr.items) |item| switch (item) {
+                        .string => |s| try list.append(a, try decodeStringField(a, s, is_base64)),
+                        else => return error.UnexpectedToken,
+                    };
+                    @field(rec, f.name) = try list.toOwnedSlice(a);
+                },
+                else => return error.UnexpectedToken,
+            },
+            u32, i64 => switch (v) {
+                .integer => |n| @field(rec, f.name) = std.math.cast(f.type, n) orelse return error.Overflow,
+                else => return error.UnexpectedToken,
+            },
+            else => @compileError("RunRecord." ++ f.name ++ ": the byte-exact codec has no rule for " ++ @typeName(f.type)),
+        } else if (f.default_value_ptr == null) return error.MissingField;
+    }
+    return .{ .arena = arena, .value = rec };
+}
+
+/// Whether a `"<field>_encoding"` value says base64. Absent, null, a non-string, or a spelling this
+/// build does not know all read as utf8 (`encoding_suffix`).
+fn isBase64(v: ?std.json.Value) bool {
+    const s = switch (v orelse return false) {
+        .string => |s| s,
+        else => return false,
+    };
+    return std.mem.eql(u8, s, base64_discriminator);
+}
+
+/// The exact bytes a string field carries: itself under utf8, its base64 decoded under base64.
+/// Malformed base64 is an error, never a truncated or silently-empty path.
+fn decodeStringField(allocator: Allocator, s: []const u8, is_base64: bool) ![]const u8 {
+    if (!is_base64) return s;
+    const dec = std.base64.standard.Decoder;
+    const out = try allocator.alloc(u8, try dec.calcSizeForSlice(s));
+    try dec.decode(out, s);
+    return out;
+}
+
+/// A compile-time totality check for a record written with a plain `std.json.Stringify`
+/// (`writeJsonFileAtomic` here, the `events.jsonl` append in `runs_shim.zig`): every field, at every
+/// depth, is a value std.json writes the same way whatever bytes it holds. A `[]const u8` is the one
+/// that is not -- see `encodeRunRecord` for the rule a record with text must follow instead.
+pub fn assertTextFree(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .int, .comptime_int, .float, .comptime_float, .bool, .void, .null, .@"enum", .enum_literal => {},
+        .optional => |o| assertTextFree(o.child),
+        .@"struct" => |s| for (s.fields) |f| assertTextFree(f.type),
+        .array => |arr| assertTextFree(arr.child),
+        else => @compileError(@typeName(T) ++ ": a plain Stringify carries only text-free records" ++
+            " -- a string written through std.json.Stringify is an integer array whenever its bytes" ++
+            " are not valid UTF-8, and its reader cannot parse that back (01M2KN4JZ). Give this" ++
+            " record an encode/decode pair like `encodeRunRecord`/`decodeRunRecord`."),
+    }
 }
 
 pub fn readExitInfo(allocator: Allocator, io: Io, dir: Io.Dir) !?std.json.Parsed(ExitInfo) {
@@ -258,7 +449,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
         .env_names = env_names,
         .created_ms = created_ms,
     };
-    try writeJsonFileAlloc(allocator, io, dir, "run.json", record);
+    try writeRunRecord(allocator, io, dir, record);
 
     var shim_argv: std.ArrayList([]const u8) = .empty;
     defer shim_argv.deinit(allocator);
@@ -303,4 +494,136 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     }
 
     return .{ .run_id = run_id, .dir = dir_path, .pid = pid };
+}
+
+// ── the run record's byte-exact codec ────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+test "run.json: every non-UTF-8 string round-trips byte-identically, carried as standard base64 with its discriminator beside it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Bytes the OS and a caller can hand us and UTF-8 cannot spell: a truncated sequence, a lone
+    // continuation byte, a bare 0xff.
+    const wild_arg = "--out=/tmp/caf\xe9";
+    const wild_cwd = "/home/\x80scott/w\xff\xff\xffrk";
+    const wild_key = "repo-\xfe";
+    const wild_env = "W\xc3";
+    const rec: RunRecord = .{
+        .repo_key = wild_key,
+        .argv = &.{ "build", wild_arg },
+        .cwd = wild_cwd,
+        .env_names = &.{ "PATH", wild_env },
+        .created_ms = 1700000000123,
+    };
+    try writeRunRecord(gpa, io, tmp.dir, rec);
+
+    const on_disk = try tmp.dir.readFileAlloc(io, "run.json", gpa, .limited(1 << 16));
+    defer gpa.free(on_disk);
+    // The record on disk is itself valid UTF-8, and each wild field is a JSON STRING with its
+    // discriminator beside it -- never `Stringify`'s integer-array fallback, which is precisely what
+    // the reader below could not parse back (01M2KN4JZ).
+    try testing.expect(std.unicode.utf8ValidateSlice(on_disk));
+    for ([_][]const u8{ "repo_key", "argv", "cwd", "env_names" }) |field| {
+        const disc = try std.fmt.allocPrint(gpa, "\"{s}{s}\":\"{s}\"", .{ field, encoding_suffix, base64_discriminator });
+        defer gpa.free(disc);
+        try testing.expect(std.mem.indexOf(u8, on_disk, disc) != null);
+    }
+
+    // Standard RFC 4648 s4, not the URL-safe variant: no `-`/`_` in the text, and the standard
+    // decoder gets the exact bytes back out of it.
+    const cwd_start = std.mem.indexOf(u8, on_disk, "\"cwd\":\"").? + "\"cwd\":\"".len;
+    const cwd_end = std.mem.indexOfScalarPos(u8, on_disk, cwd_start, '"').?;
+    const cwd_text = on_disk[cwd_start..cwd_end];
+    try testing.expect(std.mem.indexOfAny(u8, cwd_text, "-_") == null);
+    const dec = std.base64.standard.Decoder;
+    const decoded = try gpa.alloc(u8, try dec.calcSizeForSlice(cwd_text));
+    defer gpa.free(decoded);
+    try dec.decode(decoded, cwd_text);
+    try testing.expectEqualSlices(u8, wild_cwd, decoded);
+
+    var back = try readRunRecord(gpa, io, tmp.dir);
+    defer back.deinit();
+    try testing.expectEqualSlices(u8, wild_key, back.value.repo_key);
+    try testing.expectEqualSlices(u8, "build", back.value.argv[0]);
+    try testing.expectEqualSlices(u8, wild_arg, back.value.argv[1]);
+    try testing.expectEqualSlices(u8, wild_cwd, back.value.cwd.?);
+    try testing.expectEqualSlices(u8, "PATH", back.value.env_names[0]);
+    try testing.expectEqualSlices(u8, wild_env, back.value.env_names[1]);
+    try testing.expectEqual(@as(i64, 1700000000123), back.value.created_ms);
+    try testing.expectEqual(format_version, back.value.format_version);
+}
+
+test "run.json: an all-UTF-8 record is written exactly as the plain Stringify wrote it -- no discriminator on disk -- and reads back unchanged" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const rec: RunRecord = .{
+        .repo_key = "enix",
+        .argv = &.{ "zig", "build", "test" },
+        .cwd = "/home/scott/caf\u{e9}",
+        .env_names = &.{ "PATH", "HOME" },
+        .created_ms = 1700000000123,
+    };
+    try writeRunRecord(gpa, io, tmp.dir, rec);
+
+    const on_disk = try tmp.dir.readFileAlloc(io, "run.json", gpa, .limited(1 << 16));
+    defer gpa.free(on_disk);
+    // The paired positive for the test above: nothing already on disk changes shape, and a reader
+    // that predates the discriminator sees the same bytes it always did.
+    const plain = try std.json.Stringify.valueAlloc(gpa, rec, .{});
+    defer gpa.free(plain);
+    try testing.expectEqualStrings(plain, on_disk);
+    try testing.expect(std.mem.indexOf(u8, on_disk, encoding_suffix) == null);
+
+    var back = try readRunRecord(gpa, io, tmp.dir);
+    defer back.deinit();
+    try testing.expectEqualStrings("enix", back.value.repo_key);
+    try testing.expectEqualStrings("test", back.value.argv[2]);
+    try testing.expectEqualStrings("/home/scott/caf\u{e9}", back.value.cwd.?);
+    try testing.expectEqualStrings("HOME", back.value.env_names[1]);
+}
+
+test "readRunRecord: a record written in the OLD format, with no discriminator, still parses -- an unknown encoding reads as utf8, and a missing required field is still an error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Byte-for-byte what the pre-01M2KN4JZ writer produced.
+    const old_format =
+        \\{"format_version":1,"repo_key":"enix","argv":["zig","build","test"],"cwd":"/home/scott/dev","env_names":["PATH"],"created_ms":1700000000123}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.json", .data = old_format });
+    var old = try readRunRecord(gpa, io, tmp.dir);
+    defer old.deinit();
+    try testing.expectEqualStrings("enix", old.value.repo_key);
+    try testing.expectEqual(@as(usize, 3), old.value.argv.len);
+    try testing.expectEqualStrings("build", old.value.argv[1]);
+    try testing.expectEqualStrings("/home/scott/dev", old.value.cwd.?);
+    try testing.expectEqualStrings("PATH", old.value.env_names[0]);
+    try testing.expectEqual(@as(i64, 1700000000123), old.value.created_ms);
+
+    // An unknown spelling is not a licence to guess: it reads as utf8, exactly as an absent one
+    // does, and a field the record never carried keeps its declared default.
+    const unknown_discriminator =
+        \\{"repo_key":"enix","argv":["zig"],"cwd":"/home/scott","cwd_encoding":"utf16","created_ms":7}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.json", .data = unknown_discriminator });
+    var unknown = try readRunRecord(gpa, io, tmp.dir);
+    defer unknown.deinit();
+    try testing.expectEqualStrings("/home/scott", unknown.value.cwd.?);
+    try testing.expectEqual(@as(usize, 0), unknown.value.env_names.len);
+    try testing.expectEqual(format_version, unknown.value.format_version);
+
+    // A field with no default is still required, as it was under `parseFromSlice`.
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.json", .data =
+        \\{"argv":["zig"],"created_ms":7}
+    });
+    try testing.expectError(error.MissingField, readRunRecord(gpa, io, tmp.dir));
 }
