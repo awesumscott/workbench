@@ -7,9 +7,9 @@
 //!
 //! Registered at this branch's HEAD: `edt_tools` (edt_*), `host_tools` (process_list/process_kill/
 //! system_status/disk_usage), `wait_tools` (wait), `scratch_tools` (fs_*), `server_tools`
-//! (server_info/server_install). Sibling lanes not yet merged at HEAD add their own line here:
-//! "launcher" (`exe_tools`, `exe_run`), "config-git" (`git_tools`, `git_*`) -- Enix task 01M2G69M9's
-//! own instruction to the orchestrator at merge.
+//! (server_info/server_install), `git_tools` (git_*, Enix 01M2G69M9's "config-git" lane) and
+//! `exe_tools` (exe_run, Enix 01M2G69M9's "launcher" lane) -- both sibling families landed on
+//! workbench main and wired in at the same merge that connects this task's other seams.
 
 const std = @import("std");
 const mcp = @import("mcp");
@@ -18,18 +18,19 @@ const host_tools = @import("host_tools");
 const wait_tools = @import("wait_tools");
 const scratch_tools = @import("scratch_tools.zig");
 const server_tools = @import("server_tools.zig");
+const git_tools = @import("git_tools");
+const exe_tools = @import("exe_tools");
 
 pub const tool_table: []const mcp.Tool(void) =
-    &(edt_tools.tool_table ++ host_tools.tool_table ++ wait_tools.tool_table ++ scratch_tools.tool_table ++ server_tools.tool_table);
+    &(edt_tools.tool_table ++ host_tools.tool_table ++ wait_tools.tool_table ++ scratch_tools.tool_table ++ server_tools.tool_table ++ git_tools.tool_table ++ exe_tools.tool_table);
 
 // ---- the scope table (docs/server.md "Scope and destructive refusals") -------------------------
 
 pub const Scope = enum { subagent, orchestrator_only };
 pub const ScopeEntry = struct { name: []const u8, scope: Scope };
 
-/// One row per tool THIS build registers -- see `scope.zig`'s own doc comment for why a
-/// not-yet-merged sibling family's tools (`git_*`, `exe_run`) are deliberately absent rather than
-/// forward-declared, and what that means for `scope-check` today.
+/// One row per tool THIS build registers, exactly matching `docs/server.md`'s "Scope and
+/// destructive refusals" table.
 pub const scope_table = [_]ScopeEntry{
     .{ .name = "edt_apply", .scope = .subagent },
     .{ .name = "edt_replace", .scope = .subagent },
@@ -49,6 +50,19 @@ pub const scope_table = [_]ScopeEntry{
     .{ .name = "fs_mv", .scope = .subagent },
     .{ .name = "server_info", .scope = .subagent },
     .{ .name = "server_install", .scope = .orchestrator_only },
+    .{ .name = "git_status", .scope = .subagent },
+    .{ .name = "git_log", .scope = .subagent },
+    .{ .name = "git_diff", .scope = .subagent },
+    .{ .name = "git_show", .scope = .subagent },
+    .{ .name = "git_rev_parse", .scope = .subagent },
+    .{ .name = "git_branch_list", .scope = .subagent },
+    .{ .name = "git_worktree_list", .scope = .subagent },
+    .{ .name = "git_merge_base", .scope = .subagent },
+    .{ .name = "git_add", .scope = .subagent },
+    .{ .name = "git_unstage", .scope = .subagent },
+    .{ .name = "git_commit", .scope = .subagent },
+    .{ .name = "git_push", .scope = .orchestrator_only },
+    .{ .name = "exe_run", .scope = .subagent },
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -56,7 +70,7 @@ pub const scope_table = [_]ScopeEntry{
 const testing = std.testing;
 
 test "registry: tool_table is the concatenation of every registered family, with no duplicate names" {
-    try testing.expectEqual(edt_tools.tool_table.len + host_tools.tool_table.len + wait_tools.tool_table.len + scratch_tools.tool_table.len + server_tools.tool_table.len, tool_table.len);
+    try testing.expectEqual(edt_tools.tool_table.len + host_tools.tool_table.len + wait_tools.tool_table.len + scratch_tools.tool_table.len + server_tools.tool_table.len + git_tools.tool_table.len + exe_tools.tool_table.len, tool_table.len);
     for (tool_table, 0..) |t, i| {
         for (tool_table[i + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, t.name, other.name));
     }
@@ -82,6 +96,33 @@ test "registry: scope_table names exactly the tools in tool_table -- no orphan, 
         if (!found) {
             std.debug.print("scope_table entry '{s}' names no registered tool\n", .{e.name});
             return error.OrphanScopeEntry;
+        }
+    }
+}
+
+fn hasToolNamed(name: []const u8) bool {
+    for (tool_table) |t| if (std.mem.eql(u8, t.name, name)) return true;
+    return false;
+}
+
+test "registry: every git_* tool from docs/server.md's git tables is registered" {
+    for ([_][]const u8{
+        "git_status",    "git_log",         "git_diff",          "git_show",
+        "git_rev_parse", "git_branch_list", "git_worktree_list", "git_merge_base",
+        "git_add",       "git_unstage",     "git_commit",        "git_push",
+    }) |name| try testing.expect(hasToolNamed(name));
+}
+
+test "registry: exe_run is registered" {
+    try testing.expect(hasToolNamed("exe_run"));
+}
+
+test "registry: git_push is orchestrator-only while every other git_* tool (including git_commit) is subagent-callable" {
+    for (scope_table) |e| {
+        if (std.mem.eql(u8, e.name, "git_push")) {
+            try testing.expectEqual(Scope.orchestrator_only, e.scope);
+        } else if (std.mem.startsWith(u8, e.name, "git_")) {
+            try testing.expectEqual(Scope.subagent, e.scope);
         }
     }
 }

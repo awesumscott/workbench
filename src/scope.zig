@@ -6,28 +6,24 @@
 //! `mcp.emitDecision` own the generic hook-input parsing and process-level output contract; this
 //! file is workbench's own policy on top of them.
 //!
-//! **Scope table scope note (this task's report flags this as an ambiguity):** server.md's full
-//! table also names `git_*` and `exe_run` rows, but the "launcher"/"config-git" sibling lanes build
-//! those families, not yet merged at this branch's HEAD. This table lists only the tool names THIS
-//! build actually registers (`registry.tool_table`); `git_push`, `git_add`, `exe_run` and so on are
-//! therefore simply UNKNOWN tool names today -- denied for a subagent, passed for the orchestrator,
-//! which is exactly the same fail-closed answer the doc's own "unknown tool" rule gives a renamed
-//! tool after a skewed install. Each sibling family's own merge should add its own line to this
-//! table (mirroring the "one line in one list" registration story `registry.zig` already follows
-//! for tool families), not leave itself to be classified as merely "unknown".
-//!
-//! **The argument-aware main-checkout policy seam.** `.workbench.json`'s
-//! `scope.subagent_main_checkout_writes` belongs to `config.zig` (sibling lane "config-git", not
-//! yet built -- tracker note left on 01M29TNCR at merge, same as `edt_tools.zig`'s exclude seam).
-//! Until it lands, `main_checkout_write_policy` defaults to `.allow` (server.md's own stated
-//! default), so the argument-aware rule is WIRED but never fires on real calls yet; both directions
-//! are still testable by overriding the seam directly (this file's own tests do exactly that).
+//! **The argument-aware main-checkout policy** reads `.workbench.json`'s
+//! `scope.subagent_main_checkout_writes` (Enix 01M2G69M9's "config-git" lane, `config.zig`) via the
+//! `main_checkout_write_policy` seam below: `configBackedPolicy` walks up from the resolved root to
+//! its enclosing work tree top (`config.findWorkTreeTop`), reads that tree's `.workbench.json`
+//! (`config.loadProjectConfig`), and returns `.deny` for anything the doc's own "every failure path
+//! it can see denies" rule covers -- a `.workbench.json` that fails to parse, not just one that
+//! explicitly sets `deny` -- so a malformed config in a fan-out project fails CLOSED rather than
+//! silently falling back to the doc's stated default. An absent file (or an absent `scope` key) is
+//! the one case that is genuinely `.allow`, matching server.md's stated default. The seam stays
+//! overridable for tests (this file's own tests use that to exercise both directions without a real
+//! filesystem walk for the default-policy tests).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
 const roots = @import("roots");
+const config = @import("config");
 const registry = @import("registry.zig");
 
 pub const Scope = registry.Scope;
@@ -50,15 +46,30 @@ fn isArgumentAware(name: []const u8) bool {
 pub const MainCheckoutPolicy = enum { allow, deny };
 pub const PolicyFn = *const fn (arena: Allocator, io: Io, root_real: []const u8) MainCheckoutPolicy;
 
-fn defaultAllowPolicy(arena: Allocator, io: Io, root_real: []const u8) MainCheckoutPolicy {
-    _ = arena;
-    _ = io;
-    _ = root_real;
-    return .allow;
+/// `.workbench.json`'s `scope.subagent_main_checkout_writes`, discovered from `root_real`'s
+/// enclosing work tree top (`config.findWorkTreeTop`) exactly as `config.loadProjectConfig`'s own
+/// doc comment specifies. Absent file (or absent `scope` key) -> `.allow`, server.md's own stated
+/// default. A file that exists but fails to parse -> `.deny`: this policy runs on the fail-closed
+/// `scope-check` path, where "every failure path it can see denies" (docs/server.md) applies to a
+/// config read exactly as it does to an unresolvable root -- an agent cannot make a malformed
+/// `.workbench.json` (its own or a sibling lane's) buy back a main-checkout write by breaking the
+/// file that would have denied it.
+fn configBackedPolicy(arena: Allocator, io: Io, root_real: []const u8) MainCheckoutPolicy {
+    const tree_top = (config.findWorkTreeTop(io, arena, root_real) catch return .deny) orelse root_real;
+    const result = config.loadProjectConfig(io, arena, tree_top) catch return .deny;
+    return switch (result) {
+        .invalid => .deny,
+        .ok => |c| switch (c.scope.subagent_main_checkout_writes) {
+            .allow => .allow,
+            .deny => .deny,
+        },
+    };
 }
 
-/// The seam: `.workbench.json`'s `scope.subagent_main_checkout_writes`, once `config.zig` exists.
-pub var main_checkout_write_policy: PolicyFn = defaultAllowPolicy;
+/// The seam: overridable in tests so they can exercise both directions without a real `.git` +
+/// `.workbench.json` fixture on disk for every case (the real-fixture path is covered by this
+/// file's own "reads a real .workbench.json" test below).
+pub var main_checkout_write_policy: PolicyFn = configBackedPolicy;
 
 fn isMainCheckout(io: Io, resolved_root: []const u8) bool {
     const dotgit = std.fs.path.join(std.heap.page_allocator, &.{ resolved_root, ".git" }) catch return false;
@@ -168,9 +179,23 @@ test "scope: an unknown tool name is denied for a subagent" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const denied = decide(arena, io, "git_push", .null, true);
+    const denied = decide(arena, io, "totally_bogus_tool_xyz", .null, true);
     try testing.expect(denied == .deny);
     try testing.expect(std.mem.indexOf(u8, denied.deny, "unknown") != null);
+}
+
+test "scope: a subagent git_push is denied (orchestrator-only) while git_commit is allowed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const push_denied = decide(arena, io, "git_push", .null, true);
+    try testing.expect(push_denied == .deny);
+    try testing.expect(std.mem.indexOf(u8, push_denied.deny, "orchestrator-only") != null);
+
+    try testing.expect(decide(arena, io, "git_commit", .null, true) == .allow);
 }
 
 test "scope: both directions for every row in the scope table" {
@@ -232,4 +257,61 @@ test "scope: the argument-aware main-checkout rule denies a subagent's edt_* wri
     defer gpa.free(wt);
     const input2 = try rootInputValue(arena, wt);
     try testing.expect(decide(arena, io, "edt_apply", input2, true) == .allow);
+}
+
+test "scope: the default (config-backed) policy reads a real .workbench.json -- deny denies git_commit and edt_apply in a main checkout, allow and no-file both permit it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir); // a main checkout
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const input = try rootInputValue(arena, root);
+
+    // No .workbench.json at all: allowed (server.md's stated default).
+    try testing.expect(decide(arena, io, "git_commit", input, true) == .allow);
+    try testing.expect(decide(arena, io, "edt_apply", input, true) == .allow);
+
+    // scope.subagent_main_checkout_writes: "allow" -- explicit, still allowed.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"scope\":{\"subagent_main_checkout_writes\":\"allow\"}}" });
+    try testing.expect(decide(arena, io, "git_commit", input, true) == .allow);
+    try testing.expect(decide(arena, io, "edt_apply", input, true) == .allow);
+
+    // scope.subagent_main_checkout_writes: "deny" -- denies both edt_* and the argument-aware git_*.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"scope\":{\"subagent_main_checkout_writes\":\"deny\"}}" });
+    const commit_denied = decide(arena, io, "git_commit", input, true);
+    try testing.expect(commit_denied == .deny);
+    try testing.expect(std.mem.indexOf(u8, commit_denied.deny, "main checkout") != null);
+    const apply_denied = decide(arena, io, "edt_apply", input, true);
+    try testing.expect(apply_denied == .deny);
+    try testing.expect(std.mem.indexOf(u8, apply_denied.deny, "main checkout") != null);
+
+    // A read (not argument-aware) is unaffected either way.
+    try testing.expect(decide(arena, io, "git_status", input, true) == .allow);
+}
+
+test "scope: the default policy fails CLOSED (deny) when .workbench.json exists but is malformed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{ not json" });
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const input = try rootInputValue(arena, root);
+
+    const denied = decide(arena, io, "edt_apply", input, true);
+    try testing.expect(denied == .deny);
 }
