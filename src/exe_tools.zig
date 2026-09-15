@@ -360,16 +360,23 @@ fn call(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Value, out: *st
 /// The exact schema `docs/server.md`'s "Tool families -> exe_run" and "Paths" tables rule: `exe`
 /// and `timeout_s` required, everything else optional, `args`/`env` elements the union shape
 /// `mcp.def` cannot derive (this file's own module doc comment).
-const exe_run_schema =
-    \\{"type":"object","properties":{
-    \\"exe":{"type":"string","description":"Absolute Linux path to the .exe."},
-    \\"args":{"type":"array","items":{},"description":"Each entry is a string (passed verbatim) or {\"path\":\"<absolute Linux path>\"} (translated via wslpath -w)."},
-    \\"cwd":{"type":"string","description":"Absolute Linux path."},
-    \\"env":{"type":"array","items":{"type":"object"},"description":"Each entry is {key, value} or {key, path} (path values are translated via wslpath -w)."},
-    \\"timeout_s":{"type":"number","description":"Required; capped at 900."},
-    \\"stdout_max_bytes":{"type":"integer","description":"Caps stdout and stderr capture; default 1 MiB."}
-    \\},"required":["exe","timeout_s"],"additionalProperties":false}
-;
+///
+/// **Built from `++`-joined double-quoted literals, never a multi-line `\\` string.** `mcp.zig`'s
+/// `tools/list` splices `Tool.schema` bytes straight into the response line (`resp.appendSlice(gpa,
+/// t.schema)`, no re-encoding) -- a raw literal `\n` inside the schema (which Zig's `\\` multi-line
+/// string syntax inserts BETWEEN each continued line) becomes a raw newline byte in that line,
+/// breaking the newline-delimited JSON-RPC framing every response otherwise guarantees. Caught only
+/// once this tool was actually wired into a live `serve` dispatch (its own standalone tests never
+/// drove it through `mcp.Server`): registering `exe_run` here turned this from a latent defect into
+/// a `selftest` failure (`tools/list` response split across 9 lines instead of the expected 2).
+const exe_run_schema = "{\"type\":\"object\",\"properties\":{" ++
+    "\"exe\":{\"type\":\"string\",\"description\":\"Absolute Linux path to the .exe.\"}," ++
+    "\"args\":{\"type\":\"array\",\"items\":{},\"description\":\"Each entry is a string (passed verbatim) or {\\\"path\\\":\\\"<absolute Linux path>\\\"} (translated via wslpath -w).\"}," ++
+    "\"cwd\":{\"type\":\"string\",\"description\":\"Absolute Linux path.\"}," ++
+    "\"env\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"Each entry is {key, value} or {key, path} (path values are translated via wslpath -w).\"}," ++
+    "\"timeout_s\":{\"type\":\"number\",\"description\":\"Required; capped at 900.\"}," ++
+    "\"stdout_max_bytes\":{\"type\":\"integer\",\"description\":\"Caps stdout and stderr capture; default 1 MiB.\"}" ++
+    "},\"required\":[\"exe\",\"timeout_s\"],\"additionalProperties\":false}";
 
 pub const tool_table = [_]mcp.Tool(void){
     .{
@@ -393,6 +400,15 @@ fn parseObj(arena: Allocator, json_text: []const u8) !Value {
 test "tool_table: one entry, matching docs/server.md's exe_run row" {
     try testing.expectEqual(@as(usize, 1), tool_table.len);
     try testing.expectEqualStrings("exe_run", tool_table[0].name);
+}
+
+test "exe_run_schema: valid JSON, and -- unlike a multi-line `\\` string -- carries no raw newline byte, since mcp.zig splices it straight into one JSON-RPC response line" {
+    try testing.expect(std.mem.indexOfScalar(u8, exe_run_schema, '\n') == null);
+    const parsed = try std.json.parseFromSlice(Value, testing.allocator, exe_run_schema, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("object", parsed.value.object.get("type").?.string);
+    const required = parsed.value.object.get("required").?.array.items;
+    try testing.expectEqual(@as(usize, 2), required.len);
 }
 
 test "parseExeRunArgs: exe and timeout_s are required" {

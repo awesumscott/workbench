@@ -133,12 +133,15 @@ pub fn build(b: *std.Build) void {
     // ONE parser for `.workbench.json` and `~/.config/workbench/config.json` (Enix 01M2G69M9).
     // Migrated from the scratch-fs lane's own pre-unification `scratch_config.zig` (01M2GTVYS) plus
     // the full schema (`edt.exclude`, `git.push.*`, `git.commit.refuse_trailers`,
-    // `scope.subagent_main_checkout_writes`) that doc always called for. A proper `b.addModule` (not
-    // a relative sibling file) because it now has TWO consumers -- `scratch` and `git_tools` -- and a
+    // `scope.subagent_main_checkout_writes`) that doc always called for. A proper module (not a
+    // relative sibling file) because it now has several consumers -- `scratch`, `git_tools`, and
+    // `workbench_exe_mod` itself (the edt_* exclude seam and the scope main-checkout policy) -- and a
     // relative import would recompile and re-run its tests once per importer (the same
     // per-importer-duplication `roots`'s own module doc comment already avoids for `paths`).
-    // Imports `roots` for `resolveRoot` (the legacy scratch-roots path).
-    const config = b.addModule("config", .{
+    // `b.createModule`, NOT `b.addModule`: docs/server.md's package table says the config SCHEMA is
+    // workbench's own and not exported to a second server (only `mcp`/`roots`/`proc`/`runs`/`edt`
+    // are). Imports `roots` for `resolveRoot` (the legacy scratch-roots path).
+    const config = b.createModule(.{
         .root_source_file = b.path("src/config.zig"),
         .target = target,
         .optimize = optimize,
@@ -178,10 +181,11 @@ pub fn build(b: *std.Build) void {
     // a start_time mismatch) living here rather than in `proc` (that module's own doc comment).
     // `wait_tools` -- the `wait` tool family: process_exits/file_exists/file_line/any_of, a single
     // typed condition blocking until satisfied or a required, capped timeout passes. `file_line`
-    // uses `edt`'s own regex subset (`edt.rx`) rather than a second matcher. Neither module is
-    // wired into an MCP server yet (that binary does not exist -- 01M2G69M9 tracks registering
-    // both); `tool_table` in each is the schema-derivation input a future server reads.
-    const host_tools = b.addModule("host_tools", .{
+    // uses `edt`'s own regex subset (`edt.rx`) rather than a second matcher. Both are registered in
+    // `registry.zig`; `tool_table` in each is the schema-derivation input it reads. `b.createModule`
+    // for both, not `b.addModule`: docs/server.md's package table names only `mcp`/`roots`/`proc`/
+    // `runs`/`edt` as exported -- the tool IMPLEMENTATIONS are workbench's own.
+    const host_tools = b.createModule(.{
         .root_source_file = b.path("src/host_tools.zig"),
         .target = target,
         .optimize = optimize,
@@ -193,7 +197,7 @@ pub fn build(b: *std.Build) void {
     const host_tools_test = b.addTest(.{ .root_module = host_tools });
     test_step.dependOn(&b.addRunArtifact(host_tools_test).step);
 
-    const wait_tools = b.addModule("wait_tools", .{
+    const wait_tools = b.createModule(.{
         .root_source_file = b.path("src/wait_tools.zig"),
         .target = target,
         .optimize = optimize,
@@ -226,13 +230,31 @@ pub fn build(b: *std.Build) void {
     });
     const git_tools_test = b.addTest(.{ .root_module = git_tools });
     test_step.dependOn(&b.addRunArtifact(git_tools_test).step);
+
+    // `exe_tools` -- the `exe_run` tool (docs/server.md, "Tool families -> exe_run"): runs a Windows
+    // PE directly through WSL interop, built on `proc.runWindowsExe`. Built BY HAND rather than
+    // through `mcp.def` (exe_tools.zig's own module doc comment): the ruled wire shape tags a
+    // path-valued `args`/`env` entry with `{path: ...}`, a union `mcp.schemaFor` cannot derive a
+    // schema for. Registered in `registry.zig`; `tool_table` is the schema-derivation input it
+    // reads. `b.createModule`, not `b.addModule`: not part of the exported package table.
+    const exe_tools = b.createModule(.{
+        .root_source_file = b.path("src/exe_tools.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mcp", .module = mcp },
+            .{ .name = "proc", .module = proc },
+        },
+    });
+    const exe_tools_test = b.addTest(.{ .root_module = exe_tools });
+    test_step.dependOn(&b.addRunArtifact(exe_tools_test).step);
+
     // `workbench` -- the cross-project MCP server executable (docs/server.md; Enix 01M2G69M9 +
     // 01M29TNCR): one binary, four modes (serve/scope-check/selftest/install). `edt` stays its own
-    // CLI binary above -- this is a SEPARATE executable, not a mode of `edt`. Registered families
-    // at this branch's HEAD: `edt_tools` (edt_*), `host_tools`, `wait_tools`, `scratch_tools`
-    // (fs_*), `server_tools` (server_info/server_install) -- `src/registry.zig` is the one place a
-    // new family's line goes; sibling lanes not yet merged here ("launcher": exe_tools/exe_run,
-    // "config-git": git_tools/git_*) add their own line there at merge.
+    // CLI binary above -- this is a SEPARATE executable, not a mode of `edt`. Registered families:
+    // `edt_tools` (edt_*), `host_tools`, `wait_tools`, `scratch_tools` (fs_*), `server_tools`
+    // (server_info/server_install), `git_tools` (git_*) and `exe_tools` (exe_run) --
+    // `src/registry.zig` is the one place a new family's line goes.
     //
     // build_id/source_commit are embedded at COMPILE time (docs/server.md "Server"): build_id is
     // this configure run's own timestamp (unique per build, all "was this replaced" needs), and
@@ -257,9 +279,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mcp", .module = mcp },
         .{ .name = "roots", .module = roots },
         .{ .name = "proc", .module = proc },
+        .{ .name = "config", .module = config },
         .{ .name = "host_tools", .module = host_tools },
         .{ .name = "wait_tools", .module = wait_tools },
         .{ .name = "scratch", .module = scratch },
+        .{ .name = "git_tools", .module = git_tools },
+        .{ .name = "exe_tools", .module = exe_tools },
         .{ .name = "build_options", .module = workbench_opts.createModule() },
     };
     const workbench_exe_mod = b.createModule(.{
@@ -281,9 +306,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mcp", .module = mcp },
         .{ .name = "roots", .module = roots },
         .{ .name = "proc", .module = proc },
+        .{ .name = "config", .module = config },
         .{ .name = "host_tools", .module = host_tools },
         .{ .name = "wait_tools", .module = wait_tools },
         .{ .name = "scratch", .module = scratch },
+        .{ .name = "git_tools", .module = git_tools },
+        .{ .name = "exe_tools", .module = exe_tools },
         .{ .name = "build_options", .module = workbench_test_opts.createModule() },
     };
     const workbench_test_mod = b.createModule(.{
@@ -294,23 +322,4 @@ pub fn build(b: *std.Build) void {
     });
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
     test_step.dependOn(&b.addRunArtifact(workbench_test).step);
-
-    // `exe_tools` -- the `exe_run` tool (docs/server.md, "Tool families -> exe_run"): runs a Windows
-    // PE directly through WSL interop, built on `proc.runWindowsExe`. Built BY HAND rather than
-    // through `mcp.def` (exe_tools.zig's own module doc comment): the ruled wire shape tags a
-    // path-valued `args`/`env` entry with `{path: ...}`, a union `mcp.schemaFor` cannot derive a
-    // schema for. Not wired into any server (a sibling lane owns the server binary; the
-    // orchestrator registers this tool at merge) -- `tool_table` is the schema-derivation input
-    // that registration reads.
-    const exe_tools = b.addModule("exe_tools", .{
-        .root_source_file = b.path("src/exe_tools.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "mcp", .module = mcp },
-            .{ .name = "proc", .module = proc },
-        },
-    });
-    const exe_tools_test = b.addTest(.{ .root_module = exe_tools });
-    test_step.dependOn(&b.addRunArtifact(exe_tools_test).step);
 }
