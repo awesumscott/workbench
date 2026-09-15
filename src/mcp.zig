@@ -17,9 +17,12 @@
 //! **The tool table is the schema.** A caller supplies a comptime-typed argument struct per tool
 //! (`def`); `schemaFor` derives its JSON Schema by reflection -- a field with no default value is
 //! required, `?T`/a defaulted field is optional -- so a tool's accepted shape and its advertised
-//! schema cannot drift apart. A call parses its `arguments` object into that struct with
-//! `ignore_unknown_fields = false` (std.json's own default): an unknown field is refused, never
-//! silently dropped.
+//! schema cannot drift apart. A call parses its `arguments` object with `parseArgsStrict`, a
+//! comptime-generated walk of `Args` against the raw `std.json.Value` that mirrors `schemaFor`'s
+//! own reflection (finding 22, 01M2JFWYJ) rather than `std.json.parseFromValue`: an enum accepts
+//! only its tag strings (never an integer), a non-optional field never accepts `null`, and an
+//! unknown field is refused, never silently dropped -- and every refusal names the JSON path that
+//! caused it (`"condition.kind: expected one of ..., got 3"`), not just an `@errorName`.
 //!
 //! **Cancellation, EOF, and the per-root mutation lock** (docs/server.md "The protocol loop, and the
 //! package it ships in", 01M2JCA4H). Every `Annotations` carries `is_write`, the loop's only
@@ -176,11 +179,14 @@ pub fn def(
 ) Tool(Ctx) {
     const Wrap = struct {
         fn call(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: Value, out: *std.ArrayList(u8), cancel: *const Cancel) Allocator.Error!bool {
-            const parsed = std.json.parseFromValue(Args, arena, args, .{}) catch |e| {
-                try out.print(gpa, "invalid arguments: {s}", .{@errorName(e)});
-                return true;
+            const parsed = switch (try parseArgsStrict(Args, arena, args)) {
+                .ok => |v| v,
+                .err => |msg| {
+                    try out.print(gpa, "invalid arguments: {s}", .{msg});
+                    return true;
+                },
             };
-            const outcome = handler(ctx, gpa, io, arena, parsed.value, cancel);
+            const outcome = handler(ctx, gpa, io, arena, parsed, cancel);
             try out.appendSlice(gpa, outcome.text);
             return outcome.is_error;
         }
@@ -260,6 +266,191 @@ fn objectSchema(comptime T: type) []const u8 {
         }
     }
     return "{\"type\":\"object\",\"properties\":{" ++ props ++ "},\"required\":[" ++ required ++ "],\"additionalProperties\":false}";
+}
+
+// ── the strict argument parser (finding 22, 01M2JFWYJ) ────────────────────────────────────────────
+// docs/server.md's invariant is "validation and schema cannot disagree", but std.json's own parser
+// (std/json/static.zig) does not honor it: it accepts an integer for an enum field and a JSON
+// `null` for a non-optional field's slot in some paths, neither of which `schemaFor`'s derived
+// schema advertises, and a parse failure names only `@errorName` ("MissingField",
+// "InvalidEnumTag"), never which field. `parseValue`/`parseStruct` below walk `Args` against the
+// raw `std.json.Value` themselves, MIRRORING `typeSchema`/`objectSchema`'s own reflection --  the
+// same `@typeInfo` cases, in the same order, and the identical `field.default_value_ptr == null`
+// test for "required" (finding 13, 01M2JCA4H) -- so the accepted shape and the advertised schema
+// share one type walk and cannot drift the way finding 22 found them to.
+//
+// Ruled (01M2JFWYJ, orchestrator): this REPLACES `std.json.parseFromValue` in `def`'s call wrapper
+// outright, not an opt-in "strict" mode -- an opt-in would leave some tools disagreeing with their
+// own schema while others didn't, which is exactly what the invariant above forbids for every tool.
+
+/// Renders one JSON value's kind and (for scalars) its content, for an error message naming what
+/// was actually received -- `"null"`, `"true"`, `3`, `"foo"`, `"an array"`, `"an object"`. Never
+/// the full contents of an array/object: only the kind, since a value large enough to misparse is
+/// also too large to usefully echo back whole.
+fn describeValue(arena: Allocator, v: Value) Allocator.Error![]const u8 {
+    return switch (v) {
+        .null => "null",
+        .bool => |b| if (b) "true" else "false",
+        .integer => |n| try std.fmt.allocPrint(arena, "{d}", .{n}),
+        .float => |f| try std.fmt.allocPrint(arena, "{d}", .{f}),
+        .number_string => |s| s,
+        .string => |s| try std.fmt.allocPrint(arena, "\"{s}\"", .{s}),
+        .array => "an array",
+        .object => "an object",
+    };
+}
+
+/// Builds one refusal message, `"<path>: <fmt>"` (or bare `<fmt>` at the root, where `path` is
+/// empty) -- formatted exactly once, at the point of failure; every enclosing call in
+/// `parseValue`/`parseStruct` propagates the string unchanged rather than re-wrapping it.
+fn errAt(arena: Allocator, path: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error![]const u8 {
+    const msg = try std.fmt.allocPrint(arena, fmt, args);
+    if (path.len == 0) return msg;
+    return std.fmt.allocPrint(arena, "{s}: {s}", .{ path, msg });
+}
+
+fn childPath(arena: Allocator, path: []const u8, field_name: []const u8) Allocator.Error![]const u8 {
+    if (path.len == 0) return field_name;
+    return std.fmt.allocPrint(arena, "{s}.{s}", .{ path, field_name });
+}
+
+fn indexPath(arena: Allocator, path: []const u8, i: usize) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, i });
+}
+
+/// `"tag1", "tag2", "tag3"` -- comptime-only (its whole body is `++` concatenation, which needs
+/// comptime-known operands); every call site forces evaluation with `comptime enumTagList(T)`
+/// rather than relying on this pure-comptime body being folded automatically from a runtime caller
+/// (`parseValue` calls it from a run path per real `tools/call`).
+fn enumTagList(comptime T: type) []const u8 {
+    const e = @typeInfo(T).@"enum";
+    var s: []const u8 = "";
+    for (e.fields, 0..) |f, i| {
+        if (i != 0) s = s ++ ", ";
+        s = s ++ "\"" ++ f.name ++ "\"";
+    }
+    return s;
+}
+
+/// `parseValue`/`parseStruct`'s return shape: a value of `T`, or an already-fully-formatted
+/// refusal from `errAt` (never re-wrapped by a caller).
+fn ParseResult(comptime T: type) type {
+    return union(enum) { ok: T, err: []const u8 };
+}
+
+/// Parses one JSON `value` as `T`, per `path`, walking the identical `@typeInfo(T)` cases
+/// `typeSchema` advertises a schema for (a compile error for anything else, same as there). Every
+/// branch requires the JSON kind its schema promises: an enum only a member string (never an
+/// integer), a bool only `.bool`, an int only `.integer` (then range-checked), a float `.float` or
+/// `.integer`, `[]const u8` only `.string`, a slice only `.array` (each element re-walked with an
+/// indexed path), a struct only `.object` (`parseStruct`, below). A non-optional `T` therefore
+/// refuses a JSON `null` FOR FREE: `null`'s tag matches none of those, so every branch but
+/// `.optional` falls through to its own "expected <kind>, got null" refusal -- `.optional` is the
+/// only branch that special-cases `.null` at all.
+fn parseValue(comptime T: type, arena: Allocator, path: []const u8, value: Value) Allocator.Error!ParseResult(T) {
+    switch (@typeInfo(T)) {
+        .bool => {
+            if (value != .bool) return .{ .err = try errAt(arena, path, "expected a boolean, got {s}", .{try describeValue(arena, value)}) };
+            return .{ .ok = value.bool };
+        },
+        .int => {
+            if (value != .integer) return .{ .err = try errAt(arena, path, "expected an integer, got {s}", .{try describeValue(arena, value)}) };
+            const n: i128 = value.integer;
+            if (n < std.math.minInt(T) or n > std.math.maxInt(T)) {
+                return .{ .err = try errAt(arena, path, "out of range for {s}: got {d}", .{ @typeName(T), n }) };
+            }
+            return .{ .ok = @intCast(n) };
+        },
+        .float => {
+            const num: f64 = switch (value) {
+                .float => |x| x,
+                .integer => |n| @floatFromInt(n),
+                else => return .{ .err = try errAt(arena, path, "expected a number, got {s}", .{try describeValue(arena, value)}) },
+            };
+            return .{ .ok = @floatCast(num) };
+        },
+        .optional => |o| {
+            if (value == .null) return .{ .ok = null };
+            return switch (try parseValue(o.child, arena, path, value)) {
+                .ok => |v| .{ .ok = v },
+                .err => |e| .{ .err = e },
+            };
+        },
+        .@"enum" => |e| {
+            const tags = comptime enumTagList(T);
+            if (value != .string) return .{ .err = try errAt(arena, path, "expected one of {s}, got {s}", .{ tags, try describeValue(arena, value) }) };
+            inline for (e.fields) |f| {
+                if (std.mem.eql(u8, f.name, value.string)) return .{ .ok = @field(T, f.name) };
+            }
+            return .{ .err = try errAt(arena, path, "expected one of {s}, got {s}", .{ tags, try describeValue(arena, value) }) };
+        },
+        .pointer => |p| {
+            if (p.size == .slice and p.child == u8) {
+                if (value != .string) return .{ .err = try errAt(arena, path, "expected a string, got {s}", .{try describeValue(arena, value)}) };
+                return .{ .ok = value.string };
+            }
+            if (p.size == .slice) {
+                if (value != .array) return .{ .err = try errAt(arena, path, "expected an array, got {s}", .{try describeValue(arena, value)}) };
+                var list: std.ArrayList(p.child) = .empty;
+                for (value.array.items, 0..) |item, i| {
+                    const elem_path = try indexPath(arena, path, i);
+                    switch (try parseValue(p.child, arena, elem_path, item)) {
+                        .ok => |v| try list.append(arena, v),
+                        .err => |e| return .{ .err = e },
+                    }
+                }
+                return .{ .ok = try list.toOwnedSlice(arena) };
+            }
+            @compileError("mcp.parseValue: unsupported pointer type " ++ @typeName(T));
+        },
+        .@"struct" => return parseStruct(T, arena, path, value),
+        else => @compileError("mcp.parseValue: unsupported argument type " ++ @typeName(T)),
+    }
+}
+
+/// Parses one JSON object `value` as `T`, per `path`. A field present in the JSON (even as
+/// explicit `null`) is walked by `parseValue`; a field absent from the JSON uses its Zig default
+/// when it has one, or refuses "missing required field" when it does not -- the SAME
+/// `f.default_value_ptr == null` test `objectSchema` uses to decide `required` (finding 13,
+/// 01M2JCA4H), so a field's requiredness can never disagree between the advertised schema and what
+/// this parser actually enforces. After every known field is placed, any JSON key that named none
+/// of `T`'s fields refuses "unknown field" -- `additionalProperties: false`'s enforcement.
+fn parseStruct(comptime T: type, arena: Allocator, path: []const u8, value: Value) Allocator.Error!ParseResult(T) {
+    if (value != .object) return .{ .err = try errAt(arena, path, "expected an object, got {s}", .{try describeValue(arena, value)}) };
+    const obj = value.object;
+    const info = @typeInfo(T).@"struct";
+    var result: T = undefined;
+    inline for (info.fields) |f| {
+        const field_path = try childPath(arena, path, f.name);
+        if (obj.get(f.name)) |fv| {
+            switch (try parseValue(f.type, arena, field_path, fv)) {
+                .ok => |v| @field(result, f.name) = v,
+                .err => |e| return .{ .err = e },
+            }
+        } else if (f.default_value_ptr) |dp| {
+            const default: *const f.type = @ptrCast(@alignCast(dp));
+            @field(result, f.name) = default.*;
+        } else {
+            return .{ .err = try errAt(arena, field_path, "missing required field", .{}) };
+        }
+    }
+    var it = obj.iterator();
+    outer: while (it.next()) |kv| {
+        inline for (info.fields) |f| {
+            if (std.mem.eql(u8, f.name, kv.key_ptr.*)) continue :outer;
+        }
+        const bad_path = try childPath(arena, path, kv.key_ptr.*);
+        return .{ .err = try errAt(arena, bad_path, "unknown field", .{}) };
+    }
+    return .{ .ok = result };
+}
+
+/// Strictly parses `value` (a `tools/call`'s `arguments` object) as `Args` -- what `def`'s call
+/// wrapper uses in place of `std.json.parseFromValue`. Exported so a caller can assert its own
+/// parsing expectations directly, same as `schemaFor`. Every allocation lands on `arena` (the
+/// call's own, freed with the response).
+pub fn parseArgsStrict(comptime Args: type, arena: Allocator, value: Value) Allocator.Error!ParseResult(Args) {
+    return parseStruct(Args, arena, "", value);
 }
 
 /// One root's mutation lock (docs/server.md: "Mutations of one root serialize"). Held for the
@@ -1033,6 +1224,268 @@ test "tools/call: omitting a `?T` field with no default is refused (isError), ma
         const is_error = try expectJsonField(gpa, std.mem.trim(u8, out, "\n"), &.{ "result", "isError" }, bool);
         try testing.expect(!is_error);
     }
+}
+
+// ── the strict argument parser (finding 22, 01M2JFWYJ) ────────────────────────────────────────────
+
+const StrictKind = enum { alpha, beta, gamma };
+
+const StrictItem = struct {
+    n: i32,
+    label: []const u8 = "x",
+};
+
+const StrictNested = struct {
+    kind: StrictKind,
+    depth: u8 = 0,
+};
+
+/// Exercises every rule at once: a nested struct, a slice of structs, a slice of enums, a slice of
+/// strings, a plain string, a ranged int, a float, a bool, an optional with no default (required to
+/// APPEAR, null or not), and an optional WITH a default (omittable).
+const StrictArgs = struct {
+    nested: StrictNested,
+    items: []const StrictItem = &.{},
+    tags: []const StrictKind = &.{},
+    names: []const []const u8 = &.{},
+    id: []const u8,
+    count: u16,
+    ratio: f32 = 1.0,
+    flag: bool = false,
+    necessary: ?i64,
+    extra: ?i64 = null,
+};
+
+fn parseJsonStrict(comptime Args: type, arena: Allocator, json_bytes: []const u8) !ParseResult(Args) {
+    const value = try std.json.parseFromSliceLeaky(Value, arena, json_bytes, .{});
+    return try parseArgsStrict(Args, arena, value);
+}
+
+/// Parses `json_bytes` as `Args` and asserts the refusal message is exactly `expected` -- every
+/// case uses its own arena (freed on return), so a leak in any one of them fails that test alone.
+fn expectStrictErr(comptime Args: type, json_bytes: []const u8, expected: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    switch (try parseJsonStrict(Args, arena, json_bytes)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |msg| try testing.expectEqualStrings(expected, msg),
+    }
+}
+
+test "parseArgsStrict: a full, valid object parses every supported shape (nested struct, slice of struct/enum/string, string, ranged int, float, bool, optional)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json =
+        \\{"nested":{"kind":"beta","depth":2},"items":[{"n":1},{"n":2,"label":"two"}],
+        \\ "tags":["alpha","gamma"],"names":["a","b"],
+        \\ "id":"x1","count":42,"ratio":2.5,"flag":true,"necessary":null}
+    ;
+    const parsed = switch (try parseJsonStrict(StrictArgs, arena, json)) {
+        .ok => |v| v,
+        .err => |e| {
+            std.debug.print("unexpected refusal: {s}\n", .{e});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expectEqual(StrictKind.beta, parsed.nested.kind);
+    try testing.expectEqual(@as(u8, 2), parsed.nested.depth);
+    try testing.expectEqual(@as(usize, 2), parsed.items.len);
+    try testing.expectEqual(@as(i32, 1), parsed.items[0].n);
+    try testing.expectEqualStrings("x", parsed.items[0].label);
+    try testing.expectEqualStrings("two", parsed.items[1].label);
+    try testing.expectEqual(@as(usize, 2), parsed.tags.len);
+    try testing.expectEqual(StrictKind.gamma, parsed.tags[1]);
+    try testing.expectEqualStrings("b", parsed.names[1]);
+    try testing.expectEqualStrings("x1", parsed.id);
+    try testing.expectEqual(@as(u16, 42), parsed.count);
+    try testing.expectApproxEqAbs(@as(f32, 2.5), parsed.ratio, 0.0001);
+    try testing.expect(parsed.flag);
+    try testing.expectEqual(@as(?i64, null), parsed.necessary);
+    try testing.expectEqual(@as(?i64, null), parsed.extra); // omitted: took its Zig default
+}
+
+test "parseArgsStrict: a field with a default may be omitted -- items/tags/names/ratio/flag/extra all take their Zig defaults" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = switch (try parseJsonStrict(StrictArgs, arena,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"necessary":5}
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u8, 0), parsed.nested.depth); // a nested field's own default too
+    try testing.expectEqual(@as(usize, 0), parsed.items.len);
+    try testing.expectEqual(@as(usize, 0), parsed.tags.len);
+    try testing.expectEqual(@as(usize, 0), parsed.names.len);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), parsed.ratio, 0.0001);
+    try testing.expect(!parsed.flag);
+    try testing.expectEqual(@as(?i64, null), parsed.extra);
+    try testing.expectEqual(@as(?i64, 5), parsed.necessary);
+}
+
+test "parseArgsStrict: an optional field with no default is required to APPEAR (finding 13) -- omitted refuses, naming the field" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1}
+    , "necessary: missing required field");
+}
+
+test "parseArgsStrict: an optional field with no default still accepts an explicit JSON null once it APPEARS" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = switch (try parseJsonStrict(StrictArgs, arena,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"necessary":null}
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(?i64, null), parsed.necessary);
+}
+
+test "parseArgsStrict: a non-optional STRING field refuses JSON null" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":null,"count":1,"necessary":null}
+    , "id: expected a string, got null");
+}
+
+test "parseArgsStrict: a non-optional NESTED STRUCT field refuses JSON null too -- \"refuses null\" is not just a scalar rule" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":null,"id":"x","count":1,"necessary":null}
+    , "nested: expected an object, got null");
+}
+
+test "parseArgsStrict: an enum field accepts only its tag string, never an integer -- naming the nested JSON path (finding 22's own example shape)" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":3},"id":"x","count":1,"necessary":null}
+    , "nested.kind: expected one of \"alpha\", \"beta\", \"gamma\", got 3");
+}
+
+test "parseArgsStrict: an enum field refuses an unrecognized string tag too, listing every accepted tag" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"delta"},"id":"x","count":1,"necessary":null}
+    , "nested.kind: expected one of \"alpha\", \"beta\", \"gamma\", got \"delta\"");
+}
+
+test "parseArgsStrict: an unknown TOP-LEVEL field is refused, naming it" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"necessary":null,"bogus":1}
+    , "bogus: unknown field");
+}
+
+test "parseArgsStrict: an unknown NESTED field is refused, naming its dotted path" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha","bogus":1},"id":"x","count":1,"necessary":null}
+    , "nested.bogus: unknown field");
+}
+
+test "parseArgsStrict: a slice of structs is parsed element-wise, naming a bracketed-then-dotted path on an element's own field failure" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"items":[{"n":1},{"n":"two"}],"id":"x","count":1,"necessary":null}
+    , "items[1].n: expected an integer, got \"two\"");
+}
+
+test "parseArgsStrict: a slice of enums / a slice of strings each refuse per-element with a bracketed index" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"tags":["alpha",5],"id":"x","count":1,"necessary":null}
+    , "tags[1]: expected one of \"alpha\", \"beta\", \"gamma\", got 5");
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"names":["a",5],"id":"x","count":1,"necessary":null}
+    , "names[1]: expected a string, got 5");
+}
+
+test "parseArgsStrict: a non-array value for a slice field is refused" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"items":"nope","id":"x","count":1,"necessary":null}
+    , "items: expected an array, got \"nope\"");
+}
+
+test "parseArgsStrict: an int field enforces its width's range in both directions, naming the Zig type" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":70000,"necessary":null}
+    , "count: out of range for u16: got 70000");
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":-1,"necessary":null}
+    , "count: out of range for u16: got -1");
+}
+
+test "parseArgsStrict: an int field refuses a JSON float, never silently truncating it" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1.5,"necessary":null}
+    , "count: expected an integer, got 1.5");
+}
+
+test "parseArgsStrict: a float field accepts an integer JSON literal too" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = switch (try parseJsonStrict(StrictArgs, arena,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"ratio":3,"necessary":null}
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try testing.expectApproxEqAbs(@as(f32, 3.0), parsed.ratio, 0.0001);
+}
+
+test "parseArgsStrict: a float field refuses a non-numeric value" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"ratio":"x","necessary":null}
+    , "ratio: expected a number, got \"x\"");
+}
+
+test "parseArgsStrict: a bool field refuses a non-boolean value" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":"x","count":1,"flag":1,"necessary":null}
+    , "flag: expected a boolean, got 1");
+}
+
+test "parseArgsStrict: a []const u8 field refuses a non-string value" {
+    try expectStrictErr(StrictArgs,
+        \\{"nested":{"kind":"alpha"},"id":5,"count":1,"necessary":null}
+    , "id: expected a string, got 5");
+}
+
+test "parseArgsStrict: a non-object top-level `arguments` value is refused with a BARE message (empty path: no leading \"nil: \")" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    switch (try parseArgsStrict(StrictArgs, arena, Value{ .integer = 5 })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |msg| try testing.expectEqualStrings("expected an object, got 5", msg),
+    }
+}
+
+fn strictNoopHandler(ctx: void, gpa: Allocator, io: Io, arena: Allocator, args: StrictArgs, cancel: *const Cancel) Outcome {
+    _ = ctx;
+    _ = gpa;
+    _ = io;
+    _ = arena;
+    _ = cancel;
+    _ = args;
+    return Outcome.ok("ok");
+}
+
+fn strictTools() [1]Tool(void) {
+    return .{def(void, StrictArgs, "strict_test", "exercises the strict parser end to end", .{}, strictNoopHandler)};
+}
+
+test "tools/call: an invalid argument's isError text is \"invalid arguments: <path>: <message>\" -- def's call wrapper, end to end" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = strictTools();
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"tools/call\",\"params\":{\"name\":\"strict_test\",\"arguments\":{\"nested\":{\"kind\":3},\"id\":\"x\",\"count\":1,\"necessary\":null}}}\n";
+    const out = try runOnce(gpa, io, &tools, req);
+    defer gpa.free(out);
+    const line = std.mem.trim(u8, out, "\n");
+    const parsed = try std.json.parseFromSlice(Value, gpa, line, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result").?.object;
+    try testing.expect(result.get("isError").?.bool);
+    const text = result.get("content").?.array.items[0].object.get("text").?.string;
+    try testing.expectEqualStrings("invalid arguments: nested.kind: expected one of \"alpha\", \"beta\", \"gamma\", got 3", text);
 }
 
 test "mcp: tools/call succeeds, and unknown/invalid arguments come back as isError, not a protocol error" {
