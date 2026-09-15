@@ -7,8 +7,8 @@
 //! containment primitives BEFORE the containment check, so `..`, an intermediate symlink, and the
 //! root-prefix-sibling trick cannot escape an allowlisted root -- those primitives moved from this
 //! family's own `scratch_paths.zig` into `roots` (01M2JCA4H) so `edt_*`, `git_*` and `fs_*` share one
-//! implementation; this module keeps no local copy. `scratch_config.zig` discovers the allowlist for
-//! a given call.
+//! implementation; this module keeps no local copy. `config` (the unified config module, formerly
+//! this family's own `scratch_config.zig`) discovers the allowlist for a given call.
 //!
 //! This module is a plain Zig library, NOT wired into an MCP server (that binary does not exist
 //! yet -- 01M2GTVYS stays open until it does). `tool_table` below is the schema-derivation input a
@@ -16,7 +16,7 @@
 //! refusals, taken verbatim from `docs/server.md`'s "Scratch fs" table.
 //!
 //! Every verb takes `home` explicitly (the caller's `$HOME`, absolute) rather than reading the
-//! environment itself -- see `scratch_config.zig`'s module doc comment for why. A future server's
+//! environment itself -- see `config`'s own module doc comment for why. A future server's
 //! thin wrapper resolves that once per call from the real environment; tests pass a fixture
 //! directory so no test ever touches the real `$HOME`.
 
@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const paths = @import("roots");
-pub const config = @import("scratch_config.zig");
+pub const config = @import("config");
 
 // ---- shared result shape --------------------------------------------------------------------
 
@@ -1106,12 +1106,8 @@ test "tool_table: one entry per scratch-fs verb, matching docs/server.md's table
     }
 }
 
-// Pull scratch_config.zig's own `test` blocks into this module's test binary -- Zig only discovers
-// `test` blocks by walking relative `@import` edges from a root's own root_source_file, so a module
-// that never references a file's tests never runs them (the same reason edt.zig's own root does this
-// for edit.zig/rx.zig). `paths` (the `roots` package module) is a NAMED module dependency, not a
-// relative sibling file, so its own tests run once, in `roots`'s own test binary, and are never
-// pulled in here.
-test {
-    std.testing.refAllDecls(config);
-}
+// `config` is now a NAMED module dependency (01M2G69M9: scratch_config.zig migrated into the
+// unified `config` module), not a relative sibling file -- its own tests run once, in `config`'s own
+// test binary (build.zig's `config_test` step), and are never pulled into this one. No forcer needed
+// here any more (contrast `edt.zig`'s own root, which still pulls in `edit.zig`/`rx.zig`'s tests
+// because THOSE remain relative sibling files within the same module).
