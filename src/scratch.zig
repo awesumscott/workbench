@@ -3,9 +3,12 @@
 //! The scratch fs tool family (`docs/server.md`, "Scratch fs"; Enix task 01M2GTVYS): `fs_mkdir`,
 //! `fs_rm`, `fs_cp`, `fs_mv`, confined to an allowlist of scratch roots that is config (Enix's
 //! `.workbench.json` `scratch` entries plus the user's `~/.config/workbench/config.json`), never a
-//! caller-facing parameter. Every write's target is resolved with `scratch_paths.zig` BEFORE the
-//! containment check, so `..`, an intermediate symlink, and the root-prefix-sibling trick cannot
-//! escape an allowlisted root; `scratch_config.zig` discovers that allowlist for a given call.
+//! caller-facing parameter. Every write's target is resolved with the `roots` package module's
+//! containment primitives BEFORE the containment check, so `..`, an intermediate symlink, and the
+//! root-prefix-sibling trick cannot escape an allowlisted root -- those primitives moved from this
+//! family's own `scratch_paths.zig` into `roots` (01M2JCA4H) so `edt_*`, `git_*` and `fs_*` share one
+//! implementation; this module keeps no local copy. `scratch_config.zig` discovers the allowlist for
+//! a given call.
 //!
 //! This module is a plain Zig library, NOT wired into an MCP server (that binary does not exist
 //! yet -- 01M2GTVYS stays open until it does). `tool_table` below is the schema-derivation input a
@@ -21,7 +24,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const paths = @import("scratch_paths.zig");
+const paths = @import("roots");
 pub const config = @import("scratch_config.zig");
 
 // ---- shared result shape --------------------------------------------------------------------
@@ -69,6 +72,18 @@ fn makeRefused(gpa: Allocator, reason: Refusal, field: []const u8, path: []const
     };
 }
 
+/// `roots.resolveForContainment`, translated at this module's boundary: a `..` segment (refused
+/// outright by that primitive, review finding 1) becomes an ordinary `Refused` value here, exactly
+/// like any other "outside every allowlisted scratch root" outcome, rather than a raw Zig error a
+/// caller would have to special-case.
+fn resolveOrRefuse(io: Io, gpa: Allocator, path: []const u8, field: []const u8) !union(enum) { resolved: []const u8, refused: Refused } {
+    const resolved = paths.resolveForContainment(io, gpa, path) catch |e| switch (e) {
+        error.DotDotSegment => return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, field, path, "a '..' path segment is refused outright, never resolved") },
+        else => |other| return other,
+    };
+    return .{ .resolved = resolved };
+}
+
 pub fn Outcome(comptime Ok: type) type {
     return union(enum) {
         ok: Ok,
@@ -98,7 +113,10 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
     const roots = try config.scratchRootsFor(io, gpa, args.path, home);
     defer config.freeScratchRoots(gpa, roots);
 
-    const resolved = try paths.resolveForContainment(io, gpa, args.path);
+    const resolved = switch (try resolveOrRefuse(io, gpa, args.path, "path")) {
+        .resolved => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
     defer gpa.free(resolved);
     if (try paths.containingRoot(gpa, resolved, roots) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "path", args.path, "path resolves outside every allowlisted scratch root") };
@@ -107,6 +125,11 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    // No `..` segment survives resolveForContainment's refusal above, so lexically normalizing
+    // `args.path` here (to walk and create each missing prefix directory) cannot diverge from what
+    // `resolved` already checked -- unlike `rm`/`cp`/`mv` below, mkdir's own prefix-by-prefix
+    // `createDirAbsolute` calls resolve symlinks the normal (kernel) way at each step, so they land
+    // exactly where the containment check says.
     const normalized = try std.fs.path.resolve(arena, &.{args.path});
 
     var prefixes: std.ArrayList([]const u8) = .empty;
@@ -182,7 +205,10 @@ pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
     const roots = try config.scratchRootsFor(io, gpa, args.path, home);
     defer config.freeScratchRoots(gpa, roots);
 
-    const resolved = try paths.resolveForContainment(io, gpa, args.path);
+    const resolved = switch (try resolveOrRefuse(io, gpa, args.path, "path")) {
+        .resolved => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
     defer gpa.free(resolved);
     const containment = try paths.containingRoot(gpa, resolved, roots) orelse
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "path", args.path, "path resolves outside every allowlisted scratch root") };
@@ -190,24 +216,29 @@ pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
     if (containment.is_root_itself)
         return .{ .refused = try makeRefused(gpa, .is_scratch_root, "path", args.path, "refusing to remove a scratch root itself") };
 
-    const st = Io.Dir.cwd().statFile(io, args.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    // Every operation below acts on `resolved` (the CHECKED path), never the raw `args.path`
+    // (review finding 1): `resolved`'s ancestor chain is already the real, symlink-followed
+    // location the containment check validated, so re-resolving the raw string a second time here
+    // could only ever repeat that same answer -- and, before `..` was refused outright, could
+    // instead land somewhere the check never saw at all.
+    const st = Io.Dir.cwd().statFile(io, resolved, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .refused = try makeRefused(gpa, .source_not_found, "path", args.path, "no such file or directory") },
         else => return err,
     };
 
     switch (st.kind) {
-        .sym_link => try Io.Dir.deleteFileAbsolute(io, args.path), // removes the link; never follows it
+        .sym_link => try Io.Dir.deleteFileAbsolute(io, resolved), // removes the link; never follows it
         .directory => {
             if (args.recursive) {
-                try Io.Dir.cwd().deleteTree(io, args.path);
+                try Io.Dir.cwd().deleteTree(io, resolved);
             } else {
-                Io.Dir.deleteDirAbsolute(io, args.path) catch |err| switch (err) {
+                Io.Dir.deleteDirAbsolute(io, resolved) catch |err| switch (err) {
                     error.DirNotEmpty => return .{ .refused = try makeRefused(gpa, .not_empty_without_recursive, "path", args.path, "directory is not empty; pass recursive=true") },
                     else => return err,
                 };
             }
         },
-        else => try Io.Dir.deleteFileAbsolute(io, args.path),
+        else => try Io.Dir.deleteFileAbsolute(io, resolved),
     }
 
     const removed = try gpa.alloc([]const u8, 1);
@@ -310,12 +341,18 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
     // `from` is a read: no allowlist check (docs/server.md, "Scratch fs").
     const roots = try config.scratchRootsFor(io, gpa, args.to, home);
     defer config.freeScratchRoots(gpa, roots);
-    const resolved_to = try paths.resolveForContainment(io, gpa, args.to);
+    const resolved_to = switch (try resolveOrRefuse(io, gpa, args.to, "to")) {
+        .resolved => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
     defer gpa.free(resolved_to);
     if (try paths.containingRoot(gpa, resolved_to, roots) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "to", args.to, "to resolves outside every allowlisted scratch root") };
 
-    const to_exists = try existsNoFollow(io, args.to);
+    // `to` acts on `resolved_to` (the CHECKED path) from here on, never the raw `args.to` (review
+    // finding 1) -- `from` stays the raw `args.from` throughout, since it is an unrestricted read
+    // with no containment check to keep it consistent with.
+    const to_exists = try existsNoFollow(io, resolved_to);
     if (to_exists and !args.overwrite)
         return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to already exists; pass overwrite=true") };
 
@@ -327,10 +364,10 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
     if (from_st.kind == .directory) {
         if (!args.recursive)
             return .{ .refused = try makeRefused(gpa, .recursive_required, "from", args.from, "from is a directory; pass recursive=true") };
-        if (to_exists) try removeAny(io, args.to);
-        try copyTree(io, gpa, args.from, args.to);
+        if (to_exists) try removeAny(io, resolved_to);
+        try copyTree(io, gpa, args.from, resolved_to);
     } else {
-        try Io.Dir.copyFileAbsolute(args.from, args.to, io, .{ .replace = args.overwrite });
+        try Io.Dir.copyFileAbsolute(args.from, resolved_to, io, .{ .replace = args.overwrite });
     }
 
     const copied = try gpa.alloc(PathPair, 1);
@@ -356,30 +393,38 @@ pub fn mv(io: Io, gpa: Allocator, home: []const u8, args: MvArgs) !MvOutcome {
     // Unlike cp, mv's `from` IS checked: a move removes its source (docs/server.md, "Scratch fs").
     const roots_from = try config.scratchRootsFor(io, gpa, args.from, home);
     defer config.freeScratchRoots(gpa, roots_from);
-    const resolved_from = try paths.resolveForContainment(io, gpa, args.from);
+    const resolved_from = switch (try resolveOrRefuse(io, gpa, args.from, "from")) {
+        .resolved => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
     defer gpa.free(resolved_from);
     if (try paths.containingRoot(gpa, resolved_from, roots_from) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "from", args.from, "from resolves outside every allowlisted scratch root") };
 
     const roots_to = try config.scratchRootsFor(io, gpa, args.to, home);
     defer config.freeScratchRoots(gpa, roots_to);
-    const resolved_to = try paths.resolveForContainment(io, gpa, args.to);
+    const resolved_to = switch (try resolveOrRefuse(io, gpa, args.to, "to")) {
+        .resolved => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
     defer gpa.free(resolved_to);
     if (try paths.containingRoot(gpa, resolved_to, roots_to) == null)
         return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "to", args.to, "to resolves outside every allowlisted scratch root") };
 
-    const to_exists = try existsNoFollow(io, args.to);
+    // Both ends act on their CHECKED path from here on, never the raw `args.from`/`args.to`
+    // (review finding 1).
+    const to_exists = try existsNoFollow(io, resolved_to);
     if (to_exists and !args.overwrite)
         return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to already exists; pass overwrite=true") };
 
-    if (!try existsNoFollow(io, args.from))
+    if (!try existsNoFollow(io, resolved_from))
         return .{ .refused = try makeRefused(gpa, .source_not_found, "from", args.from, "no such file or directory") };
 
     // POSIX rename() atomically replaces an existing destination and creates a fresh one
     // otherwise, for either case -- the exists+overwrite check above has already refused the one
     // case this wouldn't be safe for. Operates on the dirent, never following a symlink at either
     // end, exactly matching fs_rm's own rule for free.
-    try Io.Dir.renameAbsolute(args.from, args.to, io);
+    try Io.Dir.renameAbsolute(resolved_from, resolved_to, io);
 
     const moved = try gpa.alloc(PathPair, 1);
     moved[0] = .{ .from = try gpa.dupe(u8, args.from), .to = try gpa.dupe(u8, args.to) };
@@ -490,7 +535,12 @@ test "fs_mkdir: outside every scratch root is refused; inside succeeds" {
     }
 }
 
-test "fs_mkdir: a `..` escape out of the root is refused; without it, succeeds" {
+test "fs_mkdir: any `..` segment is refused outright -- an escaping one AND a benign in-root one (review finding 1)" {
+    // `roots.resolveForContainment` refuses a `..` segment unconditionally now (never lexically
+    // collapses it), so this no longer distinguishes "escapes root" from "stays in root": both are
+    // refused the same way `edt_*` already refuses any `..` in a `file`/`glob` (docs/server.md
+    // "Paths"). Before the fix, an in-root `..` was lexically collapsed and allowed -- see
+    // roots.zig's own primitive-level test for why that lexical collapse was itself the bug.
     const gpa = testing.allocator;
     const io = testing.io;
     var env = try setupTestEnv(gpa, io);
@@ -502,9 +552,16 @@ test "fs_mkdir: a `..` escape out of the root is refused; without it, succeeds" 
     try expectRefused(bad_outcome, .outside_scratch_roots);
     freeRefused(gpa, bad_outcome);
 
-    const fine = try std.fs.path.join(gpa, &.{ env.root_a, "sub", "..", "newdir2" });
-    defer gpa.free(fine);
-    const good_outcome = try mkdir(io, gpa, env.home, .{ .path = fine });
+    const benign = try std.fs.path.join(gpa, &.{ env.root_a, "sub", "..", "newdir2" });
+    defer gpa.free(benign);
+    const benign_outcome = try mkdir(io, gpa, env.home, .{ .path = benign });
+    try expectRefused(benign_outcome, .outside_scratch_roots);
+    freeRefused(gpa, benign_outcome);
+
+    // No `..` at all still works.
+    const clean = try std.fs.path.join(gpa, &.{ env.root_a, "newdir3" });
+    defer gpa.free(clean);
+    const good_outcome = try mkdir(io, gpa, env.home, .{ .path = clean });
     switch (good_outcome) {
         .ok => |o| {
             for (o.created) |c| gpa.free(c);
@@ -658,6 +715,43 @@ test "fs_rm: removes a symlink inside a root that points outside it, and never f
     }
     try testing.expect(!try existsNoFollow(io, link_path)); // the link is gone
     try testing.expect(try existsNoFollow(io, victim)); // its target is untouched
+}
+
+test "fs_rm: a symlink-then-`..` escape is refused, not silently resolved to somewhere outside every root (review finding 1)" {
+    // root_a/escape-link -> env.outside (a directory OUTSIDE every scratch root). The raw path
+    // `root_a/escape-link/../victim.txt` LEXICALLY collapses (std.fs.path.resolve, symlink-blind)
+    // to `root_a/victim.txt` -- inside root_a, so a lexical-only containment check passes it. But
+    // the kernel resolves the SAME raw string PHYSICALLY: it follows `escape-link` to
+    // `env.outside`, then applies `..` relative to THAT real location (env.outside's parent is
+    // `env.home`), landing on `env.home/victim.txt` -- a file outside every root entirely. Before
+    // the fix, `rm` checked the lexical interpretation but deleted the raw path, so this call
+    // actually removed `env.home/victim.txt`.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const link_path = try std.fs.path.join(gpa, &.{ env.root_a, "escape-link" });
+    defer gpa.free(link_path);
+    try Io.Dir.symLinkAbsolute(io, env.outside, link_path, .{ .is_directory = true });
+
+    const victim = try std.fs.path.join(gpa, &.{ env.home, "victim.txt" });
+    defer gpa.free(victim);
+    try touchFile(io, victim);
+
+    const escape = try std.fs.path.join(gpa, &.{ link_path, "..", "victim.txt" });
+    defer gpa.free(escape);
+
+    const outcome = try rm(io, gpa, env.home, .{ .path = escape });
+    switch (outcome) {
+        .refused => |r| r.deinit(gpa), // correct: a `..` segment is refused outright
+        .ok => |o| {
+            for (o.removed) |p| gpa.free(p);
+            gpa.free(o.removed);
+            return error.TestUnexpectedResult; // the escape: victim.txt would already be gone
+        },
+    }
+    try testing.expect(try existsNoFollow(io, victim)); // untouched either way
 }
 
 // ---- glob-segment host scratch roots (docs/server.md, "Config": the harness scratchpad shape,
@@ -1012,11 +1106,12 @@ test "tool_table: one entry per scratch-fs verb, matching docs/server.md's table
     }
 }
 
-// Pull scratch_paths.zig's and scratch_config.zig's own `test` blocks into this module's test
-// binary -- Zig only discovers `test` blocks by walking relative `@import` edges from a root's own
-// root_source_file, so a module that never references a file's tests never runs them (the same
-// reason edt.zig's own root does this for edit.zig/rx.zig).
+// Pull scratch_config.zig's own `test` blocks into this module's test binary -- Zig only discovers
+// `test` blocks by walking relative `@import` edges from a root's own root_source_file, so a module
+// that never references a file's tests never runs them (the same reason edt.zig's own root does this
+// for edit.zig/rx.zig). `paths` (the `roots` package module) is a NAMED module dependency, not a
+// relative sibling file, so its own tests run once, in `roots`'s own test binary, and are never
+// pulled in here.
 test {
-    std.testing.refAllDecls(paths);
     std.testing.refAllDecls(config);
 }

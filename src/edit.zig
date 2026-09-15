@@ -726,7 +726,8 @@ pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolv
 /// `pub` (rather than the file-private default every other glob helper here keeps) because the
 /// scratch fs tool family's host-config scratch roots (`docs/server.md`, "Config") use this exact
 /// per-segment `*` rule for their glob-segment entries (`/tmp/claude-*/*/*/scratchpad`) and reuses
-/// this matcher via the `edt` module rather than duplicating it -- see `scratch_paths.zig`.
+/// this matcher via the `edt` module rather than duplicating it -- see `roots.zig`'s
+/// `containingRoot`/`globRootMatch`.
 pub fn globSegMatch(pat: []const u8, s: []const u8) bool {
     // Classic two-pointer wildcard match: on a mismatch, back up to the most recent `*` and retry
     // one byte further into `s`. `star_pi`/`star_si` are that saved backtrack point.
