@@ -92,4 +92,34 @@ pub fn build(b: *std.Build) void {
     });
     const runs_test = b.addTest(.{ .root_module = runs_test_mod });
     test_step.dependOn(&b.addRunArtifact(runs_test).step);
+
+    // `mcp`, `roots`, `proc` -- the package Enix's `enixdev` server depends on by URL+hash
+    // (01M2HJBXC, docs/server.md "The protocol loop, and the package it ships in"): the stdio
+    // JSON-RPC loop with concurrent tools/call dispatch, the two-way git-worktree membership check
+    // a `tree`-taking server validates its parameter against, and the process/Windows-exe
+    // primitives. Each is a self-contained module with its own inline tests (mirroring `edt`'s and
+    // `runs`'s shape: no forcer needed since nothing here re-exports tests from a second file).
+    const mcp = b.addModule("mcp", .{
+        .root_source_file = b.path("src/mcp.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const mcp_test = b.addTest(.{ .root_module = mcp });
+    test_step.dependOn(&b.addRunArtifact(mcp_test).step);
+
+    const roots = b.addModule("roots", .{
+        .root_source_file = b.path("src/roots.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const roots_test = b.addTest(.{ .root_module = roots });
+    test_step.dependOn(&b.addRunArtifact(roots_test).step);
+
+    const proc = b.addModule("proc", .{
+        .root_source_file = b.path("src/proc.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const proc_test = b.addTest(.{ .root_module = proc });
+    test_step.dependOn(&b.addRunArtifact(proc_test).step);
 }
