@@ -56,7 +56,10 @@ Forces:
 
 `workbench` is one Zig executable: **`serve`** (the stdio MCP server), **`scope-check`** (the verb-scope
 decision the PreToolUse hook asks for), **`selftest`** (spawns a given binary's `serve` over pipes and
-drives `initialize`, `tools/list` and a canned `scope-check`), and **`install`** (the same code the
+drives `initialize`, `tools/list` and canned `scope-check` calls that must deny a subagent's
+orchestrator-only call, bare and in the hook's `mcp__workbench__` form, and allow a subagent-callable one,
+so a build that denies everything fails; every leg is bounded by a deadline, and whatever a broken build
+prints or however it exits is a failed selftest, never a crash of the installer), and **`install`** (the same code the
 `server_install` tool runs, for bootstrapping without a session). The tool table, the scope table and the
 config parser come from one build, so the hook and the server can disagree only across an install, and
 that case is designed for (below). `edt` stays its own CLI binary on `PATH`; `workbench` has no CLI verbs
@@ -121,6 +124,12 @@ in-flight calls are tracked in one group. What this server adds:
 - **End of input ends the process.** At stdin EOF the server cancels in-flight waits, terminates `exe_run`
   children, lets in-flight writes finish, and exits. A server whose session died never lingers, which is
   the orphan class that ballooned an orphaned session-rag server to 25.5 GB (finding-20260718054545).
+- **The reader never stalls, and a malformed call never reaches a handler.** A request line is capped at
+  16 MiB. At the in-flight cap a further request is answered with a JSON-RPC server error (-32000) at
+  once, because a reader that waited for a free slot would leave the cancellations and the end of input
+  that could free one unread. A non-absolute `root` is refused (below, "Paths") by the loop, for every
+  tool, before any handler or resolver runs. An id names at most one in-flight call: a cancelable call
+  reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled.
 - **The tool table is the schema.** Each workbench tool declares an argument struct; `tools/list` derives
   its JSON Schema from that type at comptime (a field without a default is required), and a call parses
   into it with unknown fields refused, so validation and schema cannot disagree. Each entry also carries
@@ -498,16 +507,24 @@ The subagent column is ruled as written (01M2HQBJW question 2).
 
 - **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
   `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage` or
-  `git_commit` whose root is a main checkout (its `.git` a directory) is denied: in a fan-out project a
+  `git_commit` that can write a main checkout (its `.git` a directory) is denied: in a fan-out project a
   lane writing main is the false-green `enixdev.md`'s own argument-aware rule exists for. The default is
   `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project
-  without it a subagent editing the only checkout is the normal case.
+  without it a subagent editing the only checkout is the normal case. "Can write" is decided on where a
+  write lands, never on the literal root: the check takes the work tree enclosing the root, so a
+  subdirectory of main is main; and because an `edt` root may be any directory, it also takes the tree
+  enclosing each `file`, and walks each `glob`'s wildcard part for a main checkout the pattern could
+  reach, so a root above a repository does not step around the rule. The policy read is the one in the
+  main checkout found. A glob too broad to walk within the hook's bound is denied with the reason to
+  narrow it.
 - **Enforcement is `enixdev.md`'s** ("Verb scope"): a PreToolUse hook keyed on `agent_id`, asking the
   installed binary rather than restating the table, failing closed. workbench ships the decision as its
   own mode, so the hook is one line with no script to drift: matcher `mcp__workbench__.*`, command
   `"$HOME/.local/share/workbench/bin/workbench" scope-check || exit 2`. `scope-check` passes any call
-  without `agent_id` untouched, reads the tool name and arguments, discovers config from the call's root
-  for the argument-aware rule, and prints a deny with its reason. Every failure path it can see denies.
+  without `agent_id` untouched, reads the tool name and arguments (up to the server's own 16 MiB request
+  cap, so no call the server would accept is denied for its size), discovers config from the call's root
+  for the argument-aware rule, and prints a deny with its reason. Every failure path it can see denies,
+  a relative root included.
   The `|| exit 2` covers the paths it cannot: a crash, or a missing binary, in which case the server is
   missing too, since they are one file. Because the matcher names only this server's tools, a broken hook
   can lock out workbench but never Bash or any other tool, which is the lockout claude-harness's
@@ -605,7 +622,7 @@ option was steelmanned. Recorded: what died, what changed, what survived.
   Every agent's environment names its primary working directory, and a lane knows its worktree path.
 - **Survived, with a named residual: the scope table's argument-aware rule reads repository content.**
   Attack: `.workbench.json` is tracked, so a subagent could edit the policy it is checked against. The
-  rule reads the main checkout's copy when the root is a main checkout, which a lane does not write
+  rule reads the copy in the main checkout a write would land in, which a lane does not write
   through workbench under `deny`; the `Edit` tool is not covered. Scope here guards against mistakes, as
   every hook in this lineage does.
 - **Survived: subagent `git_commit`.** Attack: a lane committing on main in a project without the `deny`

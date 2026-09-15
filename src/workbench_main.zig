@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Scott Lowe
 //! `workbench` -- one Zig executable, four modes (`docs/server.md` "One binary, four modes"):
 //! `serve` (the stdio MCP server over `registry.tool_table`), `scope-check` (the PreToolUse hook's
-//! decision, `scope.decide`), `selftest` (drives `initialize`/`tools/list`/a canned scope-check
-//! against a given binary or in-process), and `install` (build-and-promote, the same code
+//! decision, `scope.decide`), `selftest` (drives `initialize`/`tools/list`/paired canned
+//! scope-checks against a given binary or in-process), and `install` (build-and-promote, the same code
 //! `server_install` runs). `edt` stays its own CLI binary on `PATH`; this executable has no CLI
 //! verbs of its own for git or processes -- humans already have git, and the arc's CLI-stays rule
 //! protects existing CLIs, not new ones.
@@ -34,6 +34,21 @@ const usage =
     \\                                  or in-process when no binary is given
     \\  workbench install <source>      build from <source> (or "prev") and promote it
 ;
+
+/// The `scope-check` mode: reads one PreToolUse hook input from `in`, decides, renders the decision
+/// to `err_out`, and returns the exit code (0 allow, 2 deny). The input is read up to
+/// `mcp.max_request_bytes`, the server's own request-line cap -- a smaller cap here denied an
+/// orchestrator call the server would have accepted, before `agent_id` was even parsed (review
+/// A24).
+fn scopeCheck(arena: std.mem.Allocator, io: Io, in: *Io.Reader, err_out: *Io.Writer) Io.Writer.Error!u8 {
+    const body = in.allocRemaining(arena, .limited(mcp.max_request_bytes)) catch
+        return mcp.emitDecision(err_out, .{ .deny = "could not read hook input from stdin (or it exceeds the server's request size cap)" });
+    const decision = switch (mcp.parseHookInput(arena, body)) {
+        .refused => |d| d,
+        .ok => |hi| scope.decide(arena, io, hi.tool_name, hi.tool_input, hi.agent_id != null),
+    };
+    return mcp.emitDecision(err_out, decision);
+}
 
 fn defaultInstallPrefix(gpa: std.mem.Allocator, home: []const u8) []const u8 {
     return std.fs.path.join(gpa, &.{ home, ".local", "share", "workbench" }) catch home;
@@ -75,6 +90,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, mode, "serve")) {
         var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", build_options.build_id);
         defer srv.deinit();
+        srv.root_hint = server_tools.cwdWorkTreeTop;
         var in_buf: [65536]u8 = undefined;
         var in_r = Io.File.stdin().readerStreaming(io, &in_buf);
         try srv.serve(&in_r.interface, out);
@@ -84,16 +100,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, mode, "scope-check")) {
         var in_buf: [4096]u8 = undefined;
         var in_r = Io.File.stdin().readerStreaming(io, &in_buf);
-        const body = in_r.interface.allocRemaining(arena, .limited(1 << 20)) catch {
-            const code = try mcp.emitDecision(err_out, .{ .deny = "could not read hook input from stdin" });
-            std.process.exit(code);
-        };
-        const parsed = mcp.parseHookInput(arena, body);
-        const decision = switch (parsed) {
-            .refused => |d| d,
-            .ok => |hi| scope.decide(arena, io, hi.tool_name, hi.tool_input, hi.agent_id != null),
-        };
-        const code = try mcp.emitDecision(err_out, decision);
+        const code = try scopeCheck(arena, io, &in_r.interface, err_out);
         std.process.exit(code);
     }
 
@@ -167,6 +174,72 @@ test "serve: tools/list includes every registered family, and an edt tool call a
     defer gpa.free(content);
     try testing.expectEqualStrings("alpha gamma", content);
     try testing.expect(std.mem.indexOf(u8, output, "\"isError\":true") != null);
+}
+
+test "scope-check: an orchestrator hook input larger than 1 MiB (but under the server's cap) is allowed; a subagent's orchestrator-only call of the same size is still denied (review A24)" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const big = try arena.alloc(u8, 2 * 1024 * 1024);
+    @memset(big, 'x');
+    for ([_]struct { agent: []const u8, tool: []const u8, code: u8 }{
+        .{ .agent = "", .tool = "mcp__workbench__server_install", .code = 0 },
+        .{ .agent = ",\"agent_id\":\"lane\"", .tool = "mcp__workbench__server_install", .code = 2 },
+        .{ .agent = ",\"agent_id\":\"lane\"", .tool = "mcp__workbench__server_info", .code = 0 },
+    }) |c| {
+        const input = try std.fmt.allocPrint(arena, "{{\"tool_name\":\"{s}\",\"tool_input\":{{\"source\":\"{s}\"}}{s}}}", .{ c.tool, big, c.agent });
+        var reader: Io.Reader = .fixed(input);
+        var err_w: Io.Writer.Allocating = .init(gpa);
+        defer err_w.deinit();
+        try testing.expectEqual(c.code, try scopeCheck(arena, testing.io, &reader, &err_w.writer));
+    }
+
+    // Paired: input beyond the cap is denied, never allowed.
+    const huge = try arena.alloc(u8, mcp.max_request_bytes + 1);
+    @memset(huge, ' ');
+    var reader: Io.Reader = .fixed(huge);
+    var err_w: Io.Writer.Allocating = .init(gpa);
+    defer err_w.deinit();
+    try testing.expectEqual(@as(u8, 2), try scopeCheck(arena, testing.io, &reader, &err_w.writer));
+}
+
+test "serve: a relative root reaching the real registry (edt_replace \"main\", git_add \"\", server_info \"src\") is refused as isError and the server keeps serving (review A2)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "test");
+    defer srv.deinit();
+    srv.root_hint = server_tools.cwdWorkTreeTop;
+    const req =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"edt_replace\",\"arguments\":{\"root\":\"main\",\"file\":\"f.txt\",\"find\":\"a\",\"to\":\"b\",\"count\":1}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"git_add\",\"arguments\":{\"root\":\"\",\"paths\":[\"x\"]}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"server_info\",\"arguments\":{\"root\":\"src\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"server_info\",\"arguments\":{}}}\n";
+    var reader: Io.Reader = .fixed(req);
+    var writer: Io.Writer.Allocating = .init(gpa);
+    defer writer.deinit();
+    try srv.serve(&reader, &writer.writer);
+
+    var refused: usize = 0;
+    var answered: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, writer.written(), '\n');
+    while (lines.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        const text = result.get("content").?.array.items[0].object.get("text").?.string;
+        if (result.get("isError").?.bool) {
+            refused += 1;
+            try testing.expect(std.mem.indexOf(u8, text, "absolute path") != null);
+            try testing.expect(std.mem.indexOf(u8, text, "did you mean") != null); // cwd is the workbench checkout
+        } else {
+            answered += 1;
+            try testing.expect(std.mem.indexOf(u8, text, "build_id") != null);
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), refused);
+    try testing.expectEqual(@as(usize, 1), answered);
 }
 
 // Pulls every new module's own `test` blocks into `zig build test` (edt.zig's own doc comment on

@@ -731,11 +731,16 @@ pub fn recordConfigFilesRead(io: Io, root_real: []const u8, files: []const []con
 }
 
 /// The config file(s) the LAST call against `root_real` read, or `&.{}` if nothing has touched this
-/// root yet.
-pub fn configFilesFor(io: Io, root_real: []const u8) []const []const u8 {
+/// root yet, copied onto `arena` while the lock is held. Never the stored slice itself: a concurrent
+/// `recordConfigFilesRead` for the same root frees that slice, and a caller still serializing it
+/// after the lock was released read freed memory (review A33).
+pub fn configFilesFor(io: Io, arena: Allocator, root_real: []const u8) Allocator.Error![]const []const u8 {
     config_files_mutex.lockUncancelable(io);
     defer config_files_mutex.unlock(io);
-    return config_files_by_root.get(root_real) orelse &.{};
+    const stored = config_files_by_root.get(root_real) orelse return &.{};
+    const copy = try arena.alloc([]const u8, stored.len);
+    for (stored, copy) |s, *c| c.* = try arena.dupe(u8, s);
+    return copy;
 }
 
 /// Test-only: clears the record so one test's writes cannot leak into another's assertions. Never
@@ -790,6 +795,26 @@ pub fn loadProjectConfigForRoot(io: Io, gpa: Allocator, root_real: []const u8) !
 // ---- tests --------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "configFilesFor: the returned list is the caller's own copy -- a later record for the same root frees the stored one without touching it (review A33)" {
+    const io = testing.io;
+    defer resetConfigFilesRecordForTest(io);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(@as(usize, 0), (try configFilesFor(io, arena, "/record-root")).len);
+
+    recordConfigFilesRead(io, "/record-root", &.{"/record-root/.workbench.json"});
+    const first = try configFilesFor(io, arena, "/record-root");
+    // Replaces (and frees, through the page allocator, which unmaps it) the stored list and strings.
+    recordConfigFilesRead(io, "/record-root", &.{"/record-root/other.json"});
+    try testing.expectEqual(@as(usize, 1), first.len);
+    try testing.expectEqualStrings("/record-root/.workbench.json", first[0]);
+
+    const second = try configFilesFor(io, arena, "/record-root");
+    try testing.expectEqualStrings("/record-root/other.json", second[0]);
+}
 
 test "findWorkTreeTop: absent .git at every level up to / returns null" {
     const gpa = testing.allocator;

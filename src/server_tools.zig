@@ -43,8 +43,20 @@ pub fn recordConfigFilesRead(io: Io, root_real: []const u8, files: []const []con
     config.recordConfigFilesRead(io, root_real, files);
 }
 
-fn configFilesFor(io: Io, root_real: []const u8) []const []const u8 {
-    return config.configFilesFor(io, root_real);
+fn configFilesFor(io: Io, arena: Allocator, root_real: []const u8) Allocator.Error![]const []const u8 {
+    return config.configFilesFor(io, arena, root_real);
+}
+
+/// `mcp.Server.root_hint` for the workbench server (docs/server.md "Paths": a refusal of `"main"` or
+/// a relative root names "the enclosing work tree of the server's cwd"). Null when the cwd cannot be
+/// resolved or lies in no work tree -- the refusal then carries no suggestion.
+pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    // `realPathFile(".")`, not `cwd().realPath`: the latter reads /proc/self/fd/AT_FDCWD, which
+    // never exists (eceac4c).
+    const n = Io.Dir.cwd().realPathFile(io, ".", &buf) catch return null;
+    const cwd_real = arena.dupe(u8, buf[0..n]) catch return null;
+    return config.findWorkTreeTop(io, arena, cwd_real) catch null;
 }
 
 /// Test-only: clears the record so one test's writes cannot leak into another's assertions. Never
@@ -68,10 +80,10 @@ fn readSidecar(io: Io, gpa: Allocator, path: []const u8) []const u8 {
 }
 
 pub const ServerInfoArgs = struct {
-    /// Optional. When given, `config_files_read` reports the config file(s) the LAST call against
-    /// this (resolved) root actually read (today, only `edt_tools.zig`'s exclude seam writes this
-    /// record). Omitted, or a root nothing has touched yet, or one that fails to resolve -> empty --
-    /// never fabricated.
+    /// Optional; absolute when given (a relative root is refused). `config_files_read` then reports
+    /// the config file(s) the LAST call against this (resolved) root actually read (`edt_*`'s
+    /// exclude load and `git_commit`/`git_push`'s config reads write this record). Omitted, or a
+    /// root nothing has touched yet, or one that fails to resolve -> empty -- never fabricated.
     root: ?[]const u8 = null,
 };
 
@@ -94,8 +106,12 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
     defer gpa.free(prev_sidecar);
 
     const config_files_read: []const []const u8 = if (args.root) |r| blk: {
+        // `roots.resolveRoot` asserts an absolute path. The protocol loop already refuses a
+        // relative root for every tool; this handler refuses one itself too, since it is also
+        // called directly.
+        if (!std.fs.path.isAbsolute(r)) return mcp.Outcome.err("server_info: root must be an absolute path");
         const resolved = roots.resolveRoot(io, arena, r) catch break :blk &[_][]const u8{};
-        break :blk configFilesFor(io, resolved);
+        break :blk configFilesFor(io, arena, resolved) catch return mcp.Outcome.err("oom");
     } else &.{};
 
     return jsonOk(arena, ServerInfoResult{
@@ -188,6 +204,31 @@ test "server_tools: server_info(root) lists the config file(s) the last call aga
     defer gpa.free(other);
     const other_info = serverInfoHandler({}, gpa, io, arena, .{ .root = other }, undefined);
     try testing.expect(std.mem.indexOf(u8, other_info.text, "\"config_files_read\":[]") != null);
+}
+
+test "server_tools: server_info refuses a relative or empty root (isError) instead of asserting in the resolver; an absolute root answers (review A2)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "src", "", "main" }) |r| {
+        const out = serverInfoHandler({}, gpa, io, arena, .{ .root = r }, undefined);
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.indexOf(u8, out.text, "absolute") != null);
+    }
+    const ok = serverInfoHandler({}, gpa, io, arena, .{ .root = "/" }, undefined);
+    try testing.expect(!ok.is_error);
+}
+
+test "server_tools: cwdWorkTreeTop names the work tree enclosing the process cwd (this test runs inside the workbench checkout)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const top = cwdWorkTreeTop(arena_state.allocator(), testing.io) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.fs.path.isAbsolute(top));
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const build_zig = try std.fmt.bufPrint(&buf, "{s}/build.zig", .{top});
+    _ = try Io.Dir.cwd().statFile(testing.io, build_zig, .{});
 }
 
 fn runGitForTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
