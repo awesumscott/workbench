@@ -112,7 +112,8 @@ in-flight calls are tracked in one group. What this server adds:
 - **Mutations of one root serialize.** An in-process lock keyed by the root's real path serializes
   `edt_*` writes and index-changing git verbs on the same root, so two agents' validate-then-write
   sequences on one tree cannot interleave inside this server. Different roots run in parallel. Across
-  sessions (separate server processes) git's own `index.lock` is the arbiter; two sessions' `edt` writes
+  sessions (separate server processes) git's own `index.lock` is the arbiter, and `git_commit` holds it
+  from staging through the commit (below); two sessions' `edt` writes
   to one file race exactly as two `Edit` calls do.
 - **`notifications/cancelled` ends waiting, never a write.** A cancelled `wait` returns nothing and stops
   watching; a cancelled `exe_run` or read terminates its child; a git write, an `edt` apply or an fs verb
@@ -194,7 +195,8 @@ wrong tree).
     is anchored at the config file's directory and rebased onto the call's root when root is a
     subdirectory; entries outside root drop out.
   - `git.push.remotes`: the remotes `git_push` pushes to when its call names none, in order.
-  - `git.push.retry`: per remote, `{attempts, retry_on: [network | auth], delay_s}`.
+  - `git.push.retry`: per remote, `{attempts, retry_on: [network | auth], delay_s}`, with `attempts` 1–10
+    (including the first try) and `delay_s` 0–60, so a tracked file cannot make `git_push` unbounded.
   - `git.commit.refuse_trailers`: trailer keys a commit message may not carry (Enix: `Co-Authored-By`,
     `Claude-Session`), turning a rule a harness prompt contradicts into a refusal.
   - `scratch`: work-tree-relative scratch directories (Enix: `.claude/tmp-agent`, `zig-out`).
@@ -248,11 +250,25 @@ applies the root rule to every `file` and `glob` and loads `edt.exclude` into `A
 
 #### git
 
-Git runs as `git` by argv, with cwd at the validated root and a fixed environment:
-`GIT_LITERAL_PATHSPECS=1` (a `*` in a path is a character), `GIT_TERMINAL_PROMPT=0` and SSH batch mode
-(a credential prompt fails at once instead of holding the call), `LC_ALL=C` (stderr classification is
-stable), and `GIT_OPTIONAL_LOCKS=0` on reads (a status never takes the index lock a concurrent write
-needs). Output is read from porcelain and `-z` formats only.
+Git runs as `git` by argv, in its own process group, with cwd at the validated root and a fixed
+environment: `GIT_LITERAL_PATHSPECS=1` (a `*` in a path is a character), `GIT_TERMINAL_PROMPT=0` and SSH
+batch mode (a credential prompt fails at once instead of holding the call), `LC_ALL=C` (stderr
+classification is stable), and `GIT_OPTIONAL_LOCKS=0` on reads (a status never takes the index lock a
+concurrent write needs). Every inherited variable that relocates the repository, work tree, index,
+object store or discovery bound (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CEILING_DIRECTORIES`, `GIT_NAMESPACE`,
+`GIT_QUARANTINE_PATH`, `GIT_IMPLICIT_WORK_TREE`), and the parent-`git -c` config `GIT_CONFIG_PARAMETERS`,
+is removed: a server launched from a hook or `git rebase --exec` would otherwise commit into that
+repository while the root check looked at another. Batch mode is appended to the SSH command git would
+run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
+substituted for it, and only when that program is `ssh`. A call that outlives its bound has its whole
+process group killed, so a hook git started ends with it. Output is read from porcelain and `-z` formats
+only.
+
+**A rev is never an option.** Every rev, range, `from`/`to`, `a`/`b` and remote is refused when empty or
+starting with `-`, and every argv also puts `--end-of-options` before them: `from="--output=<file>"`
+would otherwise have `git diff` truncate that file, from a read tool a subagent may call. No ref name git
+accepts starts with `-`.
 
 Reads:
 
@@ -262,7 +278,10 @@ Reads:
 | `git_log` | `root`, `rev` or `range`, `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body}]` |
 | `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated}` |
 | `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | commit metadata plus the stat, patch or file content, `truncated` |
-| `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call |
+| `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call; an entry spelled as an option refuses the call |
+
+A patch or file past `max_bytes` is cut at the last whole UTF-8 character at or below it and marked
+`truncated`, however large git's output is.
 | `git_branch_list` | `root`, `remote` | `[{name, sha, upstream, ahead, behind}]` |
 | `git_worktree_list` | `root` | `[{path, head, branch, locked, prunable}]` |
 | `git_merge_base` | `root`, `a`, `b` | `{merge_base, a_is_ancestor_of_b, b_is_ancestor_of_a}` |
@@ -273,23 +292,39 @@ Writes:
 |---|---|---|---|
 | `git_add` | `root`, `paths` (required, non-empty) | the staged entries after | a directory, a pathspec, `.`, a path neither present nor tracked |
 | `git_unstage` | `root`, `paths` | the staged entries after; the working tree is never touched | as `git_add` |
-| `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths}` | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers` |
-| `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail}` | no remotes named or configured; a remote absent from the repository's git config; a detached HEAD |
+| `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths}` | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after) |
+| `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail}`, also carried in the refusal when any remote failed | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
 
 - **`git_commit`'s `paths` is an assertion, not a filter** — `edt`'s `count` applied to staging. The verb
   stages `paths`, then requires the index's staged set to equal `paths` exactly, then commits the index.
   A stray staged file from another agent in a shared checkout fails the commit rather than riding along,
   and the same shape commits a merge (whose resolution is exactly its staged set), which a
-  `git commit -- <paths>` filter cannot do. `git_unstage` is the recovery from that refusal.
+  `git commit -- <paths>` filter cannot do. `git_unstage` is the recovery from that refusal. The staged
+  set is read with rename detection off, so a staged deletion is its own entry and cannot fold into a
+  similar added file; a deletion already staged by `git rm` is committed by naming it.
+- **Nothing can be staged between the assertion and the commit.** Staging, the assertion and the commit
+  run against a private copy of the index (`GIT_INDEX_FILE`) while the call holds the real index's
+  `index.lock`, the shape git's own `commit --only` uses; the private index then replaces the real one.
+  A plain `git commit` releases that lock before its pre-commit hook runs, so without this another
+  process's `git add` during the hook would ride along. Hooks inherit the private index, so a hook that
+  stages lands in the commit; after every commit the verb compares the commit's parent with the HEAD it
+  asserted against and its change set with `paths`, and reports a mismatch with the landed sha, since the
+  commit cannot be taken back.
 - **The message goes over stdin** (`git commit -F -`), with `--cleanup=whitespace` so a Markdown `#` line
-  survives. There is no `-m`, no `--no-verify`, no `--amend`; hooks run.
+  survives. There is no `-m`, no `--no-verify`, no `--amend`; hooks run. `refuse_trailers` keys match as
+  git matches trailer keys: case-insensitively, with whitespace allowed before the colon.
+- **`git_commit` is bounded at 900 s**, not the 60 s of other git invocations, because hooks may
+  legitimately run tests. It is a write, so it holds the root lock and is not cancelable; past the bound
+  its process group, hooks included, is killed.
 - **`git_push` pushes the current branch to the same-named branch** (`refs/heads/<b>:refs/heads/<b>`) on
   each remote, in order, one attempt timeout each. It has no force option of any kind. Each failure is
-  classified from stderr: `rejected` (non-fast-forward, a declined hook) is never retried; `network` and
-  `auth` retry only where that remote's `retry_on` lists the class, up to its `attempts`; `unknown` never
-  retries. A partial success is reported per remote, and the call is `isError` if any remote failed after
-  its retries. The retry is a loop in the server over a real exit status, so the dead `| tail || push`
-  retry cannot be expressed.
+  classified from git's own stderr lines (` ! [` ref status, `fatal:`, `error:`), never from a hook's or
+  the remote's: `rejected` (a rejected ref, or a push that failed with no transport error, such as a
+  declining pre-push hook) is never retried; `network` (including an attempt that hit its timeout) and
+  `auth` (HTTP 401/403, failed or missing credentials, ssh `Permission denied`) retry only where that
+  remote's `retry_on` lists the class, up to its `attempts`; `unknown` never retries. A partial success is
+  reported per remote, and the call is `isError` if any remote failed after its retries. The retry is a
+  loop in the server over a real exit status, so the dead `| tail || push` retry cannot be expressed.
 - **Why argv exec of `git`, not a library:** below, "Rejected alternatives".
 
 The lane half of git (merge, worktree add/remove/prune/unlock) is lane lifecycle, which is Enix's server
@@ -401,8 +436,8 @@ the config files the last call on a given root read. `server_install(source)` is
 ### Long runs: workbench hosts no supervisor; the run substrate lives in its package
 
 **Every workbench verb is bounded, so workbench needs no supervisor.** `edt`, git reads, process and host
-reads, fs verbs and `server_info` finish in milliseconds to seconds. `git_push` is bounded by its attempts
-and per-attempt timeout. `wait` and `exe_run` take a required, capped `timeout_s` and return at the bound
+reads, fs verbs and `server_info` finish in milliseconds to seconds. `git_push` is bounded by its capped
+attempts and per-attempt timeout, `git_commit` by its 900 s bound. `wait` and `exe_run` take a required, capped `timeout_s` and return at the bound
 with what they observed. Nothing a workbench call starts outlives the call: `exe_run` terminates its child
 at the bound, and a supervisor's whole reason to exist (`enixdev.md`, "Runs") is a process that must
 outlive the server instance that started it. The Windows executables that are long-lived by nature (the

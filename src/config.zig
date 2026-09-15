@@ -202,9 +202,17 @@ pub fn freeScratchRoots(gpa: Allocator, roots: []const []const u8) void {
 /// no-op.
 pub const RetryOn = enum { network, auth };
 
+/// Upper bounds on `git.push.retry` (`docs/server.md` git_push row): a tracked config must not be
+/// able to make `git_push` effectively unbounded, and an unbounded `delay_s` would also overflow the
+/// float->int conversion of the sleep. Worst case per remote: 10 attempts at the 60 s attempt bound
+/// plus 9 pauses of 60 s.
+pub const max_push_retry_attempts: u32 = 10;
+pub const max_push_retry_delay_s: f64 = 60;
+
 /// Per-remote retry policy (`docs/server.md` git_push row): `attempts` INCLUDES the first try (so
-/// `1`, the default, means "no retry"); `retry_on` lists which failure classes trigger a retry at
-/// all; `delay_s` is the pause between attempts.
+/// `1`, the default, means "no retry"), 1 to `max_push_retry_attempts`; `retry_on` lists which
+/// failure classes trigger a retry at all; `delay_s` is the pause between attempts, 0 to
+/// `max_push_retry_delay_s`.
 pub const RemoteRetry = struct {
     attempts: u32 = 1,
     retry_on: []const RetryOn = &.{},
@@ -493,10 +501,10 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                     if (remote_obj.get("attempts")) |a_v| {
                         switch (a_v) {
                             .integer => |n| {
-                                if (n < 0) return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be a non-negative integer", .{}) };
-                                attempts = std.math.cast(u32, n) orelse return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "out of range", .{}) };
+                                if (n < 1 or n > max_push_retry_attempts) return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be an integer from 1 to {d}", .{max_push_retry_attempts}) };
+                                attempts = @intCast(n);
                             },
-                            else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be an integer", .{}) },
+                            else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be an integer from 1 to {d}", .{max_push_retry_attempts}) },
                         }
                     }
                     var delay_s: f64 = 0;
@@ -506,6 +514,9 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                             .integer => |n| @floatFromInt(n),
                             else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "delay_s", "must be a number", .{}) },
                         };
+                        // `!(in range)` rather than `<`/`>`, so a non-finite value is refused too.
+                        if (!(delay_s >= 0 and delay_s <= max_push_retry_delay_s))
+                            return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "delay_s", "must be a number from 0 to {d}", .{max_push_retry_delay_s}) };
                     }
                     var retry_on: []const RetryOn = &.{};
                     if (remote_obj.get("retry_on")) |ro_v| {
@@ -1175,6 +1186,44 @@ test "loadProjectConfig: an unknown retry_on class is refused, naming the remote
     try testing.expect(result == .invalid);
     defer result.invalid.deinit(gpa);
     try testing.expectEqualStrings("git.push.retry.origin.retry_on", result.invalid.key);
+}
+
+test "loadProjectConfig: git.push.retry attempts and delay_s are range-checked, so a tracked config cannot make git_push unbounded or overflow its sleep" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+
+    const Case = struct { body: []const u8, bad_key: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .body = "{\"attempts\": 0}", .bad_key = "git.push.retry.origin.attempts" },
+        .{ .body = "{\"attempts\": 11}", .bad_key = "git.push.retry.origin.attempts" },
+        .{ .body = "{\"attempts\": 4294967296}", .bad_key = "git.push.retry.origin.attempts" },
+        .{ .body = "{\"delay_s\": -1}", .bad_key = "git.push.retry.origin.delay_s" },
+        .{ .body = "{\"delay_s\": 60.5}", .bad_key = "git.push.retry.origin.delay_s" },
+        .{ .body = "{\"delay_s\": 1e30}", .bad_key = "git.push.retry.origin.delay_s" },
+        .{ .body = "{\"delay_s\": 1e999}", .bad_key = "git.push.retry.origin.delay_s" },
+        // Paired positives: both bounds are inclusive.
+        .{ .body = "{\"attempts\": 1, \"delay_s\": 0}", .bad_key = null },
+        .{ .body = "{\"attempts\": 10, \"delay_s\": 60}", .bad_key = null },
+    };
+    for (cases) |c| {
+        const data = try std.fmt.allocPrint(gpa, "{{\"git\": {{\"push\": {{\"retry\": {{\"origin\": {s}}}}}}}}}", .{c.body});
+        defer gpa.free(data);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = data });
+        const result = try loadProjectConfig(io, gpa, root);
+        if (c.bad_key) |key| {
+            try testing.expect(result == .invalid);
+            defer result.invalid.deinit(gpa);
+            try testing.expectEqualStrings(key, result.invalid.key);
+        } else {
+            try testing.expect(result == .ok);
+            defer result.ok.deinit(gpa);
+            try testing.expect(result.ok.git.push.retryFor("origin") != null);
+        }
+    }
 }
 
 test "loadProjectConfig: a wrong-shaped value (remotes as a number) is refused, naming the key" {
