@@ -88,19 +88,23 @@ pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const 
 /// absolute, gpa-owned strings. An absent file means no project scratch roots -- not an error. A
 /// malformed file (bad JSON, `scratch` of the wrong shape) IS an error. Caller owns the returned
 /// slice and every string in it.
-/// A project `scratch` entry is well-formed iff it is a NON-EMPTY, RELATIVE path with no `..`
-/// segment and no bare `.` -- `""` or `"."` would (once joined onto `tree_top_abs`) make the WHOLE
-/// work tree itself a scratch root, and an absolute entry or one containing `..` escapes the tree
-/// this config file lives in and is tracked by (review finding 5, 01M2JCA4H).
+/// A project `scratch` entry is well-formed iff it is a RELATIVE path with no `..` segment that
+/// still names at least one directory segment once normalized. It is judged on that normalized
+/// form, never the raw bytes: `""`, `"."`, `"./"`, `".//"` and `"././"` all normalize to the tree
+/// top, so any of them (once joined onto `tree_top_abs`) would make the WHOLE work tree a scratch
+/// root -- the pre-fix check refused only the literal `""` and `"."` (review-2 finding A11). An
+/// absolute entry or one containing `..` escapes the tree this config file lives in and is tracked
+/// by (review finding 5, 01M2JCA4H).
 fn validProjectScratchEntry(entry: []const u8) bool {
-    if (entry.len == 0) return false;
     if (std.fs.path.isAbsolute(entry)) return false;
-    if (std.mem.eql(u8, entry, ".")) return false;
+    var named_segments: usize = 0;
     var it = std.mem.splitScalar(u8, entry, '/');
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return false;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        named_segments += 1;
     }
-    return true;
+    return named_segments > 0;
 }
 
 pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8) ![]const []const u8 {
@@ -202,9 +206,17 @@ pub fn freeScratchRoots(gpa: Allocator, roots: []const []const u8) void {
 /// no-op.
 pub const RetryOn = enum { network, auth };
 
+/// Upper bounds on `git.push.retry` (`docs/server.md` git_push row): a tracked config must not be
+/// able to make `git_push` effectively unbounded, and an unbounded `delay_s` would also overflow the
+/// float->int conversion of the sleep. Worst case per remote: 10 attempts at the 60 s attempt bound
+/// plus 9 pauses of 60 s.
+pub const max_push_retry_attempts: u32 = 10;
+pub const max_push_retry_delay_s: f64 = 60;
+
 /// Per-remote retry policy (`docs/server.md` git_push row): `attempts` INCLUDES the first try (so
-/// `1`, the default, means "no retry"); `retry_on` lists which failure classes trigger a retry at
-/// all; `delay_s` is the pause between attempts.
+/// `1`, the default, means "no retry"), 1 to `max_push_retry_attempts`; `retry_on` lists which
+/// failure classes trigger a retry at all; `delay_s` is the pause between attempts, 0 to
+/// `max_push_retry_delay_s`.
 pub const RemoteRetry = struct {
     attempts: u32 = 1,
     retry_on: []const RetryOn = &.{},
@@ -493,10 +505,10 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                     if (remote_obj.get("attempts")) |a_v| {
                         switch (a_v) {
                             .integer => |n| {
-                                if (n < 0) return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be a non-negative integer", .{}) };
-                                attempts = std.math.cast(u32, n) orelse return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "out of range", .{}) };
+                                if (n < 1 or n > max_push_retry_attempts) return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be an integer from 1 to {d}", .{max_push_retry_attempts}) };
+                                attempts = @intCast(n);
                             },
-                            else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be an integer", .{}) },
+                            else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "attempts", "must be an integer from 1 to {d}", .{max_push_retry_attempts}) },
                         }
                     }
                     var delay_s: f64 = 0;
@@ -506,6 +518,9 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                             .integer => |n| @floatFromInt(n),
                             else => return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "delay_s", "must be a number", .{}) },
                         };
+                        // `!(in range)` rather than `<`/`>`, so a non-finite value is refused too.
+                        if (!(delay_s >= 0 and delay_s <= max_push_retry_delay_s))
+                            return .{ .invalid = try remoteProblem(gpa, cfg_path, remote_path, "delay_s", "must be a number from 0 to {d}", .{max_push_retry_delay_s}) };
                     }
                     var retry_on: []const RetryOn = &.{};
                     if (remote_obj.get("retry_on")) |ro_v| {
@@ -947,7 +962,9 @@ test "loadProjectScratchRoots: an unrelated key (edt/git/scope) does not refuse 
 test "loadProjectScratchRoots: an empty, `.`, `..`, or absolute entry is a hard error, never a silently widened root (review finding 5)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const bad_entries = [_][]const u8{ "", ".", "..", "../..", "sub/../..", "/etc" };
+    // "./", ".//", "././" and "./." are review-2 finding A11: each normalizes to the tree top just
+    // as "." does, but the pre-fix check compared only the literal string ".".
+    const bad_entries = [_][]const u8{ "", ".", "./", ".//", "././", "./.", "..", "../..", "sub/../..", "/etc" };
     for (bad_entries) |entry| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -959,6 +976,30 @@ test "loadProjectScratchRoots: an empty, `.`, `..`, or absolute entry is a hard 
         try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
 
         try testing.expectError(error.ProjectScratchRootInvalid, loadProjectScratchRoots(io, gpa, root_real));
+    }
+}
+
+test "loadProjectScratchRoots: a `./`-prefixed or doubled-slash entry that still names a directory is accepted (the A11 refusal's paired positive)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const good_entries = [_][]const u8{ "./zig-out", ".//zig-out/", "zig-out/./bin", ".claude/tmp-agent" };
+    for (good_entries) |entry| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = try tmp.dir.realPath(io, &buf);
+        const root_real = buf[0..n];
+        const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{entry});
+        defer gpa.free(cfg);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
+
+        const roots = try loadProjectScratchRoots(io, gpa, root_real);
+        defer freeScratchRoots(gpa, roots);
+        try testing.expectEqual(@as(usize, 1), roots.len);
+        // Never the tree top itself: the resolved root lies strictly inside it.
+        const resolved = try paths.resolveRoot(io, gpa, roots[0]);
+        defer gpa.free(resolved);
+        try testing.expect(resolved.len > root_real.len and std.mem.startsWith(u8, resolved, root_real) and resolved[root_real.len] == '/');
     }
 }
 
@@ -1200,6 +1241,44 @@ test "loadProjectConfig: an unknown retry_on class is refused, naming the remote
     try testing.expect(result == .invalid);
     defer result.invalid.deinit(gpa);
     try testing.expectEqualStrings("git.push.retry.origin.retry_on", result.invalid.key);
+}
+
+test "loadProjectConfig: git.push.retry attempts and delay_s are range-checked, so a tracked config cannot make git_push unbounded or overflow its sleep" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try realTmpPath(gpa, io, &tmp);
+    defer gpa.free(root);
+
+    const Case = struct { body: []const u8, bad_key: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .body = "{\"attempts\": 0}", .bad_key = "git.push.retry.origin.attempts" },
+        .{ .body = "{\"attempts\": 11}", .bad_key = "git.push.retry.origin.attempts" },
+        .{ .body = "{\"attempts\": 4294967296}", .bad_key = "git.push.retry.origin.attempts" },
+        .{ .body = "{\"delay_s\": -1}", .bad_key = "git.push.retry.origin.delay_s" },
+        .{ .body = "{\"delay_s\": 60.5}", .bad_key = "git.push.retry.origin.delay_s" },
+        .{ .body = "{\"delay_s\": 1e30}", .bad_key = "git.push.retry.origin.delay_s" },
+        .{ .body = "{\"delay_s\": 1e999}", .bad_key = "git.push.retry.origin.delay_s" },
+        // Paired positives: both bounds are inclusive.
+        .{ .body = "{\"attempts\": 1, \"delay_s\": 0}", .bad_key = null },
+        .{ .body = "{\"attempts\": 10, \"delay_s\": 60}", .bad_key = null },
+    };
+    for (cases) |c| {
+        const data = try std.fmt.allocPrint(gpa, "{{\"git\": {{\"push\": {{\"retry\": {{\"origin\": {s}}}}}}}}}", .{c.body});
+        defer gpa.free(data);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = data });
+        const result = try loadProjectConfig(io, gpa, root);
+        if (c.bad_key) |key| {
+            try testing.expect(result == .invalid);
+            defer result.invalid.deinit(gpa);
+            try testing.expectEqualStrings(key, result.invalid.key);
+        } else {
+            try testing.expect(result == .ok);
+            defer result.ok.deinit(gpa);
+            try testing.expect(result.ok.git.push.retryFor("origin") != null);
+        }
+    }
 }
 
 test "loadProjectConfig: a wrong-shaped value (remotes as a number) is refused, naming the key" {
