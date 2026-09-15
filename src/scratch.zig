@@ -76,6 +76,13 @@ pub const Refusal = enum {
     /// did not happen and the old `to` exists nowhere else. When the old `to` IS put back, the refusal
     /// is `exists_without_overwrite` instead, since nothing is left behind.
     raced_with_residue,
+    /// `fs_cp` (recursive overwrite) or `fs_mv` (overwrite) did NOT happen, and putting the old `to`
+    /// back from its tombstone failed for a reason OTHER than `to` being occupied (EACCES, EROFS, EIO,
+    /// the tombstone moved away, ...). `detail` says the operation did not happen and names the
+    /// put-back's error and the exact tombstone path (Enix 01M2K32NH). The tombstone is never
+    /// deleted, for the same reason as `raced_with_residue`, whose detail would falsely claim another
+    /// writer here.
+    rollback_failed_with_residue,
 };
 
 pub const Refused = struct {
@@ -379,6 +386,9 @@ const CpSeams = struct {
     /// A recursive overwrite's install rename of the staged copy into `to`: the commit point. A test
     /// passes one that recreates `to` first (another writer), to reach the pre-commit race.
     install_rename: Rename = renameViaSyscall,
+    /// The rename of the old-`to` tombstone back to `to` after an uncommitted install; a test passes
+    /// one that fails with something other than EEXIST, to reach `rollback_failed_with_residue`.
+    put_back_rename: Rename = renameViaSyscall,
     /// The removal of a recursive overwrite's superseded old-`to` tombstone once the copy has
     /// committed; a test passes one that fails, to reach the post-commit residue path.
     remove_superseded: Remove = removeAny,
@@ -485,13 +495,11 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
                     defer gpa.free(detail);
                     return .{ .refused = try makeRefused(gpa, .copied_with_residue, "to", args.to, detail) };
                 },
-                // NOT committed, and the old `to` could not be put back (Enix 01M2K2SDZ).
-                .raced_residue => |r| {
+                // NOT committed, and the old `to` could not be put back (Enix 01M2K2SDZ, 01M2K32NH).
+                .unrestored_residue => |r| {
                     defer gpa.free(r.tomb);
                     removeAny(io, tmp_to) catch {};
-                    const detail = try racedResidueDetail(gpa, "copy", resolved_to, r);
-                    defer gpa.free(detail);
-                    return .{ .refused = try makeRefused(gpa, .raced_with_residue, "to", args.to, detail) };
+                    return .{ .refused = try unrestoredRefusal(gpa, "copy", args.to, resolved_to, r) };
                 },
             }
         } else {
@@ -537,6 +545,12 @@ fn renameViaSyscall(from_abs: []const u8, to_abs: []const u8, noreplace: bool) R
         .NOTEMPTY => error.DirNotEmpty,
         .ISDIR => error.IsDir,
         .NOTDIR => error.NotDir,
+        // Named rather than `Unexpected`, so a refusal detail that reports a failed rename (a
+        // put-back's, 01M2K32NH) says why.
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .ROFS => error.ReadOnlyFileSystem,
+        .IO => error.InputOutput,
         else => |e| std.posix.unexpectedErrno(e),
     };
 }
@@ -559,9 +573,9 @@ fn siblingName(io: Io, gpa: Allocator, abs_path: []const u8, tag: []const u8) ![
 /// failure, with the old `to` already put back; a failed delete of the superseded tombstone after
 /// the commit is returned as `superseded_residue` instead, so nothing past the commit point may
 /// fail with an error -- the tombstone's name is allocated before it. A pre-commit failure whose
-/// put-back ALSO fails because another writer occupied `to_abs` is `raced_residue` (Enix
-/// 01M2K2SDZ): the tombstone then holds the only copy of the old `to` and is kept. The caller still
-/// owns `staged_abs` whenever the install did not commit.
+/// put-back ALSO fails, for any reason, is `unrestored_residue` (Enix 01M2K2SDZ for EEXIST,
+/// 01M2K32NH for every other errno): the tombstone then holds the only copy of the old `to` and is
+/// kept. The caller still owns `staged_abs` whenever the install did not commit.
 fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []const u8, seams: CpSeams) !InstallOutcome {
     const tomb = try siblingName(io, gpa, to_abs, "wbtomb");
     var tomb_owned = true;
@@ -572,10 +586,10 @@ fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []co
         else => return e,
     };
     seams.install_rename(staged_abs, to_abs, true) catch |e| {
-        if (set_aside and !putBackSetAside(tomb, to_abs)) {
+        if (set_aside) seams.put_back_rename(tomb, to_abs, true) catch |back| {
             tomb_owned = false;
-            return .{ .raced_residue = .{ .tomb = tomb, .cause = e } };
-        }
+            return .{ .unrestored_residue = .{ .tomb = tomb, .cause = e, .put_back = back } };
+        };
         return e;
     };
     // Committed: `to_abs` holds the complete staged copy.
@@ -593,7 +607,7 @@ const InstallOutcome = union(enum) {
     /// COMMITTED, but the replaced `to` is still under its tombstone.
     superseded_residue: SupersededResidue,
     /// NOT committed, and the replaced `to` could not be put back.
-    raced_residue: RacedResidue,
+    unrestored_residue: UnrestoredResidue,
 };
 
 /// What a COMMITTED `installReplacing` could not clean up: the replaced `to`, still under its tombstone.
@@ -603,28 +617,32 @@ const SupersededResidue = struct {
     cause: RemoveError,
 };
 
-/// An UNCOMMITTED overwrite (`fs_cp` or `fs_mv`) whose old `to` could not be put back because
-/// another writer (re)created `to` (Enix 01M2K2SDZ): the old `to` exists only under `tomb`.
-const RacedResidue = struct {
-    /// The old `to`'s tombstone (owned).
+/// An UNCOMMITTED overwrite (`fs_cp` or `fs_mv`) whose old `to`, set aside under `tomb`, could not be
+/// renamed back: the old `to` exists only under `tomb`, which is therefore KEPT and named, never
+/// deleted (Enix 01M2K2SDZ, 01M2K32NH).
+const UnrestoredResidue = struct {
+    /// The old `to`'s tombstone (owned by whoever built this value).
     tomb: []u8,
     /// Why the install or move itself failed, before the put-back was attempted.
     cause: anyerror,
+    /// Why the put-back failed.
+    put_back: RenameError,
 };
 
-/// Rename an uncommitted overwrite's tombstone back to `to_abs`. Returns false only when `to_abs` is
-/// occupied -- another writer (re)created it -- so the tombstone must be KEPT and named, never deleted
-/// (Enix 01M2K2SDZ). A put-back failing for any other reason is still swallowed: its outcome is open
-/// under Enix 01M2K32NH, since `raced_with_residue`'s claim about another writer would be untrue there.
-fn putBackSetAside(tomb: []const u8, to_abs: []const u8) bool {
-    renameViaSyscall(tomb, to_abs, true) catch |e| return e != error.PathAlreadyExists;
-    return true;
-}
-
-/// The `raced_with_residue` detail for `verb` ("copy" or "move"): what happened to `to`, that the
-/// operation did not happen, and the exact path of the preserved old `to`.
-fn racedResidueDetail(gpa: Allocator, verb: []const u8, to_abs: []const u8, r: RacedResidue) ![]u8 {
-    return std.fmt.allocPrint(gpa, "to was (re)created by another writer during this {s}, so the {s} did not happen ({s}) and the previous to could not be put back: it is preserved at {s}, while {s} holds the other writer's entry; nothing was deleted", .{ verb, verb, @errorName(r.cause), r.tomb, to_abs });
+/// The refusal for an `UnrestoredResidue` of `verb` ("copy" or "move"), about `to` (`to_arg` as the
+/// caller gave it, `to_abs` resolved). EEXIST means another writer (re)created `to`, and only then is
+/// it `raced_with_residue` (Enix 01M2K2SDZ); any other put-back error -- EACCES, EROFS, EIO, a
+/// tombstone moved away -- is `rollback_failed_with_residue` (Enix 01M2K32NH), whose detail makes no
+/// claim about another writer. Both details say the operation did not happen and name the tombstone.
+fn unrestoredRefusal(gpa: Allocator, verb: []const u8, to_arg: []const u8, to_abs: []const u8, r: UnrestoredResidue) !Refused {
+    if (r.put_back == error.PathAlreadyExists) {
+        const detail = try std.fmt.allocPrint(gpa, "to was (re)created by another writer during this {s}, so the {s} did not happen ({s}) and the previous to could not be put back: it is preserved at {s}, while {s} holds the other writer's entry; nothing was deleted", .{ verb, verb, @errorName(r.cause), r.tomb, to_abs });
+        defer gpa.free(detail);
+        return makeRefused(gpa, .raced_with_residue, "to", to_arg, detail);
+    }
+    const detail = try std.fmt.allocPrint(gpa, "the {s} did not happen ({s}), and putting the previous to back at {s} failed ({s}): the previous to was set aside at {s} and is kept there; nothing was deleted", .{ verb, @errorName(r.cause), to_abs, @errorName(r.put_back), r.tomb });
+    defer gpa.free(detail);
+    return makeRefused(gpa, .rollback_failed_with_residue, "to", to_arg, detail);
 }
 
 /// EXDEV fallback (review finding 20): `renameat2` cannot move a dirent between filesystems, and
@@ -698,7 +716,7 @@ fn moveEntry(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8, s
 
 /// A `renameat2` step of `mv`, as a seam: production passes `renameViaSyscall`.
 const Rename = *const fn (from_abs: []const u8, to_abs: []const u8, noreplace: bool) RenameError!void;
-const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, NameTooLong, Unexpected };
+const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, AccessDenied, PermissionDenied, ReadOnlyFileSystem, InputOutput, NameTooLong, Unexpected };
 
 /// A tombstone removal of `mv` or `cp`, as a seam: production passes `removeAny`.
 const Remove = *const fn (io: Io, abs_path: []const u8) RemoveError!void;
@@ -717,6 +735,9 @@ const MvSeams = struct {
     /// partway is the only way a test can observe that the source was renamed aside BEFORE the delete
     /// began (review-2 A29).
     remove_source: Remove = removeAny,
+    /// The rename of an overwrite's old-`to` tombstone back to `to` after an uncommitted move; a test
+    /// passes one that fails with something other than EEXIST, to reach `rollback_failed_with_residue`.
+    put_back_rename: Rename = renameViaSyscall,
     /// The removal of an overwrite's superseded old-`to` tombstone once the move has committed.
     remove_superseded: Remove = removeAny,
 };
@@ -780,8 +801,9 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
     // (ENOTEMPTY), so `overwrite=true` first gets the old `to` out of the way. It is RENAMED aside
     // to a tombstone, never deleted, until the move has fully succeeded (review-2 finding A29: the
     // pre-fix `removeAny` here meant a failed cross-device copy lost the old `to` AND the new one);
-    // a failed move renames it back, or, when another writer has occupied `to` since, keeps it under
-    // the tombstone and names it (Enix 01M2K2SDZ).
+    // a failed move renames it back, or, when that rename back fails -- another writer has occupied
+    // `to` since, or anything else -- keeps it under the tombstone and names it (Enix 01M2K2SDZ,
+    // 01M2K32NH).
     var tomb: ?[]u8 = null;
     defer if (tomb) |t| gpa.free(t);
     if (args.overwrite and to_exists) {
@@ -801,12 +823,10 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
     // (never did, or was just set aside), and NOREPLACE catches the residual race (another writer
     // recreating it in between) as `error.PathAlreadyExists` rather than silently clobbering it.
     const residue = moveEntry(io, gpa, resolved_from, resolved_to, seams) catch |e| {
-        if (tomb) |t| if (!putBackSetAside(t, resolved_to)) {
-            // Enix 01M2K2SDZ: the move did not happen and another writer's entry occupies `to`, so
-            // the old `to` exists only under its tombstone -- kept and named, never deleted.
-            const detail = try racedResidueDetail(gpa, "move", resolved_to, .{ .tomb = t, .cause = e });
-            defer gpa.free(detail);
-            return .{ .refused = try makeRefused(gpa, .raced_with_residue, "to", args.to, detail) };
+        if (tomb) |t| seams.put_back_rename(t, resolved_to, true) catch |back| {
+            // Enix 01M2K2SDZ, 01M2K32NH: the move did not happen and the old `to` could not be put
+            // back, so it exists only under its tombstone -- kept and named, never deleted.
+            return .{ .refused = try unrestoredRefusal(gpa, "move", args.to, resolved_to, .{ .tomb = t, .cause = e, .put_back = back }) };
         };
         switch (e) {
             error.SpecialFileNotCopyable => return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from contains a FIFO, device node, or socket -- not movable across filesystems") },
@@ -1998,8 +2018,8 @@ fn onlyEntryWithPrefix(io: Io, gpa: Allocator, dir_abs: []const u8, prefix: []co
     };
 }
 
-/// Fails unless `outcome` is a `reason` refusal (`moved_with_residue`, `copied_with_residue` or
-/// `raced_with_residue`) about `field` whose detail names every path in `named`.
+/// Fails unless `outcome` is a `reason` refusal (`moved_with_residue`, `copied_with_residue`,
+/// `raced_with_residue` or `rollback_failed_with_residue`) about `field` whose detail names every path in `named`.
 fn expectResidue(outcome: anytype, reason: Refusal, field: []const u8, named: []const []const u8) !void {
     switch (outcome) {
         .refused => |r| {
@@ -2316,6 +2336,33 @@ fn renameAfterToRecreatedThenRemoved(from_abs: []const u8, to_abs: []const u8, n
     };
 }
 
+/// A `Rename` that fails with EIO and touches nothing: an install or move that did not happen, for a
+/// reason other than a recreated `to`.
+fn renameFailingInputOutput(from_abs: []const u8, to_abs: []const u8, noreplace: bool) RenameError!void {
+    _ = .{ from_abs, to_abs, noreplace };
+    return error.InputOutput;
+}
+
+/// A `Rename` that fails with EACCES and touches nothing: a put-back refused by the parent's
+/// permissions, with `to` still free.
+fn renameFailingAccessDenied(from_abs: []const u8, to_abs: []const u8, noreplace: bool) RenameError!void {
+    _ = .{ from_abs, to_abs, noreplace };
+    return error.AccessDenied;
+}
+
+/// Fails unless `outcome` is `rollback_failed_with_residue` about `to` whose detail says the `verb`
+/// did not happen, names the put-back's `AccessDenied` and the exact `tomb`, and makes no claim about
+/// another writer (that is `raced_with_residue`'s, and untrue here).
+fn expectRollbackFailed(outcome: anytype, verb: []const u8, tomb: []const u8) !void {
+    var did_not_happen: [64]u8 = undefined;
+    const phrase = try std.fmt.bufPrint(&did_not_happen, "the {s} did not happen", .{verb});
+    try expectResidue(outcome, .rollback_failed_with_residue, "to", &.{ phrase, "(AccessDenied)", tomb });
+    if (std.mem.indexOf(u8, outcome.refused.detail, "another writer") != null) {
+        std.debug.print("rollback_failed_with_residue detail claims another writer: {s}\n", .{outcome.refused.detail});
+        return error.TestUnexpectedResult;
+    }
+}
+
 /// Fails unless `dir_abs` holds the overwrite fixtures' `old.txt` with its content "old".
 fn expectOldTo(io: Io, gpa: Allocator, dir_abs: []const u8) !void {
     const old_file = try std.fs.path.join(gpa, &.{ dir_abs, "old.txt" });
@@ -2364,7 +2411,7 @@ test "fs_cp: a recursive overwrite raced by another writer recreating `to` refus
     defer freeOk(gpa, outcome);
     const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
     defer gpa.free(dst_tomb);
-    try expectResidue(outcome, .raced_with_residue, "to", &.{ fx.to, dst_tomb });
+    try expectResidue(outcome, .raced_with_residue, "to", &.{ fx.to, dst_tomb, "another writer" });
 
     // The refusal's claims are true: the old `to` survives, whole, under the named tombstone; the
     // other writer's entry is `to`, untouched; the source is untouched.
@@ -2412,7 +2459,7 @@ test "fs_mv: an overwrite raced by another writer recreating `to` refuses as rac
     defer freeOk(gpa, outcome);
     const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
     defer gpa.free(dst_tomb);
-    try expectResidue(outcome, .raced_with_residue, "to", &.{ fx.to, dst_tomb });
+    try expectResidue(outcome, .raced_with_residue, "to", &.{ fx.to, dst_tomb, "another writer" });
 
     // The refusal's claims are true: nothing moved -- the source is whole under its own name -- the
     // old `to` survives, whole, under the named tombstone, and the other writer's entry is `to`.
@@ -2442,6 +2489,67 @@ test "fs_mv: an overwrite whose move hits a recreated `to` that is gone again by
     try expectOldTo(io, gpa, fx.to);
     try expectTombTestTreeComplete(io, gpa, fx.from);
     try expectNoStagingDebris(io, env.root_a);
+    try expectNoStagingDebris(io, env.root_b);
+}
+
+test "fs_cp: a recursive overwrite whose install fails and whose put-back of the old `to` then fails with AccessDenied refuses as rollback_failed_with_residue naming the error and the kept tombstone, which still holds the old `to` (01M2K32NH)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+    const fx = try makeCpOverwriteFixture(io, gpa, &env);
+    defer gpa.free(fx.from);
+    defer gpa.free(fx.to);
+
+    // Before the fix: the put-back's AccessDenied swallowed, a bare `error.InputOutput` returned, and
+    // the old `to` left as a `dst.wbtomb-*` that nothing named.
+    const outcome = try cpWith(io, gpa, env.home, .{ .from = fx.from, .to = fx.to, .recursive = true, .overwrite = true }, .{
+        .install_rename = renameFailingInputOutput,
+        .put_back_rename = renameFailingAccessDenied,
+    });
+    defer freeOk(gpa, outcome);
+    const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
+    defer gpa.free(dst_tomb);
+    try expectRollbackFailed(outcome, "copy", dst_tomb);
+
+    // The refusal's claims are true: the copy did not happen -- `to` is free, nothing was installed
+    // -- and the old `to` survives, whole, under the named tombstone; the source is untouched.
+    try testing.expect(!try existsNoFollow(io, fx.to));
+    try expectOldTo(io, gpa, dst_tomb);
+    try expectTombTestTreeComplete(io, gpa, fx.from);
+    // The tombstone is the ONLY residue: once it is removed, no staged copy remains either.
+    try Io.Dir.cwd().deleteTree(io, dst_tomb);
+    try expectNoStagingDebris(io, env.root_b);
+}
+
+test "fs_mv: an overwrite whose move fails and whose put-back of the old `to` then fails with AccessDenied refuses as rollback_failed_with_residue naming the error and the kept tombstone, which still holds the old `to` (01M2K32NH)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+    const fx = try makeMvOverwriteFixture(io, gpa, &env);
+    defer gpa.free(fx.from);
+    defer gpa.free(fx.to);
+
+    // Before the fix: the put-back's AccessDenied swallowed, a bare `error.InputOutput` returned, and
+    // the old `to` left as a `dst.wbtomb-*` that nothing named.
+    const outcome = try mvWith(io, gpa, env.home, .{ .from = fx.from, .to = fx.to, .overwrite = true }, .{
+        .primary_rename = renameFailingInputOutput,
+        .put_back_rename = renameFailingAccessDenied,
+    });
+    defer freeOk(gpa, outcome);
+    const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
+    defer gpa.free(dst_tomb);
+    try expectRollbackFailed(outcome, "move", dst_tomb);
+
+    // The refusal's claims are true: nothing moved -- the source is whole under its own name and `to`
+    // is free -- and the old `to` survives, whole, under the named tombstone.
+    try expectTombTestTreeComplete(io, gpa, fx.from);
+    try testing.expect(!try existsNoFollow(io, fx.to));
+    try expectOldTo(io, gpa, dst_tomb);
+    try expectNoStagingDebris(io, env.root_a);
+    // The tombstone is the ONLY residue.
+    try Io.Dir.cwd().deleteTree(io, dst_tomb);
     try expectNoStagingDebris(io, env.root_b);
 }
 
