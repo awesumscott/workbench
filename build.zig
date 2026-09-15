@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) void {
     });
     const proc_test = b.addTest(.{ .root_module = proc });
     test_step.dependOn(&b.addRunArtifact(proc_test).step);
+
     // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
     // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a
     // parameter) supplies. Std-only aside from `edt`, imported ONLY for its `globSegMatch` --
@@ -137,4 +138,38 @@ pub fn build(b: *std.Build) void {
     });
     const scratch_test = b.addTest(.{ .root_module = scratch });
     test_step.dependOn(&b.addRunArtifact(scratch_test).step);
+
+    // `host_tools` -- the "Process and host reads" tool family (docs/server.md; Enix 01M2G69M9):
+    // process_list/process_kill/system_status/disk_usage, built on `proc` for process discovery,
+    // kill, and the pidfd exit wait, with the refusal POLICY (pid 1, self+ancestors, another uid,
+    // a start_time mismatch) living here rather than in `proc` (that module's own doc comment).
+    // `wait_tools` -- the `wait` tool family: process_exits/file_exists/file_line/any_of, a single
+    // typed condition blocking until satisfied or a required, capped timeout passes. `file_line`
+    // uses `edt`'s own regex subset (`edt.rx`) rather than a second matcher. Neither module is
+    // wired into an MCP server yet (that binary does not exist -- 01M2G69M9 tracks registering
+    // both); `tool_table` in each is the schema-derivation input a future server reads.
+    const host_tools = b.addModule("host_tools", .{
+        .root_source_file = b.path("src/host_tools.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mcp", .module = mcp },
+            .{ .name = "proc", .module = proc },
+        },
+    });
+    const host_tools_test = b.addTest(.{ .root_module = host_tools });
+    test_step.dependOn(&b.addRunArtifact(host_tools_test).step);
+
+    const wait_tools = b.addModule("wait_tools", .{
+        .root_source_file = b.path("src/wait_tools.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mcp", .module = mcp },
+            .{ .name = "proc", .module = proc },
+            .{ .name = "edt", .module = edt },
+        },
+    });
+    const wait_tools_test = b.addTest(.{ .root_module = wait_tools });
+    test_step.dependOn(&b.addRunArtifact(wait_tools_test).step);
 }
