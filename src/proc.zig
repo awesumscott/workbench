@@ -17,6 +17,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const linux = std.os.linux;
 
 // ── spawn ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -153,8 +154,7 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
     const procs = try listProcesses(gpa, io);
     defer freeProcesses(gpa, procs);
     for (procs) |p| {
-        const base = if (p.exe) |e| std.fs.path.basename(e) else if (p.argv.len != 0) std.fs.path.basename(p.argv[0]) else p.comm;
-        if (std.mem.eql(u8, base, name)) try matched.append(gpa, p.pid);
+        if (std.mem.eql(u8, p.name(), name)) try matched.append(gpa, p.pid);
     }
 
     if (matched.items.len != count) {
@@ -175,27 +175,52 @@ pub const ProcessInfo = struct {
     /// process exited between listing and reading, or belongs to another uid).
     exe: ?[]const u8,
     argv: []const []const u8,
+    /// `/proc/<pid>/cwd`'s target, or null when the link could not be read.
+    cwd: ?[]const u8,
+    /// `/proc/<pid>/stat` field 22 (clock ticks since boot) -- the value a caller compares to guard
+    /// a pid-reuse race (docs/server.md `process_kill`'s `start_time`, `wait`'s `process_exits`).
+    /// Null when `/proc/<pid>/stat` could not be read or parsed.
+    start_time: ?u64,
+    /// Resident set size in kilobytes (`/proc/<pid>/stat` field 24, converted from pages via the
+    /// host's page size). Null on the same failure as `start_time`.
+    rss_kb: ?u64,
+    /// The single-character process state from `/proc/<pid>/stat` field 3 ('R', 'S', 'D', 'Z',
+    /// 'T', ...). Null on the same failure as `start_time`.
+    state: ?u8,
+
+    /// The executable's resolved basename, falling back to `argv[0]`'s basename, then `comm` --
+    /// the same name `killByName` matches on and `process_list` reports (docs/server.md "Process
+    /// and host reads": "A name is the executable's basename, matched exactly ... never `comm`").
+    pub fn name(self: ProcessInfo) []const u8 {
+        if (self.exe) |e| return std.fs.path.basename(e);
+        if (self.argv.len != 0) return std.fs.path.basename(self.argv[0]);
+        return self.comm;
+    }
 };
 
-fn freeProcesses(gpa: Allocator, procs: []ProcessInfo) void {
+/// Frees a `listProcesses` result. Exported: `listProcesses` is `pub`, so whoever calls it (this
+/// module's own `killByName`, or a consumer like `host_tools`' `process_list`/`process_kill`) needs
+/// a way to free what it owns without hand-duplicating this module's field layout.
+pub fn freeProcesses(gpa: Allocator, procs: []ProcessInfo) void {
     for (procs) |p| {
         gpa.free(p.comm);
         if (p.exe) |e| gpa.free(e);
         for (p.argv) |a| gpa.free(a);
         gpa.free(p.argv);
+        if (p.cwd) |c| gpa.free(c);
     }
     gpa.free(procs);
 }
 
-/// Reads a whole `/proc/<pid>/<leaf>` pseudo-file. NOT `readFileAlloc`: procfs files report size 0
+/// Reads a whole pseudo-file at an absolute `path`. NOT `readFileAlloc`: procfs files report size 0
 /// from `stat` regardless of their real content, and `readFileAlloc` trusts that stat size for its
 /// initial buffer -- measured (a throwaway probe against `/proc/self/cmdline`, a real multi-arg
 /// command line): it silently returns a zero-length read with no error, rather than failing loud.
 /// This reads in a growing loop keyed on `error.EndOfStream`/`n == 0` instead, which works
-/// identically on an ordinary regular file.
-fn readProcFile(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ?[]u8 {
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/" ++ leaf, .{pid}) catch return null;
+/// identically on an ordinary regular file. Exported (not `/proc/<pid>/`-shaped) for a caller
+/// reading a non-per-pid pseudo-file (`/proc/loadavg`, `/proc/meminfo`, ...); `readProcFile` below
+/// is the per-pid convenience wrapper every reader in this module actually uses.
+pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) ?[]u8 {
     var f = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer f.close(io);
 
@@ -213,6 +238,117 @@ fn readProcFile(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max
     return out.toOwnedSlice(gpa) catch null;
 }
 
+fn readProcFile(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ?[]u8 {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/" ++ leaf, .{pid}) catch return null;
+    return readWholeFile(gpa, io, path, max_bytes);
+}
+
+/// One pid's ppid + uid, parsed from an already-read `/proc/<pid>/status`.
+fn parseIdentity(status: []const u8) Identity {
+    var ppid: Pid = 0;
+    var uid: std.posix.uid_t = 0;
+    var lines = std.mem.tokenizeScalar(u8, status, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "PPid:")) {
+            ppid = std.fmt.parseInt(Pid, std.mem.trim(u8, line["PPid:".len..], " \t"), 10) catch 0;
+        } else if (std.mem.startsWith(u8, line, "Uid:")) {
+            var f = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t");
+            uid = if (f.next()) |first| std.fmt.parseInt(std.posix.uid_t, first, 10) catch 0 else 0;
+        }
+    }
+    return .{ .ppid = ppid, .uid = uid };
+}
+
+pub const Identity = struct { ppid: Pid, uid: std.posix.uid_t };
+
+/// Reads a single pid's ppid + uid from `/proc/<pid>/status`. Null when the pid does not exist or
+/// the file cannot be read.
+pub fn identity(gpa: Allocator, io: Io, pid: Pid) ?Identity {
+    const status = readProcFile(gpa, io, pid, "status", 64 * 1024) orelse return null;
+    defer gpa.free(status);
+    return parseIdentity(status);
+}
+
+pub const StatFields = struct { state: u8, start_time: u64, rss_kb: u64 };
+
+/// Parses the fields `process_list`/`process_kill`/`wait` need out of an already-read
+/// `/proc/<pid>/stat`: state (field 3), start_time (field 22, clock ticks since boot), rss (field
+/// 24, pages). Splits after the LAST `)` because the `comm` field (2nd, in parens) can itself
+/// contain a space or a closing paren, which a naive space-split would misalign every field after.
+fn parseStatFields(raw: []const u8) ?StatFields {
+    const paren = std.mem.lastIndexOfScalar(u8, raw, ')') orelse return null;
+    if (paren + 2 > raw.len) return null;
+    var rest = std.mem.tokenizeScalar(u8, raw[paren + 2 ..], ' ');
+    var idx: usize = 0;
+    var state: ?u8 = null;
+    var start_time: ?u64 = null;
+    var rss_pages: ?u64 = null;
+    while (rest.next()) |tok| : (idx += 1) {
+        switch (idx) {
+            0 => state = if (tok.len != 0) tok[0] else null, // field 3
+            19 => start_time = std.fmt.parseInt(u64, tok, 10) catch null, // field 22
+            21 => { // field 24 -- nothing after this is needed
+                rss_pages = std.fmt.parseInt(u64, tok, 10) catch null;
+                break;
+            },
+            else => {},
+        }
+    }
+    return .{
+        .state = state orelse return null,
+        .start_time = start_time orelse return null,
+        .rss_kb = (rss_pages orelse return null) * std.heap.pageSize() / 1024,
+    };
+}
+
+/// Reads and parses a single pid's `/proc/<pid>/stat`. Null when the pid does not exist, the file
+/// cannot be read, or the format is unrecognized.
+pub fn statFields(gpa: Allocator, io: Io, pid: Pid) ?StatFields {
+    const raw = readProcFile(gpa, io, pid, "stat", 4096) orelse return null;
+    defer gpa.free(raw);
+    return parseStatFields(raw);
+}
+
+/// `statFields(...).start_time` alone -- the value `process_kill`'s `start_time` argument and
+/// `wait`'s `process_exits` condition compare against to refuse a pid-reuse race (docs/server.md).
+/// Null when the pid does not exist right now.
+pub fn startTime(gpa: Allocator, io: Io, pid: Pid) ?u64 {
+    const s = statFields(gpa, io, pid) orelse return null;
+    return s.start_time;
+}
+
+/// This process's own pid (`getpid(2)`).
+pub fn selfPid() Pid {
+    return @intCast(linux.getpid());
+}
+
+/// This process's own effective uid (`geteuid(2)`) -- what a server's `process_kill` compares a
+/// target process's uid against to refuse "another uid's process" (docs/server.md).
+pub fn selfUid() std.posix.uid_t {
+    return linux.geteuid();
+}
+
+/// `selfPid()` followed by every ancestor up to and including pid 1, walking `PPid` links from
+/// `/proc/<pid>/status`, stopping early if a link cannot be read. A server's `process_kill` refuses
+/// any target pid found in this list (docs/server.md "Process and host reads": "the server's own
+/// pid and every ancestor of it ... which relocates the old shell self-kill to the session itself")
+/// -- the POLICY of refusing them is the caller's (this module's own top-of-file doc comment); this
+/// is only the read.
+pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
+    var out: std.ArrayList(Pid) = .empty;
+    errdefer out.deinit(gpa);
+    var pid = selfPid();
+    try out.append(gpa, pid);
+    while (pid != 1) {
+        const id = identity(gpa, io, pid) orelse break;
+        if (id.ppid == 0 or id.ppid == pid) break;
+        pid = id.ppid;
+        try out.append(gpa, pid);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 /// One live snapshot of `/proc`. Best-effort: a process that exits mid-scan, or whose `exe` this
 /// caller may not read, is included with the fields it could still read rather than dropped or
 /// failed whole -- a process table is inherently racing the kernel.
@@ -224,6 +360,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
             if (p.exe) |e| gpa.free(e);
             for (p.argv) |a| gpa.free(a);
             gpa.free(p.argv);
+            if (p.cwd) |c| gpa.free(c);
         }
         out.deinit(gpa);
     }
@@ -237,17 +374,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
 
         const status = readProcFile(gpa, io, pid, "status", 64 * 1024) orelse continue;
         defer gpa.free(status);
-        var ppid: Pid = 0;
-        var uid: std.posix.uid_t = 0;
-        var lines = std.mem.tokenizeScalar(u8, status, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "PPid:")) {
-                ppid = std.fmt.parseInt(Pid, std.mem.trim(u8, line["PPid:".len..], " \t"), 10) catch 0;
-            } else if (std.mem.startsWith(u8, line, "Uid:")) {
-                var f = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t");
-                uid = if (f.next()) |first| std.fmt.parseInt(std.posix.uid_t, first, 10) catch 0 else 0;
-            }
-        }
+        const id = parseIdentity(status);
 
         const comm_raw = readProcFile(gpa, io, pid, "comm", 256) orelse try gpa.dupe(u8, "");
         const comm = try gpa.dupe(u8, std.mem.trim(u8, comm_raw, " \t\r\n"));
@@ -261,6 +388,14 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         else |_|
             null;
 
+        var cwd_buf: [4096]u8 = undefined;
+        var cwd_path_buf: [64]u8 = undefined;
+        const cwd_path = std.fmt.bufPrint(&cwd_path_buf, "/proc/{d}/cwd", .{pid}) catch "";
+        const cwd: ?[]const u8 = if (Io.Dir.readLinkAbsolute(io, cwd_path, &cwd_buf)) |n|
+            try gpa.dupe(u8, cwd_buf[0..n])
+        else |_|
+            null;
+
         var argv_list: std.ArrayList([]const u8) = .empty;
         if (readProcFile(gpa, io, pid, "cmdline", 1 << 20)) |cmdline| {
             defer gpa.free(cmdline);
@@ -271,16 +406,68 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
             }
         }
 
+        const stat = statFields(gpa, io, pid);
+
         try out.append(gpa, .{
             .pid = pid,
-            .ppid = ppid,
-            .uid = uid,
+            .ppid = id.ppid,
+            .uid = id.uid,
+            .cwd = cwd,
+            .start_time = if (stat) |s| s.start_time else null,
+            .rss_kb = if (stat) |s| s.rss_kb else null,
+            .state = if (stat) |s| s.state else null,
             .comm = comm,
             .exe = exe,
             .argv = try argv_list.toOwnedSlice(gpa),
         });
     }
     return out.toOwnedSlice(gpa);
+}
+
+// ── pidfd-based exit wait ─────────────────────────────────────────────────────────────────────
+
+pub const PidWaitOutcome = enum { exited, timed_out, no_such_process };
+
+const PidfdOpenError = error{ NoSuchProcess, InvalidPid, SystemFdQuotaExceeded, SystemResources, Unexpected };
+
+fn openPidfd(pid: Pid) PidfdOpenError!std.posix.fd_t {
+    const rc = linux.pidfd_open(@intCast(pid), 0);
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .SRCH => error.NoSuchProcess,
+        .INVAL => error.InvalidPid,
+        .MFILE, .NFILE => error.SystemFdQuotaExceeded,
+        .NOMEM => error.SystemResources,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
+/// Blocks until `pid` exits, observed through a pidfd becoming readable (docs/server.md "wait":
+/// "the process exits (observed through a pidfd, so pid reuse cannot fake it)"), or `timeout`
+/// passes, whichever comes first. `.no_such_process` when `pid` does not exist AT CALL TIME -- the
+/// primitive half of "a `process_exits` on a pid that does not exist when the call starts is a
+/// refusal, not an instant success" (docs/server.md); turning that into the tool's actual refusal
+/// text is the caller's job, same split as the rest of this module.
+pub fn waitPidExit(io: Io, pid: Pid, timeout: Io.Timeout) !PidWaitOutcome {
+    const fd = openPidfd(pid) catch |e| switch (e) {
+        error.NoSuchProcess => return .no_such_process,
+        else => return e,
+    };
+    defer _ = linux.close(fd);
+
+    // poll(2) is already self-bounding by `timeout_ms`, so this needs no `Io.Select` race against
+    // a separate timer the way `waitDeadline` races `child.wait` -- a raw pidfd has no Io-native,
+    // cancelable wait to race in the first place, and racing a blocking poll() against an Io sleep
+    // would leave the poll's task uncancelable, so `cancelDiscard` would block until the pid
+    // actually exits instead of at the timeout.
+    const timeout_ms: i32 = if (timeout.toDurationFromNow(io)) |dur| blk: {
+        const ms = dur.raw.toMilliseconds();
+        break :blk if (ms < 0) 0 else std.math.cast(i32, ms) orelse std.math.maxInt(i32);
+    } else -1;
+
+    var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const n = try std.posix.poll(&fds, timeout_ms);
+    return if (n > 0) .exited else .timed_out;
 }
 
 // ── the Windows-exe launcher ──────────────────────────────────────────────────────────────────
@@ -592,6 +779,97 @@ test "listProcesses finds our own spawned child by exact exe basename" {
     if (f.exe) |e| try testing.expectEqualStrings("sleep", std.fs.path.basename(e));
 }
 
+test "listProcesses reports a live start_time/rss/state for our own spawned child" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "1" } });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+
+    const procs = try listProcesses(gpa, io);
+    defer freeProcesses(gpa, procs);
+    var found: ?ProcessInfo = null;
+    for (procs) |p| if (p.pid == pid) {
+        found = p;
+    };
+    try testing.expect(found != null);
+    const f = found.?;
+    try testing.expect(f.start_time != null);
+    try testing.expect(f.rss_kb != null);
+    try testing.expect(f.state != null);
+    // A freshly-spawned "sleep" is running or sleeping, never a zombie/stopped state.
+    try testing.expect(f.state.? == 'R' or f.state.? == 'S');
+}
+
+test "statFields/startTime: a value for a live process, null once it is gone" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    const pid = child.id.?;
+
+    try testing.expect(startTime(gpa, io, pid) != null);
+    const st = statFields(gpa, io, pid).?;
+    try testing.expect(st.start_time != 0);
+
+    killPid(pid, .kill) catch {};
+    _ = try waitDeadline(&child, io, .none);
+    try testing.expect(startTime(gpa, io, pid) == null);
+}
+
+test "identity: matches listProcesses' own uid/ppid for our spawned child" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "1" } });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+
+    const id = identity(gpa, io, pid).?;
+    try testing.expectEqual(selfPid(), id.ppid); // we are the direct parent
+
+    const procs = try listProcesses(gpa, io);
+    defer freeProcesses(gpa, procs);
+    for (procs) |p| if (p.pid == pid) {
+        try testing.expectEqual(id.uid, p.uid);
+        try testing.expectEqual(id.ppid, p.ppid);
+    };
+}
+
+test "selfAndAncestors starts with our own pid and walks up to pid 1" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const chain = try selfAndAncestors(gpa, io);
+    defer gpa.free(chain);
+    try testing.expect(chain.len >= 1);
+    try testing.expectEqual(selfPid(), chain[0]);
+    try testing.expectEqual(@as(Pid, 1), chain[chain.len - 1]);
+}
+
+test "waitPidExit: a pid that never existed is no_such_process, not an instant success" {
+    const io = testing.io;
+    const outcome = try waitPidExit(io, 2_000_000_000, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
+    try testing.expectEqual(PidWaitOutcome.no_such_process, outcome);
+}
+
+test "waitPidExit: exited when the process exits before the deadline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "0.1" } });
+    const pid = child.id.?;
+    const outcome = try waitPidExit(io, pid, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expectEqual(PidWaitOutcome.exited, outcome);
+    _ = try waitDeadline(&child, io, .none); // reap
+}
+
+test "waitPidExit: timed_out (data, not an error) when the process outlives the bound" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    const pid = child.id.?;
+    const outcome = try waitPidExit(io, pid, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } });
+    try testing.expectEqual(PidWaitOutcome.timed_out, outcome);
+    _ = child.kill(io); // kill() itself reaps -- a further waitDeadline would assert on child.id
+}
+
 test "spawn: explicit env replaces rather than layers, and cwd is honored" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -708,4 +986,23 @@ test "runWindowsExe runs a real Windows PE directly through WSL interop and capt
     try testing.expect(!res.timed_out);
     try testing.expect(res.term != null);
     try testing.expect(res.stdout.len > 0);
+}
+
+test "selfUid matches identity()'s read-back of our own pid" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const id = identity(gpa, io, selfPid()).?;
+    try testing.expectEqual(selfUid(), id.uid);
+}
+
+test "readWholeFile reads a non-pid-shaped absolute path, growing past its stat-reported size" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // /proc/loadavg is a procfs pseudo-file too (stat-size-0, same as the per-pid files this
+    // module otherwise reads) but is NOT under /proc/<pid>/ -- exactly the case `readProcFile`
+    // cannot express and `readWholeFile` was pulled out for.
+    const text = readWholeFile(gpa, io, "/proc/loadavg", 4096) orelse return error.SkipZigTest;
+    defer gpa.free(text);
+    try testing.expect(text.len > 0);
+    try testing.expect(std.mem.indexOfScalar(u8, text, ' ') != null);
 }
