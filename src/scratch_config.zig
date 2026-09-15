@@ -30,7 +30,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const paths = @import("scratch_paths.zig");
+const paths = @import("roots");
 
 pub const project_config_filename = ".workbench.json";
 pub const host_config_relpath = ".config/workbench/config.json";
@@ -65,6 +65,21 @@ pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const 
 /// absolute, gpa-owned strings. An absent file means no project scratch roots -- not an error. A
 /// malformed file (bad JSON, `scratch` of the wrong shape) IS an error. Caller owns the returned
 /// slice and every string in it.
+/// A project `scratch` entry is well-formed iff it is a NON-EMPTY, RELATIVE path with no `..`
+/// segment and no bare `.` -- `""` or `"."` would (once joined onto `tree_top_abs`) make the WHOLE
+/// work tree itself a scratch root, and an absolute entry or one containing `..` escapes the tree
+/// this config file lives in and is tracked by (review finding 5, 01M2JCA4H).
+fn validProjectScratchEntry(entry: []const u8) bool {
+    if (entry.len == 0) return false;
+    if (std.fs.path.isAbsolute(entry)) return false;
+    if (std.mem.eql(u8, entry, ".")) return false;
+    var it = std.mem.splitScalar(u8, entry, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8) ![]const []const u8 {
     std.debug.assert(std.fs.path.isAbsolute(tree_top_abs));
     const cfg_path = try std.fs.path.join(gpa, &.{ tree_top_abs, project_config_filename });
@@ -76,6 +91,12 @@ pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8)
     defer gpa.free(text);
     const parsed = try std.json.parseFromSlice(ProjectConfig, gpa, text, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    // Validated BEFORE any allocation: a hard error naming this config's `scratch` key, never a
+    // silently widened root (an empty/"."/absolute/".."-bearing entry) and never a downstream
+    // `std.debug.assert` panic in whatever consumes the (still relative-looking) result.
+    for (parsed.value.scratch) |entry| {
+        if (!validProjectScratchEntry(entry)) return error.ProjectScratchRootInvalid;
+    }
     const out = try gpa.alloc([]const u8, parsed.value.scratch.len);
     errdefer gpa.free(out);
     for (parsed.value.scratch, 0..) |entry, i| {
@@ -98,6 +119,13 @@ pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]con
     defer gpa.free(text);
     const parsed = try std.json.parseFromSlice(HostConfig, gpa, text, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    // Validated BEFORE any allocation: a hard error naming this config's `scratch` key, never the
+    // `std.debug.assert(isAbsolute)` panic a non-absolute entry would otherwise trigger downstream
+    // in `roots.resolveRoot` -- unrecoverable, and on a user-scope server, universal (review
+    // finding 5, 01M2JCA4H).
+    for (parsed.value.scratch) |entry| {
+        if (!std.fs.path.isAbsolute(entry)) return error.HostScratchRootNotAbsolute;
+    }
     const out = try gpa.alloc([]const u8, parsed.value.scratch.len);
     errdefer gpa.free(out);
     for (parsed.value.scratch, 0..) |entry, i| out[i] = try gpa.dupe(u8, entry);
@@ -107,7 +135,7 @@ pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]con
 /// The full allowlist for an fs call whose target is `target_abs_path` (which may not exist yet):
 /// the host config's roots, unioned with -- if `target_abs_path`'s deepest existing ancestor lies
 /// inside a work tree -- that tree's `.workbench.json` scratch roots. Every root, from either
-/// source, is itself resolved (`scratch_paths.resolveRoot`) before being returned, so a configured
+/// source, is itself resolved (`roots.resolveRoot`) before being returned, so a configured
 /// root reached through a symlink is compared on its real identity too. `home_abs` stands in for
 /// `$HOME` (an explicit parameter, never read from the environment here -- see the module doc
 /// comment). Re-reads both config files on every call, per `docs/server.md`'s "no restart needed
@@ -275,6 +303,24 @@ test "loadProjectScratchRoots: an unrelated key (edt/git/scope) does not refuse 
     try testing.expectEqual(@as(usize, 1), roots.len);
 }
 
+test "loadProjectScratchRoots: an empty, `.`, `..`, or absolute entry is a hard error, never a silently widened root (review finding 5)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const bad_entries = [_][]const u8{ "", ".", "..", "../..", "sub/../..", "/etc" };
+    for (bad_entries) |entry| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = try tmp.dir.realPath(io, &buf);
+        const root_real = buf[0..n];
+        const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{entry});
+        defer gpa.free(cfg);
+        try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
+
+        try testing.expectError(error.ProjectScratchRootInvalid, loadProjectScratchRoots(io, gpa, root_real));
+    }
+}
+
 test "loadHostScratchRoots: absent config -> empty, not an error" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -307,6 +353,28 @@ test "loadHostScratchRoots: present config is read as literal absolute entries" 
     defer freeScratchRoots(gpa, roots);
     try testing.expectEqual(@as(usize, 1), roots.len);
     try testing.expectEqualStrings("/host/cache/enix", roots[0]);
+}
+
+test "loadHostScratchRoots: a non-absolute entry is a hard error naming the file/key, never a debug-assert crash (review finding 5)" {
+    // Before the fix, this entry reached `roots.resolveRoot`'s `std.debug.assert(isAbsolute)`
+    // downstream in `scratchRootsFor` -- an unrecoverable panic in ReleaseSafe, not a value this
+    // function could ever return as an error. The check belongs HERE, at config-read time, so a
+    // malformed host config is an ordinary, catchable refusal instead of taking down the whole
+    // (user-scope, every-project) server on its first fs call.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home_real = buf[0..n];
+    try tmp.dir.createDirPath(io, ".config/workbench");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".config/workbench/config.json",
+        .data = "{\"scratch\": [\"~/.cache/enix\"]}",
+    });
+
+    try testing.expectError(error.HostScratchRootNotAbsolute, loadHostScratchRoots(io, gpa, home_real));
 }
 
 test "scratchRootsFor: a target outside every work tree gets host roots only" {

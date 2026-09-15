@@ -95,8 +95,10 @@ pub fn build(b: *std.Build) void {
 
     // `mcp`, `roots`, `proc` -- the package Enix's `enixdev` server depends on by URL+hash
     // (01M2HJBXC, docs/server.md "The protocol loop, and the package it ships in"): the stdio
-    // JSON-RPC loop with concurrent tools/call dispatch, the two-way git-worktree membership check
-    // a `tree`-taking server validates its parameter against, and the process/Windows-exe
+    // JSON-RPC loop with concurrent tools/call dispatch, cancellation and the per-root mutation
+    // lock, plus the PreToolUse hook's input parsing and fail-closed decision output; the two-way
+    // git-worktree membership check a `tree`-taking server validates its parameter against, plus
+    // the explicit-root confinement primitives (docs/server.md "Paths"); and the process/Windows-exe
     // primitives. Each is a self-contained module with its own inline tests (mirroring `edt`'s and
     // `runs`'s shape: no forcer needed since nothing here re-exports tests from a second file).
     const mcp = b.addModule("mcp", .{
@@ -107,10 +109,14 @@ pub fn build(b: *std.Build) void {
     const mcp_test = b.addTest(.{ .root_module = mcp });
     test_step.dependOn(&b.addRunArtifact(mcp_test).step);
 
+    // `roots` also carries the explicit-root confinement primitives (docs/server.md "Paths"; moved
+    // here from the scratch-fs lane's own scratch_paths.zig, 01M2JCA4H), whose glob-segment root
+    // matching reuses `edt`'s `globSegMatch` rather than duplicating it.
     const roots = b.addModule("roots", .{
         .root_source_file = b.path("src/roots.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "edt", .module = edt }},
     });
     const roots_test = b.addTest(.{ .root_module = roots });
     test_step.dependOn(&b.addRunArtifact(roots_test).step);
@@ -125,16 +131,20 @@ pub fn build(b: *std.Build) void {
 
     // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
     // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a
-    // parameter) supplies. Std-only aside from `edt`, imported ONLY for its `globSegMatch` --
-    // reused for the host-config scratch roots' glob-segment entries (docs/server.md, "Config")
-    // rather than duplicating that matcher. The minimal config-discovery slice scratch needs
-    // (scratch_config.zig) lives here too, pending the shared config module docs/server.md
-    // describes.
-    const scratch = b.addModule("scratch", .{
+    // parameter) supplies. Imports `roots` for the explicit-root containment primitives (moved
+    // there from this family's own scratch_paths.zig, 01M2JCA4H; no local copy) -- `edt` is no
+    // longer a direct dependency, since `roots` is the one that now needs it for `globSegMatch`.
+    // NOT `b.addModule`: docs/server.md's package table exports `mcp`, `roots`, `proc`, `runs` and
+    // `edt` to a second server, but names the git/fs/wait/host-read tool IMPLEMENTATIONS -- this
+    // family among them -- as workbench's own and explicitly not exported, so `scratch` is a
+    // `b.createModule` internal to this build, tested exactly like `main.zig`'s CLI module above.
+    const scratch = b.createModule(.{
         .root_source_file = b.path("src/scratch.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "edt", .module = edt }},
+        .imports = &.{
+            .{ .name = "roots", .module = roots },
+        },
     });
     const scratch_test = b.addTest(.{ .root_module = scratch });
     test_step.dependOn(&b.addRunArtifact(scratch_test).step);
