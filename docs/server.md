@@ -1,0 +1,591 @@
+# workbench — the cross-project MCP server
+
+`[candidate]` · promotion trigger: workbench is registered at user scope and an Enix orchestrator session
+edits, commits and pushes only through `mcp__workbench__*` tools, confirmed by re-mining that session's
+Bash calls. This repository's `design.md` is `edt`'s design, which this server carries unchanged. The
+sibling server is Enix's `enix-mcp.md` (Enix repo): its protocol-loop, tree-parameter, scope-hook and run
+supervisor sections are the direct counterpart and are cited here, not restated. trk's MCP front end is
+trk's `design.md` ("MCP front end") and Enix's `issue-tracker.md`. The evidence is the Enix
+orchestrator-Bash audit (`2026-09-14-orchestrator-bash`, 16,814 orchestrator and 90,571 lane Bash calls);
+its counts are cited, not re-derived. Tracker ids are Enix's tracker, where this server's tasks live.
+
+## Problem & forces
+
+Agents reach git, process control, waiting, Windows executables and scratch cleanup only through Bash, and
+the audit shows what the shell costs on exactly those rows: 113 `git push … | tail … || git push` retries
+that can never fire, 786 `git commit -m` despite the `-F` rule, 1,535 `git add` with nothing preventing
+`-A`, 41 `pkill -f` self-kills, 869 `sleep`s standing in for a condition, a `WSLENV` flag that silently
+dropped an environment variable on its way to a Windows process. Scott ruled that orchestrators lose Bash
+(01M29V07Q), that house tools speak MCP (01M29TM00), and that the catch-all splits by project-specificity:
+everything generic in one server with its own repository, registered at user scope so every project's
+sessions get it (01M2G69M9), everything Enix-specific in Enix's in-repo server (01M2GMHVE). The ruled
+names are `workbench` for the repository and server, and `edt` for the strict editor it carries
+(01M2HKGBM).
+
+Forces:
+
+- **One process serves a whole session, and its cwd is not the caller's.** Claude Code starts one stdio
+  server per session with cwd at the session's project root (finding-20260914192932), and subagents share
+  that process (measured, 01M2HJC49). A worktree lane's call arrives at a server standing in the main
+  checkout, and in a cross-project server the session's project may not be the repository the call is
+  about at all.
+- **Different agents' calls arrive concurrently; one agent's calls arrive serially** (both measured,
+  01M2HJC49). A serial loop lets one lane's wait stall every sibling; a long call always stalls its own
+  caller's next call.
+- **A stdio call survived 900 s** with no ceiling observed (01M2GTT47). What bounds a blocking verb is the
+  caller's held turn, not a transport cap.
+- **The server cannot see its caller; the client can.** A PreToolUse hook's input carries `agent_id`
+  exactly when a subagent makes the call (Enix's `trk-scope-guard.sh`, measured live).
+- **User scope means every project, including ones that have never heard of workbench** — and a
+  broken install breaks every project's sessions at once.
+- **A Bash-free orchestrator cannot repair its own tools.** If workbench fails to start, the orchestrator
+  has lost its editor and git together.
+- **Project facts differ.** Enix pushes to two remotes, one with a known transient auth failure; trk pushes
+  to one; Enix forbids commit trailers a harness prompt mandates. A cross-project server cannot hardcode
+  any of it.
+- **Each server imports the code of the tools it carries and never shells out to a house binary**
+  (01M29TM00), so `edt`'s schema cannot drift from `edt`'s verb table.
+- **Enix's server depends on this repository's primitives by package** (01M2HJBXC). A relative `.path`
+  dependency resolves wrongly from every `.claude/worktrees` lane, so the dependency is a URL and a hash,
+  and a URL needs a host, which is Scott's call (01M2HPM6T).
+
+## The chosen shape
+
+### One binary, four modes
+
+`workbench` is one Zig executable: **`serve`** (the stdio MCP server), **`scope-check`** (the verb-scope
+decision the PreToolUse hook asks for), **`selftest`** (spawns a given binary's `serve` over pipes and
+drives `initialize`, `tools/list` and a canned `scope-check`), and **`install`** (the same code the
+`server_install` tool runs, for bootstrapping without a session). The tool table, the scope table and the
+config parser come from one build, so the hook and the server can disagree only across an install, and
+that case is designed for (below). `edt` stays its own CLI binary on `PATH`; `workbench` has no CLI verbs
+for git or processes, because humans have git and the arc's CLI-stays rule protects existing CLIs, not
+new ones.
+
+### Registration, install and updates
+
+- **The server runs an installed binary at `~/.local/share/workbench/bin/workbench`**, off `PATH`, outside
+  `zig-out` and outside any deletable cache: the session-rag precedent and the same shape `enix-mcp.md`
+  recommends (its location is Scott's fork 01M2HJCM5 question 2; workbench's is 01M2HQBJW question 1, and
+  one answer should bind both). Not `~/.local/bin`, where a human's `zig build --prefix ~/.local` would
+  replace the live server's successor without a self-test.
+- **Registration is one user-scope entry**, `claude mcp add --scope user workbench -- <that path> serve`,
+  which Claude Code stores in `~/.claude.json` (a file Claude Code itself rewrites, so it is never a
+  symlink target). Registration and the scope hook's wiring in `~/.claude/settings.json` are
+  cross-project artifacts, so by claude-harness's own rule they have one installer: claude-harness's
+  `install.sh` makes both idempotently and its `check.sh` reports a missing registration, a missing binary
+  or an unwired hook at SessionStart. workbench owns the binary and the tables; claude-harness owns the
+  two lines that point at it.
+- **A project opts out through its own settings, not through workbench.** `permissions.deny` with
+  `mcp__workbench` refuses the whole server in that project; `mcp__workbench__git_push` refuses one tool.
+  One tool per verb is what makes the per-tool form possible (trk's argument, `issue-tracker.md`). A
+  user-scope server's tools reach sessions as deferred tool names until loaded (observed in the session
+  that wrote this doc: the user-scope `session-rag` server's tool was listed by name and its schema
+  fetched only on use), so an unused server costs a project a list of names, not their schemas.
+- **Updates never touch a running server.** `server_install(source)` (orchestrator-only) builds workbench
+  from the named source checkout with `-Doptimize=ReleaseSafe` into a staging directory beside the
+  installed binary, runs `selftest` against the new binary, renames the current binary to
+  `workbench.prev`, and renames the new one into place. A rename leaves every running server on its old
+  inode, so live sessions keep working; a new session or `/mcp` reconnect starts the new build. This is
+  why a single static binary replaced by rename is safe where session-rag's in-place publish over lazily
+  loaded assemblies was not (finding-20260613224612). A failed self-test leaves the installed binary
+  untouched and returns the transcript.
+- **Skew between the hook and a running server is expected.** The hook runs the *installed* binary on
+  every call, so after an install a still-running old server's calls are checked by the new table. The
+  scope table therefore keys on tool names, which are stable across builds (a rename or removal is a
+  breaking change the CHANGELOG names), and `scope-check` denies a subagent any tool name it does not
+  know, with the reason "restart the session or /mcp reconnect", while passing an orchestrator's call.
+- **Recovery without a shell** is `workbench.prev`: `server_install` accepts `source: "prev"` to swap
+  back, and when the server cannot start at all, recovery needs a human or a shell-holding lane, the same
+  residual `enix-mcp.md` records for the switch decision (01M2GTWS2).
+
+### The protocol loop, and the package it ships in
+
+The protocol is trk's (`initialize`, `ping`, `tools/list`, `tools/call`; newline-delimited JSON-RPC 2.0;
+id-less notifications ignored; a refused argument is a result with `isError`, and only an unknown tool or
+a malformed request is a JSON-RPC error), with the concurrency `enix-mcp.md` ("The protocol loop") argues
+for: each `tools/call` runs as its own `std.Io` task, response lines serialize behind one writer lock, and
+in-flight calls are tracked in one group. What this server adds:
+
+- **Every call gets its own arena**, freed when its response is written. `edt`'s module leaves every
+  allocation reachable from a result to the caller and names this choice as the server's.
+- **Mutations of one root serialize.** An in-process lock keyed by the root's real path serializes
+  `edt_*` writes and index-changing git verbs on the same root, so two agents' validate-then-write
+  sequences on one tree cannot interleave inside this server. Different roots run in parallel. Across
+  sessions (separate server processes) git's own `index.lock` is the arbiter; two sessions' `edt` writes
+  to one file race exactly as two `Edit` calls do.
+- **`notifications/cancelled` ends waiting, never a write.** A cancelled `wait` returns nothing and stops
+  watching; a cancelled `exe_run` or read terminates its child; a git write, an `edt` apply or an fs verb
+  runs to completion or refusal, because an interrupted write is the half-applied state those tools exist
+  to prevent. The response is dropped.
+- **End of input ends the process.** At stdin EOF the server cancels in-flight waits, terminates `exe_run`
+  children, lets in-flight writes finish, and exits. A server whose session died never lingers, which is
+  the orphan class that ballooned an orphaned session-rag server to 25.5 GB (finding-20260718054545).
+- **The tool table is the schema.** Each workbench tool declares an argument struct; `tools/list` derives
+  its JSON Schema from that type at comptime (a field without a default is required), and a call parses
+  into it with unknown fields refused, so validation and schema cannot disagree. Each entry also carries
+  its description, its scope class and its annotations (`readOnlyHint`, `destructiveHint`). `edt`'s tools
+  derive from `edt.verb_table` instead (below).
+- **Results are JSON in one text content block**, as trk's and Enix's are. Every output that can grow
+  (a log, a diff, a file, a process's stdout) takes a bound and reports `truncated: true` when it hits it;
+  nothing is silently cut.
+
+**The package.** workbench's `build.zig` exposes, with `b.addModule`, exactly the modules a second server
+needs and nothing it would re-serve:
+
+| Module | Contents |
+|---|---|
+| `mcp` | the loop above; tool-table-to-schema derivation; result and refusal helpers; the PreToolUse hook's input parsing and fail-closed decision output |
+| `roots` | explicit-root validation and confinement (below); trk's two-way gitdir check, for servers whose parameter is a `tree` of one repository |
+| `proc` | argv spawn with explicit env and cwd; wait with a deadline; kill by pid or exact name with a count; the process table read; the Windows-exe launcher (WSLENV composition, path translation, the interpreter refusal) |
+| `runs` | the generic run substrate (below, "Long runs") |
+| `edt` | the strict editor, as it already is |
+
+The git, fs, wait and host-read tool implementations, the config schema and the scope table are
+workbench's own and not exported: a second server re-serving `git_commit` would be the second surface the
+arc exists to prevent.
+
+**Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
+module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
+immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
+build that does not need the server never fetches it, and an update is `zig fetch --save=workbench
+<url>#<sha>`. The host is 01M2HPM6T's answer and is only ever the value of `.url`: nothing in the
+package's layout, module names or build steps depends on where it is hosted. `.path` is refused by
+construction (01M2HJBXC).
+
+### Paths: every path is absolute or relative to an explicit root
+
+**No path is ever resolved against the server's cwd.** Every path a tool accepts is either absolute, or
+relative to a `root` parameter on the same call. A relative path with no root, a `~`, or an empty string
+is refused. This is trk's `tree` rule generalized: trk's `tree` names a checkout of *the one repository
+the server was started in*, which is the right vocabulary for a per-repository server and the wrong one
+for a server whose calls may concern any repository, or none.
+
+`root` is an **absolute path to an existing directory**, resolved to its real path. There is no `"main"`
+keyword: in a cross-project server "main" would mean "the repository enclosing the session's cwd", which
+is the silent cwd dependency the rule removes. A refusal of `"main"` or a relative root names the absolute
+path the caller probably meant (the enclosing work tree of the server's cwd), so a caller carrying trk's
+vocabulary learns the fix in one round trip; the suggestion is text in a refusal and never an action.
+
+What a root must be, per family:
+
+| Family | `root` | Other path parameters | Refused |
+|---|---|---|---|
+| `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file`; a `file` or `glob` containing a `..` segment; a `file` whose real path (following symlinks) leaves root |
+| `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains `..` or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
+| `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only | a relative path |
+| `exe_run` | none | `exe` and `cwd` absolute Linux paths; path-valued args and env entries tagged as paths | a relative `exe` or `cwd` |
+| `fs_*` | none; confinement comes from the allowlist, not the caller | absolute paths | any written, removed or moved path outside an allowlisted scratch root (below) |
+
+The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
+`edt` and git, and to the configured scratch roots for fs. Confinement is checked on real paths: the
+deepest existing ancestor of a target is resolved, so a symlink inside root that points out of it is
+refused. It guards against mistakes, not an adversary: a symlink swapped between the check and the write
+is not closed, and does not need to be for the failure this rule exists for (a lane's write landing in the
+wrong tree).
+
+### Config: one file per project, found from the call's root
+
+- **One per-project file, `.workbench.json`, at the top level of a work tree.** It unifies `edt`'s
+  `.edt-exclude.json` (this repository's `design.md`, "`--glob` exclusions"), because a project with two
+  config files for tools shipped from one repository has two discovery rules to keep aligned and two
+  places an agent must know to look. Keys:
+  - `edt.exclude`: the glob-exclude entries, with `design.md`'s matching rule unchanged. An anchored entry
+    is anchored at the config file's directory and rebased onto the call's root when root is a
+    subdirectory; entries outside root drop out.
+  - `git.push.remotes`: the remotes `git_push` pushes to when its call names none, in order.
+  - `git.push.retry`: per remote, `{attempts, retry_on: [network | auth], delay_s}`.
+  - `git.commit.refuse_trailers`: trailer keys a commit message may not carry (Enix: `Co-Authored-By`,
+    `Claude-Session`), turning a rule a harness prompt contradicts into a refusal.
+  - `scratch`: work-tree-relative scratch directories (Enix: `.claude/tmp-agent`, `zig-out`).
+  - `scope.subagent_main_checkout_writes`: `allow` (the default) or `deny` (below, "Scope").
+- **Discovery walks up from the call's explicit path, never from cwd, and stops at the first work tree
+  top level.** From `root` (or from an fs target's deepest existing ancestor), the server walks up to the
+  first directory containing `.git`, file or directory, and reads `.workbench.json` there only. Outside
+  any work tree it reads `.workbench.json` at root only. It never reads above a work tree's top, and never
+  merges levels: a linked worktree reads its own tracked copy, which is correct, since a lane's push and
+  exclude facts are its tree's. This settles the walk-up question the `edt` extraction left open, the
+  same way trk bounds its own discovery at a worktree boundary.
+- **Host facts live in one user file, `~/.config/workbench/config.json`**: absolute scratch roots with
+  the glob segments `design.md` defines (the harness scratchpad, `/tmp/claude-*/*/*/scratchpad`, and a
+  host cache such as `~/.cache/enix`). A host path cannot live in a project file, because an fs call on
+  `~/.cache/enix/…` has no enclosing work tree to discover it from. It is a cross-project artifact, so
+  claude-harness versions it.
+- **Read on every call; strict on every read.** No restart is needed after an edit. An absent file means
+  no project facts; a present file that is not valid JSON, has an unknown key, or has a value of the wrong
+  shape is a hard error naming the file and the key, because a typo'd `remote` for `remotes` silently
+  ignored is the silent-wrong class `design.md`'s malformed-config ruling already refuses.
+- **No environment presets.** `exe_run`'s environment is the call's `env`, every time. A named preset
+  would hide from the call what crossed into the Windows process, which is the exact thing the `WSLENV`
+  incident could not see.
+
+### Tool families
+
+Shapes at the level a builder needs. Every result is JSON; every failure of the verb itself is `isError`
+with the reason; every `timeout_s` is required, and is capped at 900 s, the measured survivable stdio call
+(01M2GTT47), raised only by measuring a longer one.
+
+#### edt
+
+| Tool | Inputs | Result |
+|---|---|---|
+| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root) |
+| `edt_replace`, `edt_regex`, `edt_replace_between`, `edt_append` | `root`, `file` or `glob`, the verb's fields, `count` (required), `dry_run` | as `edt_apply` |
+| `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start_line, head, incoming}]}` |
+| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` | the resolved hunk and the remaining hunk count |
+
+**The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
+a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
+CLI, and the tool calls `edt.apply`, `edt.simpleEdit`, `edt.conflictList` and `edt.conflictResolve`
+directly. One tool per `verb_table` entry, with its description taken from the verb's help text. The two
+surfaces differ in exactly two declared ways, both removals of a shell-era affordance: `apply`'s plan is a
+file path on the CLI and an inline object over MCP, and `count` defaults to 1 on the CLI and is required
+over MCP. A test asserts one tool per verb and that each tool's parameters equal its verb's apart from
+those two differences, so a new verb cannot ship without its tool. Before calling the module, the server
+applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
+
+#### git
+
+Git runs as `git` by argv, with cwd at the validated root and a fixed environment:
+`GIT_LITERAL_PATHSPECS=1` (a `*` in a path is a character), `GIT_TERMINAL_PROMPT=0` and SSH batch mode
+(a credential prompt fails at once instead of holding the call), `LC_ALL=C` (stderr classification is
+stable), and `GIT_OPTIONAL_LOCKS=0` on reads (a status never takes the index lock a concurrent write
+needs). Output is read from porcelain and `-z` formats only.
+
+Reads:
+
+| Tool | Inputs | Result |
+|---|---|---|
+| `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path]}` |
+| `git_log` | `root`, `rev` or `range`, `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body}]` |
+| `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated}` |
+| `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | commit metadata plus the stat, patch or file content, `truncated` |
+| `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call |
+| `git_branch_list` | `root`, `remote` | `[{name, sha, upstream, ahead, behind}]` |
+| `git_worktree_list` | `root` | `[{path, head, branch, locked, prunable}]` |
+| `git_merge_base` | `root`, `a`, `b` | `{merge_base, a_is_ancestor_of_b, b_is_ancestor_of_a}` |
+
+Writes:
+
+| Tool | Inputs | Result | Refuses |
+|---|---|---|---|
+| `git_add` | `root`, `paths` (required, non-empty) | the staged entries after | a directory, a pathspec, `.`, a path neither present nor tracked |
+| `git_unstage` | `root`, `paths` | the staged entries after; the working tree is never touched | as `git_add` |
+| `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths}` | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers` |
+| `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail}` | no remotes named or configured; a remote absent from the repository's git config; a detached HEAD |
+
+- **`git_commit`'s `paths` is an assertion, not a filter** — `edt`'s `count` applied to staging. The verb
+  stages `paths`, then requires the index's staged set to equal `paths` exactly, then commits the index.
+  A stray staged file from another agent in a shared checkout fails the commit rather than riding along,
+  and the same shape commits a merge (whose resolution is exactly its staged set), which a
+  `git commit -- <paths>` filter cannot do. `git_unstage` is the recovery from that refusal.
+- **The message goes over stdin** (`git commit -F -`), with `--cleanup=whitespace` so a Markdown `#` line
+  survives. There is no `-m`, no `--no-verify`, no `--amend`; hooks run.
+- **`git_push` pushes the current branch to the same-named branch** (`refs/heads/<b>:refs/heads/<b>`) on
+  each remote, in order, one attempt timeout each. It has no force option of any kind. Each failure is
+  classified from stderr: `rejected` (non-fast-forward, a declined hook) is never retried; `network` and
+  `auth` retry only where that remote's `retry_on` lists the class, up to its `attempts`; `unknown` never
+  retries. A partial success is reported per remote, and the call is `isError` if any remote failed after
+  its retries. The retry is a loop in the server over a real exit status, so the dead `| tail || push`
+  retry cannot be expressed.
+- **Why argv exec of `git`, not a library:** below, "Rejected alternatives".
+
+The lane half of git (merge, worktree add/remove/prune/unlock) is lane lifecycle, which is Enix's server
+(01M2GTVC5). What workbench does not serve at all (`reset`, `checkout`, `clean`, `stash`, `rebase`, force
+push, history rewriting) is not refused per call; it has no tool.
+
+#### Process and host reads
+
+| Tool | Inputs | Result |
+|---|---|---|
+| `process_list` | filters: `name` (exact), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, cwd, start_time, rss_kb, state}]` |
+| `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` | `{signalled: [{pid, name}], exited: [pid], still_running: [pid]}` |
+| `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
+| `disk_usage` | `path`, `depth` (capped) | `[{path, bytes}]` sorted descending |
+
+- **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
+  to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
+  bytes (the `pkill -x` bite), and never a substring or pattern. `argv_contains` exists on the list verb
+  only, where a match cannot kill anything.
+- **`count` is an assertion**, as in `edt`: a `name` kill that matches a different number of processes
+  signals none of them and returns the matches. Killing a sibling lane's build by a name that also matches
+  your own is expressible only by asserting the larger count on purpose.
+- **Refused for every caller:** pid 1; the server's own pid and every ancestor of it (the session's Claude
+  Code process among them, which relocates the old shell self-kill to the session itself); a process of
+  another uid; a `start_time` that does not match the pid's.
+- **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
+  reads that would otherwise argue for a generic command tool have a home.
+
+#### wait
+
+`wait(condition, timeout_s)` blocks until a typed condition holds or the bound passes.
+
+| Condition | Fields | Satisfied when |
+|---|---|---|
+| `process_exits` | `pid`, optional `start_time` | the process exits (observed through a pidfd, so pid reuse cannot fake it) |
+| `file_exists` | `path` | the path exists |
+| `file_line` | `path`; `contains` or `regex` (`edt`'s regex subset); `from: start \| end \| {offset}` (required) | a complete line matching appears at or after `from` |
+| `any_of` | a list of the above | any member is satisfied |
+
+Result: `{satisfied, which, timed_out, elapsed_s, observed}`, where `observed` carries each condition's last
+state: for `file_line` the matched line and the byte `offset` after it, so a following wait passes that
+offset and never re-reads what it has seen.
+
+- **A condition that can never become false, or that is false-but-satisfied at call time, cannot be
+  expressed.** `process_exits` on a pid that does not exist when the call starts is a refusal ("no such
+  process; it may already have exited"), not an instant success, which is the 2026-09-14 failure where a
+  predicate naming a non-process returned at once. `from` is required, so whether a stale `PASS` line
+  from a previous run counts is the caller's explicit choice.
+- **A wait on a log line whose writer died is expressible correctly** as `any_of: [file_line,
+  process_exits]`, which is the never-fires case the 2026-08-05 card describes.
+- **A timeout is data, not an error**: `timed_out: true` with `observed`, returned at the bound. The bound
+  is required and capped, and one agent's calls are serialized (01M2HJC49), so a caller chooses how much
+  of its own turn a wait may hold; siblings are unaffected by the concurrent loop.
+- Files are watched with inotify where the filesystem delivers events, and polled at a fixed short
+  interval where it does not (DrvFs under `/mnt`).
+
+#### exe_run
+
+`exe_run(exe, args, cwd, env, timeout_s, stdout_max_bytes)` runs a Windows PE and returns
+`{exit_code, stdout, stderr, truncated, timed_out, duration_ms, env_passed: [key]}`.
+
+- **The environment is exactly `env`.** The server composes `WSLENV` itself from `env`'s keys with the
+  `/w` flag (the Linux-to-Windows direction; `/u` is the other way, the flag that silently dropped
+  `ENIXNET_TFTP_NOOACK` in finding-20260726233657), and a caller-supplied `WSLENV` key is refused.
+  `env_passed` echoes what crossed.
+- **Path translation is explicit, never inferred.** An `args` element or `env` value is either a string,
+  passed verbatim, or `{path: "<absolute Linux path>"}`, translated to its Windows form by `wslpath -w` run
+  by argv; `wslpath` is the authority because the automount root is host configuration. A string that
+  happens to look like a path is never rewritten. `cwd` is translated the same way.
+- **Refused:** `exe` that is not a PE (no `MZ` header), since a Linux binary through this tool is a generic
+  command runner; a host without WSL interop; and, pending Scott's fork 01M2HQBJW question 3, an `exe`
+  whose basename is `powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe` or `bash.exe`, because a shell
+  with a command argument is the rejected generic command tool one interop hop away.
+- **Bounded like every other verb.** At `timeout_s` the server terminates the interop child and reports
+  `timed_out`. Whether terminating the WSL-side interop process also ends the Windows process is measured
+  when the verb is built; the result field `still_running_windows_pid` exists either way, filled from
+  `tasklist.exe` by argv when the answer is no.
+
+#### Scratch fs
+
+| Tool | Inputs | Refuses |
+|---|---|---|
+| `fs_mkdir` | `path`, `parents` | a path outside every scratch root |
+| `fs_rm` | `path`, `recursive` | outside every scratch root; a scratch root itself; a non-empty directory without `recursive` |
+| `fs_cp` | `from` (any absolute path: it is a read), `to`, `recursive`, `overwrite` | a `to` outside every scratch root; an existing `to` without `overwrite` |
+| `fs_mv` | `from`, `to`, `overwrite` | a `from` or `to` outside every scratch root (a move removes its source) |
+
+A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
+`.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
+the link and never follows it. Results list what was created, removed, copied or moved. This family is
+the scratch residue of the audit's fs row after its other uses route to Enix's build, lane and gate verbs:
+a backup copied aside before a sabotage test, a cold-cache directory deleted after its proof, scratchpad
+hygiene.
+
+#### Server
+
+`server_info` returns the build id, the source commit, the installed and previous binaries' build ids, and
+the config files the last call on a given root read. `server_install(source)` is above.
+
+### Long runs: workbench hosts no supervisor; the run substrate lives in its package
+
+**Every workbench verb is bounded, so workbench needs no supervisor.** `edt`, git reads, process and host
+reads, fs verbs and `server_info` finish in milliseconds to seconds. `git_push` is bounded by its attempts
+and per-attempt timeout. `wait` and `exe_run` take a required, capped `timeout_s` and return at the bound
+with what they observed. Nothing a workbench call starts outlives the call: `exe_run` terminates its child
+at the bound, and a supervisor's whole reason to exist (`enix-mcp.md`, "Runs") is a process that must
+outlive the server instance that started it. The Windows executables that are long-lived by nature (the
+enixnet serve) are a project's runs, started by that project's server.
+
+**The run substrate is generic, and generic code belongs here.** Of `enix-mcp.md`'s supervisor design,
+these parts contain nothing Enix-specific: the shim that parents one run in its own process group and
+writes `exit.json`; the run-record directory format; liveness as a held `flock`; the append-only
+`events.jsonl` with a monotonic `seq`; cursor replay; the loopback WebSocket feed and its terminal-frame
+rule; the lock-guarded on-demand supervisor start and idle exit; and the `run_list`/`run_status`/`run_wait`
+/`run_log` read shapes. By the split ruling that sends everything generic to the cross-project core, they
+are workbench's `runs` module, parameterized by record root and repository key, and built on `proc`. What
+stays in Enix is what only Enix has: deriving gate frames from `gate-report.tsv` and `gate-check.sh` lines,
+admitting boot runs one per host, the serve's stop sentinel, and the supervisor process itself
+(`enix-mcp supervise`), which links `runs`. The next project with a long-lived process links the same
+module instead of re-deriving flock liveness and cursor replay. The Enix-side consequences are 01M2HQBYF.
+
+The measured push facts (Monitor accepts `ws://127.0.0.1`; a `ws` watch lives 30 minutes, 01M2GTT47 and
+01M2HJC49) bind `runs`'s consumers, not workbench's own tools, which never hand back a feed.
+
+### Scope and destructive refusals
+
+Scope derives from what a verb does. **Orchestrator-only** is anything whose effect leaves the caller's own
+tree or cannot be undone from it: publishing history to a remote, signalling a process the caller may not
+own, replacing the server. **Subagent-callable** is every read, and every write confined to a root the call
+names.
+
+| Family | Subagent | Orchestrator-only |
+|---|---|---|
+| edt | every tool | |
+| git | every read; `git_add`, `git_unstage`, `git_commit` | `git_push` |
+| process and host | `process_list`, `system_status`, `disk_usage` | `process_kill` |
+| wait | `wait` | |
+| Windows | `exe_run` | |
+| fs | every tool | |
+| server | `server_info` | `server_install` |
+
+The subagent column is Scott's fork (01M2HQBJW question 2), recommended here.
+
+- **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
+  `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage` or
+  `git_commit` whose root is a main checkout (its `.git` a directory) is denied: in a fan-out project a
+  lane writing main is the false-green `enix-mcp.md`'s own argument-aware rule exists for. The default is
+  `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project
+  without it a subagent editing the only checkout is the normal case.
+- **Enforcement is `enix-mcp.md`'s** ("Verb scope"): a PreToolUse hook keyed on `agent_id`, asking the
+  installed binary rather than restating the table, failing closed. workbench ships the decision as its
+  own mode, so the hook is one line with no script to drift: matcher `mcp__workbench__.*`, command
+  `"$HOME/.local/share/workbench/bin/workbench" scope-check || exit 2`. `scope-check` passes any call
+  without `agent_id` untouched, reads the tool name and arguments, discovers config from the call's root
+  for the argument-aware rule, and prints a deny with its reason. Every failure path it can see denies.
+  The `|| exit 2` covers the paths it cannot: a crash, or a missing binary, in which case the server is
+  missing too, since they are one file. Because the matcher names only this server's tools, a broken hook
+  can lock out workbench but never Bash or any other tool, which is the lockout claude-harness's
+  `install.sh` records for hooks that match `Bash`.
+- **The hook's one trust assumption** is `enix-mcp.md`'s: a subagent kind the harness failed to label
+  with `agent_id` would be over-permitted.
+- **Destructive refusals are server-side and apply to every caller**, orchestrator included, because they
+  are about the operation rather than the caller: no force push and no push to a remote the repository
+  does not define; no commit whose staged set differs from its `paths`; no staging a directory or a
+  pathspec; no kill of pid 1, the server's ancestors or another uid's process, and no name kill whose
+  match count differs from `count`; no fs write, removal or move outside a scratch root, and no removal of
+  a scratch root itself; no `exe_run` of a non-PE; no write outside a call's root. Verbs whose only
+  purpose is destruction (`reset --hard`, `clean`, `stash`, `checkout -- .`) have no tool.
+
+## Rejected alternatives
+
+- **A server per tool family** (an `edt` server, a git server, a process server). Server count is
+  invisible to an agent, which sees one flat tool list (01M29TM00); each server would need its own
+  registration, install, hook matcher and config discovery for no isolation gain, and the families share
+  the root rule, the config file and the scope table.
+- **A generic `run_command(argv, cwd, env, timeout)`.** Steelmanned below; it loses because the audit's
+  damage on these rows is semantic, not syntactic. `git add -A`, `git commit -m` with a forbidden trailer,
+  a push with no retry, `pkill -f` matching a sibling lane's build, `rm -rf` outside scratch and a
+  `sleep` that stands in for a condition all remain expressible through argv exec, and scope becomes a
+  filter over argument strings, which is the command-string guard the hooks already are.
+- **A git library instead of argv exec of `git`.** No maintained pure-Zig implementation covers commit
+  hooks, credential helpers and push transports. libgit2, reachable through Zig's C interop, does not run
+  hooks at all, so a `git_commit` through it would silently skip every project's pre-commit and
+  commit-msg hooks, and its SSH and credential behaviour would differ from the `git` the user configures.
+  Exec of `git` keeps the user's git exactly, and what made the shell the hazard (a composed command
+  string, quoting, pipes, a masked exit) is absent from an argv exec whose status the server reads.
+  Porcelain and `-z` output formats are git's stable parsing contract.
+- **Python or C#.** Neither can import `edt`'s module, so every `edt` tool would exec the binary, which
+  is the arc's rejected option (b). The measured C# precedent, session-rag, also broke live sessions when
+  republished in place (finding-20260613224612) and orphaned servers that grew to 25.5 GB
+  (finding-20260718054545); a single static binary replaced by rename, exiting at stdin EOF, has neither
+  failure.
+- **Keeping trk's `tree` vocabulary, `"main"` included.** Killed in the red-team below.
+- **Registering per project in `.mcp.json`.** Every project would carry a copy of the registration, which
+  defeats the cross-project goal the split ruled, and a project `.mcp.json` server needs approval per
+  project.
+- **Separate config files per tool** (`.edt-exclude.json` plus a git file plus an fs file). Two discovery
+  rules and several places to look; see "Config".
+- **Config discovered from cwd, or walking above a work tree's top.** From cwd it is the silent
+  retargeting the root rule removes; above the top it would let a parent directory's file govern a
+  nested repository.
+- **Environment presets in config for `exe_run`.** See "Config".
+- **Server-side scope from a caller identity the hook injects into the arguments.** A PreToolUse hook can
+  rewrite a call's input, so it could stamp `caller: <agent_id>` for the server to check, and that would
+  let the server enforce run ownership. But the server would then trust an argument the model can also
+  write whenever the hook is absent, and the scope table needs no ownership: the kill and push verbs are
+  orchestrator-only outright.
+- **`git_commit(paths)` as a pathspec filter (`git commit -- <paths>`).** Killed in the red-team below.
+
+## Self-red-team
+
+User-scope registration, the root rule and the scope table were each attacked, and the strongest rejected
+option was steelmanned. Recorded: what died, what changed, what survived.
+
+- **Killed: `root: "main"`.** The first draft kept trk's vocabulary so that the flat tool list spoke one
+  dialect. Attack: in a session started in `~/dev/claude-harness`, `"main"` means claude-harness, and a
+  commit meant for Enix lands there. That is the cwd dependency the rule exists to remove, reintroduced as
+  a keyword. Changed to absolute roots, with the dialect cost paid by a refusal that names the absolute
+  path.
+- **Killed: `git_commit` paths as a pathspec filter.** Attack: `git commit -- <paths>` cannot commit a
+  merge, and it silently leaves another agent's stray staged file in the index for the next commit to
+  sweep up. Changed to stage-then-assert-equal, with `git_unstage` added so the refusal is recoverable
+  without a shell.
+- **Killed: directories in `git_add`.** Attack: `git_add(["."])` or `["docs"]` is `git add -A` scoped to a
+  directory, and Enix keeps untracked local rigs in its tree. Changed to files only.
+- **Killed: `exe_run` of any executable.** Attack: `exe_run("powershell.exe", ["-Command", …])` is a
+  generic shell, and `exe_run` on an ELF is a generic command runner. Changed: PE header required, and the
+  interpreter refusal filed as Scott's fork, since it moves the audit's powershell calls to DELEGATE.
+- **Killed: a hook that fails open when the binary is missing.** Changed to `|| exit 2`, and the matcher
+  confined to this server's tools so the fail-closed direction cannot lock out Bash.
+- **Killed: an old server's calls checked by a new hook with no rule for unknown tools.** Attack: after
+  an install, a renamed tool on a still-running server is unknown to the new table; failing open
+  over-permits a subagent, failing closed for everyone locks the orchestrator out of its own session.
+  Changed: unknown names are denied to subagents and passed for the orchestrator.
+- **Killed: `wait`'s `file_line` defaulting to the start of the file.** Attack: a wait for `PASS` returns
+  instantly on the previous run's line. Changed to a required `from`, and an offset in every result.
+- **Killed: config discovered from the directory of the call alone** (`edt`'s current rule). Attack: an
+  `edt_apply` rooted at Enix's `.claude/` with glob `**/*.md` reads no config there, so the
+  `.claude/worktrees` exclude never applies and the walk rewrites every live lane's docs. Changed to the
+  bounded walk to the work tree top, with anchored entries rebased onto the root (`.claude/worktrees`
+  becomes `worktrees`).
+- **Survived, with a named residual: user scope's blast radius.** Attack: one bad install breaks every
+  project's sessions at once, and a project that never asked for workbench carries its tools. A rename
+  swap never disturbs a running server, a self-test gates the swap, `workbench.prev` is the rollback, a
+  deferred tool list costs an uninterested project names only, and one deny rule opts it out. The
+  residual: a binary that passes its self-test and still fails at session start in some project's
+  environment breaks new sessions everywhere until a human or a shell-holding lane restores the previous
+  binary (the switch decision's recovery case, 01M2GTWS2).
+- **Survived: absolute roots cost callers nothing they lack.** Attack: an agent must know absolute paths.
+  Every agent's environment names its primary working directory, and a lane knows its worktree path.
+- **Survived, with a named residual: the scope table's argument-aware rule reads repository content.**
+  Attack: `.workbench.json` is tracked, so a subagent could edit the policy it is checked against. The
+  rule reads the main checkout's copy when the root is a main checkout, which a lane does not write
+  through workbench under `deny`; the `Edit` tool is not covered. Scope here guards against mistakes, as
+  every hook in this lineage does.
+- **Survived: subagent `git_commit`.** Attack: a lane committing on main in a project without the `deny`
+  policy is the Enix false green. That hazard is specific to fan-out projects, which set the policy; a
+  default of `deny` would break every single-checkout project for a hazard it does not have.
+- **Survived, with a named residual: subagent `fs_rm`.** A subagent can remove another session's
+  scratchpad or a sibling lane's cache directory under an allowlisted root. The cost is a cold rebuild or
+  lost scratch, not a false result or lost source, so it stays subagent-callable.
+- **Steelman of the strongest rejected option, `run_command`:** argv exec with no shell already removes
+  quoting, pipes and masked exits; one tool covers the whole long tail (`du`, `objdump`, `powershell`)
+  forever, where typed verbs lag each new need; and its surface is one schema instead of thirty. It still
+  loses on the damage rows (above), and on scope: a typed `git_push` can be orchestrator-only, while a
+  `run_command` whose argv happens to be `git push` can be caught only by parsing argv, the guard that
+  already failed. What the steelman changed: the harmless reads it would otherwise win on became typed
+  (`system_status`, `disk_usage`), and the long tail it covers is named as the audit's DELEGATE class
+  rather than left as a hole.
+
+## Invariants
+
+- **No path is resolved against the server's cwd.** Every path is absolute or relative to a `root` on the
+  same call; writes are confined to that root, or to a configured scratch root.
+- **Config is discovered from the call's explicit path, bounded at the enclosing work tree's top, re-read
+  on every call, and strict:** a present file that cannot be fully read is an error, never an empty config.
+- **Assertions, not filters:** `edt`'s `count`, `git_commit`'s `paths`, `process_kill`'s `count`. A
+  mismatch changes nothing and says what it found.
+- **Every verb is bounded.** A timeout is a result with what was observed; nothing a workbench call starts
+  outlives it, and the server exits at end of input.
+- **A cancelled write completes or refuses; only waits and child processes are cut short.**
+- **No output is silently truncated.** Every bounded output reports `truncated`.
+- **The tool table is the single source** of schema, help text, annotations and scope; the hook asks the
+  binary. `edt`'s tools derive from `edt.verb_table`, differing only in the two declared ways.
+- **`edt`'s strictness contract is unchanged by its MCP front end.**
+- **No force push, no pattern kill, no shell interpreter string, and no destructive git verb is
+  expressible.**
+- **An install never modifies a running server's file**; it renames, after a self-test, keeping the
+  previous binary.
+- **A consumer pins the package by URL and hash, never by path.**
+
+## Open questions
+
+- **Scott's forks** (01M2HQBJW): the install and registration shape; the subagent column of the scope
+  table; whether `exe_run` refuses shell interpreters for every caller.
+- **Carried decisions this doc depends on but does not make:** workbench's remote, which is only ever the
+  value of a consumer's `.url` (01M2HPM6T); when the orchestrator loses Bash, and whether a server that
+  fails at session start is an acceptable recovery case (01M2GTWS2); whether lanes lose Bash (01M2GTTDV),
+  which changes how complete the subagent-callable tools must be and flips no row.
+- **Measured when built:** whether terminating a WSL interop child ends its Windows process (it decides
+  whether `exe_run`'s bound needs `tasklist.exe`/`taskkill.exe`, not the verb's shape).

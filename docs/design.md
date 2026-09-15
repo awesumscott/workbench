@@ -7,6 +7,10 @@ Enix-side adoption doc is `docs/design/process/edt.md` in that repo. Promotion t
 the pre-extraction doc: the first fan-out wave in which no lane reaches for `python3 - <<'PY'` to
 perform a file edit.
 
+This doc is `edt`'s. The repository's other product, the `workbench` MCP server that serves `edt`'s
+verbs as tools beside git, process, wait, Windows-exe and scratch-fs verbs, is designed in `server.md`;
+nothing there changes the strictness contract below.
+
 ## The problem, measured
 
 Agents route file edits through the shell. Measured 2026-08-26 across all 56 session transcripts for
@@ -345,6 +349,16 @@ Enix's own glob-edit behaviour is unchanged by the extraction. `--file` still re
 path inside an excluded directory directly if a caller genuinely needs to; there is still no opt-out
 flag for the excluded set itself, matching the pre-extraction ruling that a permissive escape hatch on
 a strictness tool is exactly the kind of addition to avoid absent a demonstrated need.
+
+**Superseded in part by `server.md` ("Config"): the file and its discovery, not the matching rule.** The
+entries live under `edt.exclude` in the one per-project `.workbench.json`, found by walking up from the
+directory the edit runs against to the enclosing work tree's top level (never above it, never from a
+process cwd), with a root-anchored entry rebased onto that directory. `.edt-exclude.json` read only at
+the invocation directory was rejected on two counts: a project would keep two config files with two
+discovery rules for tools shipped from one repository, and a glob run from a subdirectory (`.claude/`
+itself) read no config and so walked the very `worktrees/` directory the entry exists to prune. The
+module statement above stands: `edit.zig` still takes `extra_excludes` and does no walk of its own; the
+discovery is the caller's layer, shared by the CLI and the server.
 
 Asserted in `src/edit.zig`: `globFiles`/`isExcludedDir` tests proving the two-direction property
 directly — the SAME fixture directory (`.claude/worktrees`, `.claude/tmp-agent`,
