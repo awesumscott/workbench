@@ -415,7 +415,9 @@ push, history rewriting) is not refused per call; it has no tool.
 
 #### wait
 
-`wait(condition, timeout_s)` blocks until a typed condition holds or the bound passes.
+`wait(condition, timeout_s)` blocks until a typed condition holds or the bound passes. A condition is a
+tagged union ("The tool table is the schema"): `{"file_line": {"path": ..., "contains": ..., "from": "end"}}`, `from` an
+`{"offset": N}` when not `"start"` or `"end"`, and `{"any_of": [condition, ...]}`.
 
 | Condition | Fields | Satisfied when |
 |---|---|---|
