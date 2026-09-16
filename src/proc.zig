@@ -28,6 +28,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
+const builtin = @import("builtin");
 
 // ── spawn ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -500,6 +501,82 @@ pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize)
     return r.bytes;
 }
 
+/// What a read of a `/proc/<pid>/...` pseudo-file can do other than succeed. Split in two because
+/// ONE of them is NORMAL: walking `/proc` races the kernel, so a pid enumerated by the readdir can
+/// exit before (or during) the read of its own files, and that is an entry to skip, not a failure
+/// to report (Enix 01M2KQQP8).
+pub const ProcReadError = error{
+    /// The process is gone, or is not ours to read: ESRCH (it exited while this file was already
+    /// open -- Linux fails the READ, not the open), ENOENT (its `/proc` entry was removed), or
+    /// EACCES/EPERM (another user's process the kernel hides from us). Skip the pid.
+    ProcessGone,
+    /// Anything else -- an allocation failure, an I/O error, fd exhaustion. Also best-effort-skipped
+    /// by `listProcesses`, but never conflated with `ProcessGone`, so "the pid vanished" stays a
+    /// claim a test can assert rather than a catch-all.
+    ReadFailed,
+};
+
+/// Test-only read-fault injection, armed by `setReadFaultForTest`. The one failure this module must
+/// get right cannot be produced on demand from outside: it needs the process to die in the window
+/// between the `open` and the `read` of an already-open `/proc/<pid>/...` file. The injected errno
+/// flows through `readChunkRaw`'s REAL classification switch below, so an armed `.SRCH` exercises
+/// exactly the arm a live race would. Read only under `if (builtin.is_test)`, so it compiles out of
+/// any non-test build.
+var read_fault: ?ReadFault = null;
+
+pub const ReadFault = struct {
+    /// Every read of a path CONTAINING this substring fails with `errno`.
+    path_needle: []const u8,
+    errno: std.posix.E,
+};
+
+/// Test-only. Arms (or, with `null`, disarms) the read fault above; a no-op outside a test build.
+pub fn setReadFaultForTest(f: ?ReadFault) void {
+    if (builtin.is_test) read_fault = f;
+}
+
+const ChunkError = error{ EndOfStream, ProcessGone, ReadFailed };
+
+/// One `read(2)` of `file`, with procfs's own failure modes NAMED instead of handed to std.
+///
+/// Not `Io.File.readStreaming`: that maps every errno it does not know -- ESRCH included -- through
+/// `std.posix.unexpectedErrno`, which PRINTS `unexpected errno: 3` and a full stack dump to stderr
+/// before the caller ever sees `error.Unexpected`. ESRCH is exactly what Linux returns when the
+/// process behind an already-open `/proc/<pid>/...` file exits mid-read, i.e. the ordinary case, and
+/// two workbench test binaries died on that diagnostic under load (Enix 01M2KQQP8) while the suite
+/// still reported all-pass because the build re-ran them. The cost of reading the fd directly is
+/// this loop's own `INTR` retry in place of `Io`'s cancellation checkpoint -- acceptable here and
+/// nowhere else: procfs reads never block, which is why only the `/proc/<pid>/` path uses this and
+/// the general `readWholeFile*` keeps the cancelable `Io` read.
+fn readChunkRaw(path: []const u8, file: Io.File, buf: []u8) ChunkError!usize {
+    while (true) {
+        const injected: ?std.posix.E = if (builtin.is_test) injectedErrno(path) else null;
+        var rc: usize = 0;
+        var err: std.posix.E = undefined;
+        if (injected) |e| {
+            err = e;
+        } else {
+            rc = std.posix.system.read(file.handle, buf.ptr, buf.len);
+            err = std.posix.errno(rc);
+        }
+        switch (err) {
+            .SUCCESS => {
+                if (rc == 0) return error.EndOfStream;
+                return @intCast(rc);
+            },
+            .INTR => continue,
+            .SRCH, .NOENT, .ACCES, .PERM => return error.ProcessGone,
+            else => return error.ReadFailed,
+        }
+    }
+}
+
+fn injectedErrno(path: []const u8) ?std.posix.E {
+    const f = read_fault orelse return null;
+    if (std.mem.indexOf(u8, path, f.path_needle) == null) return null;
+    return f.errno;
+}
+
 pub const BoundedRead = struct {
     /// At most `max_bytes` bytes (caller-owned).
     bytes: []u8,
@@ -511,22 +588,45 @@ pub const BoundedRead = struct {
 /// a truncation instead of passing a prefix off as the whole (the review-1 finding 23 remainder: a
 /// command line silently cut at 1 MiB). Never returns more than `max_bytes`.
 pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) ?BoundedRead {
-    var f = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    return readBounded(gpa, io, path, max_bytes, .io) catch null;
+}
+
+/// Which read syscall path `readBounded` uses. `.io` keeps `Io.File.readStreaming` (cancelable, and
+/// correct for an ordinary file that may actually block); `.procfs` reads the fd directly so ESRCH
+/// and friends are classified here instead of reaching `std.posix.unexpectedErrno` -- see
+/// `readChunkRaw`.
+const ReadMode = enum { io, procfs };
+
+fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, comptime mode: ReadMode) ProcReadError!BoundedRead {
+    var f = Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
+        // A pid that exited before the open, or another user's process whose files the kernel
+        // hides from us. Only these mean "gone or not ours"; fd exhaustion and the rest do not.
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied => return error.ProcessGone,
+        else => return error.ReadFailed,
+    };
     defer f.close(io);
 
-    // Review finding 23 (NIT, the leak half): this function returns an optional, never an error
-    // union, so an `errdefer` declared here can NEVER fire -- there is no error-return path out of
-    // a function whose return type carries no error set. Every early `return null` below is paired
-    // with an explicit `out.deinit(gpa)` instead of relying on a dead `errdefer`.
+    // Review finding 23 (NIT, the leak half): every early return below is paired with an explicit
+    // `out.deinit(gpa)`. An `errdefer` here would fire on the error returns, but not on the
+    // `error.ProcessGone` ones that are ORDINARY, so the explicit form stays uniform.
     var out: std.ArrayList(u8) = .empty;
     var chunk: [4096]u8 = undefined;
     var truncated = false;
     while (true) {
-        const n = f.readStreaming(io, &.{&chunk}) catch |e| switch (e) {
-            error.EndOfStream => break,
-            else => {
-                out.deinit(gpa);
-                return null;
+        const n = switch (mode) {
+            .io => f.readStreaming(io, &.{&chunk}) catch |e| switch (e) {
+                error.EndOfStream => break,
+                else => {
+                    out.deinit(gpa);
+                    return error.ReadFailed;
+                },
+            },
+            .procfs => readChunkRaw(path, f, &chunk) catch |e| switch (e) {
+                error.EndOfStream => break,
+                else => |other| {
+                    out.deinit(gpa);
+                    return other;
+                },
             },
         };
         if (n == 0) break;
@@ -534,7 +634,7 @@ pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes:
         const take = @min(n, room);
         out.appendSlice(gpa, chunk[0..take]) catch {
             out.deinit(gpa);
-            return null;
+            return error.ReadFailed;
         };
         if (take < n) {
             truncated = true;
@@ -543,14 +643,17 @@ pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes:
         // Full: one more read decides whether anything lies beyond the bound.
         if (out.items.len == max_bytes) {
             var probe: [1]u8 = undefined;
-            const extra = f.readStreaming(io, &.{&probe}) catch 0;
+            const extra = switch (mode) {
+                .io => f.readStreaming(io, &.{&probe}) catch 0,
+                .procfs => readChunkRaw(path, f, &probe) catch 0,
+            };
             truncated = extra != 0;
             break;
         }
     }
     const bytes = out.toOwnedSlice(gpa) catch {
         out.deinit(gpa);
-        return null;
+        return error.ReadFailed;
     };
     return .{ .bytes = bytes, .truncated = truncated };
 }
@@ -559,9 +662,18 @@ fn procPath(buf: []u8, pid: Pid, comptime leaf: []const u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "/proc/{d}/" ++ leaf, .{pid}) catch null;
 }
 
-fn readProcFile(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ?[]u8 {
+/// `readWholeFileBounded` for one pid's pseudo-file, with the vanished-pid case NAMED
+/// (`ProcReadError`) rather than folded into a bare null -- the distinction `listProcesses` states
+/// in its own contract and this module's tests assert.
+pub fn readProcFileBounded(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ProcReadError!BoundedRead {
     var path_buf: [64]u8 = undefined;
-    return readWholeFile(gpa, io, procPath(&path_buf, pid, leaf) orelse return null, max_bytes);
+    const path = procPath(&path_buf, pid, leaf) orelse return error.ReadFailed;
+    return readBounded(gpa, io, path, max_bytes, .procfs);
+}
+
+fn readProcFile(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ProcReadError![]u8 {
+    const r = try readProcFileBounded(gpa, io, pid, leaf, max_bytes);
+    return r.bytes;
 }
 
 /// One pid's ppid + uid, parsed from an already-read `/proc/<pid>/status`. Null unless BOTH lines
@@ -589,7 +701,7 @@ pub const Identity = struct { ppid: Pid, uid: std.posix.uid_t };
 /// Reads a single pid's ppid + uid from `/proc/<pid>/status`. Null when the pid does not exist, the
 /// file cannot be read, or it lacks a parseable `PPid:`/`Uid:` line.
 pub fn identity(gpa: Allocator, io: Io, pid: Pid) ?Identity {
-    const status = readProcFile(gpa, io, pid, "status", 64 * 1024) orelse return null;
+    const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch return null;
     defer gpa.free(status);
     return parseIdentity(status);
 }
@@ -629,7 +741,7 @@ fn parseStatFields(raw: []const u8) ?StatFields {
 /// Reads and parses a single pid's `/proc/<pid>/stat`. Null when the pid does not exist, the file
 /// cannot be read, or the format is unrecognized.
 pub fn statFields(gpa: Allocator, io: Io, pid: Pid) ?StatFields {
-    const raw = readProcFile(gpa, io, pid, "stat", 4096) orelse return null;
+    const raw = readProcFile(gpa, io, pid, "stat", 4096) catch return null;
     defer gpa.free(raw);
     return parseStatFields(raw);
 }
@@ -673,9 +785,22 @@ pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
     return out.toOwnedSlice(gpa);
 }
 
-/// One live snapshot of `/proc`. Best-effort: a process that exits mid-scan, or whose `exe` this
-/// caller may not read, is included with the fields it could still read rather than dropped or
-/// failed whole -- a process table is inherently racing the kernel.
+/// One live snapshot of `/proc`. Best-effort, and a process table is inherently racing the kernel,
+/// so the two halves of "best-effort" are stated separately:
+///
+///   * A pid that VANISHES mid-walk is SKIPPED, never an error and never a crash. The readdir
+///     enumerates pids; each of the reads that follows (`status`, `comm`, `cmdline`, `stat`, and
+///     the `exe`/`cwd` links) can find that pid already gone, and a pid can vanish between any two
+///     of them -- including AFTER an open succeeded, which Linux reports by failing the READ with
+///     ESRCH. Every one of those reads treats it as "this pid is gone or not ours" and moves on, so
+///     the walk returns every OTHER process and simply omits this one. (Enix 01M2KQQP8: ESRCH used
+///     to reach `std.posix.unexpectedErrno`, which printed a stack dump and took two test binaries
+///     down with it; `readChunkRaw` classifies it now.)
+///   * A pid whose OPTIONAL fields could not be read -- `exe`/`cwd` for a kernel thread or another
+///     uid's process, `stat` for a torn read, `cmdline` for a pid that went between reads -- is
+///     included with those fields null/empty rather than dropped; an empty `argv` is already the
+///     ordinary reading for a live kernel thread. `status` and `comm` are not optional in that
+///     sense: a pid whose identity or name could not be read is skipped, never listed nameless.
 pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
     var out: std.ArrayList(ProcessInfo) = .empty;
     errdefer {
@@ -696,13 +821,25 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         if (entry.kind != .directory) continue;
         const pid = std.fmt.parseInt(Pid, entry.name, 10) catch continue;
 
-        const status = readProcFile(gpa, io, pid, "status", 64 * 1024) orelse continue;
+        // `ProcessGone` is the ordinary case (the pid exited between the readdir and this read);
+        // `ReadFailed` is not, but a process table that failed whole because one entry was
+        // unreadable would be worse than one short. Both skip -- kept as separate arms so the
+        // vanished-pid contract is asserted by name in this module's tests, not inferred from a
+        // catch-all.
+        const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch |e| switch (e) {
+            error.ProcessGone, error.ReadFailed => continue,
+        };
         defer gpa.free(status);
         // Unparseable (a kernel format this parser does not know, or a torn read): skipped, never
         // listed with an invented uid/ppid of 0.
         const id = parseIdentity(status) orelse continue;
 
-        const comm_raw = readProcFile(gpa, io, pid, "comm", 256) orelse try gpa.dupe(u8, "");
+        // Skipped, not listed with an empty name: the pid vanished between the `status` read above
+        // and this one, and an entry whose name is "" would match nothing a caller can ask for
+        // (`killByName` compares `name()` exactly) while still inflating a `process_list` count.
+        const comm_raw = readProcFile(gpa, io, pid, "comm", 256) catch |e| switch (e) {
+            error.ProcessGone, error.ReadFailed => continue,
+        };
         // `defer`, not a plain free placed after: the freed-after form leaked `comm_raw` whenever
         // the FALLIBLE `gpa.dupe` building `comm` itself failed (caught live by this task's own
         // FailingAllocator sweep test) -- the `try` below returns before a same-line-later free
@@ -743,8 +880,13 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
             argv_list.deinit(gpa);
         }
         var argv_truncated = false;
-        var cmdline_path_buf: [64]u8 = undefined;
-        if (readWholeFileBounded(gpa, io, procPath(&cmdline_path_buf, pid, "cmdline") orelse "", max_cmdline_bytes)) |cmdline_read| {
+        // A pid that vanished by now leaves `argv` empty rather than dropping the entry: `comm` and
+        // the identity above were read while it was still there, and an empty `cmdline` is ALREADY
+        // the ordinary reading for a live kernel thread, so an empty `argv` is not an anomaly this
+        // walk could report by dropping the row. NOT `readWholeFileBounded`: a `/proc/<pid>/` read
+        // goes through the procfs path so ESRCH is classified rather than handed to std (the
+        // `listProcesses` contract above).
+        if (readProcFileBounded(gpa, io, pid, "cmdline", max_cmdline_bytes) catch null) |cmdline_read| {
             const cmdline = cmdline_read.bytes;
             defer gpa.free(cmdline);
             argv_truncated = cmdline_read.truncated;
@@ -2162,6 +2304,92 @@ test "listProcesses finds our own spawned child by exact exe basename" {
     try testing.expect(f.argv.len >= 1);
     try testing.expectEqualStrings("sleep", std.fs.path.basename(f.argv[0]));
     if (f.exe) |e| try testing.expectEqualStrings("sleep", std.fs.path.basename(e));
+}
+
+test "readProcFileBounded: a pid that vanishes mid-READ is ProcessGone, never std's unexpected-errno diagnostic" {
+    // The failure this names cannot be raced into existence on demand: it needs the process to die
+    // between the `open` and the `read` of an already-open `/proc/<pid>/...` file, which is why the
+    // errno is injected. It flows through `readChunkRaw`'s real classification switch, so this
+    // asserts the same arm a live race takes. Before the fix the read went through
+    // `Io.File.readStreaming`, which hands an errno it does not know to `std.posix.unexpectedErrno`
+    // -- a stack dump on stderr and `error.Unexpected`, i.e. `ReadFailed` here (Enix 01M2KQQP8).
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // Paired positive: with nothing armed, the same call reads our own live process in full.
+    const live = try readProcFileBounded(gpa, io, selfPid(), "comm", 256);
+    defer gpa.free(live.bytes);
+    try testing.expect(live.bytes.len > 0);
+    try testing.expect(!live.truncated);
+
+    // Every errno that means "gone, or not ours", each asserted by name rather than as a catch-all.
+    for ([_]std.posix.E{ .SRCH, .NOENT, .ACCES, .PERM }) |e| {
+        setReadFaultForTest(.{ .path_needle = "/comm", .errno = e });
+        defer setReadFaultForTest(null);
+        try testing.expectError(error.ProcessGone, readProcFileBounded(gpa, io, selfPid(), "comm", 256));
+    }
+
+    // And the negative's own negative: an errno that is NOT a vanished pid stays a real failure,
+    // so `ProcessGone` cannot be passing by swallowing everything.
+    {
+        setReadFaultForTest(.{ .path_needle = "/comm", .errno = .IO });
+        defer setReadFaultForTest(null);
+        try testing.expectError(error.ReadFailed, readProcFileBounded(gpa, io, selfPid(), "comm", 256));
+    }
+}
+
+test "listProcesses: a pid that vanishes mid-walk is omitted, at either read, and every live pid is still reported in full" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+
+    const contains = struct {
+        fn f(procs: []const ProcessInfo, want: Pid) bool {
+            for (procs) |p| if (p.pid == want) return true;
+            return false;
+        }
+    }.f;
+
+    // Paired positive, and what makes the two omissions below mean anything: unharmed, the walk
+    // reports this child.
+    {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        try testing.expect(contains(procs, pid));
+    }
+
+    // A pid can vanish between ANY two reads of the walk, so both the first read (`status`) and a
+    // later one (`comm`, reached only after `status` already succeeded) are driven. The trailing
+    // '/' keeps the needle from also matching a pid this one is a prefix of.
+    var needle_buf: [64]u8 = undefined;
+    const at_first_read = try std.fmt.bufPrint(&needle_buf, "/proc/{d}/", .{pid});
+    var comm_buf: [64]u8 = undefined;
+    const at_later_read = try std.fmt.bufPrint(&comm_buf, "/proc/{d}/comm", .{pid});
+
+    for ([_][]const u8{ at_first_read, at_later_read }) |needle| {
+        setReadFaultForTest(.{ .path_needle = needle, .errno = .SRCH });
+        defer setReadFaultForTest(null);
+
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+
+        // The vanished pid is omitted...
+        try testing.expect(!contains(procs, pid));
+        // ...and the walk still returns the other processes, ours among them, in full -- not a
+        // truncated list that stopped at the ESRCH, and not a nameless placeholder row.
+        try testing.expect(procs.len > 1);
+        var self_seen = false;
+        for (procs) |p| {
+            if (p.pid != selfPid()) continue;
+            self_seen = true;
+            try testing.expectEqual(selfUid(), p.uid);
+            try testing.expect(p.argv.len >= 1);
+            try testing.expect(p.start_time != null);
+        }
+        try testing.expect(self_seen);
+    }
 }
 
 test "listProcesses reports a live start_time/rss/state for our own spawned child" {

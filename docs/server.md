@@ -457,6 +457,18 @@ push, history rewriting) is not refused per call; it has no tool.
 - **`argv_truncated`** marks a command line longer than the 1 MiB `process_list` reads; `argv` is then
   the prefix that fit. A process whose `/proc/<pid>/status` does not parse is left out, never listed with
   an invented uid or ppid.
+- **`process_list` is a snapshot racing the kernel, and a pid that vanishes mid-walk is SKIPPED** -- not
+  an error, not a list that stops there, and not a nameless placeholder row. `/proc` is enumerated
+  first and each pid's files are read after, so a process can exit before any one of those reads,
+  including after the file was already open (Linux fails the *read* with `ESRCH` then). Every one of
+  them treats that as "this pid is gone or not ours" and moves on, so the result holds every other
+  process and simply omits this one; two consecutive calls legitimately differ. A pid still present but
+  missing an optional field -- `exe`/`cwd` for a kernel thread or another uid's process, `stat`, an
+  empty `cmdline` -- is listed with that field null or empty instead. Stated because it is a contract
+  and not an implementation detail: `process_kill`'s `count` assertion means what it says only if the
+  list omits the departed rather than inventing them. The corresponding case in `process_kill` is the
+  opposite by design -- a pid that vanishes between the pidfd open and the identity read is REFUSED as
+  gone, never silently accepted, because there the read *is* the identity check.
 - **`disk_usage` refuses rather than reporting a partial total** when it is cancelled, meets a tree
   deeper than its walk bound, or reaches 900 s.
 - **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
