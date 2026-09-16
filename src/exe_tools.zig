@@ -598,7 +598,7 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     // would also match any other PING.EXE on the host (a sibling lane running this same test).
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const bytes = proc.readWholeFile(gpa, io, "/mnt/c/Windows/System32/PING.EXE", 16 << 20) orelse return error.SkipZigTest;
+    const bytes = (try proc.readWholeFile(gpa, io, "/mnt/c/Windows/System32/PING.EXE", 16 << 20)) orelse return error.SkipZigTest;
     defer gpa.free(bytes);
     const name = try std.fmt.allocPrint(arena, "wbping{d}x{d}.exe", .{ proc.selfPid(), @as(u64, @intCast(Io.Timestamp.now(io, .awake).nanoseconds)) % 1_000_000 });
     {

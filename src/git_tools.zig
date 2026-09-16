@@ -267,7 +267,7 @@ fn buildEnv(gpa: Allocator, io: Io, kind: EnvKind) !std.process.Environ.Map {
     // error -- measured, every git child then inherited nothing but git's own fallback PATH (A12b).
     // The bound is above the kernel's exec-time ceiling for argv + envp (3/4 of an 8 MiB stack);
     // were it ever hit, the cut entry after the last NUL is dropped rather than inherited mangled.
-    const read = proc.readWholeFileBounded(gpa, io, "/proc/self/environ", 8 << 20);
+    const read = try proc.readWholeFileBounded(gpa, io, "/proc/self/environ", 8 << 20);
     defer if (read) |r| gpa.free(r.bytes);
     return buildEnvFrom(gpa, if (read) |r| wholeEntries(r) else null, kind);
 }
@@ -1994,12 +1994,12 @@ fn elapsedMs(io: Io, since: Io.Timestamp) i64 {
     return since.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 }
 
-fn processGone(pid_text: []const u8) bool {
+fn processGone(pid_text: []const u8) error{OutOfMemory}!bool {
     var buf: [64]u8 = undefined;
     const p = std.fmt.bufPrint(&buf, "/proc/{s}/stat", .{std.mem.trim(u8, pid_text, " \t\r\n")}) catch return false;
     // Streamed, never `readFileAlloc`: procfs's st_size 0 made that read "" -- no `)`, so a zombie
     // read as alive and only a REAPED pid (FileNotFound) as gone.
-    const stat = proc.readWholeFile(testing.allocator, testing.io, p, 4096) orelse return true;
+    const stat = (try proc.readWholeFile(testing.allocator, testing.io, p, 4096)) orelse return true;
     defer testing.allocator.free(stat);
     // A zombie awaiting its reaper is gone for this purpose: it runs nothing.
     const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
@@ -2675,7 +2675,7 @@ test "A12b: a real git child inherits the server's environment -- the /proc/self
     const io = testing.io;
     // Preconditions: build.zig sets both variables on this test run. Read streamed, so a missing
     // wiring fails here instead of letting the child assertions below pass vacuously.
-    const own = proc.readWholeFile(gpa, io, "/proc/self/environ", 1 << 20) orelse return error.TestUnexpectedResult;
+    const own = (try proc.readWholeFile(gpa, io, "/proc/self/environ", 1 << 20)) orelse return error.TestUnexpectedResult;
     defer gpa.free(own);
     try testing.expectEqualStrings("inherited-by-git", envBlockGet(own, "WORKBENCH_GIT_ENV_PROBE") orelse return error.ProbeNotSetByBuildZig);
     try testing.expect(envBlockGet(own, "GIT_CEILING_DIRECTORIES") != null);
@@ -2717,18 +2717,18 @@ test "processGone: a live process is not gone; its unreaped zombie is" {
     const pid = child.id.?;
     var buf: [16]u8 = undefined;
     const pid_text = try std.fmt.bufPrint(&buf, "{d}", .{pid});
-    try testing.expect(!processGone(pid_text));
+    try testing.expect(!(try processGone(pid_text)));
 
     _ = std.os.linux.kill(pid, .KILL);
     // Not reaped: /proc/<pid> stays, in state Z, until `child.kill` waits it.
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
-        const s = proc.statFields(testing.allocator, io, pid) orelse return error.TestUnexpectedResult;
+        const s = (try proc.statFields(testing.allocator, io, pid)) orelse return error.TestUnexpectedResult;
         if (s.state == 'Z') break;
         try Io.sleep(io, .fromMilliseconds(20), .awake);
     }
-    try testing.expectEqual(@as(u8, 'Z'), proc.statFields(testing.allocator, io, pid).?.state);
-    try testing.expect(processGone(pid_text));
+    try testing.expectEqual(@as(u8, 'Z'), (try proc.statFields(testing.allocator, io, pid)).?.state);
+    try testing.expect(try processGone(pid_text));
 }
 
 test "A13: a push attempt that times out is a network attempt -- retried, reported, not an error" {
@@ -2758,8 +2758,8 @@ test "A13: a push attempt that times out is a network attempt -- retried, report
     var n: usize = 0;
     while (lines.next()) |pid| : (n += 1) {
         var tries: usize = 0;
-        while (!processGone(pid) and tries < 40) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
-        try testing.expect(processGone(pid));
+        while (!(try processGone(pid)) and tries < 40) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
+        try testing.expect(try processGone(pid));
     }
     try testing.expectEqual(@as(usize, 2), n);
 
@@ -2796,8 +2796,8 @@ test "A14: a git_commit whose hook outlives the bound is killed with its hook, a
     const pid = try repo.tmp.dir.readFileAlloc(io, ".git/hook-pid", gpa, .limited(64));
     defer gpa.free(pid);
     var tries: usize = 0;
-    while (!processGone(pid) and tries < 40) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
-    try testing.expect(processGone(pid));
+    while (!(try processGone(pid)) and tries < 40) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
+    try testing.expect(try processGone(pid));
     try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.lock", .{}));
 
     // Paired positive: with the hook gone the same commit lands.

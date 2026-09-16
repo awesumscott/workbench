@@ -129,11 +129,11 @@ fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: std.p
     const self_pid = proc.selfPid();
     try record.writeJsonFileAtomic(allocator, io, dir, "process.json", record.ProcessIdentity{
         .shim_pid = self_pid,
-        .shim_start_time = proc.startTime(allocator, io, self_pid),
+        .shim_start_time = try proc.startTime(allocator, io, self_pid),
         .pgid = leader,
         // The command is this process's unreaped child, so its `/proc` entry names it and nothing
         // else, even if it has already exited.
-        .leader_start_time = proc.startTime(allocator, io, leader),
+        .leader_start_time = try proc.startTime(allocator, io, leader),
     });
 }
 

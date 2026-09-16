@@ -205,10 +205,13 @@ pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64)
     };
     errdefer _ = linux.close(fd);
 
-    const id = identity(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
+    // `try`, not a null-swallowing `orelse`: an allocator failure here is NOT "no such process", and
+    // a kill refused as `RefusedNoSuchProcess` on the strength of an OOM is a false claim about the
+    // host (Enix 01M2KRTY7).
+    const id = (try identity(gpa, io, pid)) orelse return error.RefusedNoSuchProcess;
     if (id.uid != selfUid()) return error.RefusedOtherUid;
     if (want_start_time) |want| {
-        const actual = startTime(gpa, io, pid) orelse return error.RefusedNoSuchProcess;
+        const actual = (try startTime(gpa, io, pid)) orelse return error.RefusedNoSuchProcess;
         if (actual != want) return error.RefusedStartTimeMismatch;
     }
     // Exited during the reads: what `/proc/<pid>` returned may already describe a reused pid.
@@ -496,24 +499,33 @@ pub fn freeProcesses(gpa: Allocator, procs: []ProcessInfo) void {
 /// identically on an ordinary regular file. Exported (not `/proc/<pid>/`-shaped) for a caller
 /// reading a non-per-pid pseudo-file (`/proc/loadavg`, `/proc/meminfo`, ...); `readProcFile` below
 /// is the per-pid convenience wrapper every reader in this module actually uses.
-pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) ?[]u8 {
-    const r = readWholeFileBounded(gpa, io, path, max_bytes) orelse return null;
+pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?[]u8 {
+    const r = (try readWholeFileBounded(gpa, io, path, max_bytes)) orelse return null;
     return r.bytes;
 }
 
-/// What a read of a `/proc/<pid>/...` pseudo-file can do other than succeed. Split in two because
-/// ONE of them is NORMAL: walking `/proc` races the kernel, so a pid enumerated by the readdir can
-/// exit before (or during) the read of its own files, and that is an entry to skip, not a failure
-/// to report (Enix 01M2KQQP8).
+/// What a read of a `/proc/<pid>/...` pseudo-file can do other than succeed. Three classes, because
+/// they call for three different dispositions and conflating any two of them makes a real condition
+/// read as a different, plausible one.
 pub const ProcReadError = error{
     /// The process is gone, or is not ours to read: ESRCH (it exited while this file was already
     /// open -- Linux fails the READ, not the open), ENOENT (its `/proc` entry was removed), or
-    /// EACCES/EPERM (another user's process the kernel hides from us). Skip the pid.
+    /// EACCES/EPERM (another user's process the kernel hides from us). NORMAL: walking `/proc` races
+    /// the kernel, so a pid enumerated by the readdir can exit before (or during) the read of its own
+    /// files, and that is an entry to skip, not a failure to report (Enix 01M2KQQP8). Skip the pid.
     ProcessGone,
-    /// Anything else -- an allocation failure, an I/O error, fd exhaustion. Also best-effort-skipped
-    /// by `listProcesses`, but never conflated with `ProcessGone`, so "the pid vanished" stays a
-    /// claim a test can assert rather than a catch-all.
+    /// An I/O error, fd exhaustion, a path that would not format -- a failure of the READ itself.
+    /// Also best-effort-skipped by `listProcesses` (one unreadable entry must not fail the whole
+    /// table), but never conflated with `ProcessGone`, so "the pid vanished" stays a claim a test can
+    /// assert rather than a catch-all.
     ReadFailed,
+    /// The ALLOCATOR failed. NOT a property of the process or of the file, and therefore NOT
+    /// `ReadFailed` and NEVER skipped: it PROPAGATES out of the walk (Enix 01M2KRTY7). Classified as
+    /// `ReadFailed` it made `listProcesses` drop that pid, so memory pressure silently returned a
+    /// SHORTER process table -- indistinguishable from a quiet machine, and the under-count is then
+    /// what `process_kill`'s `count` ASSERTION compares against (docs/server.md). A vanished pid is
+    /// normal and is skipped; an allocator failure is not normal and must not look the same.
+    OutOfMemory,
 };
 
 /// Test-only read-fault injection, armed by `setReadFaultForTest`. The one failure this module must
@@ -587,8 +599,18 @@ pub const BoundedRead = struct {
 /// `readWholeFile`, also saying whether the content was cut at `max_bytes` -- so a caller can report
 /// a truncation instead of passing a prefix off as the whole (the review-1 finding 23 remainder: a
 /// command line silently cut at 1 MiB). Never returns more than `max_bytes`.
-pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) ?BoundedRead {
-    return readBounded(gpa, io, path, max_bytes, .io) catch null;
+/// `null` means the file could not be read (it is not there, it is not ours, the read errored) --
+/// but an ALLOCATOR failure is returned, not folded into that null (Enix 01M2KRTY7). The same
+/// argument as for the per-pid reads, in a place it bites just as hard: `git_tools.buildEnv` reads
+/// `/proc/self/environ` through here and treats a null as "no environment to inherit", so a
+/// swallowed OOM handed every git child an EMPTY environment -- the measured A12b failure, re-entered
+/// through the allocator instead of through `readFileAlloc`. The switch is exhaustive on purpose: a
+/// new `ProcReadError` member must be dispositioned here rather than silently joining the null.
+pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?BoundedRead {
+    return readBounded(gpa, io, path, max_bytes, .io) catch |e| switch (e) {
+        error.ProcessGone, error.ReadFailed => null,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 /// Which read syscall path `readBounded` uses. `.io` keeps `Io.File.readStreaming` (cancelable, and
@@ -632,9 +654,12 @@ fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, compt
         if (n == 0) break;
         const room = max_bytes - out.items.len;
         const take = @min(n, room);
-        out.appendSlice(gpa, chunk[0..take]) catch {
+        // NOT `return error.ReadFailed`: the only error `appendSlice` has is `OutOfMemory`, and an
+        // allocator failure is a different class from a read failure -- it propagates rather than
+        // letting `listProcesses` skip this pid (Enix 01M2KRTY7, and `ProcReadError` above).
+        out.appendSlice(gpa, chunk[0..take]) catch |e| {
             out.deinit(gpa);
-            return error.ReadFailed;
+            return e;
         };
         if (take < n) {
             truncated = true;
@@ -651,9 +676,9 @@ fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, compt
             break;
         }
     }
-    const bytes = out.toOwnedSlice(gpa) catch {
+    const bytes = out.toOwnedSlice(gpa) catch |e| {
         out.deinit(gpa);
-        return error.ReadFailed;
+        return e;
     };
     return .{ .bytes = bytes, .truncated = truncated };
 }
@@ -699,9 +724,16 @@ fn parseIdentity(status: []const u8) ?Identity {
 pub const Identity = struct { ppid: Pid, uid: std.posix.uid_t };
 
 /// Reads a single pid's ppid + uid from `/proc/<pid>/status`. Null when the pid does not exist, the
-/// file cannot be read, or it lacks a parseable `PPid:`/`Uid:` line.
-pub fn identity(gpa: Allocator, io: Io, pid: Pid) ?Identity {
-    const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch return null;
+/// file cannot be read, or it lacks a parseable `PPid:`/`Uid:` line -- all three being facts ABOUT
+/// THE PID. An allocator failure is none of those, so it is an error rather than a null (Enix
+/// 01M2KRTY7): swallowed, it made `openCheckedPidfd` report `RefusedNoSuchProcess` for a process
+/// that was right there, which is the same "absence reads as a plausible signal" shape
+/// (docs/debugging.md rule 5) the process table had.
+pub fn identity(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?Identity {
+    const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch |e| switch (e) {
+        error.ProcessGone, error.ReadFailed => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     defer gpa.free(status);
     return parseIdentity(status);
 }
@@ -739,18 +771,23 @@ fn parseStatFields(raw: []const u8) ?StatFields {
 }
 
 /// Reads and parses a single pid's `/proc/<pid>/stat`. Null when the pid does not exist, the file
-/// cannot be read, or the format is unrecognized.
-pub fn statFields(gpa: Allocator, io: Io, pid: Pid) ?StatFields {
-    const raw = readProcFile(gpa, io, pid, "stat", 4096) catch return null;
+/// cannot be read, or the format is unrecognized; an allocator failure is an ERROR, not a null, for
+/// the reason `identity` above states (Enix 01M2KRTY7).
+pub fn statFields(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?StatFields {
+    const raw = readProcFile(gpa, io, pid, "stat", 4096) catch |e| switch (e) {
+        error.ProcessGone, error.ReadFailed => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     defer gpa.free(raw);
     return parseStatFields(raw);
 }
 
 /// `statFields(...).start_time` alone -- the value `process_kill`'s `start_time` argument and
 /// `wait`'s `process_exits` condition compare against to refuse a pid-reuse race (docs/server.md).
-/// Null when the pid does not exist right now.
-pub fn startTime(gpa: Allocator, io: Io, pid: Pid) ?u64 {
-    const s = statFields(gpa, io, pid) orelse return null;
+/// Null when the pid does not exist right now; an error on an allocator failure, never a null that
+/// a reuse check would read as "the pid is gone" (Enix 01M2KRTY7).
+pub fn startTime(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?u64 {
+    const s = (try statFields(gpa, io, pid)) orelse return null;
     return s.start_time;
 }
 
@@ -777,7 +814,7 @@ pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
     var pid = selfPid();
     try out.append(gpa, pid);
     while (pid != 1) {
-        const id = identity(gpa, io, pid) orelse break;
+        const id = (try identity(gpa, io, pid)) orelse break;
         if (id.ppid == 0 or id.ppid == pid) break;
         pid = id.ppid;
         try out.append(gpa, pid);
@@ -801,6 +838,13 @@ pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
 ///     included with those fields null/empty rather than dropped; an empty `argv` is already the
 ///     ordinary reading for a live kernel thread. `status` and `comm` are not optional in that
 ///     sense: a pid whose identity or name could not be read is skipped, never listed nameless.
+///   * An ALLOCATION FAILURE is neither of the above and is NOT best-effort: it returns
+///     `error.OutOfMemory` and no table at all (Enix 01M2KRTY7). "Best-effort" is a claim about the
+///     KERNEL racing this walk, not a licence to under-report because the allocator gave out --
+///     classified as `ReadFailed` it dropped the pid, so memory pressure produced a shorter table
+///     that reads exactly like a quieter machine, and `process_kill`'s `count` ASSERTION
+///     (docs/server.md) then compares against that under-count. Dropping a row must mean the pid was
+///     not there.
 pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
     var out: std.ArrayList(ProcessInfo) = .empty;
     errdefer {
@@ -825,9 +869,10 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         // `ReadFailed` is not, but a process table that failed whole because one entry was
         // unreadable would be worse than one short. Both skip -- kept as separate arms so the
         // vanished-pid contract is asserted by name in this module's tests, not inferred from a
-        // catch-all.
+        // catch-all. `OutOfMemory` does NOT skip: see the third bullet of the contract above.
         const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch |e| switch (e) {
             error.ProcessGone, error.ReadFailed => continue,
+            error.OutOfMemory => return error.OutOfMemory,
         };
         defer gpa.free(status);
         // Unparseable (a kernel format this parser does not know, or a torn read): skipped, never
@@ -839,6 +884,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         // (`killByName` compares `name()` exactly) while still inflating a `process_list` count.
         const comm_raw = readProcFile(gpa, io, pid, "comm", 256) catch |e| switch (e) {
             error.ProcessGone, error.ReadFailed => continue,
+            error.OutOfMemory => return error.OutOfMemory,
         };
         // `defer`, not a plain free placed after: the freed-after form leaked `comm_raw` whenever
         // the FALLIBLE `gpa.dupe` building `comm` itself failed (caught live by this task's own
@@ -886,7 +932,14 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         // walk could report by dropping the row. NOT `readWholeFileBounded`: a `/proc/<pid>/` read
         // goes through the procfs path so ESRCH is classified rather than handed to std (the
         // `listProcesses` contract above).
-        if (readProcFileBounded(gpa, io, pid, "cmdline", max_cmdline_bytes) catch null) |cmdline_read| {
+        // NOT `catch null`: that swallowed `OutOfMemory` into "this pid has no argv", which is the
+        // ORDINARY reading for a kernel thread -- an allocator failure would have been reported as a
+        // plausible, wrong fact about the process rather than as a failure (Enix 01M2KRTY7).
+        const cmdline_opt = readProcFileBounded(gpa, io, pid, "cmdline", max_cmdline_bytes) catch |e| switch (e) {
+            error.ProcessGone, error.ReadFailed => null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (cmdline_opt) |cmdline_read| {
             const cmdline = cmdline_read.bytes;
             defer gpa.free(cmdline);
             argv_truncated = cmdline_read.truncated;
@@ -919,7 +972,10 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
             gpa.free(argv_owned);
         }
 
-        const stat = statFields(gpa, io, pid);
+        // `try`: a null here leaves `start_time`/`rss_kb`/`state` null on an otherwise-listed row,
+        // which is the right reading for a pid that went between reads and the WRONG one for an
+        // allocator failure (Enix 01M2KRTY7).
+        const stat = try statFields(gpa, io, pid);
 
         try out.append(gpa, .{
             .pid = pid,
@@ -1747,7 +1803,7 @@ const testing = std.testing;
 /// between `killByName`'s own two internal reads a moment apart) -- a name nothing else on the
 /// host can possibly share removes the race (and the test-skips-when-busy escape hatch) entirely.
 fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    const bytes = readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20) orelse return error.SleepBinaryNotFound;
+    const bytes = (try readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20)) orelse return error.SleepBinaryNotFound;
     defer gpa.free(bytes);
     const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}", .{ selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
     defer gpa.free(name);
@@ -2024,10 +2080,10 @@ test "killPidChecked: refuses pid 1 and a start_time mismatch; a correct call si
 
     var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
     const pid = child.id.?;
-    const real_start = startTime(gpa, io, pid).?;
+    const real_start = (try startTime(gpa, io, pid)).?;
 
     try testing.expectError(error.RefusedStartTimeMismatch, killPidChecked(gpa, io, pid, .term, real_start + 999999, .none, null));
-    try testing.expect(startTime(gpa, io, pid) != null); // still alive: the mismatch signalled nothing
+    try testing.expect((try startTime(gpa, io, pid)) != null); // still alive: the mismatch signalled nothing
 
     const res = try killPidChecked(gpa, io, pid, .kill, real_start, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, null);
     try testing.expect(res.exited);
@@ -2048,7 +2104,7 @@ test "killPidChecked: a process that has already exited (an unreaped zombie) is 
     const fd = try openPidfd(pid);
     defer _ = linux.close(fd);
     try testing.expect(try pollPidfd(io, fd, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
-    try testing.expect(identity(gpa, io, pid) != null);
+    try testing.expect((try identity(gpa, io, pid)) != null);
 
     try testing.expectError(error.RefusedNoSuchProcess, killPidChecked(gpa, io, pid, .term, null, .none, null));
 }
@@ -2230,14 +2286,14 @@ test "readWholeFileBounded: content beyond the bound is reported truncated; cont
 
     const big_path = try std.fs.path.join(gpa, &.{ dir, "big" });
     defer gpa.free(big_path);
-    const over = readWholeFileBounded(gpa, io, big_path, 4096).?;
+    const over = (try readWholeFileBounded(gpa, io, big_path, 4096)).?;
     defer gpa.free(over.bytes);
     try testing.expect(over.truncated);
     try testing.expectEqual(@as(usize, 4096), over.bytes.len);
 
     const exact_path = try std.fs.path.join(gpa, &.{ dir, "exact" });
     defer gpa.free(exact_path);
-    const at = readWholeFileBounded(gpa, io, exact_path, 4096).?;
+    const at = (try readWholeFileBounded(gpa, io, exact_path, 4096)).?;
     defer gpa.free(at.bytes);
     try testing.expect(!at.truncated);
     try testing.expectEqual(@as(usize, 4096), at.bytes.len);
@@ -2392,6 +2448,140 @@ test "listProcesses: a pid that vanishes mid-walk is omitted, at either read, an
     }
 }
 
+test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid is ProcessGone -- the same call, the same pid, the same leaf, two classes (Enix 01M2KRTY7)" {
+    // The discriminating pair, at the site where the classes are decided. Before the fix an
+    // allocation failure inside the read came out as `error.ReadFailed`, which `listProcesses` skips
+    // exactly as it skips a vanished pid -- so "the pid is gone" and "this machine is out of memory"
+    // were the same observation. Everything below drives ONE call shape so the only variable is which
+    // fault is armed.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+
+    // Paired positive: unharmed, the read returns this pid's real `status` in full.
+    {
+        const live = try readProcFileBounded(gpa, io, pid, "status", 64 * 1024);
+        defer gpa.free(live.bytes);
+        try testing.expect(live.bytes.len > 0);
+        try testing.expect(std.mem.indexOf(u8, live.bytes, "PPid:") != null);
+    }
+
+    // The allocator fails on its first allocation, which is the growth of the read buffer INSIDE
+    // this read -- `error.OutOfMemory`, never `ReadFailed` and never a successful empty read.
+    {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        const failing_gpa = failing.allocator();
+        try testing.expectError(error.OutOfMemory, readProcFileBounded(failing_gpa, io, pid, "status", 64 * 1024));
+        // The failure was induced, not merely absent: without this the expectError above could pass
+        // on an error raised before the allocator was ever reached.
+        try testing.expect(failing.has_induced_failure);
+    }
+
+    // Same call, same pid, same leaf -- a vanished pid instead of a failed allocator. Still
+    // `ProcessGone`, so the fix above did not collapse the two classes in the other direction.
+    {
+        var needle: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&needle, "/proc/{d}/status", .{pid});
+        setReadFaultForTest(.{ .path_needle = path, .errno = .SRCH });
+        defer setReadFaultForTest(null);
+        try testing.expectError(error.ProcessGone, readProcFileBounded(gpa, io, pid, "status", 64 * 1024));
+    }
+}
+
+test "listProcesses: an allocation failure inside a per-pid read propagates, where a vanished pid is skipped (Enix 01M2KRTY7)" {
+    // The consequence of the class split above, at the level that matters: `process_kill`'s `count`
+    // is an ASSERTION evaluated against this table (docs/server.md), so a table shortened by memory
+    // pressure makes that assertion compare against an under-count -- a kill refused, or aimed, on
+    // the strength of processes that were never absent.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+
+    const contains = struct {
+        fn f(procs: []const ProcessInfo, want: Pid) bool {
+            for (procs) |p| if (p.pid == want) return true;
+            return false;
+        }
+    }.f;
+
+    // Paired positive: with a healthy allocator this pid is in the table, in full.
+    {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        var found: ?ProcessInfo = null;
+        for (procs) |p| if (p.pid == pid) {
+            found = p;
+        };
+        try testing.expect(found != null);
+        try testing.expectEqualStrings("sleep", found.?.name());
+        try testing.expect(found.?.argv.len >= 1);
+        try testing.expect(found.?.start_time != null);
+    }
+
+    // The negative. `fail_index = 0` fails the FIRST allocation the walk makes, which is the read
+    // buffer of the first pid's `/proc/<pid>/status` -- an allocation inside a per-pid read. Before
+    // the fix that became `ReadFailed`, the pid was skipped, and (the allocator staying failed from
+    // then on) every remaining pid was skipped too: the call SUCCEEDED, returning an empty table.
+    {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        const failing_gpa = failing.allocator();
+        try testing.expectError(error.OutOfMemory, listProcesses(failing_gpa, io));
+        try testing.expect(failing.has_induced_failure);
+    }
+
+    // The discriminating arm: an ESRCH at that same per-pid read is still SKIPPED, and the walk
+    // still returns everything else. The two classes have to stay distinguishable in both
+    // directions, or the fix has only moved which one is wrong.
+    {
+        var needle: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&needle, "/proc/{d}/status", .{pid});
+        setReadFaultForTest(.{ .path_needle = path, .errno = .SRCH });
+        defer setReadFaultForTest(null);
+
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        try testing.expect(!contains(procs, pid));
+        try testing.expect(contains(procs, selfPid()));
+        try testing.expect(procs.len > 1);
+    }
+}
+
+test "identity/statFields/openCheckedPidfd: an allocator failure is an error, never the null that reads as 'no such process' (Enix 01M2KRTY7)" {
+    // The `?`-returning readers are where the ripple lands, and they had the same defect in a form
+    // that is worse than a short table: `openCheckedPidfd` turned a null into `RefusedNoSuchProcess`,
+    // so an OOM refused a kill by CLAIMING the target did not exist.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+
+    // Paired positive: healthy, all three describe the live child.
+    try testing.expect((try identity(gpa, io, pid)) != null);
+    try testing.expectEqual(selfPid(), (try identity(gpa, io, pid)).?.ppid);
+    try testing.expect((try statFields(gpa, io, pid)) != null);
+    {
+        const fd = try openCheckedPidfd(gpa, io, pid, null);
+        _ = linux.close(fd);
+    }
+
+    for ([_]enum { identity_call, stat_call, checked_pidfd }{ .identity_call, .stat_call, .checked_pidfd }) |which| {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        const failing_gpa = failing.allocator();
+        switch (which) {
+            .identity_call => try testing.expectError(error.OutOfMemory, identity(failing_gpa, io, pid)),
+            .stat_call => try testing.expectError(error.OutOfMemory, statFields(failing_gpa, io, pid)),
+            // Not `RefusedNoSuchProcess`: the process is right there.
+            .checked_pidfd => try testing.expectError(error.OutOfMemory, openCheckedPidfd(failing_gpa, io, pid, null)),
+        }
+        try testing.expect(failing.has_induced_failure);
+    }
+}
+
 test "listProcesses reports a live start_time/rss/state for our own spawned child" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2423,16 +2613,31 @@ test "listProcesses: an allocation failure mid-entry frees that pid's own comm/e
     // relying on `testing.allocator`'s own leak check at teardown is the regression signal --
     // whether a given `fail_index` makes the whole call fail or happens to land past every
     // allocation it ever makes (a clean success), nothing may be left unfreed either way.
+    //
+    // The sweep ALSO asserts the disposition now, which it did not before (Enix 01M2KRTY7). It used
+    // to accept either outcome at every index -- `else |_| {}` -- so it passed just as happily when
+    // an induced failure was swallowed into a skipped pid as when it propagated, and the OOM defect
+    // lived under a green FailingAllocator test for exactly that reason. The two arms below are the
+    // whole claim: a SUCCESS may not have induced a failure (a table returned after the allocator
+    // said no is a SHORT table), and a FAILURE is `error.OutOfMemory` and nothing else.
     const gpa = testing.allocator;
     const io = testing.io;
+    var oom_seen: usize = 0;
     var fail_index: usize = 0;
     while (fail_index < 200) : (fail_index += 1) {
         var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
         const failing_gpa = failing.allocator();
         if (listProcesses(failing_gpa, io)) |procs| {
             freeProcesses(failing_gpa, procs);
-        } else |_| {}
+            try testing.expect(!failing.has_induced_failure);
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            oom_seen += 1;
+        }
     }
+    // `/proc` on any live host has far more than 200 allocations' worth of entries, so every index
+    // in this range lands inside the walk; without this the two arms above could both be vacuous.
+    try testing.expect(oom_seen > 0);
 }
 
 test "statFields/startTime: a value for a live process, null once it is gone" {
@@ -2441,13 +2646,13 @@ test "statFields/startTime: a value for a live process, null once it is gone" {
     var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
     const pid = child.id.?;
 
-    try testing.expect(startTime(gpa, io, pid) != null);
-    const st = statFields(gpa, io, pid).?;
+    try testing.expect((try startTime(gpa, io, pid)) != null);
+    const st = (try statFields(gpa, io, pid)).?;
     try testing.expect(st.start_time != 0);
 
     killPid(pid, .kill) catch {};
     _ = try waitDeadline(&child, io, .none);
-    try testing.expect(startTime(gpa, io, pid) == null);
+    try testing.expect((try startTime(gpa, io, pid)) == null);
 }
 
 test "identity: matches listProcesses' own uid/ppid for our spawned child" {
@@ -2457,7 +2662,7 @@ test "identity: matches listProcesses' own uid/ppid for our spawned child" {
     defer _ = child.kill(io);
     const pid = child.id.?;
 
-    const id = identity(gpa, io, pid).?;
+    const id = (try identity(gpa, io, pid)).?;
     try testing.expectEqual(selfPid(), id.ppid); // we are the direct parent
 
     const procs = try listProcesses(gpa, io);
@@ -3084,7 +3289,7 @@ test "runWindowsExe: an already-requested cancellation ends the call almost imme
 test "selfUid matches identity()'s read-back of our own pid" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const id = identity(gpa, io, selfPid()).?;
+    const id = (try identity(gpa, io, selfPid())).?;
     try testing.expectEqual(selfUid(), id.uid);
 }
 
@@ -3094,7 +3299,7 @@ test "readWholeFile reads a non-pid-shaped absolute path, growing past its stat-
     // /proc/loadavg is a procfs pseudo-file too (stat-size-0, same as the per-pid files this
     // module otherwise reads) but is NOT under /proc/<pid>/ -- exactly the case `readProcFile`
     // cannot express and `readWholeFile` was pulled out for.
-    const text = readWholeFile(gpa, io, "/proc/loadavg", 4096) orelse return error.SkipZigTest;
+    const text = (try readWholeFile(gpa, io, "/proc/loadavg", 4096)) orelse return error.SkipZigTest;
     defer gpa.free(text);
     try testing.expect(text.len > 0);
     try testing.expect(std.mem.indexOfScalar(u8, text, ' ') != null);
@@ -3118,10 +3323,23 @@ test "readWholeFile: an allocation failure partway through frees everything accu
     const path = try tmp.dir.realPathFileAlloc(io, "big.txt", testing.allocator);
     defer testing.allocator.free(path);
 
+    // The sweep also asserts the DISPOSITION, not only the absence of a leak (Enix 01M2KRTY7): an
+    // induced allocator failure must come out as `error.OutOfMemory`, never as the `null` this
+    // function uses for "the file could not be read" -- `git_tools.buildEnv` reads its inherited
+    // environment through here and treats that null as "nothing to inherit".
+    var oom_seen: usize = 0;
     var fail_index: usize = 0;
     while (fail_index < 40) : (fail_index += 1) {
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
         const gpa = failing.allocator();
-        if (readWholeFile(gpa, io, path, 1 << 20)) |result| gpa.free(result);
+        if (readWholeFile(gpa, io, path, 1 << 20)) |result| {
+            if (result) |bytes| gpa.free(bytes);
+            try testing.expect(!failing.has_induced_failure);
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            oom_seen += 1;
+        }
     }
+    // The sweep must actually have induced something, or every assertion above is vacuous.
+    try testing.expect(oom_seen > 0);
 }

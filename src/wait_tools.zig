@@ -277,7 +277,7 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
                 else => return e,
             };
             if (pe.start_time) |want| {
-                const actual = proc.startTime(gpa, io, p) orelse {
+                const actual = (try proc.startTime(gpa, io, p)) orelse {
                     _ = std.os.linux.close(fd);
                     return .{ .refused = "refused: no such process" };
                 };

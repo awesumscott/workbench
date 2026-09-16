@@ -354,14 +354,16 @@ fn parseFirstFloats(text: []const u8, comptime n: usize) ?[n]f64 {
 }
 
 fn readLoadAvg(gpa: Allocator, io: Io) !Load {
-    const text = proc.readWholeFile(gpa, io, "/proc/loadavg", 4096) orelse return error.ReadFailed;
+    // `try`, not a null-swallow: an allocator failure is not "the host's loadavg is unreadable"
+    // (Enix 01M2KRTY7). Same below for uptime and meminfo.
+    const text = (try proc.readWholeFile(gpa, io, "/proc/loadavg", 4096)) orelse return error.ReadFailed;
     defer gpa.free(text);
     const f = parseFirstFloats(text, 3) orelse return error.ParseFailed;
     return .{ .one = f[0], .five = f[1], .fifteen = f[2] };
 }
 
 fn readUptime(gpa: Allocator, io: Io) !f64 {
-    const text = proc.readWholeFile(gpa, io, "/proc/uptime", 4096) orelse return error.ReadFailed;
+    const text = (try proc.readWholeFile(gpa, io, "/proc/uptime", 4096)) orelse return error.ReadFailed;
     defer gpa.free(text);
     const f = parseFirstFloats(text, 1) orelse return error.ParseFailed;
     return f[0];
@@ -383,7 +385,7 @@ fn meminfoFieldKb(text: []const u8, key: []const u8) ?u64 {
 }
 
 fn readMeminfo(gpa: Allocator, io: Io) !Meminfo {
-    const text = proc.readWholeFile(gpa, io, "/proc/meminfo", 64 * 1024) orelse return error.ReadFailed;
+    const text = (try proc.readWholeFile(gpa, io, "/proc/meminfo", 64 * 1024)) orelse return error.ReadFailed;
     defer gpa.free(text);
     return .{
         .mem_total = meminfoFieldKb(text, "MemTotal:") orelse return error.ParseFailed,
@@ -620,7 +622,7 @@ const testing = std.testing;
 /// this same helper: nothing here can import a `proc.zig` test-only function, and it is not worth
 /// making `pub` for production callers that will never need it).
 fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    const bytes = proc.readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20) orelse return error.SleepBinaryNotFound;
+    const bytes = (try proc.readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20)) orelse return error.SleepBinaryNotFound;
     defer gpa.free(bytes);
     const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
     defer gpa.free(name);
@@ -838,12 +840,12 @@ test "processKill: pid form refuses a start_time mismatch, and succeeds with the
 
     var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
     const pid = child.id.?;
-    const real_start = proc.startTime(gpa, io, pid).?;
+    const real_start = (try proc.startTime(gpa, io, pid)).?;
 
     const mismatched = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start + 999999 }, null);
     try testing.expect(mismatched == .refused);
     // Still alive: the mismatched call must not have signalled it.
-    try testing.expect(proc.startTime(gpa, io, pid) != null);
+    try testing.expect((try proc.startTime(gpa, io, pid)) != null);
 
     const ok = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start, .signal = .kill, .grace_s = 1 }, null);
     try testing.expect(ok == .ok);
@@ -873,7 +875,7 @@ test "processKill: name form refuses on a count mismatch, signalling nothing, an
     };
     try testing.expect(found);
     // Still alive: nothing was signalled.
-    try testing.expect(proc.startTime(gpa, io, pid) != null);
+    try testing.expect((try proc.startTime(gpa, io, pid)) != null);
 }
 
 test "processKill: name form with a pattern-shaped name is refused before touching /proc" {
@@ -1101,7 +1103,7 @@ test "processKill: grace_s beyond 900, negative, or infinite is refused before a
         const r = try processKill(gpa, io, arena, .{ .pid = pid, .signal = .kill, .grace_s = g }, null);
         try testing.expect(r == .refused);
     }
-    try testing.expect(proc.startTime(gpa, io, pid) != null); // nothing was signalled
+    try testing.expect((try proc.startTime(gpa, io, pid)) != null); // nothing was signalled
 
     const ok = try processKill(gpa, io, arena, .{ .pid = pid, .signal = .kill, .grace_s = 900 }, null);
     try testing.expect(ok == .ok);
