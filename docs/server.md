@@ -469,6 +469,17 @@ push, history rewriting) is not refused per call; it has no tool.
   list omits the departed rather than inventing them. The corresponding case in `process_kill` is the
   opposite by design -- a pid that vanishes between the pidfd open and the identity read is REFUSED as
   gone, never silently accepted, because there the read *is* the identity check.
+- **A vanished pid and a failed allocation are different classes, on purpose.** The skip above is a
+  claim about the *kernel* racing the walk; it is not a licence to under-report because the process
+  running the server ran out of memory. An allocation failure inside a per-pid read therefore
+  PROPAGATES -- `process_list` and `process_kill` fail, with no table and no signal -- where a
+  vanished pid is skipped and an I/O error on one entry is skipped. Conflated, they were
+  indistinguishable in the only place it matters: a table shortened by memory pressure is exactly
+  what a quieter machine looks like, and `count` (an assertion, above) would then have been checked
+  against that under-count, refusing -- or, with the smaller count asserted, aiming -- a kill on the
+  strength of processes that were never absent. The same split holds for the single-pid reads a kill
+  goes through: an allocation failure is an error, never the `no such process` refusal, which must
+  keep meaning that the process is not there.
 - **`disk_usage` refuses rather than reporting a partial total** when it is cancelled, meets a tree
   deeper than its walk bound, or reaches 900 s.
 - **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
