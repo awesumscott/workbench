@@ -18,7 +18,8 @@
 //!   * The full schema below (`loadProjectConfig`/`loadHostConfig`, `ProjectConfig`/`HostConfig`,
 //!     `ConfigProblem`): every key `docs/server.md`'s "Config" section names --
 //!     `edt.exclude`, `git.push.remotes`, `git.push.retry` (per remote `attempts`/`retry_on`/
-//!     `delay_s`), `git.commit.refuse_trailers`, `scratch`, `scope.subagent_main_checkout_writes` --
+//!     `delay_s`), `git.commit.refuse_trailers`, `scratch`, `exe` (`exe_run`'s allowlist, RULED
+//!     01M2VMXA1N), `scope.subagent_main_checkout_writes` --
 //!     parsed by hand off a generic `std.json.Value` rather than `std.json.parseFromSlice`'s
 //!     struct-reflection path, because that reflection path's `error.UnknownField` names no key: this
 //!     doc's own "Strict on every read" rule ("a typo'd `remote` for `remotes` silently ignored is
@@ -212,6 +213,121 @@ pub fn freeScratchRoots(gpa: Allocator, roots: []const []const u8) void {
     gpa.free(roots);
 }
 
+// ── exe_run's allowlist (RULED 01M2VMXA1N, 2026-09-20; carrier 01M2JQYN8) ─────────────────────────
+//
+// The SAME two-layer shape as `scratch` above (a project's `.workbench.json` names project-relative
+// entries, the host's `~/.config/workbench/config.json` names absolute ones, unioned and each
+// resolved through `roots.resolveRoot`) -- reused rather than inventing a third config shape
+// (`known-shape-first.md`), because the question an `exe` entry answers ("is this path trusted?") is
+// the same question a `scratch` entry answers, just for launching instead of writing. Unlike
+// `scratch`, membership is checked by EXACT match against one resolved file (`proc.isAllowlisted`),
+// never by directory containment: the allowlist names PROGRAMS a caller may launch, not a directory
+// anything may be dropped into and then launched.
+
+const LegacyProjectExe = struct { exe: []const []const u8 = &.{} };
+const LegacyHostExe = struct { exe: []const []const u8 = &.{} };
+
+/// Read `tree_top_abs`'s `.workbench.json` `exe` entries (work-tree-relative), resolved to absolute,
+/// gpa-owned strings. Well-formedness is the SAME rule `scratch` entries follow
+/// (`validProjectScratchEntry`: relative, no `..` segment, not empty/`.` once normalized) -- an entry
+/// names one file the same way a scratch entry names one directory, so the same shape check applies.
+/// An absent file means no project exe-allowlist entries -- not an error. Caller owns the returned
+/// slice and every string in it.
+pub fn loadProjectExeAllowlist(io: Io, gpa: Allocator, tree_top_abs: []const u8) ![]const []const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(tree_top_abs));
+    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top_abs, project_config_filename });
+    defer gpa.free(cfg_path);
+    const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer gpa.free(text);
+    const parsed = try std.json.parseFromSlice(LegacyProjectExe, gpa, text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    for (parsed.value.exe) |entry| {
+        if (!validProjectScratchEntry(entry)) return error.ProjectExeAllowlistInvalid;
+    }
+    const out = try gpa.alloc([]const u8, parsed.value.exe.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |r| gpa.free(r);
+        gpa.free(out);
+    }
+    for (parsed.value.exe) |entry| {
+        out[filled] = try std.fs.path.join(gpa, &.{ tree_top_abs, entry });
+        filled += 1;
+    }
+    return out;
+}
+
+/// Read `<home_abs>/.config/workbench/config.json`'s `exe` entries (already absolute per
+/// `docs/server.md`), gpa-duped. An absent file means no host exe-allowlist entries -- not an error.
+/// Caller owns the returned slice and every string in it.
+pub fn loadHostExeAllowlist(io: Io, gpa: Allocator, home_abs: []const u8) ![]const []const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(home_abs));
+    const cfg_path = try std.fs.path.join(gpa, &.{ home_abs, host_config_relpath });
+    defer gpa.free(cfg_path);
+    const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer gpa.free(text);
+    const parsed = try std.json.parseFromSlice(LegacyHostExe, gpa, text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    for (parsed.value.exe) |entry| {
+        if (!std.fs.path.isAbsolute(entry)) return error.HostExeAllowlistNotAbsolute;
+    }
+    const out = try gpa.alloc([]const u8, parsed.value.exe.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |r| gpa.free(r);
+        gpa.free(out);
+    }
+    for (parsed.value.exe) |entry| {
+        out[filled] = try gpa.dupe(u8, entry);
+        filled += 1;
+    }
+    return out;
+}
+
+/// The full allowlist for an `exe_run` call whose target is `target_exe_abs_path` (the caller's raw,
+/// not-yet-realpath'd `exe` argument): the host config's entries, unioned with -- if
+/// `target_exe_abs_path`'s deepest existing ancestor lies inside a work tree -- that tree's
+/// `.workbench.json` `exe` entries. Every entry, from either source, is resolved
+/// (`roots.resolveRoot`) before being returned, so it compares correctly against `real_exe`
+/// (`proc.runWindowsExe` resolves the caller's `exe` the same way). Re-reads both config files on
+/// every call, per `docs/server.md`'s "no restart needed after an edit" rule. Caller owns the
+/// returned slice and every string in it (`freeExeAllowlist`).
+pub fn exeAllowlistFor(io: Io, gpa: Allocator, target_exe_abs_path: []const u8, home_abs: []const u8) ![]const []const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(target_exe_abs_path));
+
+    const host_entries = try loadHostExeAllowlist(io, gpa, home_abs);
+    defer freeScratchRoots(gpa, host_entries);
+
+    const normalized = try std.fs.path.resolve(gpa, &.{target_exe_abs_path});
+    defer gpa.free(normalized);
+    const parent = std.fs.path.dirname(normalized) orelse "/";
+    const real_parent = try paths.resolveRoot(io, gpa, parent);
+    defer gpa.free(real_parent);
+
+    const tree_top = try findWorkTreeTop(io, gpa, real_parent);
+    const project_entries = if (tree_top) |top| try loadProjectExeAllowlist(io, gpa, top) else &.{};
+    defer freeScratchRoots(gpa, project_entries);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |r| gpa.free(r);
+        out.deinit(gpa);
+    }
+    // Capacity first, so an append can never fail while holding a resolved entry it has not stored.
+    try out.ensureTotalCapacity(gpa, host_entries.len + project_entries.len);
+    for (host_entries) |e| out.appendAssumeCapacity(try paths.resolveRoot(io, gpa, e));
+    for (project_entries) |e| out.appendAssumeCapacity(try paths.resolveRoot(io, gpa, e));
+    return out.toOwnedSlice(gpa);
+}
+
+pub const freeExeAllowlist = freeScratchRoots;
+
 // ── the full schema (docs/server.md "Config") ─────────────────────────────────────────────────────
 
 /// `git.push.retry`'s `retry_on` entries: which failure CLASSES (`git_tools.zig`'s classifier)
@@ -275,6 +391,9 @@ pub const ProjectConfig = struct {
     edt_exclude: []const []const u8 = &.{},
     git: GitConfig = .{},
     scratch: []const []const u8 = &.{},
+    /// `exe_run`'s allowlist entries (RULED 01M2VMXA1N): the SAME resolved-absolute-path list
+    /// `loadProjectExeAllowlist` returns.
+    exe: []const []const u8 = &.{},
     scope: ScopeConfig = .{},
 
     pub fn deinit(self: ProjectConfig, gpa: Allocator) void {
@@ -287,17 +406,21 @@ pub const ProjectConfig = struct {
         gpa.free(self.git.push.retry);
         freeStrings(gpa, self.git.commit.refuse_trailers);
         freeScratchRoots(gpa, self.scratch);
+        freeExeAllowlist(gpa, self.exe);
     }
 };
 
-/// The full host config shape: today, only `scratch` (docs/server.md "Config": "Host facts live in
-/// one user file ... absolute scratch roots"). `git.push`/`scope`/`edt.exclude` are PROJECT facts
-/// only -- a host file naming any of them is an unknown top-level key, same as any other typo.
+/// The full host config shape: `scratch` (docs/server.md "Config": "Host facts live in one user
+/// file ... absolute scratch roots") and `exe` (`exe_run`'s allowlist, same shape, RULED
+/// 01M2VMXA1N). `git.push`/`scope`/`edt.exclude` are PROJECT facts only -- a host file naming any of
+/// them is an unknown top-level key, same as any other typo.
 pub const HostConfig = struct {
     scratch: []const []const u8 = &.{},
+    exe: []const []const u8 = &.{},
 
     pub fn deinit(self: HostConfig, gpa: Allocator) void {
         freeScratchRoots(gpa, self.scratch);
+        freeExeAllowlist(gpa, self.exe);
     }
 };
 
@@ -440,7 +563,7 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
         .invalid => |p| return .{ .invalid = p },
         .ok => |o| o,
     };
-    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{ "edt", "git", "scratch", "scope" })) |p| return .{ .invalid = p };
+    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{ "edt", "git", "scratch", "exe", "scope" })) |p| return .{ .invalid = p };
 
     // Every field is built straight into `cfg`, and ONE cleanup frees it on every exit but the `.ok`
     // return. A refusal is `return .{ .invalid = ... }` -- a SUCCESSFUL return of the union -- so an
@@ -606,13 +729,19 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
         error.ProjectScratchRootInvalid => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "entry must be a non-empty, relative path with no '..' segment and not absolute", .{}) },
         else => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "invalid: {s}", .{@errorName(e)}) },
     };
+    // `exe`'s own well-formedness follows the identical rule (`validProjectScratchEntry`, reused by
+    // `loadProjectExeAllowlist`), surfaced here the same way `scratch`'s is above.
+    cfg.exe = loadProjectExeAllowlist(io, gpa, tree_top_abs) catch |e| switch (e) {
+        error.ProjectExeAllowlistInvalid => return .{ .invalid = try problem(gpa, cfg_path, "exe", "entry must be a non-empty, relative path with no '..' segment and not absolute", .{}) },
+        else => return .{ .invalid = try problem(gpa, cfg_path, "exe", "invalid: {s}", .{@errorName(e)}) },
+    };
 
     ok = true;
     return .{ .ok = cfg };
 }
 
-/// Read `<home_abs>/.config/workbench/config.json` as the full host schema, strictly: today, only
-/// `scratch` is a host fact (docs/server.md "Config"), so any other top-level key is unknown.
+/// Read `<home_abs>/.config/workbench/config.json` as the full host schema, strictly: `scratch` and
+/// `exe` are the host facts (docs/server.md "Config"), so any other top-level key is unknown.
 pub fn loadHostConfig(io: Io, gpa: Allocator, home_abs: []const u8) !ConfigResult(HostConfig) {
     std.debug.assert(std.fs.path.isAbsolute(home_abs));
     const cfg_path = try std.fs.path.join(gpa, &.{ home_abs, host_config_relpath });
@@ -634,13 +763,24 @@ pub fn loadHostConfig(io: Io, gpa: Allocator, home_abs: []const u8) !ConfigResul
         .invalid => |p| return .{ .invalid = p },
         .ok => |o| o,
     };
-    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{"scratch"})) |p| return .{ .invalid = p };
+    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{ "scratch", "exe" })) |p| return .{ .invalid = p };
 
     const scratch = loadHostScratchRoots(io, gpa, home_abs) catch |e| switch (e) {
         error.HostScratchRootNotAbsolute => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "every entry must be an absolute path", .{}) },
         else => return .{ .invalid = try problem(gpa, cfg_path, "scratch", "invalid: {s}", .{@errorName(e)}) },
     };
-    return .{ .ok = .{ .scratch = scratch } };
+    // `scratch` is ALREADY a successful allocation here, and `return .{ .invalid = ... }` is a
+    // SUCCESSFUL return of the union, not an error return -- an `errdefer` never runs for it (this
+    // file's own `loadProjectConfig` doc comment states the same trap). So an `exe` failure below
+    // frees `scratch` explicitly on every branch, never relying on `errdefer` to catch it.
+    const exe = loadHostExeAllowlist(io, gpa, home_abs) catch |e| {
+        freeScratchRoots(gpa, scratch);
+        return switch (e) {
+            error.HostExeAllowlistNotAbsolute => .{ .invalid = try problem(gpa, cfg_path, "exe", "every entry must be an absolute path", .{}) },
+            else => .{ .invalid = try problem(gpa, cfg_path, "exe", "invalid: {s}", .{@errorName(e)}) },
+        };
+    };
+    return .{ .ok = .{ .scratch = scratch, .exe = exe } };
 }
 
 /// `docs/server.md`'s `edt.exclude` rebase rule: `entries` are anchored at `config_dir_abs` (the

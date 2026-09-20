@@ -22,6 +22,7 @@ const scope = @import("scope.zig");
 const selftest = @import("selftest.zig");
 const scratch_tools = @import("scratch_tools.zig");
 const server_tools = @import("server_tools.zig");
+const exe_tools = @import("exe_tools");
 const build_options = @import("build_options");
 
 /// This server's name: the MCP `serverInfo.name`, and the lead of every `scope-check` deny line
@@ -92,6 +93,7 @@ pub fn main(init: std.process.Init) !void {
 
     const home = init.environ_map.get("HOME") orelse "";
     scratch_tools.home_dir = home;
+    exe_tools.home_dir = home;
     server_tools.install_prefix = defaultInstallPrefix(arena, home);
 
     const mode = argv[1];

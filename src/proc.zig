@@ -1080,16 +1080,23 @@ pub fn waitPidExit(io: Io, pid: Pid, timeout: Io.Timeout) !PidWaitOutcome {
 }
 
 // ── the Windows-exe launcher ──────────────────────────────────────────────────────────────────
-
-/// A shell with a command argument is the generic command runner this whole arc's typed verbs
-/// exist to replace (docs/server.md "Rejected alternatives", 01M2HQBJW question 3): refused
-/// regardless of anything else about the call.
-const shell_interpreters = [_][]const u8{ "powershell.exe", "pwsh.exe", "cmd.exe", "wsl.exe", "bash.exe" };
-
-pub fn isShellInterpreter(basename: []const u8) bool {
-    for (shell_interpreters) |s| if (std.ascii.eqlIgnoreCase(basename, s)) return true;
-    return false;
-}
+//
+// `exe_run` used to refuse a fixed deny-list of named shell interpreters (by basename, and by their
+// embedded PE `OriginalFilename` version-resource string, to survive a straight byte-copy under a
+// neutral name). RULED 01M2VMXA1N (2026-09-20), carrier 01M2JQYN8: a name/metadata deny-list is the
+// ambient-authority shape `capability-endpoints.md` exists to refuse -- it asks "is this the bad
+// program?" of an attacker-controlled string, when the only sound question is "is this one of the
+// programs I meant to allow?". The deny-list was demonstrably incomplete (`forfiles.exe /c "cmd /c
+// ..."`, `mshta.exe vbscript:...`, Git-for-Windows `sh.exe -c`, none of which were ever in the
+// five-name list this module used to carry) AND unrepairable in principle: a copied `cmd.exe` whose
+// UTF-16 `OriginalFilename` version-resource bytes are patched to something else defeats
+// identity-by-metadata itself, so no length of deny-list and no better metadata field closes that
+// hole. INVERTED to an allowlist instead (`WindowsRunOptions.allowlist`, checked below): `exe_run`
+// now refuses everything by default and launches only a caller-resolved, already-realpath'd
+// executable path the config explicitly names, which is true by construction rather than by keeping
+// up with an open-ended bypass list. The PE version-resource parser this used to need
+// (`peOriginalFilename` and everything under it) is gone with it -- nothing else in this repository
+// read a version resource for any other reason.
 
 /// True if `path`'s first two bytes are the DOS/PE magic `MZ`. `exe_run` on anything else is a
 /// generic Linux command runner one interop hop away, which is the rejected `run_command` shape.
@@ -1099,332 +1106,6 @@ pub fn hasMzHeader(io: Io, path: []const u8) !bool {
     var buf: [2]u8 = undefined;
     const n = try f.readPositionalAll(io, &buf, 0);
     return n == 2 and buf[0] == 'M' and buf[1] == 'Z';
-}
-
-// ── PE version-resource identification (review finding 10's remainder, 01M2JJYDS) ────────────────
-//
-// `isShellInterpreter`'s basename check is defeated by a straight byte-copy of a real interpreter
-// under a new name (`fs_cp cmd.exe tool.exe`): the copy is a distinct real file with its own
-// basename, not a symlink, so `realPathAlloc` resolves to `tool.exe` and the basename check never
-// fires. The one thing a copy CANNOT change without breaking the binary is its own embedded PE
-// version resource, so this identifies the file by its `OriginalFilename` string instead of its
-// name on disk: DOS header -> `e_lfanew` -> COFF + optional header (PE32 or PE32+) -> data
-// directory[2] (resources) -> section table (RVA -> file-offset mapping) -> the RT_VERSION
-// resource tree -> the VS_VERSIONINFO blob -> StringFileInfo -> its first string table ->
-// "OriginalFilename". Every offset is bounds-checked against the real file size and against each
-// structure's own declared length, so a truncated or hand-corrupted PE returns `null` ("no version
-// info") at the first bad offset instead of panicking; only a genuine I/O failure (the file cannot
-// be opened or read at all) propagates as an error. Only the header bytes and the resource
-// section's own bytes are ever read -- never the whole file.
-
-const rt_version: u16 = 16;
-const image_directory_entry_resource: u64 = 2;
-
-/// Reads exactly `len` bytes at absolute file `offset`, bounded by `file_size` -- returns `null`
-/// (never an error) if the read would run past the file or comes back short, so a truncated PE
-/// just yields "not found" all the way up the call chain instead of an out-of-bounds read.
-fn readExact(gpa: Allocator, io: Io, f: *Io.File, file_size: u64, offset: u64, len: usize) !?[]u8 {
-    if (len == 0) return try gpa.alloc(u8, 0);
-    if (offset > file_size or @as(u64, len) > file_size - offset) return null;
-    const buf = try gpa.alloc(u8, len);
-    errdefer gpa.free(buf);
-    const n = try f.readPositionalAll(io, buf, offset);
-    if (n != len) {
-        gpa.free(buf);
-        return null;
-    }
-    return buf;
-}
-
-fn readU16(buf: []const u8, offset: usize) ?u16 {
-    if (offset + 2 > buf.len) return null;
-    return std.mem.readInt(u16, buf[offset..][0..2], .little);
-}
-
-fn readU32(buf: []const u8, offset: usize) ?u32 {
-    if (offset + 4 > buf.len) return null;
-    return std.mem.readInt(u32, buf[offset..][0..4], .little);
-}
-
-/// One VS_VERSIONINFO-family block: `VS_VERSIONINFO`, `StringFileInfo`, a string table, a
-/// `String`, and `VarFileInfo` all share this shape (`wLength`, `wValueLength`, `wType`, a
-/// NUL-terminated UTF-16LE `szKey` padded to a 4-byte boundary, then a Value or nested children).
-const ResourceBlock = struct {
-    w_value_length: u16,
-    key: []const u8,
-    /// Offset (within the same buffer `parseBlock` was given) where this block's OWN Value bytes
-    /// start (right after `key`, 4-byte aligned) -- what the leaf `String` block's value extraction
-    /// reads from, interpreting `w_value_length` as a WORD count (the one place that convention
-    /// applies).
-    value_start: usize,
-    /// Offset where this block's CHILDREN start: `value_start` advanced past its own Value member
-    /// (`w_value_length` BYTES -- every container block's convention, VS_VERSIONINFO's
-    /// VS_FIXEDFILEINFO included), 4-byte aligned. Equals `value_start` for every block whose
-    /// `w_value_length` is 0 (StringFileInfo/VarFileInfo/a string table all are). May equal or
-    /// exceed `end` when the block carries neither a value nor children.
-    children_start: usize,
-    /// `offset + wLength`, already bounds-checked against the buffer.
-    end: usize,
-};
-
-/// Parses one block at `offset`. Returns `null` on any malformed shape (a short buffer, a `szKey`
-/// that never finds its NUL terminator before the block's own declared end, a length that would
-/// run past the buffer) -- the caller treats that as "no version info", never a crash.
-fn parseBlock(buf: []const u8, offset: usize) ?ResourceBlock {
-    const w_length = readU16(buf, offset) orelse return null;
-    const w_value_length = readU16(buf, offset + 2) orelse return null;
-    if (w_length < 6) return null;
-    const end = offset + w_length;
-    if (end > buf.len) return null;
-
-    const key_start = offset + 6;
-    if (key_start > end) return null;
-    var i = key_start;
-    while (true) {
-        if (i + 2 > end) return null; // NUL terminator never found within this block's own length
-        if (buf[i] == 0 and buf[i + 1] == 0) break;
-        i += 2;
-    }
-    const key = buf[key_start..i];
-    const value_start = std.mem.alignForward(usize, i + 2, 4);
-    if (value_start > buf.len) return null;
-    const children_start = std.mem.alignForward(usize, value_start + @as(usize, w_value_length), 4);
-    if (children_start > buf.len) return null;
-
-    return .{ .w_value_length = w_value_length, .key = key, .value_start = value_start, .children_start = children_start, .end = end };
-}
-
-/// True if `key` (raw UTF-16LE `szKey` bytes, no terminator) spells the ASCII `name`.
-fn blockKeyEquals(key: []const u8, name: []const u8) bool {
-    if (key.len != name.len * 2) return false;
-    for (name, 0..) |c, idx| {
-        if (key[idx * 2] != c or key[idx * 2 + 1] != 0) return false;
-    }
-    return true;
-}
-
-/// Finds the first direct child of `parent` keyed `want`, or -- when `want` is `null` -- simply
-/// the first child at all (a string table's own key is a language/codepage hex string, not a
-/// fixed name, so "the first string table" means the first child regardless of its key). Returns
-/// `null` once the walk runs off the end of `parent`'s own range, or hits a block that fails to
-/// parse, or a zero/garbage length that could never advance -- so a crafted cycle can't spin this
-/// forever.
-fn findChild(buf: []const u8, parent: ResourceBlock, want: ?[]const u8) ?ResourceBlock {
-    var offset = parent.children_start;
-    while (offset < parent.end) {
-        const child = parseBlock(buf, offset) orelse return null;
-        if (want == null or blockKeyEquals(child.key, want.?)) return child;
-        // The next sibling starts right after this child's own declared end (4-byte aligned);
-        // `parseBlock` already guarantees `end >= offset + 6`, so this always advances.
-        offset = std.mem.alignForward(usize, child.end, 4);
-    }
-    return null;
-}
-
-/// The leaf `String` block's raw UTF-16LE value bytes (its `wValueLength` counts WORDS, not
-/// bytes -- unlike every container block above it -- and real-world writers disagree on whether
-/// that count includes the terminating NUL, so this clamps to what's actually available and falls
-/// back to "everything to the block's own end" rather than trust a wild count). Strips one
-/// trailing UTF-16 NUL code unit if present.
-fn stringValueUtf16(buf: []const u8, block: ResourceBlock) ?[]const u8 {
-    const available = block.end -| block.value_start;
-    if (available == 0) return null;
-    var n = @min(@as(usize, block.w_value_length) * 2, available);
-    if (n == 0) n = available;
-    if (n % 2 != 0) n -= 1;
-    if (n == 0) return null;
-    var bytes = buf[block.value_start..][0..n];
-    if (bytes.len >= 2 and bytes[bytes.len - 2] == 0 and bytes[bytes.len - 1] == 0) {
-        bytes = bytes[0 .. bytes.len - 2];
-    }
-    return bytes;
-}
-
-/// Converts UTF-16LE `bytes` (an even-length byte slice) to an owned UTF-8 string. `null` on a
-/// decode failure (a lone surrogate) rather than an error -- a version resource with malformed
-/// text still means "no version info", not a crash.
-fn utf16BytesToUtf8Alloc(gpa: Allocator, bytes: []const u8) !?[]u8 {
-    if (bytes.len == 0 or bytes.len % 2 != 0) return null;
-    const n = bytes.len / 2;
-    const units = try gpa.alloc(u16, n);
-    defer gpa.free(units);
-    for (0..n) |i| units[i] = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
-    return std.unicode.utf16LeToUtf8Alloc(gpa, units) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-}
-
-/// One entry of an `IMAGE_RESOURCE_DIRECTORY` (the Type/Name/Language levels of the resource
-/// tree): a name-or-integer-id field and an offset that is either another directory (high bit
-/// set) or a leaf `IMAGE_RESOURCE_DATA_ENTRY` -- in both cases relative to the start of the
-/// resource section (buffer offset 0), per the format's own convention.
-const DirEntry = struct { name_or_id: u32, offset_to_data: u32 };
-
-fn dirEntryCount(buf: []const u8, dir_off: usize) ?usize {
-    const named = readU16(buf, dir_off + 12) orelse return null;
-    const ids = readU16(buf, dir_off + 14) orelse return null;
-    return @as(usize, named) + @as(usize, ids);
-}
-
-fn dirEntryAt(buf: []const u8, dir_off: usize, index: usize) ?DirEntry {
-    const entry_off = dir_off + 16 + index * 8;
-    const name_or_id = readU32(buf, entry_off) orelse return null;
-    const offset_to_data = readU32(buf, entry_off + 4) orelse return null;
-    return .{ .name_or_id = name_or_id, .offset_to_data = offset_to_data };
-}
-
-fn isSubdir(entry: DirEntry) bool {
-    return entry.offset_to_data & 0x8000_0000 != 0;
-}
-
-fn subdirOffset(entry: DirEntry) ?usize {
-    if (!isSubdir(entry)) return null;
-    return entry.offset_to_data & 0x7FFF_FFFF;
-}
-
-/// Finds the entry in the directory at `dir_off` whose plain (non-named) id equals `id` --
-/// `RT_VERSION` is always an integer type id, never a named resource type.
-fn findDirEntryById(buf: []const u8, dir_off: usize, id: u16) ?DirEntry {
-    const count = dirEntryCount(buf, dir_off) orelse return null;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        const e = dirEntryAt(buf, dir_off, i) orelse return null;
-        if (e.name_or_id & 0x8000_0000 == 0 and @as(u16, @truncate(e.name_or_id)) == id) return e;
-    }
-    return null;
-}
-
-/// The first entry in the directory at `dir_off`, named or by id -- used for the Name and
-/// Language levels, where any single resource id/language is as good as another.
-fn findDirEntryFirst(buf: []const u8, dir_off: usize) ?DirEntry {
-    const count = dirEntryCount(buf, dir_off) orelse return null;
-    if (count == 0) return null;
-    return dirEntryAt(buf, dir_off, 0);
-}
-
-/// `IMAGE_RESOURCE_DATA_ENTRY`: `rva` is a genuine RVA (relative to the image base), unlike every
-/// offset elsewhere in the resource tree -- it must be mapped back through `rsrc_rva` before it
-/// can index into the resource-section buffer.
-const DataEntry = struct { rva: u32, size: usize };
-
-fn readDataEntry(buf: []const u8, off: usize) ?DataEntry {
-    const rva = readU32(buf, off) orelse return null;
-    const size = readU32(buf, off + 4) orelse return null;
-    return .{ .rva = rva, .size = size };
-}
-
-/// The actual parse, given an already-open file and its real size. Only OOM/IO failures escape as
-/// errors; every structurally malformed offset or length returns `null` instead.
-fn peOriginalFilenameFromFile(gpa: Allocator, io: Io, f: *Io.File, file_size: u64) !?[]u8 {
-    // DOS header: need 64 bytes to reach `e_lfanew` at offset 0x3C.
-    const dos = (try readExact(gpa, io, f, file_size, 0, 64)) orelse return null;
-    defer gpa.free(dos);
-    if (!(dos[0] == 'M' and dos[1] == 'Z')) return null;
-    const e_lfanew = readU32(dos, 0x3C) orelse return null;
-
-    // PE signature ("PE\0\0") + the 20-byte COFF header.
-    const coff_off: u64 = e_lfanew;
-    const pe_hdr = (try readExact(gpa, io, f, file_size, coff_off, 24)) orelse return null;
-    defer gpa.free(pe_hdr);
-    if (!(pe_hdr[0] == 'P' and pe_hdr[1] == 'E' and pe_hdr[2] == 0 and pe_hdr[3] == 0)) return null;
-    const num_sections = readU16(pe_hdr, 4 + 2) orelse return null;
-    const size_of_optional_header = readU16(pe_hdr, 4 + 16) orelse return null;
-
-    // Optional header: only its Magic (PE32 vs PE32+, which fixes where the data directories
-    // start) and the resource data directory entry are ever read.
-    const opt_off = coff_off + 24;
-    const magic_bytes = (try readExact(gpa, io, f, file_size, opt_off, 2)) orelse return null;
-    defer gpa.free(magic_bytes);
-    const magic = readU16(magic_bytes, 0) orelse return null;
-    const data_dir_start: u64 = switch (magic) {
-        0x10b => 96, // PE32: standard(28) + Windows-specific(68) fields precede the directories.
-        0x20b => 112, // PE32+: standard(24) + Windows-specific(88) fields (wider ImageBase etc).
-        else => return null,
-    };
-    if (@as(u64, size_of_optional_header) < data_dir_start + 8 * (image_directory_entry_resource + 1))
-        return null;
-
-    const rsrc_dir_off = opt_off + data_dir_start + 8 * image_directory_entry_resource;
-    const rsrc_dir_bytes = (try readExact(gpa, io, f, file_size, rsrc_dir_off, 8)) orelse return null;
-    defer gpa.free(rsrc_dir_bytes);
-    const rsrc_rva = readU32(rsrc_dir_bytes, 0) orelse return null;
-    const rsrc_size = readU32(rsrc_dir_bytes, 4) orelse return null;
-    if (rsrc_rva == 0 or rsrc_size == 0) return null;
-    if (rsrc_size > 64 * 1024 * 1024) return null; // sane cap: a version resource is a few KB
-
-    // Section table: `num_sections` 40-byte entries right after the optional header, mapping the
-    // resource directory's RVA to a file offset.
-    if (num_sections == 0 or num_sections > 96) return null;
-    const section_table_off = opt_off + @as(u64, size_of_optional_header);
-    const section_bytes_len = @as(usize, num_sections) * 40;
-    const sections = (try readExact(gpa, io, f, file_size, section_table_off, section_bytes_len)) orelse return null;
-    defer gpa.free(sections);
-
-    var rsrc_file_off: ?u64 = null;
-    var i: usize = 0;
-    while (i < @as(usize, num_sections)) : (i += 1) {
-        const base = i * 40;
-        const virt_addr = readU32(sections, base + 12) orelse return null;
-        const raw_size = readU32(sections, base + 16) orelse return null;
-        const raw_ptr = readU32(sections, base + 20) orelse return null;
-        if (rsrc_rva >= virt_addr and rsrc_rva - virt_addr < raw_size) {
-            rsrc_file_off = @as(u64, raw_ptr) + @as(u64, rsrc_rva - virt_addr);
-            break;
-        }
-    }
-    const rsrc_off = rsrc_file_off orelse return null;
-
-    const rsrc_buf = (try readExact(gpa, io, f, file_size, rsrc_off, rsrc_size)) orelse return null;
-    defer gpa.free(rsrc_buf);
-
-    // Resource tree: Type (RT_VERSION) -> Name (any id) -> Language (any) -> the leaf data entry.
-    const type_entry = findDirEntryById(rsrc_buf, 0, rt_version) orelse return null;
-    const name_dir_off = subdirOffset(type_entry) orelse return null;
-    const name_entry = findDirEntryFirst(rsrc_buf, name_dir_off) orelse return null;
-    const lang_dir_off = subdirOffset(name_entry) orelse return null;
-    const lang_entry = findDirEntryFirst(rsrc_buf, lang_dir_off) orelse return null;
-    if (isSubdir(lang_entry)) return null; // a fourth level is not this shape
-
-    const data_entry = readDataEntry(rsrc_buf, lang_entry.offset_to_data & 0x7FFF_FFFF) orelse return null;
-    if (data_entry.rva < rsrc_rva) return null;
-    const local_off = data_entry.rva - rsrc_rva;
-    if (local_off > rsrc_buf.len or data_entry.size > rsrc_buf.len - local_off) return null;
-    const vinfo = rsrc_buf[local_off..][0..data_entry.size];
-
-    // VS_VERSIONINFO -> StringFileInfo -> its first string table -> "OriginalFilename".
-    const vs = parseBlock(vinfo, 0) orelse return null;
-    const sfi = findChild(vinfo, vs, "StringFileInfo") orelse return null;
-    const table = findChild(vinfo, sfi, null) orelse return null;
-    const orig = findChild(vinfo, table, "OriginalFilename") orelse return null;
-    const value_bytes = stringValueUtf16(vinfo, orig) orelse return null;
-    return utf16BytesToUtf8Alloc(gpa, value_bytes);
-}
-
-/// Reads `path`'s PE version resource and returns its `OriginalFilename` value as owned UTF-8, or
-/// `null` when the file has no parseable version resource at all -- which is not itself grounds
-/// for refusal (`runWindowsExe` still applies the basename check either way). Only a genuine I/O
-/// failure (the file cannot be opened or read) propagates as an error; a malformed PE never does.
-pub fn peOriginalFilename(gpa: Allocator, io: Io, path: []const u8) !?[]u8 {
-    var f = try Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
-    const st = try f.stat(io);
-    return peOriginalFilenameFromFile(gpa, io, &f, st.size);
-}
-
-/// True if `name` (a PE version resource's `OriginalFilename`) names one of `shell_interpreters`,
-/// case-insensitively -- after stripping a trailing `.MUI` (a language-resource PE that carries
-/// its own real binary's name, e.g. "cmd.exe.mui") and matching with or without the trailing
-/// ".exe" (some binaries' own `OriginalFilename` omits the extension).
-pub fn isShellInterpreterOriginalFilename(name: []const u8) bool {
-    var n = name;
-    if (n.len >= 4 and std.ascii.eqlIgnoreCase(n[n.len - 4 ..], ".mui")) n = n[0 .. n.len - 4];
-    if (isShellInterpreter(n)) return true;
-    for (shell_interpreters) |s| {
-        const stem = s[0 .. s.len - ".exe".len];
-        if (std.ascii.eqlIgnoreCase(n, stem)) return true;
-    }
-    return false;
 }
 
 /// Runs `wslpath -w <linux_abs_path>` by argv (never a shell) and returns its trimmed stdout: the
@@ -1495,6 +1176,16 @@ pub const WindowsRunOptions = struct {
     /// `args`/`env`, whose Windows-side VALUES a caller's own program reads directly).
     cwd: ?[]const u8 = null,
     env: []const EnvEntry = &.{},
+    /// Absolute, already-realpath'd executable paths this call may launch (RULED 01M2VMXA1N,
+    /// 2026-09-20: an allowlist, not a deny-list). Checked against `real_exe` -- the caller's raw
+    /// `exe` resolved through symlinks by this function itself -- by exact match, never by name or
+    /// PE metadata, so a rename, a symlink, or a byte-patched version resource cannot launder an
+    /// unlisted binary through. Empty is DEFAULT-DENY, never default-allow: a caller that forgot to
+    /// populate this gets `error.ExeNotAllowlisted` for everything, not a silently permissive gate.
+    /// `exe_tools.zig`'s handler is the one caller today, populating it from `config.exeAllowlistFor`
+    /// (`.workbench.json`'s project-relative `exe` entries unioned with the host config's absolute
+    /// ones, each already resolved by `roots.resolveRoot` the same way `real_exe` is here).
+    allowlist: []const []const u8 = &.{},
     timeout: Io.Timeout = .none,
     stdout_limit: Io.Limit = .limited(1 << 20),
     stderr_limit: Io.Limit = .limited(1 << 20),
@@ -1546,7 +1237,9 @@ pub const WindowsRunRefusal = error{
     /// file checked is not the file run).
     ExeNotAbsolute,
     NotAWindowsExecutable,
-    ShellInterpreterRefused,
+    /// `real_exe` is not an exact member of `opts.allowlist` (RULED 01M2VMXA1N: an allowlist, not a
+    /// deny-list -- everything not explicitly named is refused, whatever it is called or claims to be).
+    ExeNotAllowlisted,
     EnvKeyWslenvReserved,
     /// An `env` key is empty, or contains `=`, `:`, `/` or a NUL byte (review finding 9: any of
     /// these corrupts the Linux `KEY=VALUE` line, the composed `WSLENV` key list, or both).
@@ -1583,34 +1276,41 @@ fn validEnvKey(key: []const u8) bool {
     return true;
 }
 
-/// Runs a Windows PE directly (WSL's own interop, never a shell): refuses a relative `exe` and
-/// anything without an `MZ` header, refuses a shell interpreter by basename OR by its embedded PE
-/// version resource, composes `WSLENV` itself from `env`'s keys (a caller-supplied `WSLENV` entry,
-/// or an invalid/duplicate key, is refused), and translates every `.path`-tagged arg/env value
-/// with `wslpath -w`. Bounded by `timeout` as a REAL total bound (review finding 8), never
-/// discarding output already captured when the bound or a byte limit cuts a read short.
+/// True iff `real_exe` (already resolved through symlinks) exactly matches one of `allowlist`'s
+/// entries (themselves expected to already be resolved the same way -- `WindowsRunOptions.allowlist`'s
+/// own doc comment). Plain byte equality, never a prefix/containment match: the allowlist names
+/// PROGRAMS, not directories a caller may place anything under (unlike `roots.containingRoot`'s
+/// confinement shape, which this deliberately does not reuse).
+fn isAllowlisted(real_exe: []const u8, allowlist: []const []const u8) bool {
+    for (allowlist) |a| if (std.mem.eql(u8, real_exe, a)) return true;
+    return false;
+}
+
+/// Runs a Windows PE directly (WSL's own interop, never a shell): refuses a relative `exe`, anything
+/// without an `MZ` header, and anything whose REAL resolved path is not on `opts.allowlist`, composes
+/// `WSLENV` itself from `env`'s keys (a caller-supplied `WSLENV` entry, or an invalid/duplicate key,
+/// is refused), and translates every `.path`-tagged arg/env value with `wslpath -w`. Bounded by
+/// `timeout` as a REAL total bound (review finding 8), never discarding output already captured when
+/// the bound or a byte limit cuts a read short.
 pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRunResult {
     // Review finding 10 (the floor: realpath + an absolute-exe requirement). Without requiring
     // `exe` absolute, a relative name is MZ-checked relative to cwd but resolved via PATH by the
     // underlying spawn, so the file checked is not the file run. `real_exe` (not the raw
-    // `opts.exe`) is what every check below inspects AND what is actually exec'd, so a symlink
-    // whose basename hides an interpreter (`tool.exe` -> `cmd.exe`) is checked -- and refused -- by
-    // its REAL target's basename, never the literal name given.
+    // `opts.exe`) is what every check below inspects AND what is actually exec'd, so a symlink or a
+    // `..`-laundered path is checked -- and matched against the allowlist -- by its REAL target,
+    // never the literal path given.
     if (!std.fs.path.isAbsolute(opts.exe)) return error.ExeNotAbsolute;
     const real_exe = try realPathAlloc(gpa, io, opts.exe);
     defer gpa.free(real_exe);
 
     if (!try hasMzHeader(io, real_exe)) return error.NotAWindowsExecutable;
-    if (isShellInterpreter(std.fs.path.basename(real_exe))) return error.ShellInterpreterRefused;
-    // Finding 10's remainder (01M2JJYDS): a straight byte-copy of a real interpreter under a new
-    // name defeats the basename check above too, since the copy is a distinct real file with its
-    // own basename, not a symlink. Its embedded `OriginalFilename` survives the rename, so it is
-    // checked here as a second, independent identity signal -- absent (no version resource at
-    // all) is NOT itself grounds for refusal; only a positive match is.
-    if (try peOriginalFilename(gpa, io, real_exe)) |original| {
-        defer gpa.free(original);
-        if (isShellInterpreterOriginalFilename(original)) return error.ShellInterpreterRefused;
-    }
+    // RULED 01M2VMXA1N (2026-09-20): an allowlist of executables `exe_run` may launch, checked
+    // against `real_exe` by exact match -- `opts.allowlist` entries are caller-resolved absolute real
+    // paths (`config.exeAllowlistFor`'s contract), so a name, a rename, a symlink, or a byte-patched
+    // PE version resource cannot walk around this: none of them change what `real_exe` resolves to.
+    // Empty is default-deny, never default-allow (this module's own doc comment on
+    // `WindowsRunOptions.allowlist`).
+    if (!isAllowlisted(real_exe, opts.allowlist)) return error.ExeNotAllowlisted;
 
     // Review finding 9: an env key must be individually valid AND unique among `opts.env` before
     // any of it is composed into a Linux env line or a WSLENV entry.
@@ -2733,13 +2433,6 @@ test "spawn: explicit env replaces rather than layers, and cwd is honored" {
     try testing.expect(std.mem.indexOf(u8, text, dir_path) != null);
 }
 
-test "isShellInterpreter refuses the named shells case-insensitively and accepts an ordinary exe" {
-    try testing.expect(isShellInterpreter("cmd.exe"));
-    try testing.expect(isShellInterpreter("PowerShell.EXE"));
-    try testing.expect(isShellInterpreter("wsl.exe"));
-    try testing.expect(!isShellInterpreter("enixnet.exe"));
-}
-
 test "hasMzHeader distinguishes a PE from an ordinary file" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2803,7 +2496,7 @@ fn realWindowsExe(io: Io) ?[]const u8 {
     return p;
 }
 
-test "runWindowsExe refuses a non-PE and a shell-interpreter-named exe before ever spawning" {
+test "runWindowsExe refuses a non-PE before ever consulting the allowlist, and refuses a valid PE that simply is not on it" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2816,17 +2509,23 @@ test "runWindowsExe refuses a non-PE and a shell-interpreter-named exe before ev
 
     try testing.expectError(error.NotAWindowsExecutable, runWindowsExe(gpa, io, .{ .exe = not_pe }));
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "cmd.exe", .data = "MZ fake header" });
-    const fake_cmd = try std.fs.path.join(gpa, &.{ dir_path, "cmd.exe" });
-    defer gpa.free(fake_cmd);
-    try testing.expectError(error.ShellInterpreterRefused, runWindowsExe(gpa, io, .{ .exe = fake_cmd }));
+    // A valid MZ header, and a deliberately BORING, non-shell-sounding name -- the point being
+    // proved is that the allowlist refuses it purely for not being listed, never for what it is
+    // called (the old deny-list only ever refused a program because its NAME matched; this refuses
+    // one because it has no name on the list at all, an unnamed default-deny).
+    try tmp.dir.writeFile(io, .{ .sub_path = "totally_ordinary_tool.exe", .data = "MZ fake header" });
+    const ordinary = try std.fs.path.join(gpa, &.{ dir_path, "totally_ordinary_tool.exe" });
+    defer gpa.free(ordinary);
+    try testing.expectError(error.ExeNotAllowlisted, runWindowsExe(gpa, io, .{ .exe = ordinary }));
 }
 
 test "runWindowsExe refuses a caller-supplied WSLENV key" {
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
-    const res = runWindowsExe(gpa, io, .{ .exe = exe, .env = &.{.{ .key = "WSLENV", .value = "FOO" }} });
+    const real = try realPathAlloc(gpa, io, exe);
+    defer gpa.free(real);
+    const res = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{.{ .key = "WSLENV", .value = "FOO" }} });
     try testing.expectError(error.EnvKeyWslenvReserved, res);
 }
 
@@ -2836,9 +2535,11 @@ test "runWindowsExe refuses an env key that is empty or contains '=', ':', '/', 
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, exe);
+    defer gpa.free(real);
     const bad_keys = [_][]const u8{ "", "A=B", "X/p", "A:B", "A\x00B" };
     for (bad_keys) |k| {
-        const res = runWindowsExe(gpa, io, .{ .exe = exe, .env = &.{.{ .key = k, .value = "v" }} });
+        const res = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{.{ .key = k, .value = "v" }} });
         try testing.expectError(error.EnvKeyInvalid, res);
     }
 }
@@ -2849,7 +2550,9 @@ test "runWindowsExe refuses two env entries naming the same key (review finding 
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
-    const res = runWindowsExe(gpa, io, .{ .exe = exe, .env = &.{
+    const real = try realPathAlloc(gpa, io, exe);
+    defer gpa.free(real);
+    const res = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{
         .{ .key = "FOO", .value = "1" },
         .{ .key = "FOO", .value = "2" },
     } });
@@ -2865,11 +2568,16 @@ test "runWindowsExe refuses a relative exe outright (review finding 10's floor)"
     try testing.expectError(error.ExeNotAbsolute, res);
 }
 
-test "runWindowsExe identifies a shell interpreter by its REAL target, not a symlink's own name (review finding 10)" {
-    // Before the fix, the basename check ran on the LITERAL path given ("tool.exe", never a
-    // refused shell name) even though `hasMzHeader` already follows the symlink to read the real
-    // `cmd.exe`'s own bytes -- exactly the bypass finding 10 describes (`fs_cp` a real interpreter
-    // to a new name, or -- as here -- point a symlink at one).
+test "runWindowsExe checks the allowlist against a symlink's REAL target, never its own path (review finding 10's shape, now for the allowlist)" {
+    // Before the deny-list inversion, the basename check ran on the LITERAL path given ("tool.exe",
+    // never a refused shell name) even though `hasMzHeader` already follows the symlink to read the
+    // real `cmd.exe`'s own bytes -- exactly the bypass finding 10 describes (`fs_cp` a real
+    // interpreter to a new name, or -- as here -- point a symlink at one). The allowlist inherits the
+    // same fix for free (`real_exe` is what both `hasMzHeader` and the allowlist compare against),
+    // but the shape is worth a paired proof of its own: a symlink to something NOT allowlisted is
+    // refused by its real target, and a symlink to something that IS allowlisted (by that same real
+    // target, never the symlink's own path) launches -- a negative-only proof would not show the
+    // allowlist actually admits anything (docs/debugging.md rule 5).
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2884,263 +2592,77 @@ test "runWindowsExe identifies a shell interpreter by its REAL target, not a sym
     defer gpa.free(link_path);
     try Io.Dir.symLinkAbsolute(io, real_cmd, link_path, .{});
 
-    const res = runWindowsExe(gpa, io, .{ .exe = link_path });
-    try testing.expectError(error.ShellInterpreterRefused, res);
+    // Negative: the symlink's OWN path is what a caller-supplied allowlist entry naming it (rather
+    // than its real target) would be -- proving the check follows the symlink rather than accepting
+    // a match on the literal path given.
+    try testing.expectError(error.ExeNotAllowlisted, runWindowsExe(gpa, io, .{ .exe = link_path, .allowlist = &.{link_path} }));
+    // Positive: the symlink's REAL target, allowlisted, admits it through the symlink.
+    const exe = realWindowsExe(io) orelse return error.SkipZigTest;
+    const link2 = try std.fs.path.join(gpa, &.{ dir_path, "whoami-link.exe" });
+    defer gpa.free(link2);
+    try Io.Dir.symLinkAbsolute(io, exe, link2, .{});
+    const real_exe = try realPathAlloc(gpa, io, exe);
+    defer gpa.free(real_exe);
+    const res = try runWindowsExe(gpa, io, .{ .exe = link2, .allowlist = &.{real_exe}, .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } } });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    defer gpa.free(res.env_passed);
+    try testing.expect(res.term != null);
+    try testing.expect(!res.timed_out);
 }
 
-// ── PE version-resource identification tests (01M2JJYDS) ─────────────────────────────────────────
+// ── allowlist tests: the named bypasses the OLD deny-list missed, and a straight copy under a
+// neutral name (01M2VMXA1N, carrier 01M2JQYN8) ────────────────────────────────────────────────────
+//
+// The old `shell_interpreters` deny-list carried exactly five names (`powershell.exe`, `pwsh.exe`,
+// `cmd.exe`, `wsl.exe`, `bash.exe`). None of `forfiles.exe`, `mshta.exe` or Git-for-Windows `sh.exe`
+// was ever in it, so `exe_run` would have launched any of them outright -- each is a real,
+// off-the-shelf Windows program that reaches a shell with a command argument one hop away
+// (`forfiles /c "cmd /c ..."`, `mshta vbscript:...`, `sh.exe -c ...`). These tests run the REAL
+// binaries (skipped individually when a given one is not present on this host) through the NEW
+// allowlist gate and show each is refused -- not because of what it is named, but purely for not
+// being on the allowlist, which is the whole point of the inversion: no bypass list to keep pace
+// with, because nothing is admitted without being named first.
 
-fn appendU16Le(list: *std.ArrayList(u8), gpa: Allocator, v: u16) !void {
-    var buf: [2]u8 = undefined;
-    std.mem.writeInt(u16, &buf, v, .little);
-    try list.appendSlice(gpa, &buf);
+fn realForfilesExe(io: Io) ?[]const u8 {
+    const p = "/mnt/c/Windows/System32/forfiles.exe";
+    Io.Dir.accessAbsolute(io, p, .{}) catch return null;
+    return p;
 }
 
-fn appendU32Le(list: *std.ArrayList(u8), gpa: Allocator, v: u32) !void {
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, v, .little);
-    try list.appendSlice(gpa, &buf);
+fn realMshtaExe(io: Io) ?[]const u8 {
+    const p = "/mnt/c/Windows/System32/mshta.exe";
+    Io.Dir.accessAbsolute(io, p, .{}) catch return null;
+    return p;
 }
 
-fn appendUtf16Key(list: *std.ArrayList(u8), gpa: Allocator, key: []const u8) !void {
-    for (key) |c| try appendU16Le(list, gpa, c);
-    try appendU16Le(list, gpa, 0);
-    while (list.items.len % 4 != 0) try list.append(gpa, 0);
+fn realGitBashShExe(io: Io) ?[]const u8 {
+    const p = "/mnt/c/Program Files/Git/bin/sh.exe";
+    Io.Dir.accessAbsolute(io, p, .{}) catch return null;
+    return p;
 }
 
-/// Builds one VS_VERSIONINFO-family block: the wLength/wValueLength/wType header, a
-/// NUL-terminated UTF-16LE key padded to 4 bytes, then `content` (a value or already-built,
-/// already-aligned nested child blocks). `value_length` is the raw wValueLength field -- bytes for
-/// every container block, words for the leaf String block, matching the real format's own
-/// asymmetric convention.
-fn buildBlock(gpa: Allocator, key: []const u8, w_type: u16, value_length: u16, content: []const u8) ![]u8 {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(gpa);
-    try appendU16Le(&list, gpa, 0); // wLength placeholder, patched below
-    try appendU16Le(&list, gpa, value_length);
-    try appendU16Le(&list, gpa, w_type);
-    try appendUtf16Key(&list, gpa, key);
-    try list.appendSlice(gpa, content);
-    const total: u16 = @intCast(list.items.len);
-    std.mem.writeInt(u16, list.items[0..2], total, .little);
-    return list.toOwnedSlice(gpa);
-}
-
-/// A minimal VS_VERSIONINFO -> StringFileInfo -> one string table -> one String("OriginalFilename")
-/// blob, built bottom-up so each block's own wLength is exact.
-fn buildMinimalVersionInfo(gpa: Allocator, original_filename: []const u8) ![]u8 {
-    var value: std.ArrayList(u8) = .empty;
-    defer value.deinit(gpa);
-    for (original_filename) |c| try appendU16Le(&value, gpa, c);
-    try appendU16Le(&value, gpa, 0); // NUL terminator, included in the word count below
-    const value_words: u16 = @intCast(value.items.len / 2);
-
-    const string_block = try buildBlock(gpa, "OriginalFilename", 1, value_words, value.items);
-    defer gpa.free(string_block);
-    const table = try buildBlock(gpa, "040904B0", 0, 0, string_block);
-    defer gpa.free(table);
-    const sfi = try buildBlock(gpa, "StringFileInfo", 1, 0, table);
-    defer gpa.free(sfi);
-    return buildBlock(gpa, "VS_VERSION_INFO", 0, 0, sfi);
-}
-
-/// A syntactically minimal PE (DOS header, PE32 COFF+optional header carrying just the resource
-/// data directory, one ".rsrc" section) whose RT_VERSION resource is `buildMinimalVersionInfo`'s
-/// blob -- enough for `peOriginalFilename` to walk end to end without touching real Windows bytes.
-fn buildMinimalPeWithVersionResource(gpa: Allocator, original_filename: []const u8) ![]u8 {
-    const vinfo = try buildMinimalVersionInfo(gpa, original_filename);
-    defer gpa.free(vinfo);
-
-    // Resource-tree layout, offsets relative to the start of the (single) resource section:
-    const type_dir_off: u32 = 0; // Type directory: RT_VERSION -> Name directory
-    const name_dir_off: u32 = 24; // Name directory: id 1 -> Language directory
-    const lang_dir_off: u32 = 48; // Language directory: id 0x409 -> the leaf data entry
-    const data_entry_off: u32 = 72; // IMAGE_RESOURCE_DATA_ENTRY -> the vinfo blob (by RVA)
-    const vinfo_off: u32 = 88;
-    const rsrc_rva: u32 = 0x2000;
-    _ = type_dir_off;
-
-    var rsrc: std.ArrayList(u8) = .empty;
-    defer rsrc.deinit(gpa);
-
-    // Type directory: one ID entry (RT_VERSION) pointing at the Name directory (subdir bit set).
-    // Header: Characteristics(4), TimeDateStamp(4), MajorVersion(2), MinorVersion(2),
-    // NumberOfNamedEntries(2), NumberOfIdEntries(2) -- 16 bytes before the entries start.
-    try appendU32Le(&rsrc, gpa, 0);
-    try appendU32Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0); // NumberOfNamedEntries
-    try appendU16Le(&rsrc, gpa, 1); // NumberOfIdEntries
-    try appendU32Le(&rsrc, gpa, rt_version);
-    try appendU32Le(&rsrc, gpa, 0x8000_0000 | name_dir_off);
-
-    // Name directory: one ID entry (id 1) pointing at the Language directory.
-    try appendU32Le(&rsrc, gpa, 0);
-    try appendU32Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 1);
-    try appendU32Le(&rsrc, gpa, 1);
-    try appendU32Le(&rsrc, gpa, 0x8000_0000 | lang_dir_off);
-
-    // Language directory: one ID entry (id 0x409) pointing at the leaf data entry (no subdir bit).
-    try appendU32Le(&rsrc, gpa, 0);
-    try appendU32Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 0);
-    try appendU16Le(&rsrc, gpa, 1);
-    try appendU32Le(&rsrc, gpa, 0x409);
-    try appendU32Le(&rsrc, gpa, data_entry_off);
-
-    // Data entry: OffsetToData is a genuine RVA (rsrc_rva + the blob's local offset).
-    try appendU32Le(&rsrc, gpa, rsrc_rva + vinfo_off);
-    try appendU32Le(&rsrc, gpa, @intCast(vinfo.len));
-    try appendU32Le(&rsrc, gpa, 0);
-    try appendU32Le(&rsrc, gpa, 0);
-
-    try rsrc.appendSlice(gpa, vinfo);
-
-    var pe: std.ArrayList(u8) = .empty;
-    defer pe.deinit(gpa);
-
-    try pe.appendNTimes(gpa, 0, 64); // DOS header
-    pe.items[0] = 'M';
-    pe.items[1] = 'Z';
-    const e_lfanew: u32 = 64;
-    std.mem.writeInt(u32, pe.items[0x3C..][0..4], e_lfanew, .little);
-
-    try pe.appendSlice(gpa, "PE\x00\x00");
-    try appendU16Le(&pe, gpa, 0x8664); // Machine (unchecked by the parser)
-    try appendU16Le(&pe, gpa, 1); // NumberOfSections
-    try appendU32Le(&pe, gpa, 0); // TimeDateStamp
-    try appendU32Le(&pe, gpa, 0); // PointerToSymbolTable
-    try appendU32Le(&pe, gpa, 0); // NumberOfSymbols
-    const size_of_optional_header: u16 = 120; // PE32 data-dir start (96) + 3 dir entries (24)
-    try appendU16Le(&pe, gpa, size_of_optional_header);
-    try appendU16Le(&pe, gpa, 0); // Characteristics
-
-    try appendU16Le(&pe, gpa, 0x10b); // Magic: PE32
-    try pe.appendNTimes(gpa, 0, 94); // rest of standard+windows-specific fields, unread by the parser
-    try appendU32Le(&pe, gpa, 0);
-    try appendU32Le(&pe, gpa, 0); // data directory 0 (Export)
-    try appendU32Le(&pe, gpa, 0);
-    try appendU32Le(&pe, gpa, 0); // data directory 1 (Import)
-    try appendU32Le(&pe, gpa, rsrc_rva);
-    try appendU32Le(&pe, gpa, @intCast(rsrc.items.len)); // data directory 2 (Resource)
-
-    const rsrc_file_off: u32 = @intCast(pe.items.len + 40);
-    try pe.appendSlice(gpa, ".rsrc\x00\x00\x00"); // Name[8]
-    try appendU32Le(&pe, gpa, @intCast(rsrc.items.len)); // VirtualSize
-    try appendU32Le(&pe, gpa, rsrc_rva); // VirtualAddress
-    try appendU32Le(&pe, gpa, @intCast(rsrc.items.len)); // SizeOfRawData
-    try appendU32Le(&pe, gpa, rsrc_file_off); // PointerToRawData
-    try appendU32Le(&pe, gpa, 0); // PointerToRelocations
-    try appendU32Le(&pe, gpa, 0); // PointerToLinenumbers
-    try appendU16Le(&pe, gpa, 0); // NumberOfRelocations
-    try appendU16Le(&pe, gpa, 0); // NumberOfLinenumbers
-    try appendU32Le(&pe, gpa, 0); // Characteristics
-
-    try pe.appendSlice(gpa, rsrc.items);
-    return pe.toOwnedSlice(gpa);
-}
-
-fn writeAndRealPath(gpa: Allocator, io: Io, dir: *Io.Dir, sub_path: []const u8, data: []const u8) ![]u8 {
-    try dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
-    const dir_path = try dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    return std.fs.path.join(gpa, &.{ dir_path, sub_path });
-}
-
-test "isShellInterpreterOriginalFilename matches case-insensitively, across a .MUI suffix, and without .exe" {
-    try testing.expect(isShellInterpreterOriginalFilename("CMD.EXE"));
-    try testing.expect(isShellInterpreterOriginalFilename("cmd.exe"));
-    try testing.expect(isShellInterpreterOriginalFilename("cmd.exe.MUI"));
-    try testing.expect(isShellInterpreterOriginalFilename("PowerShell"));
-    try testing.expect(!isShellInterpreterOriginalFilename("whoami.exe"));
-    try testing.expect(!isShellInterpreterOriginalFilename("enixnet.exe"));
-}
-
-test "peOriginalFilename reads OriginalFilename from a hand-built minimal version resource" {
+test "runWindowsExe refuses forfiles.exe, mshta.exe and Git-for-Windows sh.exe -- none was ever in the old deny-list, and none is on the allowlist either" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const pe_bytes = try buildMinimalPeWithVersionResource(gpa, "CMD.EXE");
-    defer gpa.free(pe_bytes);
-    const path = try writeAndRealPath(gpa, io, &tmp.dir, "tool.exe", pe_bytes);
-    defer gpa.free(path);
-
-    const name = (try peOriginalFilename(gpa, io, path)) orelse return error.TestUnexpectedNull;
-    defer gpa.free(name);
-    try testing.expectEqualStrings("CMD.EXE", name);
-}
-
-test "runWindowsExe refuses a hand-built PE whose OriginalFilename is CMD.EXE, whatever it's named on disk" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const pe_bytes = try buildMinimalPeWithVersionResource(gpa, "CMD.EXE");
-    defer gpa.free(pe_bytes);
-    const path = try writeAndRealPath(gpa, io, &tmp.dir, "totally_not_cmd.exe", pe_bytes);
-    defer gpa.free(path);
-
-    const res = runWindowsExe(gpa, io, .{ .exe = path });
-    try testing.expectError(error.ShellInterpreterRefused, res);
-}
-
-test "peOriginalFilename: truncated and garbage PEs never panic and yield no version info" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const full = try buildMinimalPeWithVersionResource(gpa, "CMD.EXE");
-    defer gpa.free(full);
-
-    // Cut at every header/structure boundary this parser reads through, plus a scan over every
-    // single byte length near the start (where DOS/COFF/optional-header offsets live) and a
-    // handful of larger cuts through the section table and resource tree.
-    var cutpoints: std.ArrayList(usize) = .empty;
-    defer cutpoints.deinit(gpa);
-    var b: usize = 0;
-    while (b <= 256 and b <= full.len) : (b += 1) try cutpoints.append(gpa, b);
-    var c: usize = 256;
-    while (c < full.len) : (c += 7) try cutpoints.append(gpa, c);
-
-    for (cutpoints.items) |cut| {
-        const path = try writeAndRealPath(gpa, io, &tmp.dir, "cut.exe", full[0..cut]);
-        defer gpa.free(path);
-        const result = try peOriginalFilename(gpa, io, path);
-        if (result) |name| gpa.free(name); // only the untruncated file may legitimately succeed
+    const candidates = [_]struct { name: []const u8, path_fn: *const fn (Io) ?[]const u8 }{
+        .{ .name = "forfiles.exe", .path_fn = realForfilesExe },
+        .{ .name = "mshta.exe", .path_fn = realMshtaExe },
+        .{ .name = "git-bash sh.exe", .path_fn = realGitBashShExe },
+    };
+    var exercised: usize = 0;
+    for (candidates) |c| {
+        const path = c.path_fn(io) orelse continue;
+        exercised += 1;
+        const res = runWindowsExe(gpa, io, .{ .exe = path });
+        testing.expectError(error.ExeNotAllowlisted, res) catch |e| {
+            std.debug.print("{s} ({s}) was not refused as ExeNotAllowlisted\n", .{ c.name, path });
+            return e;
+        };
     }
-
-    // Pure garbage of assorted small lengths: never a valid MZ/PE, so always "no version info".
-    const garbage_lens = [_]usize{ 0, 1, 2, 3, 63, 64, 65, 100, 1000 };
-    for (garbage_lens) |len| {
-        const bytes = try gpa.alloc(u8, len);
-        defer gpa.free(bytes);
-        @memset(bytes, 0xFF);
-        const path = try writeAndRealPath(gpa, io, &tmp.dir, "garbage.exe", bytes);
-        defer gpa.free(path);
-        try testing.expectEqual(@as(?[]u8, null), try peOriginalFilename(gpa, io, path));
-    }
-
-    // A garbage RT_VERSION resource directory (starts as if it were MZ/PE-shaped up through a
-    // fake data directory, but the "resource section" bytes are just noise) must not panic either.
-    var mutated = try gpa.dupe(u8, full);
-    defer gpa.free(mutated);
-    // Corrupt the resource tree itself (well past the PE/section headers) with a fixed pattern.
-    if (mutated.len > 200) @memset(mutated[200..], 0xAA);
-    const mutated_path = try writeAndRealPath(gpa, io, &tmp.dir, "mutated.exe", mutated);
-    defer gpa.free(mutated_path);
-    const mutated_result = try peOriginalFilename(gpa, io, mutated_path);
-    if (mutated_result) |name| gpa.free(name);
+    // A test that skips every candidate silently proves nothing (docs/debugging.md rule 5) -- this
+    // host is WSL with real System32 access, so at least forfiles.exe and mshta.exe are expected.
+    if (exercised == 0) return error.SkipZigTest;
 }
 
 fn realCmdExe(io: Io) ?[]const u8 {
@@ -3155,11 +2677,16 @@ fn realPowershellExe(io: Io) ?[]const u8 {
     return p;
 }
 
-test "real cmd.exe copy is refused and real whoami.exe copy is allowed, by OriginalFilename alone (01M2JJYDS)" {
+test "runWindowsExe refuses a straight byte-copy of real cmd.exe/powershell.exe under a neutral name -- no metadata read needed, because it is simply not on the allowlist" {
+    // Under the old deny-list this needed the PE `OriginalFilename` version-resource read (review
+    // finding 10's remainder, 01M2JJYDS): a byte-copy under a neutral name defeats a basename check,
+    // and the deny-list's own structural flaw was that a byte-patched `OriginalFilename` defeats that
+    // metadata read too (RULED 01M2VMXA1N). The allowlist needs neither: a copy is refused for the
+    // same reason ANY unlisted program is, whatever its bytes claim about themselves.
     const gpa = testing.allocator;
     const io = testing.io;
     const cmd_src = realCmdExe(io) orelse return error.SkipZigTest;
-    const whoami_src = realWindowsExe(io) orelse return error.SkipZigTest;
+    const ps_src = realPowershellExe(io) orelse return error.SkipZigTest;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3167,56 +2694,24 @@ test "real cmd.exe copy is refused and real whoami.exe copy is allowed, by Origi
     defer gpa.free(dir_path);
     const cmd_copy = try std.fs.path.join(gpa, &.{ dir_path, "neutral_one.exe" });
     defer gpa.free(cmd_copy);
-    const whoami_copy = try std.fs.path.join(gpa, &.{ dir_path, "neutral_two.exe" });
-    defer gpa.free(whoami_copy);
-
-    // A byte copy under a neutral name -- never renamed via a symlink, so the basename check
-    // alone (review finding 10's floor) cannot see through it; only OriginalFilename can.
-    try Io.Dir.copyFileAbsolute(cmd_src, cmd_copy, io, .{ .replace = true });
-    try Io.Dir.copyFileAbsolute(whoami_src, whoami_copy, io, .{ .replace = true });
-
-    const cmd_name = (try peOriginalFilename(gpa, io, cmd_copy)) orelse return error.TestUnexpectedNull;
-    defer gpa.free(cmd_name);
-    const whoami_name = (try peOriginalFilename(gpa, io, whoami_copy)) orelse return error.TestUnexpectedNull;
-    defer gpa.free(whoami_name);
-
-    std.debug.print("cmd.exe OriginalFilename: \"{s}\"\nwhoami.exe OriginalFilename: \"{s}\"\n", .{ cmd_name, whoami_name });
-
-    try testing.expect(isShellInterpreterOriginalFilename(cmd_name));
-    try testing.expect(!isShellInterpreterOriginalFilename(whoami_name));
-
-    const cmd_res = runWindowsExe(gpa, io, .{ .exe = cmd_copy });
-    try testing.expectError(error.ShellInterpreterRefused, cmd_res);
-}
-
-test "real powershell.exe copy under a neutral name is refused by OriginalFilename (01M2JJYDS)" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const ps_src = realPowershellExe(io) orelse return error.SkipZigTest;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const ps_copy = try std.fs.path.join(gpa, &.{ dir_path, "neutral_three.exe" });
+    const ps_copy = try std.fs.path.join(gpa, &.{ dir_path, "neutral_two.exe" });
     defer gpa.free(ps_copy);
+
+    try Io.Dir.copyFileAbsolute(cmd_src, cmd_copy, io, .{ .replace = true });
     try Io.Dir.copyFileAbsolute(ps_src, ps_copy, io, .{ .replace = true });
 
-    const ps_name = (try peOriginalFilename(gpa, io, ps_copy)) orelse return error.TestUnexpectedNull;
-    defer gpa.free(ps_name);
-    std.debug.print("powershell.exe OriginalFilename: \"{s}\"\n", .{ps_name});
-    try testing.expect(isShellInterpreterOriginalFilename(ps_name));
-
-    const res = runWindowsExe(gpa, io, .{ .exe = ps_copy });
-    try testing.expectError(error.ShellInterpreterRefused, res);
+    try testing.expectError(error.ExeNotAllowlisted, runWindowsExe(gpa, io, .{ .exe = cmd_copy }));
+    try testing.expectError(error.ExeNotAllowlisted, runWindowsExe(gpa, io, .{ .exe = ps_copy }));
 }
 
 test "runWindowsExe runs a real Windows PE directly through WSL interop and captures its stdout" {
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, exe);
+    defer gpa.free(real);
 
-    const res = try runWindowsExe(gpa, io, .{ .exe = exe, .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } } });
+    const res = try runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } } });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     defer gpa.free(res.env_passed);
@@ -3229,10 +2724,13 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
     const gpa = testing.allocator;
     const io = testing.io;
     Io.Dir.accessAbsolute(io, "/mnt/c/Windows/System32/PING.EXE", .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, "/mnt/c/Windows/System32/PING.EXE");
+    defer gpa.free(real);
 
     const start = Io.Timestamp.now(io, .awake);
     const res = try runWindowsExe(gpa, io, .{
         .exe = "/mnt/c/Windows/System32/PING.EXE",
+        .allowlist = &.{real},
         .args = &.{ .{ .text = "-n" }, .{ .text = "30" }, .{ .text = "127.0.0.1" } },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
     });
@@ -3258,6 +2756,8 @@ test "runWindowsExe: an already-requested cancellation ends the call almost imme
     const gpa = testing.allocator;
     const io = testing.io;
     Io.Dir.accessAbsolute(io, "/mnt/c/Windows/System32/PING.EXE", .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, "/mnt/c/Windows/System32/PING.EXE");
+    defer gpa.free(real);
 
     var flag = std.atomic.Value(bool).init(true); // already requested before the call ever starts
     const Ctx = struct {
@@ -3270,6 +2770,7 @@ test "runWindowsExe: an already-requested cancellation ends the call almost imme
     const start = Io.Timestamp.now(io, .awake);
     const res = try runWindowsExe(gpa, io, .{
         .exe = "/mnt/c/Windows/System32/PING.EXE",
+        .allowlist = &.{real},
         .args = &.{ .{ .text = "-n" }, .{ .text = "30" }, .{ .text = "127.0.0.1" } },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }, // generous: cancellation must cut this way short
         .cancel = .{ .ctx = &flag, .isRequested = Ctx.check },
