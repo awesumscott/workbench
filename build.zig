@@ -286,6 +286,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "mcp", .module = mcp },
             .{ .name = "proc", .module = proc },
+            .{ .name = "config", .module = config },
         },
     });
     const exe_tools_test = b.addTest(.{ .root_module = exe_tools });

@@ -274,6 +274,11 @@ wrong tree).
   - `scratch`: work-tree-relative scratch directories (Enix: `.claude/tmp-agent`, `zig-out`). An entry is
     judged on its normalized form: one that is absolute, contains `..`, or names the tree top itself
     (`""`, `.`, `./`) is refused, since it would make the whole work tree a scratch root.
+  - `exe`: work-tree-relative executables `exe_run` may launch (RULED 01M2VMXA1N, 2026-09-20: an
+    allowlist, not a deny-list -- see "exe_run" below). Same well-formedness rule as `scratch` (an
+    entry names one file the way a scratch entry names one directory), and the same two-layer shape:
+    unioned with the host config's absolute `exe` entries below, each resolved through symlinks before
+    it is compared against the launched program's own real path.
   - `scope.subagent_main_checkout_writes`: `allow` (the default) or `deny` (below, "Scope").
 - **Discovery walks up from the call's explicit path, never from cwd, and stops at the first work tree
   top level.** From `root` (or from an fs target's deepest existing ancestor), the server walks up to the
@@ -284,9 +289,10 @@ wrong tree).
   same way trk bounds its own discovery at a worktree boundary.
 - **Host facts live in one user file, `~/.config/workbench/config.json`**: absolute scratch roots with
   the glob segments `design.md` defines (the harness scratchpad, `/tmp/claude-*/*/*/scratchpad`, and a
-  host cache such as `~/.cache/enix`). A host path cannot live in a project file, because an fs call on
-  `~/.cache/enix/…` has no enclosing work tree to discover it from. It is a cross-project artifact, so
-  claude-harness versions it.
+  host cache such as `~/.cache/enix`), and absolute `exe` entries (`exe_run`'s allowlist, unioned with
+  any enclosing work tree's project-level ones). A host path cannot live in a project file, because an
+  fs call on `~/.cache/enix/…` has no enclosing work tree to discover it from. It is a cross-project
+  artifact, so claude-harness versions it.
 - **Read on every call; strict on every read.** No restart is needed after an edit. An absent file means
   no project facts; a present file that is not valid JSON, has an unknown key, or has a value of the wrong
   shape is a hard error naming the file and the key, because a typo'd `remote` for `remotes` silently
@@ -543,9 +549,17 @@ argument or `env` entry key outside the schema is refused, never ignored.
   translated: interop carries the Linux working directory the child is started in over to the Windows
   process.
 - **Refused:** `exe` that is not a PE (no `MZ` header), since a Linux binary through this tool is a generic
-  command runner; a host without WSL interop; and (ruled, 01M2HQBJW question 3) an `exe`
-  whose basename is `powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe` or `bash.exe`, because a shell
-  with a command argument is the rejected generic command tool one interop hop away.
+  command runner; a host without WSL interop; and (RULED 01M2VMXA1N, 2026-09-20, inverting the deny-list
+  ruled at 01M2HQBJW question 3) an `exe` whose REAL resolved path is not on the configured allowlist
+  (`exe`/`config.exeAllowlistFor`, above). The deny-list this replaced named five shell-interpreter
+  basenames (`powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe`, `bash.exe`) plus their embedded PE
+  `OriginalFilename`, and was retired as unrepairable: `forfiles.exe`, `mshta.exe` and Git-for-Windows
+  `sh.exe` each reach a shell with a command argument without ever naming one, and a byte-patched copy
+  of a real interpreter defeats identity-by-metadata itself, so no length of deny-list closes either
+  hole. The allowlist launches only a program the config explicitly names, checked against its real
+  path (a rename, a symlink, or patched metadata cannot launder an unlisted program past it), which
+  makes "no shell interpreter is expressible" true by construction rather than by keeping pace with
+  new bypasses.
 - **Bounded like every other verb.** At `timeout_s` the server terminates the interop child and reports
   `timed_out`; the bound covers the wait for the child's exit after its output closes too, since a PE
   can close its stdio and keep running. Terminating the WSL-side interop process ends the Windows
@@ -896,8 +910,14 @@ option was steelmanned. Recorded: what died, what changed, what survived.
 - **The tool table is the single source** of schema, help text, annotations and scope; the hook asks the
   binary. `edt`'s tools derive from `edt.verb_table`, differing only in the two declared ways.
 - **`edt`'s strictness contract is unchanged by its MCP front end.**
-- **No force push, no pattern kill, no shell interpreter string, and no destructive git verb is
-  expressible.**
+- **No force push, no pattern kill, and no destructive git verb is expressible. `exe_run` launches
+  only a program on its allowlist** (RULED 01M2VMXA1N, 2026-09-20: inverted from a deny-list, which
+  could name a shell interpreter but not exhaust the ways to reach one -- `forfiles /c "cmd /c ..."`,
+  `mshta vbscript:...`, Git-for-Windows `sh.exe -c`, and a byte-patched copy of a real interpreter
+  were all still expressible under it). The allowlist is checked against the exe's REAL resolved path,
+  never its name or embedded PE metadata, so a rename, a symlink, or a byte-patched
+  `OriginalFilename` cannot launder an unlisted program past it -- true by construction, not by
+  keeping a bypass list current.
 - **An install never modifies a running server's file**; it renames, after a self-test, keeping the
   previous binary.
 - **A consumer pins the package by URL and hash, never by path.**

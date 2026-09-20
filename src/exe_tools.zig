@@ -23,10 +23,21 @@
 //! names the field directly; `proc.runWindowsExe`'s own checks are what still catches a bypass
 //! attempt, if this parsing layer ever drifted from them.
 //!
-//! **Interpreter and non-PE refusals live in `proc.runWindowsExe`, not duplicated here**
-//! (`error.NotAWindowsExecutable`, `error.ShellInterpreterRefused`, `error.ExeNotAbsolute` --
-//! review finding 10's floor: realpath + an absolute-`exe` requirement, filed as 01M2JJ2xx's
-//! remainder for the fuller PE version-resource identification).
+//! **Non-PE and allowlist refusals live in `proc.runWindowsExe`, not duplicated here**
+//! (`error.NotAWindowsExecutable`, `error.ExeNotAbsolute` -- review finding 10's floor: realpath + an
+//! absolute-`exe` requirement).
+//!
+//! **The allowlist is resolved HERE, from config, and handed down as already-real-path'd data**
+//! (RULED 01M2VMXA1N, 2026-09-20, carrier 01M2JQYN8): `exe_run` used to refuse a fixed deny-list of
+//! named shell interpreters, which was both incomplete (`forfiles.exe`, `mshta.exe`, Git-for-Windows
+//! `sh.exe` were never in it) and structurally unrepairable (a byte-patched PE `OriginalFilename`
+//! defeats identity-by-metadata itself). Inverted: `exeRunHandler` resolves `config.exeAllowlistFor`
+//! (`.workbench.json`'s project-relative `exe` entries, unioned with the host config's absolute
+//! ones -- the same two-layer shape `scratch.zig` already uses for scratch roots, chosen over a new
+//! config shape per `known-shape-first.md`) against the caller's raw `exe` path, and passes the
+//! resolved, already-realpath'd list to `proc.runWindowsExe` as `allowlist`; `proc.runWindowsExe`
+//! itself makes the actual check, against `real_exe`, so a rename/symlink/metadata trick cannot
+//! launder an unlisted binary past it. Empty (no config anywhere) is default-deny.
 //!
 //! **Terminating the WSL-side interop child DOES end the Windows process** -- measured live
 //! 2026-09-15 against a real, long-lived `PING.EXE -n 30 127.0.0.1`: `tasklist.exe` showed it
@@ -51,6 +62,13 @@ const Io = std.Io;
 const Value = std.json.Value;
 const mcp = @import("mcp");
 const proc = @import("proc");
+const config = @import("config");
+
+/// The caller's `$HOME`, absolute -- the same seam `scratch_tools.zig`'s own `home_dir` is
+/// (`workbench_main.zig`'s `main` sets it once from the real environment; every test here instead
+/// points it at a `testing.tmpDir` fixture, so no test run ever resolves against the real
+/// `~/.config/workbench/config.json`).
+pub var home_dir: []const u8 = "";
 
 /// `docs/server.md`: "every `timeout_s` is required, and is capped at 900 s, the measured
 /// survivable stdio call (01M2GTT47)".
@@ -290,6 +308,13 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
         .ok => |p| p,
     };
 
+    // RULED 01M2VMXA1N: the allowlist is config, resolved fresh on every call (docs/server.md's "no
+    // restart needed after an edit" rule, the same one `config.scratchRootsFor` already follows) --
+    // never a caller-facing parameter, exactly as `scratch.zig`'s scratch roots are config, not an
+    // argument, so an unlisted `exe` cannot be walked around by simply asking for it differently.
+    const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home_dir) catch return mcp.Outcome.err("exe_run: could not read config");
+    defer config.freeExeAllowlist(gpa, allowlist);
+
     const start = Io.Timestamp.now(io, .awake);
     const timeout_ms: i64 = @intFromFloat(@round(pa.timeout_s * 1000.0));
     const result = proc.runWindowsExe(gpa, io, .{
@@ -297,6 +322,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
         .args = pa.args,
         .cwd = pa.cwd,
         .env = pa.env,
+        .allowlist = allowlist,
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         .stdout_limit = .limited(pa.stdout_max_bytes),
         .stderr_limit = .limited(pa.stdout_max_bytes),
@@ -305,7 +331,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
         error.OutOfMemory => return mcp.Outcome.err("oom"),
         error.ExeNotAbsolute => return mcp.Outcome.err("exe must be an absolute path"),
         error.NotAWindowsExecutable => return mcp.Outcome.err("exe is not a Windows executable (no MZ header)"),
-        error.ShellInterpreterRefused => return mcp.Outcome.err("exe is a shell interpreter -- exe_run refuses a generic command runner one interop hop away"),
+        error.ExeNotAllowlisted => return mcp.Outcome.err("exe is not on the configured allowlist -- exe_run launches only a program the config explicitly names"),
         error.EnvKeyWslenvReserved => return mcp.Outcome.err("WSLENV is reserved"),
         error.EnvKeyInvalid => return mcp.Outcome.err("an env key is empty or contains '=', ':', '/', or NUL"),
         error.EnvKeyDuplicate => return mcp.Outcome.err("two env entries name the same key"),
@@ -479,10 +505,48 @@ fn realWindowsExe(io: Io) ?[]const u8 {
     return p;
 }
 
+/// A fixture `$HOME` whose `~/.config/workbench/config.json` allowlists exactly `entries` (absolute
+/// paths) for `exe_run` -- the same host-config shape `scratch.zig`'s own `setupTestEnv` uses for
+/// scratch roots (`config.zig`, "Config"). Every test that drives the handler needs SOME absolute
+/// `home_dir` even when it does not care about the allowlist result: `config.exeAllowlistFor` asserts
+/// its `home_abs` is absolute, so a test that left `home_dir` at its zero-value `""` would trip that
+/// assert rather than exercise anything. Caller sets `home_dir` to the returned `home`, restores it,
+/// frees `home`, and `cleanup()`s the returned tmp dir.
+fn allowlistHome(gpa: Allocator, io: Io, entries: []const []const u8) !struct { tmp: std.testing.TmpDir, home: []const u8 } {
+    var tmp = testing.tmpDir(.{});
+    errdefer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const home = try gpa.dupe(u8, buf[0..n]);
+    errdefer gpa.free(home);
+    try tmp.dir.createDirPath(io, ".config/workbench");
+
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try list.appendSlice(gpa, "{\"exe\": [");
+    for (entries, 0..) |e, i| {
+        if (i != 0) try list.appendSlice(gpa, ", ");
+        try list.appendSlice(gpa, "\"");
+        try list.appendSlice(gpa, e);
+        try list.appendSlice(gpa, "\"");
+    }
+    try list.appendSlice(gpa, "]}");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = list.items });
+
+    return .{ .tmp = tmp, .home = home };
+}
+
 test "exe_run end-to-end: runs a real Windows PE through the handler and returns valid JSON" {
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
+
+    var fx = try allowlistHome(gpa, io, &.{exe});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    const saved_home = home_dir;
+    home_dir = fx.home;
+    defer home_dir = saved_home;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -537,6 +601,13 @@ test "01M2JST7B: exe_run's code-page stdout is a lossy JSON string; UTF-8 output
 test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, never a crash" {
     const gpa = testing.allocator;
     const io = testing.io;
+    var fx = try allowlistHome(gpa, io, &.{});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    const saved_home = home_dir;
+    home_dir = fx.home;
+    defer home_dir = saved_home;
+
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -560,9 +631,16 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     try testing.expect(out.items.len > 0);
 }
 
-test "exe_run: refuses a shell-interpreter exe" {
+test "exe_run: refuses an exe that is not on the allowlist, whatever it is named -- RULED 01M2VMXA1N inverted the old shell-interpreter deny-list to this" {
     const gpa = testing.allocator;
     const io = testing.io;
+    var fx = try allowlistHome(gpa, io, &.{});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    const saved_home = home_dir;
+    home_dir = fx.home;
+    defer home_dir = saved_home;
+
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -583,6 +661,7 @@ test "exe_run: refuses a shell-interpreter exe" {
     defer out.deinit(gpa);
     const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
+    try testing.expect(std.mem.indexOf(u8, out.items, "not on the configured allowlist") != null);
 }
 
 test "exe_run: bounded with timed_out, and the underlying Windows process is confirmed gone (measured, not assumed)" {
@@ -608,6 +687,15 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     }
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const exe = try std.fs.path.join(arena, &.{ dir_path, name });
+
+    // The generated copy's path is known only now, at runtime -- a SEPARATE fixture home allowlists
+    // exactly it (the ping-copy's own tmpDir is unrelated to this one and holds no config of its own).
+    var fx = try allowlistHome(gpa, io, &.{exe});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    const saved_home = home_dir;
+    home_dir = fx.home;
+    defer home_dir = saved_home;
 
     const json_text = try std.fmt.allocPrint(arena, "{{\"exe\": \"{s}\", \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{exe});
     const args_json = try parseObj(arena, json_text);
