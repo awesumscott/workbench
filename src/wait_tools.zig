@@ -3,7 +3,32 @@
 //! The `wait` tool family (`docs/server.md`): one tool, `wait(condition, timeout_s)`, blocking
 //! until a typed condition holds or the bound passes. Conditions: `process_exits` (via `proc`'s
 //! pidfd primitives -- pid reuse cannot fake it), `file_exists`, `file_line` (using `edt`'s own
-//! regex subset, never a second matcher), and `any_of` (any of the first three).
+//! regex subset, never a second matcher), `http_ok` (`01M31E28Y`), and `any_of` (any of the above).
+//!
+//! **`http_ok` retires the `:48` curl-poll-loop DELEGATE row**
+//! (`docs/audits/2026-09-14-orchestrator-bash/README.md`'s 2026-09-21 amendment): every sampled
+//! instance was `for i in ...; do curl -s --max-time 2 <local url> >/dev/null && break; sleep 1;
+//! done`. Per `known-shape-first.md` this is ONE MORE MEMBER of the condition union already here,
+//! never a second wait mechanism: same `Cond`/`buildCond`/`evalOnce` shape, same `any_of`
+//! composability, same `Observed`/`WaitResult` result envelope. It is intentionally narrow relative
+//! to a general HTTP client: the host must be a LITERAL IPv4 address (no DNS -- the measured calls
+//! were always `127.0.0.1`, and DNS resolution has its own unbounded-time failure mode this
+//! condition's tight poll cadence must not inherit) and the scheme must be `http` (no TLS -- zero
+//! measured need for certificate handling on a local health check). Each attempt is a raw,
+//! hand-rolled HTTP/1.0 GET over `connect`+`poll`+`read` (never `std.http.Client`, whose own
+//! `connectTcpOptions` never even reads its `ConnectTcpOptions.timeout` field). The `poll`+`read`
+//! half -- the phase that matters for a health check: a listener that accepted but never answers --
+//! is bounded by `budget_ms`, the same way every other condition here regains control. `connect`
+//! itself is NOT given a timeout: this Zig version's threaded `Io` backend `@panic`s on any
+//! non-`.none` connect timeout (measured directly -- every http_ok test crashed the test binary
+//! until this was reverted), a hard crash worse than an unbounded call, so it is never passed one.
+//! This is a real, disclosed gap for an address that is reachable but silently drops the SYN; it
+//! does not reopen "never block forever" for the shape this condition actually targets, since a
+//! literal-IPv4 loopback/local connect either refuses (immediate RST) or succeeds in microseconds.
+//! A connection failure (refused, unreachable, or the read-side bound) is "not yet satisfied" and
+//! keeps polling, exactly matching the sampled curl loops (none passed `-f`/`--fail`, so success
+//! there meant "a response arrived", not "status was 2xx"): `expect_status` omitted means the same
+//! -- any response that completes satisfies it; given, the status must match.
 //!
 //! **A condition that can never become false, or is false-but-satisfied at call time, cannot be
 //! expressed** (docs/server.md): `process_exits` on a pid that does not exist when the call starts
@@ -102,6 +127,20 @@ const max_scan_bytes_per_eval: u64 = 16 << 20;
 /// no newlines cannot grow the carried partial line without bound.
 pub const max_line_bytes: usize = 1 << 20;
 
+/// The bound on ONE `http_ok` attempt's connect, request-write and response-read -- matches the
+/// measured curl invocations' own `--max-time 2`. Also clamped to whatever is left of the whole
+/// `wait` call's deadline (`budget_ms`), so a hanging attempt can overrun this constant only when
+/// less of the deadline than this remains, never past it.
+const http_attempt_timeout_ms: i64 = 2000;
+/// The re-check cadence for an `http_ok` condition with no fd of its own to wait on -- courser than
+/// `poll_interval_ms` (which exists for the inotify-unavailable fallback, a local-filesystem-speed
+/// case): a fresh TCP connect on every tick is a real, if small, cost, and the measured curl loops
+/// themselves polled at 1 Hz.
+const http_poll_interval_ms: i64 = 250;
+/// The most bytes read looking for an HTTP status line -- comfortably more than any real status
+/// line, and small enough that a slow/chunked responder cannot make one attempt hold memory.
+const http_response_buf_bytes: usize = 1024;
+
 // ---- args shapes: tagged unions, so each condition's own required fields are required in its schema
 // docs/server.md's notation is the wire form `mcp` gives a union: `{"file_line": {...}}`, `from:
 // "start" | "end" | {"offset": N}`, `{"any_of": [{"process_exits": {...}}, ...]}`.
@@ -120,7 +159,17 @@ pub const FileLine = struct {
     from: FileLineFrom,
 };
 
-/// `any_of`'s members: "a list of the above" (docs/server.md) -- the three conditions listed BEFORE
+pub const HttpOk = struct {
+    /// e.g. `"http://127.0.0.1:8080/health"`. `host` must be a literal IPv4 address (refused
+    /// otherwise -- this file's module doc comment says why) and the scheme must be `http`.
+    url: []const u8,
+    /// The response's status code must equal this to satisfy the condition. Omitted: any response
+    /// that completes (a status line is received at all) satisfies it -- matching the measured curl
+    /// invocations, none of which passed `-f`/`--fail`.
+    expect_status: ?u16 = null,
+};
+
+/// `any_of`'s members: "a list of the above" (docs/server.md) -- the conditions listed BEFORE
 /// `any_of` in that table, not `any_of` itself, so this type is deliberately non-recursive: a
 /// self-referential `any_of: []const WaitCondition` would make `mcp.schemaFor`'s comptime schema
 /// derivation recurse forever trying to describe its own member type.
@@ -128,6 +177,7 @@ pub const AnyOfMember = union(enum) {
     process_exits: ProcessExits,
     file_exists: FileExists,
     file_line: FileLine,
+    http_ok: HttpOk,
 };
 
 const BaseKind = std.meta.Tag(AnyOfMember);
@@ -136,6 +186,7 @@ pub const WaitCondition = union(enum) {
     process_exits: ProcessExits,
     file_exists: FileExists,
     file_line: FileLine,
+    http_ok: HttpOk,
     any_of: []const AnyOfMember,
 };
 
@@ -156,6 +207,7 @@ pub const Observed = struct {
     process_exited: ?bool = null,
     file_exists: ?bool = null,
     file_line: ?ObservedFileLine = null,
+    http_status: ?u16 = null,
 };
 
 pub const WaitResult = struct {
@@ -177,6 +229,18 @@ pub const WaitResult = struct {
 };
 
 // ---- internal, normalized condition (built once per `wait` call, evaluated many times) -----------
+
+/// `http_ok` only: the URL parsed ONCE in `buildCond`, so `evalOnce` never re-parses it on every
+/// tick. `path`/`host_header` are `gpa`-owned (freed by `Cond.deinit`).
+const HttpTarget = struct {
+    addr: Io.net.IpAddress,
+    /// The request-target line's path (+ `?query` if present), e.g. `"/health"`. Always non-empty
+    /// (defaults to `"/"`).
+    path: []const u8,
+    /// `"<host>:<port>"`, for the request's `Host:` header.
+    host_header: []const u8,
+    expect_status: ?u16,
+};
 
 const Cond = struct {
     kind: BaseKind,
@@ -200,10 +264,17 @@ const Cond = struct {
     /// `file_line` only: the last evaluation stopped at `max_scan_bytes_per_eval` with bytes left.
     backlog: bool = false,
 
+    /// `http_ok` only.
+    http: ?HttpTarget = null,
+
     fn deinit(self: *Cond, gpa: Allocator) void {
         if (self.kind == .process_exits and self.pidfd >= 0) _ = linux.close(self.pidfd);
         if (self.regex) |*r| r.deinit(gpa);
         self.partial.deinit(gpa);
+        if (self.http) |h| {
+            gpa.free(h.path);
+            gpa.free(h.host_header);
+        }
     }
 };
 
@@ -268,6 +339,16 @@ const Watcher = struct {
 
 const BuildResult = union(enum) { ok: Cond, refused: []const u8 };
 
+/// The raw text of a `std.Uri.Component`, whichever variant it parsed as -- correct here because
+/// `http_ok`'s literal-IPv4-only host and its path never contain a byte that would need percent
+/// decoding to compare or send as-is.
+fn componentText(c: std.Uri.Component) []const u8 {
+    return switch (c) {
+        .raw => |r| r,
+        .percent_encoded => |p| p,
+    };
+}
+
 fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !BuildResult {
     switch (member) {
         .process_exits => |pe| {
@@ -317,6 +398,27 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
             const wd = watcher.add(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE);
             return .{ .ok = .{ .kind = .file_line, .path = p, .contains = fl.contains, .regex = compiled, .scan_pos = start_offset, .inode = if (st) |s| s.inode else null, .wd = wd } };
         },
+        .http_ok => |ho| {
+            const uri = std.Uri.parse(ho.url) catch return .{ .refused = "refused: http_ok.url could not be parsed" };
+            if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return .{ .refused = "refused: http_ok only supports http:// (no TLS)" };
+            const host_comp = uri.host orelse return .{ .refused = "refused: http_ok.url has no host" };
+            const host_text = componentText(host_comp);
+            const port = uri.port orelse 80;
+            const addr = Io.net.IpAddress.parseIp4(host_text, port) catch return .{ .refused = "refused: http_ok host must be a literal IPv4 address (e.g. 127.0.0.1) -- DNS names and IPv6 are not supported" };
+
+            const path_text = componentText(uri.path);
+            const query_text = if (uri.query) |q| componentText(q) else null;
+            const request_target = if (query_text) |q|
+                try std.fmt.allocPrint(gpa, "{s}?{s}", .{ if (path_text.len == 0) "/" else path_text, q })
+            else if (path_text.len == 0)
+                try gpa.dupe(u8, "/")
+            else
+                try gpa.dupe(u8, path_text);
+            errdefer gpa.free(request_target);
+            const host_header = try std.fmt.allocPrint(gpa, "{s}:{d}", .{ host_text, port });
+
+            return .{ .ok = .{ .kind = .http_ok, .http = .{ .addr = addr, .path = request_target, .host_header = host_header, .expect_status = ho.expect_status } } };
+        },
     }
 }
 
@@ -324,7 +426,63 @@ const Hit = union(enum) {
     process_exited,
     file_exists,
     file_line: ObservedFileLine,
+    http_ok: u16,
 };
+
+/// The first digit-run after `"HTTP/1.x "` (or `"HTTP/2 "`, though `http_ok` never speaks h2)
+/// -- `null` if `buf` is not a status line at all (an attempt still mid-header, or a non-HTTP
+/// responder). Deliberately tolerant of the minor-version digit count.
+fn parseStatusLine(buf: []const u8) ?u16 {
+    if (!std.mem.startsWith(u8, buf, "HTTP/")) return null;
+    const sp = std.mem.indexOfScalar(u8, buf, ' ') orelse return null;
+    const rest = buf[sp + 1 ..];
+    if (rest.len < 3) return null;
+    return std.fmt.parseInt(u16, rest[0..3], 10) catch null;
+}
+
+/// One `http_ok` attempt: connect, write a minimal HTTP/1.0 GET, and read up to
+/// `http_response_buf_bytes` looking for a status line. The write+poll+read phase is bounded by ONE
+/// absolute deadline built from `@min(http_attempt_timeout_ms, budget_ms)`, so an attempt started
+/// with little of the whole `wait` call's own budget left cannot itself run past it; `connect` is
+/// NOT given that deadline (see this file's module doc comment for why -- this Zig version's `Io`
+/// backend panics on a non-`.none` connect timeout). `null` -- refused, unreachable, timed out, or
+/// an unparseable response -- means "not yet satisfied", the same as a `file_exists` stat failing: a
+/// connection refused while a health endpoint is still starting is the EXPECTED steady state
+/// mid-poll, never an error.
+fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
+    const bound_ms = @min(http_attempt_timeout_ms, @max(budget_ms, 0));
+    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(bound_ms), .clock = .awake } }).toDeadline(io);
+
+    // `ConnectOptions.timeout` is NOT passed here: this Zig version's threaded `Io` backend
+    // (`Io/Threaded.zig`'s `netConnectIpPosix`) @panics -- "TODO implement ... with timeout" -- on
+    // ANY non-`.none` value, crashing the whole server process, not just failing this one call
+    // (measured directly: every http_ok test aborted the test binary until this was reverted to
+    // `.none`). `connect(io, .{ .mode = .stream })` is bounded only by `IpAddress.parseIp4`'s
+    // literal-IPv4-only host: a real TCP handshake to a live local address resolves in microseconds
+    // (a refusal is an immediate RST, no retransmission), so this omission does not reopen the
+    // "never block forever" hazard in practice for the shape this condition targets -- a
+    // firewalled-and-silently-dropping address remains a real, disclosed gap the read-side bound
+    // below does not cover. `poll`+`read`, which DO take a real deadline, bound the phase that
+    // matters for a health check anyway: a listener that accepted but never answers.
+    var addr = target.addr;
+    var stream = addr.connect(io, .{ .mode = .stream }) catch return null;
+    defer stream.close(io);
+
+    var wbuf: [512]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.print("GET {s} HTTP/1.0\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{ target.path, target.host_header }) catch return null;
+    w.interface.flush() catch return null;
+
+    var pfd = [1]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = proc.pollDeadline(io, &pfd, deadline) catch return null;
+    if (ready == 0) return null; // no response within the attempt's bound
+
+    var rbuf: [http_response_buf_bytes]u8 = undefined;
+    const n = std.posix.read(stream.socket.handle, &rbuf) catch return null;
+    if (n == 0) return null;
+
+    return parseStatusLine(rbuf[0..n]);
+}
 
 const zero_timeout: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
 
@@ -342,8 +500,10 @@ fn appendPartial(gpa: Allocator, cond: *Cond, bytes: []const u8) !void {
 
 /// One non-blocking evaluation attempt. `null` means "not yet satisfied" -- the caller's `poll()`
 /// loop tries again once something wakes it (an fd of ITS OWN or another condition's, or the
-/// fixed-interval tick). The call's shared inotify fd is drained by the loop, not here.
-fn evalOnce(gpa: Allocator, io: Io, cond: *Cond) !?Hit {
+/// fixed-interval tick). The call's shared inotify fd is drained by the loop, not here. `budget_ms`
+/// is how much of the WHOLE `wait` call's own deadline is left -- read only by `http_ok`, whose one
+/// attempt must not itself outrun it.
+fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
     switch (cond.kind) {
         .process_exits => {
             if (try proc.pollPidfd(io, cond.pidfd, zero_timeout)) return .process_exited;
@@ -393,6 +553,14 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond) !?Hit {
             cond.backlog = true;
             return null;
         },
+        .http_ok => {
+            const target = &cond.http.?;
+            const status = httpAttempt(io, target, budget_ms) orelse return null;
+            if (target.expect_status) |want| {
+                if (status != want) return null;
+            }
+            return .{ .http_ok = status };
+        },
     }
 }
 
@@ -401,6 +569,7 @@ fn observedFromHit(hit: Hit) Observed {
         .process_exited => .{ .process_exited = true },
         .file_exists => .{ .file_exists = true },
         .file_line => |fl| .{ .file_line = fl },
+        .http_ok => |code| .{ .http_status = code },
     };
 }
 
@@ -452,6 +621,10 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
             single[0] = .{ .file_line = fl };
             break :blk &single;
         },
+        .http_ok => |ho| blk: {
+            single[0] = .{ .http_ok = ho };
+            break :blk &single;
+        },
     };
     for (members) |m| {
         switch (try buildCond(gpa, io, &watcher, m)) {
@@ -472,8 +645,9 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     // Checked once before ever blocking: a condition already true costs nothing and needs no
     // wait mechanism at all ("immediate" -- distinct from "poll", which means a fixed-interval
     // tick actually had to fire).
+    const pre_budget_ms = Io.Timestamp.now(io, .awake).durationTo(deadline_ts).toMilliseconds();
     for (owned) |*e| {
-        if (try evalOnce(gpa, io, &e.cond)) |hit| {
+        if (try evalOnce(gpa, io, &e.cond, pre_budget_ms)) |hit| {
             return .{ .ok = .{
                 .satisfied = true,
                 .which = e.name,
@@ -494,6 +668,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     var poll_len: usize = 0;
     var any_fallback = false;
     var any_watch = false;
+    var any_http = false;
     for (owned, 0..) |*e, i| switch (e.cond.kind) {
         .process_exits => {
             pollfds[poll_len] = .{ .fd = e.cond.pidfd, .events = std.posix.POLL.IN, .revents = 0 };
@@ -505,6 +680,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         } else {
             any_fallback = true;
         },
+        .http_ok => any_http = true,
     };
     if (any_watch) {
         pollfds[poll_len] = .{ .fd = watcher.fd, .events = std.posix.POLL.IN, .revents = 0 };
@@ -530,6 +706,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         } };
         var bound_ms: i64 = remaining_ms;
         if (any_fallback) bound_ms = @min(bound_ms, poll_interval_ms);
+        if (any_http) bound_ms = @min(bound_ms, http_poll_interval_ms);
         if (cancel != null) bound_ms = @min(bound_ms, cancel_check_ms);
         for (owned) |*e| if (e.cond.backlog) {
             bound_ms = 0; // unread bytes are already waiting: re-evaluate without blocking
@@ -554,7 +731,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         }
 
         for (owned, 0..) |*e, i| {
-            if (try evalOnce(gpa, io, &e.cond)) |hit| {
+            if (try evalOnce(gpa, io, &e.cond, remaining_ms)) |hit| {
                 var mode: []const u8 = "poll";
                 switch (e.cond.kind) {
                     .process_exits => for (poll_entry[0..poll_len], 0..) |entry_idx, slot| {
@@ -563,6 +740,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
                     .file_exists, .file_line => if (e.cond.wd >= 0 and std.mem.indexOfScalar(i32, fired_wds.items, e.cond.wd) != null) {
                         mode = "inotify";
                     },
+                    .http_ok => {},
                 }
                 return .{ .ok = .{
                     .satisfied = true,
@@ -937,8 +1115,9 @@ test "wait args on the wire: each condition's own fields are required by the sch
         .{ .tag = "process_exits", .required = &.{"pid"} },
         .{ .tag = "file_exists", .required = &.{"path"} },
         .{ .tag = "file_line", .required = &.{ "path", "from" } },
+        .{ .tag = "http_ok", .required = &.{"url"} },
     };
-    for (wants, forms[0..3]) |want, form| {
+    for (wants, forms[0..4]) |want, form| {
         const payload = form.object.get("properties").?.object.get(want.tag).?.object;
         const req = payload.get("required").?.array.items;
         try testing.expectEqual(want.required.len, req.len);
@@ -949,9 +1128,9 @@ test "wait args on the wire: each condition's own fields are required by the sch
     const refusals = [_]Case{
         .{ .json = "{\"condition\":{\"process_exits\":{}},\"timeout_s\":1}", .err = "condition.process_exits.pid: missing required field" },
         .{ .json = "{\"condition\":{\"file_line\":{\"path\":\"/x\",\"contains\":\"a\"}},\"timeout_s\":1}", .err = "condition.file_line.from: missing required field" },
-        .{ .json = "{\"condition\":{\"kind\":\"file_exists\",\"path\":\"/x\"},\"timeout_s\":1}", .err = "condition: expected exactly one variant key, one of \"process_exits\", \"file_exists\", \"file_line\", \"any_of\", got 2 keys" },
+        .{ .json = "{\"condition\":{\"kind\":\"file_exists\",\"path\":\"/x\"},\"timeout_s\":1}", .err = "condition: expected exactly one variant key, one of \"process_exits\", \"file_exists\", \"file_line\", \"http_ok\", \"any_of\", got 2 keys" },
         .{ .json = "{\"condition\":{\"file_line\":{\"path\":\"/x\",\"contains\":\"a\",\"from\":{\"kind\":\"end\"}}},\"timeout_s\":1}", .err = "condition.file_line.from.kind: unknown variant tag; expected one of \"offset\"" },
-        .{ .json = "{\"condition\":{\"any_of\":[{\"any_of\":[]}]},\"timeout_s\":1}", .err = "condition.any_of[0].any_of: unknown variant tag; expected one of \"process_exits\", \"file_exists\", \"file_line\"" },
+        .{ .json = "{\"condition\":{\"any_of\":[{\"any_of\":[]}]},\"timeout_s\":1}", .err = "condition.any_of[0].any_of: unknown variant tag; expected one of \"process_exits\", \"file_exists\", \"file_line\", \"http_ok\"" },
     };
     for (refusals) |c| {
         const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, c.json, .{});
@@ -962,7 +1141,7 @@ test "wait args on the wire: each condition's own fields are required by the sch
     }
 
     // Paired positive: every form at once.
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"condition\":{\"any_of\":[{\"file_line\":{\"path\":\"/x\",\"regex\":\"a\",\"from\":{\"offset\":3}}},{\"file_exists\":{\"path\":\"/y\"}},{\"process_exits\":{\"pid\":1,\"start_time\":null}}]},\"timeout_s\":1}", .{});
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"condition\":{\"any_of\":[{\"file_line\":{\"path\":\"/x\",\"regex\":\"a\",\"from\":{\"offset\":3}}},{\"file_exists\":{\"path\":\"/y\"}},{\"process_exits\":{\"pid\":1,\"start_time\":null}},{\"http_ok\":{\"url\":\"http://127.0.0.1:8080/health\",\"expect_status\":200}}]},\"timeout_s\":1}", .{});
     const args = switch (try mcp.parseArgsStrict(WaitArgs, arena, v)) {
         .ok => |a| a,
         .err => |msg| {
@@ -971,7 +1150,9 @@ test "wait args on the wire: each condition's own fields are required by the sch
         },
     };
     const members = args.condition.any_of;
-    try testing.expectEqual(@as(usize, 3), members.len);
+    try testing.expectEqual(@as(usize, 4), members.len);
+    try testing.expectEqualStrings("http://127.0.0.1:8080/health", members[3].http_ok.url);
+    try testing.expectEqual(@as(u16, 200), members[3].http_ok.expect_status.?);
     try testing.expectEqual(@as(u64, 3), members[0].file_line.from.offset);
     try testing.expectEqualStrings("a", members[0].file_line.regex.?);
     try testing.expectEqualStrings("/y", members[1].file_exists.path);
@@ -1428,4 +1609,203 @@ test "wait: a requested cancellation ends the wait promptly with cancelled=true,
     try testing.expect(bounded == .ok);
     try testing.expect(!bounded.ok.cancelled);
     try testing.expect(bounded.ok.timed_out);
+}
+
+// ---- http_ok --------------------------------------------------------------------------------
+
+test "parseStatusLine: a real status line parses; a non-HTTP or truncated response does not" {
+    try testing.expectEqual(@as(u16, 200), parseStatusLine("HTTP/1.1 200 OK\r\n").?);
+    try testing.expectEqual(@as(u16, 503), parseStatusLine("HTTP/1.0 503 Service Unavailable\r\n").?);
+    try testing.expect(parseStatusLine("") == null);
+    try testing.expect(parseStatusLine("not http at all") == null);
+    try testing.expect(parseStatusLine("HTTP/1.1 ") == null); // status code cut off mid-response
+}
+
+test "wait: http_ok refuses a malformed url, a non-http scheme, a DNS hostname (not a literal IPv4), and a host-less url" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const not_a_url = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = "not a url at all \x00" } }, .timeout_s = 0.1 }, null);
+    try testing.expect(not_a_url == .refused);
+
+    const https = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = "https://127.0.0.1:8080/" } }, .timeout_s = 0.1 }, null);
+    try testing.expect(https == .refused);
+
+    const dns_name = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = "http://localhost:8080/" } }, .timeout_s = 0.1 }, null);
+    try testing.expect(dns_name == .refused);
+
+    const no_host = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = "http:///justapath" } }, .timeout_s = 0.1 }, null);
+    try testing.expect(no_host == .refused);
+
+    // Paired positive: a literal-IPv4 http:// url with no listener is a REFUSAL-free timeout, never
+    // a refusal -- the url itself is well-formed, only the endpoint is unreachable.
+    const wellformed = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = "http://127.0.0.1:1/" } }, .timeout_s = 0.1 }, null);
+    try testing.expect(wellformed == .ok);
+    try testing.expect(wellformed.ok.timed_out);
+}
+
+test "wait: http_ok times out against a port nothing listens on, never blocking past the bound" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Port 1 is privileged and unassigned on any normal host: nothing answers, so every attempt is
+    // ECONNREFUSED (or filtered) -- "not yet satisfied", not a hard error -- and the call must still
+    // return once its own bound passes.
+    const start = Io.Timestamp.now(io, .awake);
+    const r = try wait(gpa, io, arena, .{
+        .condition = .{ .http_ok = .{ .url = "http://127.0.0.1:1/health" } },
+        .timeout_s = 0.6,
+    }, null);
+    const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(r == .ok);
+    try testing.expect(!r.ok.satisfied);
+    try testing.expect(r.ok.timed_out);
+    try testing.expect(elapsed_ms < 3000); // generous bound; must not run anywhere near http_attempt_timeout_ms stacked per tick
+}
+
+/// A minimal, single-shot HTTP responder on `127.0.0.1`, ephemeral port: accepts ONE connection,
+/// writes `response` without reading the request (a real client's request fits in the kernel's
+/// receive buffer regardless), then closes. Runs on its own `std.Thread` against the SAME `io` the
+/// test's `wait()` call uses -- the same pattern this file's own `WaitThread` fixture already uses
+/// in the opposite direction (a background actor performing I/O concurrently with a foreground
+/// `wait()`/being-waited-on call, both sharing `testing.io`).
+const TestHttpServer = struct {
+    server: Io.net.Server,
+    port: u16,
+    thread: std.Thread = undefined,
+
+    /// Binds and listens only -- does NOT start accepting. The thread that calls `accept` must be
+    /// spawned against `&self.server` once `self` is at its FINAL address (the caller's own stack
+    /// slot via `serve`), never against a `start`-local variable that is about to be copied out by
+    /// return: a thread racing a value's own move/copy is a real, if easy to miss, use-after-move.
+    fn start(io: Io) !TestHttpServer {
+        var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        const server = try addr.listen(io, .{});
+        return .{ .server = server, .port = server.socket.address.getPort() };
+    }
+
+    /// Spawns the one-shot accept thread against `self`'s OWN (now-stable) address. Call after
+    /// `var srv = try TestHttpServer.start(io);`, never chained onto `start`'s return.
+    fn serve(self: *TestHttpServer, io: Io, response: []const u8) !void {
+        self.thread = try std.Thread.spawn(.{}, acceptOnce, .{ &self.server, io, response });
+    }
+
+    fn acceptOnce(server: *Io.net.Server, io: Io, response: []const u8) void {
+        var stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var wbuf: [512]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        w.interface.writeAll(response) catch {};
+        w.interface.flush() catch {};
+    }
+
+    fn stop(self: *TestHttpServer, io: Io) void {
+        self.thread.join();
+        self.server.deinit(io);
+    }
+};
+
+test "wait: http_ok is satisfied by a real 200 response, and observed.http_status carries the code" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var srv = try TestHttpServer.start(io);
+    defer srv.stop(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    defer gpa.free(url);
+    try srv.serve(io, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+
+    const r = try wait(gpa, io, arena, .{
+        .condition = .{ .http_ok = .{ .url = url } },
+        .timeout_s = 5.0,
+    }, null);
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.satisfied);
+    try testing.expectEqualStrings("http_ok", r.ok.which.?);
+    try testing.expectEqual(@as(u16, 200), r.ok.observed.http_status.?);
+}
+
+test "wait: http_ok's expect_status must match -- a 503 does not satisfy expect_status:200, but does satisfy expect_status omitted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var srv = try TestHttpServer.start(io);
+    defer srv.stop(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    defer gpa.free(url);
+    try srv.serve(io, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+
+    // expect_status:200 against a real (single-shot) 503 responder: the one connection is spent, so
+    // every further attempt in this call is a refused connection -- exactly the sampled curl shape,
+    // and it must time out rather than ever report satisfied.
+    const wrong = try wait(gpa, io, arena, .{
+        .condition = .{ .http_ok = .{ .url = url, .expect_status = 200 } },
+        .timeout_s = 0.6,
+    }, null);
+    try testing.expect(wrong == .ok);
+    try testing.expect(!wrong.ok.satisfied);
+    try testing.expect(wrong.ok.timed_out);
+}
+
+test "wait: http_ok's expect_status omitted accepts a non-200 response, matching the measured curl invocations (none passed -f)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var srv = try TestHttpServer.start(io);
+    defer srv.stop(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    defer gpa.free(url);
+    try srv.serve(io, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+
+    const r = try wait(gpa, io, arena, .{
+        .condition = .{ .http_ok = .{ .url = url } }, // no expect_status
+        .timeout_s = 5.0,
+    }, null);
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.satisfied);
+    try testing.expectEqual(@as(u16, 503), r.ok.observed.http_status.?);
+}
+
+test "wait: any_of(http_ok, process_exits) is satisfied by whichever fires first -- http_ok composes into any_of like every other condition" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var srv = try TestHttpServer.start(io);
+    defer srv.stop(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    defer gpa.free(url);
+    try srv.serve(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+
+    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } }); // outlives the bound
+    defer _ = child.kill(io);
+    const pid = child.id.?;
+
+    const r = try wait(gpa, io, arena, .{
+        .condition = .{ .any_of = &.{
+            .{ .http_ok = .{ .url = url } },
+            .{ .process_exits = .{ .pid = pid } },
+        } },
+        .timeout_s = 5.0,
+    }, null);
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.satisfied);
+    try testing.expectEqualStrings("http_ok", r.ok.which.?);
 }

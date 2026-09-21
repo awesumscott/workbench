@@ -211,9 +211,9 @@ needs and nothing it would re-serve:
 | `install` | the install above ("Registration, install and updates"): the bounded build, the self-test gate, the crash-atomic promote and `prev` exchange, the install lock, and the hashed binaries and sidecars `server_info` reports; the binary name, the build command and the self-test are the caller's |
 | `edt` | the strict editor, as it already is |
 
-The git, fs, wait and host-read tool implementations, the config schema and the scope table are
-workbench's own and not exported: a second server re-serving `git_commit` would be the second surface the
-arc exists to prevent.
+The git, fs, wait, host-read and bin_inspect tool implementations, the config schema and the scope table
+are workbench's own and not exported: a second server re-serving `git_commit` would be the second surface
+the arc exists to prevent.
 
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
@@ -243,8 +243,9 @@ What a root must be, per family:
 |---|---|---|---|
 | `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file`; a `file` or `glob` containing a `..` segment; a `file` whose real path (following symlinks) leaves root |
 | `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains `..` or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
-| `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only | a relative path |
+| `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only; `wait`'s `http_ok` takes a `url` instead of a path (below) | a relative path |
 | `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
+| `bin_inspect` | none | each `tool` variant's own `path`, an absolute Linux path to the ELF to inspect | a relative `path` |
 | `fs_*` | none; confinement comes from the allowlist, not the caller | absolute paths | any written, removed or moved path outside an allowlisted scratch root (below) |
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
@@ -308,7 +309,9 @@ with the reason; every `timeout_s` is required, and is capped at 900 s, the meas
 (01M2GTT47), raised only by measuring a longer one; `process_kill`'s `grace_s` carries the same cap.
 `disk_usage`'s `depth` is likewise capped, at 32 (`host_tools.max_disk_usage_depth`), and its walk at
 256 directory levels (`host_tools.max_disk_usage_walk_depth`) and 900 s; `wait`'s `any_of` takes at most
-16 members (`wait_tools.max_any_of_members`). These are implementation choices, not measured bounds;
+16 members (`wait_tools.max_any_of_members`); `bin_inspect`'s `max_bytes` caps at 64 MiB
+(`bin_inspect_tools.max_max_bytes`) and `addr2line`'s `addresses` at 256
+(`bin_inspect_tools.max_addresses`). These are implementation choices, not measured bounds;
 raise one the same way, by measuring a real need for more.
 
 #### edt
@@ -502,11 +505,12 @@ tagged union ("The tool table is the schema"): `{"file_line": {"path": ..., "con
 | `process_exits` | `pid`, optional `start_time` | the process exits (observed through a pidfd, so pid reuse cannot fake it) |
 | `file_exists` | `path` | the path exists |
 | `file_line` | `path`; `contains` or `regex` (`edt`'s regex subset); `from: start \| end \| {offset}` (required) | a complete line matching appears at or after `from` |
+| `http_ok` | `url` (`http://`, host a literal IPv4 address); optional `expect_status` | an HTTP response arrives (`expect_status` given: with exactly that status code) |
 | `any_of` | a list of the above | any member is satisfied |
 
 Result: `{satisfied, which, timed_out, elapsed_s, observed}`, where `observed` carries each condition's last
 state: for `file_line` `{line, offset, lossy}`, the matched line and the byte `offset` after it, so a
-following wait passes that offset and never re-reads what it has seen.
+following wait passes that offset and never re-reads what it has seen; for `http_ok`, `{http_status}`.
 
 - **A condition that can never become false, or that is false-but-satisfied at call time, cannot be
   expressed.** `process_exits` on a pid that does not exist when the call starts is a refusal ("no such
@@ -528,6 +532,21 @@ following wait passes that offset and never re-reads what it has seen.
   offset, or whose inode changed (truncated and rewritten, or replaced by rename), is rescanned from
   byte 0, so a `from: end` wait on the previous run's log still sees the new run's line. A line is
   matched against at most its first 1 MiB.
+- **`http_ok` retires the DELEGATE curl-poll-loop row** (`01M31E28Y`; every sampled call was
+  `curl -s --max-time 2 <local url> >/dev/null && break` on a 1 s retry). It is one more union member,
+  not a second wait mechanism: it shares `Cond`/`evalOnce`, composes into `any_of` like the other
+  three, and returns through the same result envelope. Deliberately narrow: `host` must be a literal
+  IPv4 address (no DNS -- every measured call targeted `127.0.0.1`, and resolution has its own
+  unbounded-time failure mode this condition's tight poll cadence must not inherit) and the scheme
+  must be `http` (no TLS -- zero measured need). Each attempt is a raw HTTP/1.0 GET; a refused or
+  unreachable connection is "not yet satisfied" and keeps polling, matching the sampled curl calls
+  (none passed `-f`/`--fail`): `expect_status` omitted means any completed response satisfies it, and
+  given, the status must match exactly. The read side (the phase that matters for a health check: a
+  listener that accepted but never answers) is bounded per attempt; the connect itself is not given a
+  deadline, because this Zig version's `Io` backend panics on one -- a real, disclosed gap for an
+  address that is reachable but silently drops the connection, not reopened for the shape this
+  condition targets, since a literal-IPv4 local connect either refuses immediately or succeeds in
+  microseconds.
 
 #### exe_run
 
@@ -569,6 +588,39 @@ argument or `env` entry key outside the schema is refused, never ignored.
   **matched by image name**: interop exposes no Windows pid for the process it launched, so the list is
   every same-named process still running, which can include an unrelated one (a sibling lane's
   `enixnet.exe`); it is never presented as this call's own pid.
+
+#### bin_inspect
+
+`bin_inspect(tool, timeout_s, max_bytes)` inspects an ELF through one of four fixed, typed system
+tools (`01M31E24F`, the DELEGATE re-walk's `:49` row): `objdump`, `nm`, `readelf`, `addr2line`. `tool`
+is a tagged union, so the caller selects WHICH binary runs by picking a tag, never by naming a
+program string -- there is no field anywhere that is "the rest of the command line".
+
+| Variant | Fields | Runs |
+|---|---|---|
+| `objdump` | `path`; optional `section` (`-j`), `symbol` (`--disassemble=`); `demangle` (default true, `-C`) | disassembly (`-d`), optionally scoped to one section and/or symbol |
+| `nm` | `path`; `print_size` (default true, `-S`); `dynamic` (`-D`); `demangle` (default true, `-C`) | the symbol table |
+| `readelf` | `path`; `view: header \| sections \| symbols \| program_headers` (`-h`/`-S`/`-s`/`-l`, always `-W`); `demangle` | one fixed view -- never a free-form flag |
+| `addr2line` | `path`; `addresses` (at least one, at most 256); `functions` (default true, `-f`); `inlines` (`-i`); `demangle` | resolves each address to function/file:line |
+
+Result: `{exit_code, stdout, stderr, truncated, timed_out, lossy}`. `path` is absolute per variant, per
+the Paths table above. `timeout_s` is required, capped at 900 s; `max_bytes` (default 8 MiB, capped at
+64 MiB) bounds `stdout` and `stderr` independently and truncates rather than failing -- the default is
+larger than `exe_run`'s 1 MiB because the audited use (a whole-ELF `objdump -d` scan for a stack-frame
+sweep, `01M2F8E60`/`01M2MBGSZ`) runs naturally bigger than a captured process stream. A timeout is
+data (`timed_out: true`), never an error, matching `wait`/`exe_run`; a timed-out run carries no
+partial output.
+
+- **Not `exe_run` for Linux.** Workbench's own self-red-team killed "`exe_run` of any executable" by
+  name ("`exe_run` on an ELF is a generic command runner"), and Scott separately ruled (01M2HQBJW
+  fork 3) that a shell with a command argument is the generic `run_command` the arc rejected.
+  `bin_inspect` avoids both shapes structurally: the closed four-member union picks the program, and
+  every field becomes its own argv element, never text handed to a shell.
+- **`nm` is not a presence proof.** Inlining hides symbols from `nm`'s table entirely, so a missing
+  symbol does not prove code was eliminated or never existed (`docs/debugging.md` rule 5 in the Enix
+  corpus this row's evidence comes from) -- the tool's own description carries that caveat.
+- **The four binaries are looked up by bare name** (`"objdump"`, `"nm"`, `"readelf"`, `"addr2line"`),
+  the same PATH-resolution convention `git_tools.zig` already uses for `"git"`.
 
 #### Scratch fs
 
@@ -755,6 +807,7 @@ names.
 | process and host | `process_list`, `system_status`, `disk_usage` | `process_kill` |
 | wait | `wait` | |
 | Windows | `exe_run` | |
+| ELF inspection | `bin_inspect` | |
 | fs | every tool | |
 | server | `server_info` | `server_install` |
 
