@@ -1,6 +1,124 @@
 # Changelog
 
+## 2026-09-20
+
+- **`exe_run` switched from a deny-list to an allowlist of Windows executables, checked by real resolved
+  path** (RULED `01M2VMXA1N`, inverting the deny-list ruled at `01M2HQBJW` question 3). The deny-list it
+  replaced named five shell-interpreter basenames (`powershell.exe`, `pwsh.exe`, `cmd.exe`, `wsl.exe`,
+  `bash.exe`) plus their embedded PE `OriginalFilename`, and was retired as unrepairable: `forfiles.exe`,
+  `mshta.exe` and Git-for-Windows `sh.exe` each reach a shell with a command argument without ever naming
+  one, and a byte-patched copy of a real interpreter defeats identity-by-metadata itself — no length of
+  deny-list closes either hole. The allowlist (`.workbench.json`'s project-level `exe` entries, unioned
+  with the host config's absolute ones) launches only a program a config explicitly names, checked against
+  its REAL resolved path, so a rename, a symlink or patched metadata cannot launder an unlisted program
+  past it — true by construction rather than by keeping pace with new bypasses.
+
 ## 2026-09-15
+
+- **`process_list`/`process_kill` fixed on the two edges of a `/proc` walk, and the two are now
+  distinguished on purpose.** A pid that exits mid-walk is SKIPPED (`01M2KQQP8`) rather than surfaced as
+  an unexpected errno; an allocation failure inside a per-pid read now PROPAGATES as a call failure
+  instead of silently shortening the table (`01M2KRTY7`). The two had been indistinguishable, which
+  mattered because `process_kill`'s `count` is an assertion: a table shortened by memory pressure looks
+  exactly like a quieter machine, so a `count` checked against an under-counted table could refuse — or,
+  worse, aim — a kill on the strength of processes that were never actually absent.
+- **The on-disk run record (`run.json`) now carries its exact bytes, never U+FFFD** — the deliberate
+  opposite of every MCP *result*'s encoding rule below (`01M2KN4JZ`). argv, cwd, repo key and env-name
+  entries are each written as themselves when valid UTF-8, else standard base64 with a
+  `"<field>_encoding": "base64"` discriminator beside them; a missing or unknown discriminator reads as
+  `utf8`, so records written before this change still parse unchanged. The reasoning: a *result* is shown
+  to a person or a model, so a byte it can't display is lossily replaced; a *record* is read back by a
+  program and drives what it does (a run's `cwd` is the tree a consumer attributes that run's verdict to),
+  so a silent U+FFFD there would silently corrupt what the record says.
+- **Every MCP tool-result string became guaranteed valid UTF-8**, with the sanitizing walk itself
+  hardened in a same-day follow-up. A walk (`mcp.jsonText`) now reaches every string in every result,
+  replacing invalid byte sequences with U+FFFD and flagging the record `lossy: true` (present and `false`
+  when nothing was replaced); `git_show mode: file` instead carries a file's exact bytes as `utf8` or
+  standard base64 depending on validity, since file content is read back byte-for-byte rather than shown
+  to a reader. The follow-up (`01M2JST7B`'s walk) made the walk pass an **error value** through untouched
+  (an error name is a Zig identifier, valid UTF-8 by construction) and made every refusal of a
+  wire-incompatible type (an error *union*, a `type`, a function, an opaque, an untagged union, a
+  non-slice pointer) name which type it refused and why it could never have reached the wire, instead of
+  a bare compile error.
+- **`killPidChecked`'s cancellation test de-flaked**: it now waits for the SIGSTOP it sends to actually
+  take effect before asserting on it, instead of racing signal delivery (`01M2K803M`).
+- **Git subprocesses now inherit the server's real environment.** Before this fix, `git_tools`' spawned
+  git processes were missing environment the server itself had; the fix streams the server's own
+  `/proc/self/environ` into the child's env, with a `zig build test` guard added specifically to catch a
+  regression in that procfs read (`01M2K666T`).
+- **`serverInfo.version` is now the package's `build.zig.zon` `.version`, not a configure-timestamp build
+  id.** The old scheme recompiled everything importing the options module on every `zig build` configure;
+  the version is now a function of the source, matching `server_info`'s separate SHA-256 build-id
+  mechanism rather than duplicating it (`01M2K2W12`).
+- **`install` exported as its own package module** (`01M2JYY2X`), so a second server (Enix's `enixdev`)
+  installs itself through the same mechanism instead of carrying a copy: SHA-256 build ids, group-kill of
+  a bounded build, an exclusive install lock, and the `workbench`/`workbench.prev` sidecar exchange.
+- **Run cancellation hardened**: `cancel()` now verifies both recorded identities (the shim's pid and the
+  command's own process-group id) through a checked pidfd — opened before `/proc` is read, and confirmed
+  still unreadable after — before signalling anything, so a pid that exited and was reused can't be
+  cancelled by mistake. SIGTERM goes to the whole process group; only the run's own shim escalates to
+  SIGKILL after `grace_ms`, because the shim outlives every caller, including one that dies mid-grace
+  (`01M2JPTD5`).
+- **`fs_mv`/`fs_cp` gained a full crash-atomic commit-point contract**, built up over five lanes on top of
+  the wave-2 review's initial tombstone-swap ordering (below): a move or copy now COMMITS the instant the
+  new content is at `to`, and everything after that point is cleanup, never a failed move/copy. A cleanup
+  failure after commit is reported as *residue* — `moved_with_residue`/`copied_with_residue`, naming the
+  destination and the exact leftover path to remove with `fs_rm` — rather than as an error implying the
+  operation didn't happen. Two more refusal classes cover the two ways putting the OLD `to` back can fail
+  after a pre-commit interruption: `raced_with_residue` (another writer recreated `to` before the put-back
+  could run) and `rollback_failed_with_residue` (the put-back failed for any other reason — EPERM, EROFS,
+  EIO — with the underlying error and the tombstone's path both named). A cross-device move tombstones its
+  source before deleting it, proven by an injectable source-remover test exercising that exact ordering; a
+  sabotage-proof (a planted `installReplacing` failure) confirms the old `to` survives a failed install.
+  (`01M2JT63B`, `01M2JZ4RA`, `01M2JZH7Y`, `01M2K1TDW`, `01M2K2SDZ`, `01M2K32NH`; the last lane also made
+  the `scratchRootsFor` "outside every work tree" test root its target under `/var/tmp` instead of
+  trusting the invoking cwd.)
+- **Tagged unions landed in the MCP schema and its parser** (`01M2JS639`): `exe_run`'s path-vs-string
+  argument/env values and `wait`'s `condition`/`from` are now `union(enum)`, written externally tagged
+  (`oneOf`, `{"<tag>": payload}`) the way `std.json` writes one, so each variant's fields are `required`
+  in its own JSON Schema branch instead of every field being optional across a loosely-typed object.
+- **A round of small correctness/polish fixes**: `scope-check`'s deny line now names the actual server
+  instead of a hardcoded one (`01M2JS4FC`); a `.workbench.json` parse refusal now frees everything it had
+  allocated instead of leaking it (`01M2JST1S`); `server.md`'s edt/git/fs tables were reconciled against
+  the tools as actually landed, with a test walking the edt table added so the doc and the code can't
+  drift apart again (`01M2JS5XC`).
+- **A two-wave external ("wave-2") review closed roughly thirty correctness gaps across every tool
+  family before the server's first real use.** The concrete, symptom-worthy ones: a relative or empty
+  `root` used to panic the whole server rather than being refused (every tool, `01M2JQXPS`); an empty
+  `exe_run` `env` was passed as `null`, which inherits this server's ENTIRE environment (`WSLENV`
+  included) into the child instead of a genuinely empty one; `translateWindowsPath` double-freed
+  `run.stdout` on every `wslpath` failure; `git_diff`'s `from`/`to` accepted an option-like value
+  (`from="--output=<file>"`), so a subagent-callable read tool could truncate a file outside its root —
+  every rev/range/remote is now refused when it starts with `-`, with `--end-of-options` in every argv
+  regardless (`01M2JQXA8`); `fs_mv` overwrote its destination by deleting it first (a crash lost both
+  sides), replaced by the tombstone-swap ordering the later fs lanes above completed; `fs_mv`'s
+  exists-check-then-rename had a TOCTOU, closed with `RENAME_NOREPLACE`; process/name kills now open a
+  pidfd BEFORE reading `/proc` and re-verify it's still unreadable after, so a signal is never delivered
+  on the strength of a since-reused pid (`01M2JQYBV`); an `install` build could leave no binary at all if
+  interrupted mid-swap, replaced by a hard-link-and-rename-only sequence with no step that removes the
+  current name (crash-atomic promote); `edt`'s `file` root check now follows a final-component symlink
+  (a link out of root, or dangling, is refused) while `fs_rm`/`fs_mv` act on their own entry and never
+  follow it (`01M2JQY05`). Full per-family detail lives in the review commits
+  (`01M2JQXPS`/`01M2JQXA8`/`01M2JQYBV`/`01M2JQY05`), cited here so a symptom search lands on the fix.
+- **Tagged-union parsing and MCP argument validation replaced `std.json.parseFromValue`** with a strict
+  parser that names the JSON path of a refused argument — a missing, unknown, or wrong-shape field is
+  refused with where it went wrong, not a generic parse error (`01M2JFWYJ`); Windows executables are now
+  identified as shell interpreters by their embedded PE version-resource `OriginalFilename` rather than
+  basename alone (`01M2JJYDS` — later fully superseded by the allowlist above, 2026-09-20); `edt` did a
+  hard cutover to reading excludes only from `.workbench.json`'s `edt.exclude`, dropping
+  `.edt-exclude.json` support entirely (`01M2HQBYF`/`01M2JMMNH`); two Zig-0.16-specific `cwd`/`realPath`
+  bugs in `edt` were fixed (the `AT_FDCWD` sentinel always failing `realPath`, and `Io.Dir.realPath`
+  returning a length rather than a slice).
+- **The workbench MCP server itself shipped**: one Zig binary, four modes (`serve` the stdio server,
+  `scope-check` the PreToolUse verb-scope decision, `selftest`, `install`), registering its first tool
+  families — `edt` (the strict editor, as an MCP front end over the same verb table the CLI already had),
+  `git` (status/log/diff/show/rev-parse/branch-list/worktree-list/merge-base reads, plus
+  add/unstage/commit/push writes), process and host reads, `wait`, the Windows `exe_run` launcher, and
+  the scratch `fs_*` family — behind one per-project `.workbench.json` config (unifying `edt`'s old
+  `.edt-exclude.json` with git-push and scratch-root policy) and a host-level
+  `~/.config/workbench/config.json`. Registered at Claude Code user scope so every project's sessions get
+  it, per Scott's ruling that generic cross-project tooling lives in one server outside Enix
+  (`01M2G69M9`, `01M29TNCR`, `01M2GTVYS`, `01M2HJBXC`, `01M2JCA4H`, `01M2JDZ00`).
 
 - **`edt` extracted from the Enix monorepo (`tools/enixedit/`) into this standalone `workbench`
   repository, and renamed `enixedit` → `edt`** (Enix tracker `01M2GMJN0`, ruled name `01M2HKGBM`),
