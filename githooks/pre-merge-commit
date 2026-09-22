@@ -1,0 +1,25 @@
+#!/bin/sh
+# pre-merge-commit -- refuses a merge whose incoming commits touch src/** with no same-commit
+# docs/ hunk (docs/CHANGELOG.md or a design doc) and no `Doc-Exempt: <reason>` escape line.
+#
+# Built as src/doclint.zig + src/doclint_main.zig (Enix decision `01M31EFPH`, ruled 2026-09-21;
+# Enix tracker task `01M31GS8R`). See docs/server.md "Merge-time doc lint" for the full rule and
+# for why this fires as a git hook rather than a CI step or an Enix-side merge-lane.sh change.
+#
+# NOT ACTIVE UNTIL ENABLED, once per clone -- git never runs a hook from a tracked directory on its
+# own:
+#   git config core.hooksPath githooks
+#
+# `pre-merge-commit` runs with no arguments and HEAD still at the pre-merge tree, so no arguments
+# are passed here -- `doclint check` derives its own head default from a `GITHEAD_<sha>`
+# environment variable, which git DOES set by this point (a `MERGE_HEAD` pseudo-ref lookup does
+# NOT yet resolve here, measured live against git 2.47.3: see src/doclint.zig's `githeadSha` doc
+# comment). A nonzero exit here aborts the merge before any merge commit is created.
+set -eu
+top="$(git rev-parse --show-toplevel)"
+bin="$top/zig-out/bin/doclint"
+if [ ! -x "$bin" ]; then
+    echo "pre-merge-commit: $bin not built -- run 'zig build' in $top first (doclint ships with the rest of this repo's binaries)" >&2
+    exit 1
+fi
+exec "$bin" check

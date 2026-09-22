@@ -847,6 +847,66 @@ The subagent column is ruled as written (01M2HQBJW question 2).
   a scratch root itself; no `exe_run` of a non-PE; no write outside a call's root. Verbs whose only
   purpose is destruction (`reset --hard`, `clean`, `stash`, `checkout -- .`) have no tool.
 
+## Merge-time doc lint
+
+`[built]` -- Enix decision `01M31EFPH` (ruled 2026-09-21) found that a `workbench/CLAUDE.md` line alone
+("the commit that lands a mechanism updates its doc, in that same commit") cannot hold here: 36 merges (34
+substantive) landed in this repository across one continuous session with one person before anyone
+touched `docs/CHANGELOG.md` again, which refutes any mechanism depending on re-reading a norm between
+commits. The ruling was a merge-time GATE, not a norm; this section is that gate's design (Enix tracker
+task `01M31GS8R` built it). The norm still gets written -- for the escape-hatch semantics and for a human
+reading the repo -- but it is not the enforcement.
+
+**The rule, per commit, never per branch:** a commit whose changed paths include one under `src/` is a
+violation unless the SAME commit also changes a path under `docs/` (this repository's whole `docs/` tree
+is `CHANGELOG.md` plus the design docs `design.md`/`server.md`, so "any path under `docs/`" is the test
+and needs no per-filename allowlist a future new design doc would otherwise have to join), or the commit
+message carries a `Doc-Exempt: <reason>` line (a git-trailer shape, `Co-Authored-By:`'s own; a bare
+`Doc-Exempt:` with nothing after the colon does not count, so the escape cannot be used as a rubber
+stamp). Per-commit, not per-branch or per-merge, because CLAUDE.md's landing-time rule is about the
+commit that lands the mechanism -- pairing at branch granularity would let doc and code drift apart
+within a multi-commit lane and still pass.
+
+**Where it runs, and why:** a `pre-merge-commit` git hook (`githooks/pre-merge-commit`), enabled once per
+clone with `git config core.hooksPath githooks` (git never runs a hook from a tracked directory on its
+own -- this is the one manual step, and it is local config, not code). The three candidates the task left
+open:
+
+- **A `zig build` step alone** answers "how is the check implemented," not "where does it fire" -- it
+  still needs a caller, so it collapses into one of the other two.
+- **A check `scripts/merge-lane.sh --repo` invokes** would need an edit to a shared, cross-lane,
+  concurrently-used Enix script for a rule that is entirely this repository's own; every lane merging
+  ANY repo through that script would carry the dependency, and forgetting to keep the two in sync (a
+  workbench-side rename, a moved binary) fails silently for lanes.
+- **The `pre-merge-commit` hook** fires for exactly the merge this repository has today:
+  `scripts/merge-lane.sh --repo`'s own merge is a plain `git merge --no-ff <branch> -m "merge lane:
+  <branch>"` with no `--no-verify`, so the hook covers it with NO Enix-side change and no dependency on a
+  lane remembering to invoke anything. `pre-merge-commit` runs with `HEAD` still at the pre-merge tree, and
+  a nonzero exit aborts the merge before any merge commit is created, which is what "refuse a merge" has
+  to mean. Stated limitation: a merge that stops for manual conflict resolution does not run
+  `pre-merge-commit` at all (git runs ordinary commit hooks instead, once someone finishes it by hand) --
+  accepted because `merge-lane.sh --repo`'s normal path is conflict-free.
+  **MEASURED, not assumed, live against git 2.47.3 (2026-09-22):** the obvious default range,
+  `HEAD..MERGE_HEAD`, does NOT work from inside `pre-merge-commit` -- `.git/MERGE_HEAD` is not yet
+  written to disk at the instant git invokes the hook (`.git/AUTO_MERGE` and the updated index already
+  exist by then; `git rev-parse MERGE_HEAD` fails with "ambiguous argument" at exactly that moment, and
+  `.git/MERGE_HEAD` only appears once the hook has already returned). What IS set by then is a
+  `GITHEAD_<40-hex-sha>=<branch-name>` environment variable per merge parent -- git's own mechanism for
+  telling a merge driver or hook which commit is the other side -- so `doclint check`'s head default
+  reads that instead (`doclint.githeadSha`), falling back to the literal ref `MERGE_HEAD` only when no
+  such variable is present (a manual `git merge --no-commit` followed by a direct `doclint check`, where
+  `.git/MERGE_HEAD` genuinely is on disk). A rule 5 case in miniature: the design assumption was checked
+  against a real hook invocation before being trusted, not left as "should work per the docs."
+
+**Built as** `src/doclint.zig` (pure logic: `evaluate(paths, message) Verdict`, unit-tested with no git
+child, the same split `git_tools.zig`'s `classifyPush` already uses in this repository) plus
+`src/doclint_main.zig` (the `git rev-list`/`diff-tree`/`log` shell around it, and the `doclint check
+[<base> <head>]` CLI). A separate executable from both `edt` and `workbench`: `workbench_main.zig`'s own
+doc comment states it carries no CLI verbs of its own for git or processes, and this is not an edit `edt`
+owns either. `zig build` installs it to `zig-out/bin/doclint` alongside the other two binaries -- the
+hook execs that path directly and fails loud (naming the missing binary and the fix) if it is not yet
+built, rather than silently passing.
+
 ## Rejected alternatives
 
 - **A server per tool family** (an `edt` server, a git server, a process server). Server count is
