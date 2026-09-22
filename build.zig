@@ -307,6 +307,37 @@ pub fn build(b: *std.Build) void {
     const procfs_guard_test = b.addTest(.{ .root_module = procfs_guard });
     test_step.dependOn(&b.addRunArtifact(procfs_guard_test).step);
 
+    // `doclint` -- the merge-time doc-landing lint (Enix decision `01M31EFPH`, ruled 2026-09-21;
+    // built under Enix tracker task `01M31GS8R`; `docs/server.md` "Merge-time doc lint"). Refuses
+    // a merge whose incoming commits touch `src/**` with no same-commit `docs/` hunk. A SEPARATE
+    // executable from both `edt` and `workbench` on purpose: `workbench_main.zig`'s own doc comment
+    // states "this executable has no CLI verbs of its own for git or processes," so a new lint verb
+    // does not belong on that binary's mode dispatch, and it is not an edit-shaped operation `edt`
+    // owns either. `doclint` (the module) is `b.createModule`, matching `git_tools`/`exe_tools`:
+    // an internal mechanism of this repository's own merge process, not part of the exported
+    // package table.
+    const doclint = b.createModule(.{
+        .root_source_file = b.path("src/doclint.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const doclint_test = b.addTest(.{ .root_module = doclint });
+    test_step.dependOn(&b.addRunArtifact(doclint_test).step);
+
+    const doclint_main_mod = b.createModule(.{
+        .root_source_file = b.path("src/doclint_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "doclint", .module = doclint }},
+    });
+    const doclint_exe = b.addExecutable(.{ .name = "doclint", .root_module = doclint_main_mod });
+    // Installed alongside `edt`/`workbench` (`zig-out/bin/doclint`): `githooks/pre-merge-commit`
+    // execs exactly that path, so a plain `zig build` is the one precondition for the hook to work,
+    // the same precondition using `edt`/`workbench` from this repo already carries.
+    b.installArtifact(doclint_exe);
+    const doclint_main_test = b.addTest(.{ .root_module = doclint_main_mod });
+    test_step.dependOn(&b.addRunArtifact(doclint_main_test).step);
+
     // `workbench` -- the cross-project MCP server executable (docs/server.md; Enix 01M2G69M9 +
     // 01M29TNCR): one binary, four modes (serve/scope-check/selftest/install). `edt` stays its own
     // CLI binary above -- this is a SEPARATE executable, not a mode of `edt`. Registered families:

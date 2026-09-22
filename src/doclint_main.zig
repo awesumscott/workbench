@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Scott Lowe
+//! `doclint` -- the CLI / git-invoking shell around `doclint.zig`'s pure `evaluate()` (see that
+//! file's module doc for the rule itself and the tracker/decision ids behind it).
+//!
+//! WHERE THIS RUNS (the design question `01M31GS8R` left open -- "a `zig build` step, a git hook,
+//! or a check `merge-lane.sh --repo` invokes"): a `pre-merge-commit` git hook
+//! (`githooks/pre-merge-commit`, enabled per-clone with `git config core.hooksPath githooks` --
+//! see `docs/server.md` "Merge-time doc lint" for the full argument). That hook fires for any
+//! ordinary `git merge` that creates a merge commit, which is exactly what Enix's
+//! `scripts/merge-lane.sh --repo` runs against this repository today (`git merge --no-ff <branch>
+//! -m "merge lane: <branch>"`, no `--no-verify`) -- so wiring the hook covers the one real merge
+//! path this repository has with NO change to that shared, cross-lane Enix script, and no
+//! dependency on a lane remembering to invoke anything.
+//!
+//! `doclint check [<base> <head>]` walks the non-merge commits in `<base>..<head>` (default base
+//! `HEAD`: the tree the merge is landing INTO. Default head: a `GITHEAD_<sha>` environment
+//! variable name when the caller sets exactly one, else the literal ref `MERGE_HEAD` -- see
+//! `doclint.githeadSha`'s doc comment for why the default is NOT simply `MERGE_HEAD`: that pseudo-
+//! ref is measured absent from `.git/MERGE_HEAD` at the exact instant git invokes
+//! `pre-merge-commit`, even though `GITHEAD_<sha>` is already set in that hook's own environment)
+//! oldest-first, evaluates each with `doclint.evaluate`, and prints one line per commit. Exit 0 iff
+//! every commit is clean, has a same-commit `docs/` hunk, or carries a `Doc-Exempt:` line; exit 1
+//! naming every violation (this is what makes `git merge` abort when this runs as
+//! `pre-merge-commit`); exit 2 on a git failure (e.g. `check` run outside any merge, with neither a
+//! `GITHEAD_*` variable nor a resolvable `MERGE_HEAD`).
+//!
+//! `--no-merges`: a merge commit WITHIN the incoming range (a lane that merged `main` into its own
+//! branch before landing) is not itself diffed -- its own patch against its first parent is
+//! usually just conflict resolution, not new work, and would otherwise force every such sync merge
+//! to carry a doc hunk of its own for no reason. A stated, accepted simplification, not an oversight.
+const std = @import("std");
+const Io = std.Io;
+const Child = std.process.Child;
+const doclint = @import("doclint");
+
+const usage =
+    \\doclint check [<base> <head>]  -- refuse src/** commits with no same-commit docs/ hunk
+    \\                                  and no `Doc-Exempt: <reason>` line (default base HEAD;
+    \\                                  default head a GITHEAD_<sha> env var if the caller set
+    \\                                  exactly one, a pre-merge-commit hook always does, else
+    \\                                  the literal ref MERGE_HEAD)
+    \\
+;
+
+pub const Violation = struct { sha: []const u8, subject: []const u8 };
+
+pub const Outcome = struct {
+    checked: usize = 0,
+    escaped: usize = 0,
+    documented: usize = 0,
+    violations: std.ArrayList(Violation) = .empty,
+
+    pub fn deinit(self: *Outcome, gpa: std.mem.Allocator) void {
+        for (self.violations.items) |v| {
+            gpa.free(v.sha);
+            gpa.free(v.subject);
+        }
+        self.violations.deinit(gpa);
+    }
+};
+
+/// Runs `git <args>` with `cwd`, returning stdout (caller-owned) on a clean exit. On a nonzero
+/// exit or an abnormal termination, writes git's stderr to `err_out` and returns `error.GitFailed`
+/// -- the one error this whole CLI reports specially (exit 2), since it means the range or the
+/// repository itself is the problem, not a commit's content.
+fn gitCapture(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, args: []const []const u8, err_out: *Io.Writer) ![]u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.append(gpa, "git");
+    try argv.appendSlice(gpa, args);
+
+    const r = try std.process.run(gpa, io, .{ .argv = argv.items, .cwd = cwd });
+    defer gpa.free(r.stderr);
+    const ok = switch (r.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) {
+        gpa.free(r.stdout);
+        try err_out.print("doclint: `git {s}` failed: {s}\n", .{ args[0], r.stderr });
+        return error.GitFailed;
+    }
+    return r.stdout;
+}
+
+/// Splits `text` on '\n' into trimmed, non-empty lines. Used for both a `rev-list`/`diff-tree`
+/// path list and (indirectly, via the caller) nothing else -- commit MESSAGES are evaluated whole,
+/// never line-split by this helper, so `doclint.isEscaped`'s own per-line walk is the only place a
+/// message's line structure matters.
+fn splitLines(gpa: std.mem.Allocator, text: []const u8) ![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(gpa);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len > 0) try list.append(gpa, trimmed);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// The whole `check` verb, parametrized on `cwd` so a test can point it at a throwaway repo
+/// instead of the real process cwd `main` uses.
+pub fn check(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, out: *Io.Writer, err_out: *Io.Writer, base: []const u8, head: []const u8) !Outcome {
+    var outcome: Outcome = .{};
+    errdefer outcome.deinit(gpa);
+
+    const range = try std.fmt.allocPrint(gpa, "{s}..{s}", .{ base, head });
+    defer gpa.free(range);
+
+    const rev_list_out = try gitCapture(gpa, io, cwd, &.{ "rev-list", "--no-merges", "--reverse", range }, err_out);
+    defer gpa.free(rev_list_out);
+    const shas = try splitLines(gpa, rev_list_out);
+    defer gpa.free(shas);
+
+    for (shas) |sha| {
+        const paths_raw = try gitCapture(gpa, io, cwd, &.{ "diff-tree", "--no-commit-id", "--name-only", "-r", sha }, err_out);
+        defer gpa.free(paths_raw);
+        const paths = try splitLines(gpa, paths_raw);
+        defer gpa.free(paths);
+
+        const message = try gitCapture(gpa, io, cwd, &.{ "log", "-1", "--format=%B", sha }, err_out);
+        defer gpa.free(message);
+
+        const subject_raw = try gitCapture(gpa, io, cwd, &.{ "log", "-1", "--format=%s", sha }, err_out);
+        defer gpa.free(subject_raw);
+        const subject = std.mem.trim(u8, subject_raw, " \t\r\n");
+
+        const v = doclint.evaluate(paths, message);
+        outcome.checked += 1;
+        if (v.escaped) outcome.escaped += 1;
+        if (v.touches_docs) outcome.documented += 1;
+
+        const short = if (sha.len > 12) sha[0..12] else sha;
+        if (v.violates()) {
+            try out.print("doclint: VIOLATION {s} {s} -- touches src/** with no same-commit docs/ hunk and no Doc-Exempt: line\n", .{ short, subject });
+            try outcome.violations.append(gpa, .{ .sha = try gpa.dupe(u8, sha), .subject = try gpa.dupe(u8, subject) });
+        } else if (v.touches_src and v.escaped) {
+            try out.print("doclint: escaped   {s} {s} -- Doc-Exempt: line present, src/** change allowed through\n", .{ short, subject });
+        } else if (v.touches_src) {
+            try out.print("doclint: pass      {s} {s} -- src/** change carries a same-commit docs/ hunk\n", .{ short, subject });
+        } else {
+            try out.print("doclint: pass      {s} {s} -- no src/** change\n", .{ short, subject });
+        }
+    }
+
+    try out.print("doclint: {d} commit(s) checked, {d} violation(s), {d} escaped, {d} carrying a docs/ hunk\n", .{ outcome.checked, outcome.violations.items.len, outcome.escaped, outcome.documented });
+    return outcome;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+
+    var argl: std.ArrayList([]const u8) = .empty;
+    var args_it = init.minimal.args.iterate();
+    while (args_it.next()) |a| try argl.append(arena, a);
+    const argv = argl.items;
+
+    var out_buf: [4096]u8 = undefined;
+    var out_w = Io.File.stdout().writerStreaming(io, &out_buf);
+    const out = &out_w.interface;
+    defer out.flush() catch {};
+    var err_buf: [4096]u8 = undefined;
+    var err_w = Io.File.stderr().writerStreaming(io, &err_buf);
+    const err_out = &err_w.interface;
+    defer err_out.flush() catch {};
+
+    if (argv.len < 2 or !std.mem.eql(u8, argv[1], "check")) {
+        try err_out.writeAll(usage);
+        try err_out.flush();
+        std.process.exit(2);
+    }
+
+    const base = if (argv.len > 2) argv[2] else "HEAD";
+    // The default head: a `GITHEAD_<sha>` environment variable name when the caller (a real
+    // `pre-merge-commit` invocation) sets exactly one -- MEASURED to be present at hook time when
+    // the `MERGE_HEAD` pseudo-ref this CLI's usage text also documents is NOT (see
+    // `doclint.githeadSha`'s doc comment). Falls back to the literal ref `MERGE_HEAD` when no such
+    // variable exists (a manual `git merge --no-commit` followed by a direct `doclint check`, where
+    // `.git/MERGE_HEAD` genuinely is on disk by then), so a caller outside the automatic hook path
+    // still gets the right default.
+    const head = if (argv.len > 3) argv[3] else doclint.githeadSha(init.environ_map.keys()) orelse "MERGE_HEAD";
+
+    var outcome = check(gpa, io, .inherit, out, err_out, base, head) catch {
+        try out.flush();
+        try err_out.flush();
+        std.process.exit(2);
+    };
+    defer outcome.deinit(gpa);
+
+    if (outcome.violations.items.len > 0) {
+        try out.writeAll(
+            \\doclint: REFUSING -- add a docs/CHANGELOG.md or design-doc hunk to the commit(s) named
+            \\doclint: above, IN THE SAME COMMIT, or add a line 'Doc-Exempt: <reason>' to that
+            \\doclint: commit's message for a genuinely doc-free change (a pure refactor, a
+            \\doclint: test-only fix).
+            \\
+        );
+        try out.flush();
+        try err_out.flush();
+        std.process.exit(1);
+    }
+
+    try out.flush();
+    try err_out.flush();
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+fn runGitTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    defer testing.allocator.free(r.stdout);
+    defer testing.allocator.free(r.stderr);
+    const ok = switch (r.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("git command failed (argv[0..2] {s} {s}): {s}\n", .{ argv[0], if (argv.len > 1) argv[1] else "", r.stderr });
+        return error.GitCommandFailed;
+    }
+}
+
+const TestRepo = struct {
+    tmp: testing.TmpDir,
+
+    fn init(io: Io) !TestRepo {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try runGitTest(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
+        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.email", "doclint-test@example.com" });
+        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.name", "doclint test" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
+        try runGitTest(tmp.dir, io, &.{ "git", "add", "README" });
+        try runGitTest(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
+        return .{ .tmp = tmp };
+    }
+
+    fn deinit(self: *TestRepo) void {
+        self.tmp.cleanup();
+    }
+
+    fn commitFiles(self: *TestRepo, io: Io, files: []const struct { path: []const u8, data: []const u8 }, message: []const u8) !void {
+        for (files) |f| {
+            if (std.fs.path.dirname(f.path)) |dir| {
+                self.tmp.dir.createDir(io, dir, .default_dir) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+            }
+            try self.tmp.dir.writeFile(io, .{ .sub_path = f.path, .data = f.data });
+            try runGitTest(self.tmp.dir, io, &.{ "git", "add", f.path });
+        }
+        try runGitTest(self.tmp.dir, io, &.{ "git", "commit", "-q", "-m", message });
+    }
+};
+
+test "check: a src-only commit with no docs/ hunk is a VIOLATION (the RED case)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try TestRepo.init(io);
+    defer repo.deinit();
+
+    try repo.commitFiles(io, &.{.{ .path = "src/foo.zig", .data = "pub fn foo() void {}\n" }}, "add foo");
+
+    var out_buf: [8192]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var err_buf: [4096]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+
+    var outcome = try check(gpa, io, .{ .dir = repo.tmp.dir }, &out_w, &err_w, "HEAD~1", "HEAD");
+    defer outcome.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), outcome.checked);
+    try testing.expectEqual(@as(usize, 1), outcome.violations.items.len);
+    try testing.expectEqual(@as(usize, 0), outcome.escaped);
+    try testing.expect(std.mem.indexOf(u8, out_w.buffered(), "VIOLATION") != null);
+}
+
+test "check: the SAME src change with a same-commit docs/CHANGELOG.md hunk PASSES (the paired GREEN)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try TestRepo.init(io);
+    defer repo.deinit();
+
+    try repo.commitFiles(io, &.{
+        .{ .path = "src/foo.zig", .data = "pub fn foo() void {}\n" },
+        .{ .path = "docs/CHANGELOG.md", .data = "# Changelog\n\n- added foo\n" },
+    }, "add foo, document it");
+
+    var out_buf: [8192]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var err_buf: [4096]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+
+    var outcome = try check(gpa, io, .{ .dir = repo.tmp.dir }, &out_w, &err_w, "HEAD~1", "HEAD");
+    defer outcome.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 0), outcome.violations.items.len);
+    try testing.expectEqual(@as(usize, 1), outcome.documented);
+    try testing.expect(std.mem.indexOf(u8, out_w.buffered(), "VIOLATION") == null);
+}
+
+test "check: a Doc-Exempt escape line PASSES a doc-free src-only commit AND is visible in the output" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try TestRepo.init(io);
+    defer repo.deinit();
+
+    try repo.commitFiles(
+        io,
+        &.{.{ .path = "src/foo.zig", .data = "pub fn foo() void {}\n" }},
+        "pure rename, no behavior change\n\nDoc-Exempt: mechanical rename, nothing to document",
+    );
+
+    var out_buf: [8192]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var err_buf: [4096]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+
+    var outcome = try check(gpa, io, .{ .dir = repo.tmp.dir }, &out_w, &err_w, "HEAD~1", "HEAD");
+    defer outcome.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 0), outcome.violations.items.len);
+    try testing.expectEqual(@as(usize, 1), outcome.escaped);
+    // "visible in the output" (the task's own requirement on the escape hatch): the report line
+    // itself names both the fact that it escaped and the marker that did it.
+    const printed = out_w.buffered();
+    try testing.expect(std.mem.indexOf(u8, printed, "escaped") != null);
+    try testing.expect(std.mem.indexOf(u8, printed, "Doc-Exempt") != null);
+}
+
+test "check: a multi-commit range only PASSES if EVERY src-touching commit is paired or escaped" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try TestRepo.init(io);
+    defer repo.deinit();
+
+    try repo.commitFiles(io, &.{.{ .path = "src/a.zig", .data = "a\n" }}, "add a, no doc"); // violation
+    try repo.commitFiles(io, &.{
+        .{ .path = "src/b.zig", .data = "b\n" },
+        .{ .path = "docs/server.md", .data = "extra\n" },
+    }, "add b, documented"); // clean
+
+    var out_buf: [8192]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var err_buf: [4096]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+
+    var outcome = try check(gpa, io, .{ .dir = repo.tmp.dir }, &out_w, &err_w, "HEAD~2", "HEAD");
+    defer outcome.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), outcome.checked);
+    try testing.expectEqual(@as(usize, 1), outcome.violations.items.len);
+    try testing.expectEqualStrings("add a, no doc", outcome.violations.items[0].subject);
+}
