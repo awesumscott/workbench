@@ -695,8 +695,11 @@ repository key are parameters on every call.
   `cancel.json` (`runs_cancel.zig`, below). `start(allocator, io, .{root, repo_key,
   argv, cwd, env, shim_exe, shim_prefix_args})` creates that directory, writes `run.json`, and spawns
   `shim_exe shim_prefix_args... <dir>` DETACHED in its own process group (`.pgid = 0`), returning
-  `{run_id, dir, pid}` as soon as the shim process exists -- it does not wait for the shim to acquire
-  its lock or for the run to finish. A raw, detached `std.Thread` reaps the shim process so it can
+  `{run_id, dir, pid, shim_start_time}` as soon as the shim process exists -- it does not wait for the
+  shim to acquire its lock or for the run to finish. `shim_start_time` is the shim's own `/proc` start
+  time, read right after `spawn` returns, so a caller that watches the shim before its lock exists
+  anchors identity at spawn rather than at its own first poll, and a pid reused in between cannot pass
+  as the shim (`null` only if the shim is already gone by then). A raw, detached `std.Thread` reaps the shim process so it can
   never zombie; the run's true outcome is `exit.json` and the lock, written and released by the shim
   itself, never this reaper's wait.
 
