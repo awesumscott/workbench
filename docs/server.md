@@ -699,7 +699,11 @@ repository key are parameters on every call.
   shim to acquire its lock or for the run to finish. `shim_start_time` is the shim's own `/proc` start
   time, read right after `spawn` returns, so a caller that watches the shim before its lock exists
   anchors identity at spawn rather than at its own first poll, and a pid reused in between cannot pass
-  as the shim (`null` only if the shim is already gone by then). A raw, detached `std.Thread` reaps the shim process so it can
+  as the shim (`null` when `/proc/<pid>/stat` could not be read at that instant -- either the shim had
+  already exited, or the read simply failed for some other reason with the shim still very much
+  alive; NIT-4, Enix Opus review 12B -- not "the shim is already gone", which a genuinely unreaped
+  zombie shim, still present with a perfectly readable stat, would contradict). A raw, detached
+  `std.Thread` reaps the shim process so it can
   never zombie; the run's true outcome is `exit.json` and the lock, written and released by the shim
   itself, never this reaper's wait.
 
