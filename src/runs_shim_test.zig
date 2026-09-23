@@ -73,6 +73,27 @@ test "a run that exits 0 produces exit.json and a terminal event" {
     try std.testing.expect(events[1].terminal);
 }
 
+test "start: StartResult.shim_start_time is the shim's own /proc start_time as of spawn, not a placeholder -- what Enix's waitShimLocked anchors identity to (01M36P4BJ)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    // Long enough that the pid is certainly still the shim when this test re-reads it below.
+    const result = try startTest(root, &.{ "sleep", "0.3" });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+
+    try waitForState(root, "t", result.run_id, .running, 5000);
+
+    // The value `start` captured moments after spawn matches a fresh, independent read of the SAME
+    // pid's `/proc/<pid>/stat` start_time taken right now -- proof this is a real read of the shim's
+    // own identity, not a hard-coded/null placeholder a caller would silently treat as "no anchor".
+    try std.testing.expect(result.shim_start_time != null);
+    const fresh = try proc.startTime(gpa, io, result.pid);
+    try std.testing.expectEqual(result.shim_start_time, fresh);
+}
+
 test "a run that exits non-zero records its exit code" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

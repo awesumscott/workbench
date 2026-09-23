@@ -33,6 +33,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const proc = @import("proc");
 
 pub const format_version: u32 = 1;
 
@@ -167,6 +168,15 @@ pub const StartResult = struct {
     /// `runs_shim.zig`), and a caller that wants to stop the run uses `runs_cancel.cancel`, which
     /// checks the identity `process.json` records rather than trusting a bare pid.
     pid: std.process.Child.Id,
+    /// `pid`'s `/proc/<pid>/stat` start time (field 22, clock ticks since boot), read from HERE --
+    /// the parent, moments after `spawn` returns -- not from the shim's own later self-report
+    /// (`process.json`'s `shim_start_time`, written only after the shim has already taken its lock
+    /// and spawned the command). A caller that waits for the shim to lock (`waitShimLocked` family,
+    /// Enix `tools/enixdev/supervise.zig`) needs an identity for `pid` from BEFORE its own first
+    /// poll, or a shim that dies and whose pid is reused before that first poll hands the wait a
+    /// foreign process's identity, which it then waits on forever. Null only if `/proc` could not be
+    /// read at this instant (the shim exited or `/proc` was unreadable) -- never treated as a match.
+    shim_start_time: ?u64,
 };
 
 fn runDirPath(allocator: Allocator, root: []const u8, repo_key: []const u8, run_id: []const u8) ![]u8 {
@@ -478,6 +488,13 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     });
 
     const pid = child.id.?;
+    // Read BEFORE the reaper thread is even spawned: the tightest this parent can get to the
+    // instant `spawn` handed back a live pid, so a caller anchoring identity to this value leaves
+    // the smallest possible window for that pid to be reused by an unrelated process before the
+    // caller's own first observation of it (see `StartResult.shim_start_time`). An allocator
+    // failure here is a real error; a pid already gone or an unreadable `/proc` is not -- both
+    // read as null, which the doc above says every caller must treat as "no match".
+    const shim_start_time = try proc.startTime(allocator, io, pid);
 
     const reaper = struct {
         fn run(c: std.process.Child, i: Io) void {
@@ -493,7 +510,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
         _ = child.wait(io) catch {};
     }
 
-    return .{ .run_id = run_id, .dir = dir_path, .pid = pid };
+    return .{ .run_id = run_id, .dir = dir_path, .pid = pid, .shim_start_time = shim_start_time };
 }
 
 // ── the run record's byte-exact codec ────────────────────────────────────────────────────────────
