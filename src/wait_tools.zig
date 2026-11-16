@@ -75,8 +75,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const native_endian = @import("builtin").cpu.arch.endian();
+const platform = @import("platform");
 const mcp = @import("mcp");
 const proc = @import("proc");
 const edt = @import("edt");
@@ -245,7 +244,7 @@ const HttpTarget = struct {
 const Cond = struct {
     kind: BaseKind,
     pid: proc.Pid = 0,
-    pidfd: std.posix.fd_t = -1,
+    pidfd: ?platform.Handle = null,
     path: []const u8 = "",
     contains: ?[]const u8 = null,
     regex: ?rx.Regex = null,
@@ -258,7 +257,7 @@ const Cond = struct {
     /// `file_line` only: the next unread byte offset (starts at `from`).
     scan_pos: u64 = 0,
     /// `file_line` only: the inode last read, to notice a file replaced under the same name.
-    inode: ?std.posix.ino_t = null,
+    inode: ?u64 = null,
     /// `file_line` only: the unterminated line read so far (at most `max_line_bytes`).
     partial: std.ArrayList(u8) = .empty,
     /// `file_line` only: the last evaluation stopped at `max_scan_bytes_per_eval` with bytes left.
@@ -268,7 +267,7 @@ const Cond = struct {
     http: ?HttpTarget = null,
 
     fn deinit(self: *Cond, gpa: Allocator) void {
-        if (self.kind == .process_exits and self.pidfd >= 0) _ = linux.close(self.pidfd);
+        if (self.kind == .process_exits) if (self.pidfd) |h| platform.closeHandle(h);
         if (self.regex) |*r| r.deinit(gpa);
         self.partial.deinit(gpa);
         if (self.http) |h| {
@@ -278,64 +277,10 @@ const Cond = struct {
     }
 };
 
-/// The ONE inotify instance a `wait` call uses for all of its file conditions (A26).
-const Watcher = struct {
-    fd: std.posix.fd_t = -1,
-    init_failed: bool = false,
-
-    fn deinit(self: *Watcher) void {
-        if (self.fd >= 0) _ = linux.close(self.fd);
-    }
-
-    /// Adds a watch on `path`'s PARENT DIRECTORY (never the file itself: watching the parent is what
-    /// lets `file_line` wake on a file that does not exist yet, and a directory watch delivers
-    /// CREATE/MODIFY/CLOSE_WRITE for the entries inside it). `IN.MASK_ADD` merges `mask` into an
-    /// existing watch on the same directory (two conditions in one directory share one watch
-    /// descriptor) rather than replacing the first condition's mask. Returns -1 -- "this condition
-    /// falls back to fixed-interval polling" -- for a `/mnt/` path (DrvFs, never even attempted) or
-    /// when the instance or the watch cannot be created. The instance is created lazily, on the
-    /// first watch, so a wait with no file condition opens none.
-    fn add(self: *Watcher, gpa: Allocator, path: []const u8, mask: u32) i32 {
-        if (std.mem.startsWith(u8, path, "/mnt/")) return -1;
-        const dir = std.fs.path.dirname(path) orelse return -1;
-        if (self.fd < 0) {
-            if (self.init_failed) return -1;
-            const rc_init = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
-            if (std.posix.errno(rc_init) != .SUCCESS) {
-                self.init_failed = true;
-                return -1;
-            }
-            self.fd = @intCast(rc_init);
-        }
-        const dir_z = gpa.dupeZ(u8, dir) catch return -1;
-        defer gpa.free(dir_z);
-        const rc_watch = linux.inotify_add_watch(self.fd, dir_z.ptr, mask | linux.IN.MASK_ADD);
-        if (std.posix.errno(rc_watch) != .SUCCESS) return -1;
-        return @intCast(rc_watch);
-    }
-
-    /// Reads every pending event (non-blocking) so the fd's readiness clears -- `poll()` is
-    /// level-triggered -- recording each event's watch descriptor in `fired`. The event names are
-    /// not inspected: `evalOnce` re-verifies real filesystem state, so an event for an unrelated
-    /// entry in a watched directory costs one extra recheck, never a missed or false match.
-    fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) void {
-        if (self.fd < 0) return;
-        var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
-        while (true) {
-            const n = std.posix.read(self.fd, &buf) catch return;
-            if (n == 0) return;
-            var off: usize = 0;
-            while (off + @sizeOf(linux.inotify_event) <= n) {
-                // Fields read by offset, not through a cast pointer: no alignment is assumed of
-                // where one variable-length event ends and the next begins.
-                const wd = std.mem.readInt(i32, buf[off..][0..4], native_endian);
-                const name_len = std.mem.readInt(u32, buf[off + 12 ..][0..4], native_endian);
-                fired.append(gpa, wd) catch {};
-                off += @sizeOf(linux.inotify_event) + name_len;
-            }
-        }
-    }
-};
+/// The ONE file watcher a `wait` call uses for all of its file conditions (A26): inotify on Linux,
+/// and on Windows a watcher that refuses every watch, which sends the condition to the fixed-interval
+/// poll (`platform.Watcher`).
+const Watcher = platform.Watcher;
 
 const BuildResult = union(enum) { ok: Cond, refused: []const u8 };
 
@@ -353,17 +298,17 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
     switch (member) {
         .process_exits => |pe| {
             const p = pe.pid;
-            const fd = proc.openPidfd(p) catch |e| switch (e) {
+            const fd = platform.openHandle(p) catch |e| switch (e) {
                 error.NoSuchProcess => return .{ .refused = "refused: no such process; it may already have exited" },
                 else => return e,
             };
             if (pe.start_time) |want| {
                 const actual = (try proc.startTime(gpa, io, p)) orelse {
-                    _ = std.os.linux.close(fd);
+                    platform.closeHandle(fd);
                     return .{ .refused = "refused: no such process" };
                 };
                 if (actual != want) {
-                    _ = std.os.linux.close(fd);
+                    platform.closeHandle(fd);
                     return .{ .refused = "refused: start_time does not match -- the pid was likely reused" };
                 }
             }
@@ -372,7 +317,7 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
         .file_exists => |fe| {
             const p = fe.path;
             if (!std.fs.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
-            const wd = watcher.add(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO);
+            const wd = watcher.add(gpa, p, .appears);
             return .{ .ok = .{ .kind = .file_exists, .path = p, .wd = wd } };
         },
         .file_line => |fl| {
@@ -395,8 +340,8 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
                 .offset => |off| off,
                 .end => if (st) |s| s.size else 0,
             };
-            const wd = watcher.add(gpa, p, linux.IN.CREATE | linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE);
-            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = fl.contains, .regex = compiled, .scan_pos = start_offset, .inode = if (st) |s| s.inode else null, .wd = wd } };
+            const wd = watcher.add(gpa, p, .content);
+            return .{ .ok = .{ .kind = .file_line, .path = p, .contains = fl.contains, .regex = compiled, .scan_pos = start_offset, .inode = if (st) |s| platform.fileId(s) else null, .wd = wd } };
         },
         .http_ok => |ho| {
             const uri = std.Uri.parse(ho.url) catch return .{ .refused = "refused: http_ok.url could not be parsed" };
@@ -473,13 +418,9 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
     w.interface.print("GET {s} HTTP/1.0\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{ target.path, target.host_header }) catch return null;
     w.interface.flush() catch return null;
 
-    var pfd = [1]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = proc.pollDeadline(io, &pfd, deadline) catch return null;
-    if (ready == 0) return null; // no response within the attempt's bound
-
+    // No response within the attempt's bound, or nothing read: null.
     var rbuf: [http_response_buf_bytes]u8 = undefined;
-    const n = std.posix.read(stream.socket.handle, &rbuf) catch return null;
-    if (n == 0) return null;
+    const n = platform.socketReadTimeout(io, &stream.socket, &rbuf, deadline) orelse return null;
 
     return parseStatusLine(rbuf[0..n]);
 }
@@ -506,7 +447,7 @@ fn appendPartial(gpa: Allocator, cond: *Cond, bytes: []const u8) !void {
 fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
     switch (cond.kind) {
         .process_exits => {
-            if (try proc.pollPidfd(io, cond.pidfd, zero_timeout)) return .process_exited;
+            if (try proc.pollPidfd(io, cond.pidfd.?, zero_timeout)) return .process_exited;
             return null;
         },
         .file_exists => {
@@ -520,11 +461,11 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
             const st = f.stat(io) catch return null;
             // Truncated below what was scanned, or a different file under the same name: the
             // content that offset described is gone, so the whole new file is unseen (A25).
-            if (st.size < cond.scan_pos or (cond.inode != null and cond.inode.? != st.inode)) {
+            if (st.size < cond.scan_pos or (cond.inode != null and cond.inode.? != platform.fileId(st))) {
                 cond.scan_pos = 0;
                 cond.partial.clearRetainingCapacity();
             }
-            cond.inode = st.inode;
+            cond.inode = platform.fileId(st);
 
             var buf: [16 * 1024]u8 = undefined;
             var scanned: u64 = 0;
@@ -663,7 +604,8 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     // bounds the pidfds, so every fd a condition has fits; a condition with no fd of its own
     // (inotify unavailable for it) is re-checked on every fallback tick instead, without blocking
     // the others from waking early on their own fds.
-    var pollfds: [max_any_of_members + 1]std.posix.pollfd = undefined;
+    var wait_handles: [max_any_of_members + 1]platform.Handle = undefined;
+    var wait_ready: [max_any_of_members + 1]bool = undefined;
     var poll_entry: [max_any_of_members + 1]?usize = undefined; // null: the shared inotify fd
     var poll_len: usize = 0;
     var any_fallback = false;
@@ -671,7 +613,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     var any_http = false;
     for (owned, 0..) |*e, i| switch (e.cond.kind) {
         .process_exits => {
-            pollfds[poll_len] = .{ .fd = e.cond.pidfd, .events = std.posix.POLL.IN, .revents = 0 };
+            wait_handles[poll_len] = e.cond.pidfd.?;
             poll_entry[poll_len] = i;
             poll_len += 1;
         },
@@ -683,7 +625,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         .http_ok => any_http = true,
     };
     if (any_watch) {
-        pollfds[poll_len] = .{ .fd = watcher.fd, .events = std.posix.POLL.IN, .revents = 0 };
+        wait_handles[poll_len] = watcher.handle().?;
         poll_entry[poll_len] = null;
         poll_len += 1;
     }
@@ -716,11 +658,10 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         var woke_by_own_fd = [_]bool{false} ** (max_any_of_members + 1);
         fired_wds.clearRetainingCapacity();
         if (poll_len > 0) {
-            for (pollfds[0..poll_len]) |*pfd| pfd.revents = 0;
-            const ready = proc.pollDeadline(io, pollfds[0..poll_len], bound) catch 0;
+            const ready = platform.waitHandles(io, wait_handles[0..poll_len], wait_ready[0..poll_len], bound) catch 0;
             if (ready > 0) {
-                for (pollfds[0..poll_len], 0..) |pfd, slot| {
-                    if (pfd.revents != 0) woke_by_own_fd[slot] = true;
+                for (wait_ready[0..poll_len], 0..) |is_ready, slot| {
+                    if (is_ready) woke_by_own_fd[slot] = true;
                 }
             }
             // Drained every pass, whether or not poll saw it: level-triggered readiness would
@@ -1348,7 +1289,7 @@ test "Watcher.add: refuses a /mnt/ path outright, without ever creating an inoti
     const gpa = testing.allocator;
     var w: Watcher = .{};
     defer w.deinit();
-    try testing.expectEqual(@as(i32, -1), w.add(gpa, "/mnt/c/whatever/path", linux.IN.CREATE));
+    try testing.expectEqual(@as(i32, -1), w.add(gpa, "/mnt/c/whatever/path", .appears));
     try testing.expectEqual(@as(std.posix.fd_t, -1), w.fd);
 }
 

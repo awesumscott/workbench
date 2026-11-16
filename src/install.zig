@@ -45,8 +45,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
 const proc = @import("proc");
+const platform = @import("platform");
 
 /// The default build bound. 600 s leaves the self-test inside the 900 s a stdio call measurably
 /// survives (Enix 01M2GTT47). An implementation choice, not a measured build time: raise it by
@@ -188,12 +188,10 @@ fn syncPath(io: Io, path: []const u8) !void {
     try f.sync(io);
 }
 
+/// A directory sync makes a completed rename durable; failing it cannot un-rename anything, so it
+/// never turns a completed install into a reported failure.
 fn syncDir(io: Io, dir_path: []const u8) void {
-    var d = Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return;
-    defer d.close(io);
-    // A directory fsync makes a completed rename durable; failing it cannot un-rename anything, so it
-    // never turns a completed install into a reported failure.
-    _ = std.posix.errno(linux.fsync(d.handle));
+    platform.syncDir(io, dir_path);
 }
 
 /// Writes `data` to `<path>.tmp`, fsyncs it, and renames it over `path`: a reader (or a crash) sees
@@ -210,21 +208,13 @@ fn writeTextAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !
 }
 
 pub const SwapError = error{
-    /// The filesystem under the prefix has no `renameat2(RENAME_EXCHANGE)`; nothing was changed.
+    /// The filesystem or platform under the prefix has no atomic exchange of two paths (`renameat2`
+    /// with `RENAME_EXCHANGE` on Linux; Windows has none); nothing was changed.
     ExchangeUnsupported,
 };
 
 fn exchange(gpa: Allocator, a: []const u8, b: []const u8) !void {
-    const az = try gpa.dupeZ(u8, a);
-    const bz = try gpa.dupeZ(u8, b);
-    const rc = linux.renameat2(linux.AT.FDCWD, az.ptr, linux.AT.FDCWD, bz.ptr, .{ .EXCHANGE = true });
-    return switch (std.posix.errno(rc)) {
-        .SUCCESS => {},
-        .INVAL, .NOSYS, .OPNOTSUPP => error.ExchangeUnsupported,
-        .NOENT => error.FileNotFound,
-        .ACCES, .PERM => error.AccessDenied,
-        else => |e| std.posix.unexpectedErrno(e),
-    };
+    return platform.renameExchange(gpa, a, b);
 }
 
 /// Test-only crash injection: `promote`/`swapPrev` return `error.InjectedCrash` right after step
@@ -316,10 +306,10 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .pipe,
-        .pgid = 0,
+        .pgid = platform.own_group,
     });
     defer child.kill(io); // a no-op once `wait` has reaped it
-    const pgid = child.id.?;
+    const pgid = platform.childPid(child.id.?);
 
     const deadline = timeout.toDeadline(io);
     var dropped: u64 = 0;
@@ -367,7 +357,7 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
         .timed_out => timed_out = true,
     };
     // `child.kill` (the defer) signals only the leader; the group kill reaches what it spawned.
-    if (timed_out) std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+    if (timed_out) platform.killGroup(pgid);
     return .{ .term = term, .timed_out = timed_out, .stderr_tail = tail, .stderr_dropped = dropped };
 }
 

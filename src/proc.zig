@@ -6,6 +6,11 @@
 //! read, and the Windows-exe launcher (WSLENV composition, path translation, the interpreter
 //! refusal).
 //!
+//! Every operating-system primitive here -- the process handle (a pidfd on Linux), the signal, the
+//! process table, the path translation -- comes from `platform` (`platform.zig`), so this module
+//! states the policy once for both platforms; what a platform cannot do is documented there and in
+//! docs/server.md "Platforms".
+//!
 //! **Revised policy split (Opus review of 6b62f6f..75cdbde, findings 11/12).** This module
 //! originally left every "every-caller" refusal -- pid 1, the server's own ancestors, another
 //! uid's process, a `count`/`start_time` mismatch -- to the server wrapping it, on the theory that
@@ -27,8 +32,61 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
+const linux = std.os.linux; // the host tests of the Linux implementation only
 const builtin = @import("builtin");
+const platform = @import("platform");
+
+// ── the platform vocabulary, re-exported ───────────────────────────────────────────────────────
+//
+// `proc` is the package other servers import; these names are its public surface and stay stable
+// while the platform layer behind them grows.
+
+pub const Pid = platform.Pid;
+pub const Signal = platform.Signal;
+pub const Identity = platform.Identity;
+pub const StatFields = platform.StatFields;
+pub const ProcessInfo = platform.ProcessInfo;
+pub const ProcReadError = platform.ProcReadError;
+pub const BoundedRead = platform.BoundedRead;
+pub const PidfdOpenError = platform.OpenError;
+pub const max_cmdline_bytes = platform.max_cmdline_bytes;
+pub const freeProcesses = platform.freeProcesses;
+pub const readWholeFile = platform.readWholeFile;
+pub const readWholeFileBounded = platform.readWholeFileBounded;
+pub const identity = platform.identity;
+pub const statFields = platform.statFields;
+pub const startTime = platform.startTime;
+pub const selfPid = platform.selfPid;
+pub const selfUid = platform.selfUid;
+pub const selfAndAncestors = platform.selfAndAncestors;
+pub const listProcesses = platform.listProcesses;
+pub const composeWslenv = platform.composeWslenv;
+pub const translateWindowsPath = platform.translateWindowsPath;
+/// Opens the process handle (a pidfd on Linux). Open once and poll many times; see
+/// `platform_linux.openHandle`.
+pub const openPidfd = platform.openHandle;
+
+const timeoutMs = platform.timeoutMs;
+const msTimeout = platform.msTimeout;
+
+/// The Linux-implementation names the host tests below reach for.
+const lx = if (builtin.os.tag == .linux) platform.impl else struct {};
+const sendSignal = platform.signal;
+const pollDeadline = lx.pollDeadline;
+const parseIdentity = lx.parseIdentity;
+const readProcFileBounded = lx.readProcFileBounded;
+const setReadFaultForTest = lx.setReadFaultForTest;
+
+/// Polls an already-open process handle for exit, bounded by `timeout` (`.none` blocks unbounded; a
+/// zero duration returns immediately). Self-bounding, so this needs no `Io.Select` race against a
+/// separate timer: racing a blocking poll against an Io sleep would leave the poll's task
+/// uncancelable, so `cancelDiscard` would block until the pid actually exits instead of at the
+/// timeout.
+pub fn pollPidfd(io: Io, h: platform.Handle, timeout: Io.Timeout) !bool {
+    var hs = [1]platform.Handle{h};
+    var ready = [1]bool{false};
+    return try platform.waitHandles(io, &hs, &ready, timeout) > 0;
+}
 
 // ── spawn ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -101,12 +159,12 @@ pub const WaitOutcome = union(enum) {
 pub fn waitDeadline(child: *std.process.Child, io: Io, timeout: Io.Timeout) !WaitOutcome {
     if (timeout.toDurationFromNow(io) == null) return .{ .term = try child.wait(io) }; // .none: unbounded
 
-    const pid = child.id orelse return .{ .term = try child.wait(io) }; // already reaped; let wait() say so
-    const fd = openPidfd(pid) catch |e| switch (e) {
+    const id = child.id orelse return .{ .term = try child.wait(io) }; // already reaped; let wait() say so
+    const fd = platform.openChildHandle(id) catch |e| switch (e) {
         error.NoSuchProcess => return .{ .term = try child.wait(io) }, // already exited: wait() reaps it now
         else => return e,
     };
-    defer _ = linux.close(fd);
+    defer platform.closeChildHandle(fd);
 
     if (try pollPidfd(io, fd, timeout)) {
         return .{ .term = try child.wait(io) };
@@ -126,12 +184,12 @@ pub const CancelableWaitOutcome = union(enum) {
 /// `cancel_check_ms`). Like `waitDeadline` it never cancels a blocking `child.wait`: it polls a
 /// pidfd, and reaps only once that pidfd says the child is already dead.
 pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !CancelableWaitOutcome {
-    const pid = child.id orelse return .{ .term = try child.wait(io) };
-    const fd = openPidfd(pid) catch |e| switch (e) {
+    const id = child.id orelse return .{ .term = try child.wait(io) };
+    const fd = platform.openChildHandle(id) catch |e| switch (e) {
         error.NoSuchProcess => return .{ .term = try child.wait(io) },
         else => return e,
     };
-    defer _ = linux.close(fd);
+    defer platform.closeChildHandle(fd);
 
     const deadline = timeout.toDeadline(io);
     while (true) {
@@ -146,28 +204,19 @@ pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Tim
 
 // ── kill by pid or exact name ─────────────────────────────────────────────────────────────────
 
-pub const Signal = enum { term, int, kill };
-
-fn signalNumber(s: Signal) std.posix.SIG {
-    return switch (s) {
-        .term => std.posix.SIG.TERM,
-        .int => std.posix.SIG.INT,
-        .kill => std.posix.SIG.KILL,
-    };
-}
-
-pub const Pid = std.posix.pid_t;
-
 /// Refuses pid <= 1 (finding 3: pid -1 signals every process the caller owns via `kill(2)`'s
 /// negative-pid broadcast form, and pid 0 signals the caller's own process group -- the SERVER's
 /// group, since this always runs as this process). Everything else is signalled unconditionally,
 /// by bare pid number -- no uid/ancestor/reuse protection here; that is `openCheckedPidfd`'s job,
 /// applied by `killPidChecked` and `killByName` below. Kept as a low-level, unchecked primitive
 /// (used directly by this module's own test fixtures) precisely because it does NOT reverify
-/// identity -- a caller wanting a safe kill uses `killPidChecked`.
+/// identity -- a caller wanting a safe kill uses `killPidChecked`. Best-effort: a pid that cannot be
+/// opened or signalled is silently left alone.
 pub fn killPid(pid: Pid, signal: Signal) error{RefusedPidRange}!void {
     if (pid <= 1) return error.RefusedPidRange;
-    std.posix.kill(pid, signalNumber(signal)) catch {};
+    const h = platform.openHandle(pid) catch return;
+    defer platform.closeHandle(h);
+    _ = platform.signal(h, signal);
 }
 
 /// The "every caller" refusals docs/server.md lists for `process_kill` -- pid <= 1; the server's
@@ -193,17 +242,19 @@ pub const KillRefusal = error{
 /// name anything else. Returns the open fd; the caller closes it. Exported for a caller that must
 /// signal through the pinned fd with flags `killPidChecked` does not take (`runs_cancel`'s
 /// process-group signal).
-pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64) !std.posix.fd_t {
+pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64) !platform.Handle {
     if (pid <= 1) return error.RefusedPidRange;
     const ancestors = try selfAndAncestors(gpa, io);
     defer gpa.free(ancestors);
     for (ancestors) |a| if (a == pid) return error.RefusedSelfOrAncestor;
 
-    const fd = openPidfd(pid) catch |e| switch (e) {
+    const fd = platform.openHandle(pid) catch |e| switch (e) {
         error.NoSuchProcess => return error.RefusedNoSuchProcess,
+        // Windows: a process this user may not open is another user's process.
+        error.AccessDenied => return error.RefusedOtherUid,
         else => return e,
     };
-    errdefer _ = linux.close(fd);
+    errdefer platform.closeHandle(fd);
 
     // `try`, not a null-swallowing `orelse`: an allocator failure here is NOT "no such process", and
     // a kill refused as `RefusedNoSuchProcess` on the strength of an OOM is a false claim about the
@@ -219,18 +270,10 @@ pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64)
     return fd;
 }
 
-/// `pidfd_send_signal`'s errno: `null` when the signal was delivered.
-fn sendSignal(fd: std.posix.fd_t, signal: Signal) ?std.posix.E {
-    return switch (std.posix.errno(linux.pidfd_send_signal(fd, signalNumber(signal), null, 0))) {
-        .SUCCESS => null,
-        else => |e| e,
-    };
-}
-
 pub const KillPidCheckedResult = struct {
     /// Null when the signal was delivered; otherwise `pidfd_send_signal`'s errno, and nothing was
     /// delivered (`.SRCH`: the process exited between the check and the send). Never assumed.
-    send_error: ?std.posix.E = null,
+    send_error: ?platform.E = null,
     /// The pidfd turned readable (the process exited) within `grace`.
     exited: bool,
     /// `cancel` reported a request before `grace` ended; `exited` is what was observed by then.
@@ -242,9 +285,9 @@ pub const KillPidCheckedResult = struct {
 /// to `grace` (ended early by `cancel`) for the process to exit.
 pub fn killPidChecked(gpa: Allocator, io: Io, pid: Pid, signal: Signal, want_start_time: ?u64, grace: Io.Timeout, cancel: ?CancelCheck) !KillPidCheckedResult {
     const fd = try openCheckedPidfd(gpa, io, pid, want_start_time);
-    defer _ = linux.close(fd);
+    defer platform.closeHandle(fd);
     if (sendSignal(fd, signal)) |e| return .{ .send_error = e, .exited = e == .SRCH };
-    var fds = [1]std.posix.fd_t{fd};
+    var fds = [1]platform.Handle{fd};
     var exited = [1]bool{false};
     const cancelled = try awaitExits(gpa, io, &fds, &exited, grace, cancel);
     return .{ .exited = exited[0], .cancelled = cancelled };
@@ -255,16 +298,18 @@ pub fn killPidChecked(gpa: Allocator, io: Io, pid: Pid, signal: Signal, want_sta
 /// passes, or `cancel` reports a request (checked every `cancel_check_ms`). Sets `exited[i]` as each
 /// pidfd turns readable; returns whether it stopped for `cancel` (wave-2 review A10: a grace wait
 /// that ignored cancellation held a cancelled call for the whole grace).
-fn awaitExits(gpa: Allocator, io: Io, fds: []const std.posix.fd_t, exited: []bool, grace: Io.Timeout, cancel: ?CancelCheck) !bool {
+fn awaitExits(gpa: Allocator, io: Io, fds: []const platform.Handle, exited: []bool, grace: Io.Timeout, cancel: ?CancelCheck) !bool {
     const deadline = grace.toDeadline(io);
-    const pollfds = try gpa.alloc(std.posix.pollfd, fds.len);
-    defer gpa.free(pollfds);
+    const pending = try gpa.alloc(platform.Handle, fds.len);
+    defer gpa.free(pending);
+    const pending_ready = try gpa.alloc(bool, fds.len);
+    defer gpa.free(pending_ready);
     const slot_of = try gpa.alloc(usize, fds.len);
     defer gpa.free(slot_of);
     while (true) {
         var n: usize = 0;
         for (fds, exited, 0..) |fd, e, i| if (!e) {
-            pollfds[n] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            pending[n] = fd;
             slot_of[n] = i;
             n += 1;
         };
@@ -272,8 +317,8 @@ fn awaitExits(gpa: Allocator, io: Io, fds: []const std.posix.fd_t, exited: []boo
         const remaining_ms = timeoutMs(io, deadline);
         var tick_ms = remaining_ms;
         if (cancel != null and (tick_ms < 0 or tick_ms > cancel_check_ms)) tick_ms = cancel_check_ms;
-        if (try pollDeadline(io, pollfds[0..n], msTimeout(tick_ms)) > 0) {
-            for (pollfds[0..n], slot_of[0..n]) |pfd, i| if (pfd.revents != 0) {
+        if (try platform.waitHandles(io, pending[0..n], pending_ready[0..n], msTimeout(tick_ms)) > 0) {
+            for (pending_ready[0..n], slot_of[0..n]) |is_ready, i| if (is_ready) {
                 exited[i] = true;
             };
         }
@@ -315,7 +360,7 @@ pub const KillByNameOutcome = union(enum) {
     },
 };
 
-pub const SendFailure = struct { pid: Pid, errno: std.posix.E };
+pub const SendFailure = struct { pid: Pid, errno: platform.E };
 
 pub const KillByNameResult = struct {
     /// Every exact-name match at list time, regardless of `outcome` -- "a mismatch changes
@@ -347,9 +392,9 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
         return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .count_mismatch };
     }
 
-    var fds: std.ArrayList(std.posix.fd_t) = .empty;
+    var fds: std.ArrayList(platform.Handle) = .empty;
     defer {
-        for (fds.items) |fd| _ = linux.close(fd);
+        for (fds.items) |fd| platform.closeHandle(fd);
         fds.deinit(gpa);
     }
     for (matched.items) |pid| {
@@ -361,14 +406,14 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
             else => |other| return other,
         };
         fds.append(gpa, fd) catch |e| {
-            _ = linux.close(fd);
+            platform.closeHandle(fd);
             return e;
         };
     }
 
     var signalled: std.ArrayList(Pid) = .empty;
     defer signalled.deinit(gpa);
-    var signalled_fds: std.ArrayList(std.posix.fd_t) = .empty;
+    var signalled_fds: std.ArrayList(platform.Handle) = .empty;
     defer signalled_fds.deinit(gpa);
     var failed: std.ArrayList(SendFailure) = .empty;
     defer failed.deinit(gpa);
@@ -413,654 +458,9 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
     };
 }
 
-// ── the process table read ────────────────────────────────────────────────────────────────────
-
-/// How much of `/proc/<pid>/cmdline` `listProcesses` reads; beyond it `argv_truncated` is set.
-pub const max_cmdline_bytes: usize = 1 << 20;
-
-pub const ProcessInfo = struct {
-    pid: Pid,
-    ppid: Pid,
-    uid: std.posix.uid_t,
-    comm: []const u8,
-    /// The resolved real path of `/proc/<pid>/exe`, or null when the link could not be read (the
-    /// process exited between listing and reading, or belongs to another uid).
-    exe: ?[]const u8,
-    argv: []const []const u8,
-    /// `/proc/<pid>/cmdline` held more than `max_cmdline_bytes`: `argv` is the prefix that fit, and
-    /// its last element may itself be cut short. Reported, never a silent cut.
-    argv_truncated: bool = false,
-    /// `/proc/<pid>/cwd`'s target, or null when the link could not be read.
-    cwd: ?[]const u8,
-    /// `/proc/<pid>/stat` field 22 (clock ticks since boot) -- the value a caller compares to guard
-    /// a pid-reuse race (docs/server.md `process_kill`'s `start_time`, `wait`'s `process_exits`).
-    /// Null when `/proc/<pid>/stat` could not be read or parsed.
-    start_time: ?u64,
-    /// Resident set size in kilobytes (`/proc/<pid>/stat` field 24, converted from pages via the
-    /// host's page size). Null on the same failure as `start_time`.
-    rss_kb: ?u64,
-    /// The single-character process state from `/proc/<pid>/stat` field 3 ('R', 'S', 'D', 'Z',
-    /// 'T', ...). Null on the same failure as `start_time`.
-    state: ?u8,
-
-    /// The executable's resolved basename, falling back to `argv[0]`'s basename, then `comm` --
-    /// the same name `killByName` matches on and `process_list` reports (docs/server.md "Process
-    /// and host reads": "A name is the executable's basename, matched exactly ... never `comm`").
-    ///
-    /// **A WSL interop (Windows) process's real name is `argv[1]`, not `exe` or `argv[0]`**
-    /// (Opus review finding 6, measured live 2026-09-15 against `PING.EXE`: `readlink
-    /// /proc/<pid>/exe` -> `/init`, the binfmt_misc interpreter registered for a `MZ` header, and
-    /// `cmdline` -> `["/init", "/mnt/c/Windows/System32/PING.EXE", "/mnt/c/Windows/System32/PING.EXE",
-    /// "-n", "8", "127.0.0.1"]`). Without this, `killByName("enixnet.exe", 1)` can never match
-    /// (both `exe` and `argv[0]` read "init") and `killByName("init", n)` would instead match pid 1
-    /// and the interop launcher. Detected by `exe`'s basename being exactly "init" with an
-    /// `argv[1]` present; docs/server.md's own "resolved `/proc/<pid>/exe`" sentence is corrected
-    /// alongside this fix. `stripDeleted` handles the unrelated but adjacent case of an ordinary
-    /// (non-interop) binary replaced on disk while running, where the kernel appends
-    /// `" (deleted)"` to the link target.
-    pub fn name(self: ProcessInfo) []const u8 {
-        if (self.exe) |e| {
-            const base = std.fs.path.basename(stripDeleted(e));
-            if (std.mem.eql(u8, base, "init") and self.argv.len >= 2) {
-                return std.fs.path.basename(stripDeleted(self.argv[1]));
-            }
-            return base;
-        }
-        if (self.argv.len != 0) return std.fs.path.basename(stripDeleted(self.argv[0]));
-        return self.comm;
-    }
-};
-
-fn stripDeleted(s: []const u8) []const u8 {
-    const suffix = " (deleted)";
-    if (std.mem.endsWith(u8, s, suffix)) return s[0 .. s.len - suffix.len];
-    return s;
-}
-
-/// Frees a `listProcesses` result. Exported: `listProcesses` is `pub`, so whoever calls it (this
-/// module's own `killByName`, or a consumer like `host_tools`' `process_list`/`process_kill`) needs
-/// a way to free what it owns without hand-duplicating this module's field layout.
-pub fn freeProcesses(gpa: Allocator, procs: []ProcessInfo) void {
-    for (procs) |p| {
-        gpa.free(p.comm);
-        if (p.exe) |e| gpa.free(e);
-        for (p.argv) |a| gpa.free(a);
-        gpa.free(p.argv);
-        if (p.cwd) |c| gpa.free(c);
-    }
-    gpa.free(procs);
-}
-
-/// Reads a whole pseudo-file at an absolute `path`. NOT `readFileAlloc`: procfs files report size 0
-/// from `stat` regardless of their real content, and `readFileAlloc` trusts that stat size for its
-/// initial buffer -- measured (a throwaway probe against `/proc/self/cmdline`, a real multi-arg
-/// command line): it silently returns a zero-length read with no error, rather than failing loud.
-/// This reads in a growing loop keyed on `error.EndOfStream`/`n == 0` instead, which works
-/// identically on an ordinary regular file. Exported (not `/proc/<pid>/`-shaped) for a caller
-/// reading a non-per-pid pseudo-file (`/proc/loadavg`, `/proc/meminfo`, ...); `readProcFile` below
-/// is the per-pid convenience wrapper every reader in this module actually uses.
-pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?[]u8 {
-    const r = (try readWholeFileBounded(gpa, io, path, max_bytes)) orelse return null;
-    return r.bytes;
-}
-
-/// What a read of a `/proc/<pid>/...` pseudo-file can do other than succeed. Three classes, because
-/// they call for three different dispositions and conflating any two of them makes a real condition
-/// read as a different, plausible one.
-pub const ProcReadError = error{
-    /// The process is gone, or is not ours to read: ESRCH (it exited while this file was already
-    /// open -- Linux fails the READ, not the open), ENOENT (its `/proc` entry was removed), or
-    /// EACCES/EPERM (another user's process the kernel hides from us). NORMAL: walking `/proc` races
-    /// the kernel, so a pid enumerated by the readdir can exit before (or during) the read of its own
-    /// files, and that is an entry to skip, not a failure to report (Enix 01M2KQQP8). Skip the pid.
-    ProcessGone,
-    /// An I/O error, fd exhaustion, a path that would not format -- a failure of the READ itself.
-    /// Also best-effort-skipped by `listProcesses` (one unreadable entry must not fail the whole
-    /// table), but never conflated with `ProcessGone`, so "the pid vanished" stays a claim a test can
-    /// assert rather than a catch-all.
-    ReadFailed,
-    /// The ALLOCATOR failed. NOT a property of the process or of the file, and therefore NOT
-    /// `ReadFailed` and NEVER skipped: it PROPAGATES out of the walk (Enix 01M2KRTY7). Classified as
-    /// `ReadFailed` it made `listProcesses` drop that pid, so memory pressure silently returned a
-    /// SHORTER process table -- indistinguishable from a quiet machine, and the under-count is then
-    /// what `process_kill`'s `count` ASSERTION compares against (docs/server.md). A vanished pid is
-    /// normal and is skipped; an allocator failure is not normal and must not look the same.
-    OutOfMemory,
-};
-
-/// Test-only read-fault injection, armed by `setReadFaultForTest`. The one failure this module must
-/// get right cannot be produced on demand from outside: it needs the process to die in the window
-/// between the `open` and the `read` of an already-open `/proc/<pid>/...` file. The injected errno
-/// flows through `readChunkRaw`'s REAL classification switch below, so an armed `.SRCH` exercises
-/// exactly the arm a live race would. Read only under `if (builtin.is_test)`, so it compiles out of
-/// any non-test build.
-var read_fault: ?ReadFault = null;
-
-pub const ReadFault = struct {
-    /// Every read of a path CONTAINING this substring fails with `errno`.
-    path_needle: []const u8,
-    errno: std.posix.E,
-};
-
-/// Test-only. Arms (or, with `null`, disarms) the read fault above; a no-op outside a test build.
-pub fn setReadFaultForTest(f: ?ReadFault) void {
-    if (builtin.is_test) read_fault = f;
-}
-
-const ChunkError = error{ EndOfStream, ProcessGone, ReadFailed };
-
-/// One `read(2)` of `file`, with procfs's own failure modes NAMED instead of handed to std.
-///
-/// Not `Io.File.readStreaming`: that maps every errno it does not know -- ESRCH included -- through
-/// `std.posix.unexpectedErrno`, which PRINTS `unexpected errno: 3` and a full stack dump to stderr
-/// before the caller ever sees `error.Unexpected`. ESRCH is exactly what Linux returns when the
-/// process behind an already-open `/proc/<pid>/...` file exits mid-read, i.e. the ordinary case, and
-/// two workbench test binaries died on that diagnostic under load (Enix 01M2KQQP8) while the suite
-/// still reported all-pass because the build re-ran them. The cost of reading the fd directly is
-/// this loop's own `INTR` retry in place of `Io`'s cancellation checkpoint -- acceptable here and
-/// nowhere else: procfs reads never block, which is why only the `/proc/<pid>/` path uses this and
-/// the general `readWholeFile*` keeps the cancelable `Io` read.
-fn readChunkRaw(path: []const u8, file: Io.File, buf: []u8) ChunkError!usize {
-    while (true) {
-        const injected: ?std.posix.E = if (builtin.is_test) injectedErrno(path) else null;
-        var rc: usize = 0;
-        var err: std.posix.E = undefined;
-        if (injected) |e| {
-            err = e;
-        } else {
-            rc = std.posix.system.read(file.handle, buf.ptr, buf.len);
-            err = std.posix.errno(rc);
-        }
-        switch (err) {
-            .SUCCESS => {
-                if (rc == 0) return error.EndOfStream;
-                return @intCast(rc);
-            },
-            .INTR => continue,
-            .SRCH, .NOENT, .ACCES, .PERM => return error.ProcessGone,
-            else => return error.ReadFailed,
-        }
-    }
-}
-
-fn injectedErrno(path: []const u8) ?std.posix.E {
-    const f = read_fault orelse return null;
-    if (std.mem.indexOf(u8, path, f.path_needle) == null) return null;
-    return f.errno;
-}
-
-pub const BoundedRead = struct {
-    /// At most `max_bytes` bytes (caller-owned).
-    bytes: []u8,
-    /// The file held more than `max_bytes`: `bytes` is a prefix, never the whole content.
-    truncated: bool,
-};
-
-/// `readWholeFile`, also saying whether the content was cut at `max_bytes` -- so a caller can report
-/// a truncation instead of passing a prefix off as the whole (the review-1 finding 23 remainder: a
-/// command line silently cut at 1 MiB). Never returns more than `max_bytes`.
-/// `null` means the file could not be read (it is not there, it is not ours, the read errored) --
-/// but an ALLOCATOR failure is returned, not folded into that null (Enix 01M2KRTY7). The same
-/// argument as for the per-pid reads, in a place it bites just as hard: `git_tools.buildEnv` reads
-/// `/proc/self/environ` through here and treats a null as "no environment to inherit", so a
-/// swallowed OOM handed every git child an EMPTY environment -- the measured A12b failure, re-entered
-/// through the allocator instead of through `readFileAlloc`. The switch is exhaustive on purpose: a
-/// new `ProcReadError` member must be dispositioned here rather than silently joining the null.
-pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?BoundedRead {
-    return readBounded(gpa, io, path, max_bytes, .io) catch |e| switch (e) {
-        error.ProcessGone, error.ReadFailed => null,
-        error.OutOfMemory => error.OutOfMemory,
-    };
-}
-
-/// Which read syscall path `readBounded` uses. `.io` keeps `Io.File.readStreaming` (cancelable, and
-/// correct for an ordinary file that may actually block); `.procfs` reads the fd directly so ESRCH
-/// and friends are classified here instead of reaching `std.posix.unexpectedErrno` -- see
-/// `readChunkRaw`.
-const ReadMode = enum { io, procfs };
-
-fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, comptime mode: ReadMode) ProcReadError!BoundedRead {
-    var f = Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
-        // A pid that exited before the open, or another user's process whose files the kernel
-        // hides from us. Only these mean "gone or not ours"; fd exhaustion and the rest do not.
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied => return error.ProcessGone,
-        else => return error.ReadFailed,
-    };
-    defer f.close(io);
-
-    // Review finding 23 (NIT, the leak half): every early return below is paired with an explicit
-    // `out.deinit(gpa)`. An `errdefer` here would fire on the error returns, but not on the
-    // `error.ProcessGone` ones that are ORDINARY, so the explicit form stays uniform.
-    var out: std.ArrayList(u8) = .empty;
-    var chunk: [4096]u8 = undefined;
-    var truncated = false;
-    while (true) {
-        const n = switch (mode) {
-            .io => f.readStreaming(io, &.{&chunk}) catch |e| switch (e) {
-                error.EndOfStream => break,
-                else => {
-                    out.deinit(gpa);
-                    return error.ReadFailed;
-                },
-            },
-            .procfs => readChunkRaw(path, f, &chunk) catch |e| switch (e) {
-                error.EndOfStream => break,
-                else => |other| {
-                    out.deinit(gpa);
-                    return other;
-                },
-            },
-        };
-        if (n == 0) break;
-        const room = max_bytes - out.items.len;
-        const take = @min(n, room);
-        // NOT `return error.ReadFailed`: the only error `appendSlice` has is `OutOfMemory`, and an
-        // allocator failure is a different class from a read failure -- it propagates rather than
-        // letting `listProcesses` skip this pid (Enix 01M2KRTY7, and `ProcReadError` above).
-        out.appendSlice(gpa, chunk[0..take]) catch |e| {
-            out.deinit(gpa);
-            return e;
-        };
-        if (take < n) {
-            truncated = true;
-            break;
-        }
-        // Full: one more read decides whether anything lies beyond the bound.
-        if (out.items.len == max_bytes) {
-            var probe: [1]u8 = undefined;
-            const extra = switch (mode) {
-                .io => f.readStreaming(io, &.{&probe}) catch 0,
-                .procfs => readChunkRaw(path, f, &probe) catch 0,
-            };
-            truncated = extra != 0;
-            break;
-        }
-    }
-    const bytes = out.toOwnedSlice(gpa) catch |e| {
-        out.deinit(gpa);
-        return e;
-    };
-    return .{ .bytes = bytes, .truncated = truncated };
-}
-
-fn procPath(buf: []u8, pid: Pid, comptime leaf: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "/proc/{d}/" ++ leaf, .{pid}) catch null;
-}
-
-/// `readWholeFileBounded` for one pid's pseudo-file, with the vanished-pid case NAMED
-/// (`ProcReadError`) rather than folded into a bare null -- the distinction `listProcesses` states
-/// in its own contract and this module's tests assert.
-pub fn readProcFileBounded(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ProcReadError!BoundedRead {
-    var path_buf: [64]u8 = undefined;
-    const path = procPath(&path_buf, pid, leaf) orelse return error.ReadFailed;
-    return readBounded(gpa, io, path, max_bytes, .procfs);
-}
-
-fn readProcFile(gpa: Allocator, io: Io, pid: Pid, comptime leaf: []const u8, max_bytes: usize) ProcReadError![]u8 {
-    const r = try readProcFileBounded(gpa, io, pid, leaf, max_bytes);
-    return r.bytes;
-}
-
-/// One pid's ppid + uid, parsed from an already-read `/proc/<pid>/status`. Null unless BOTH lines
-/// are present and parse: a default of 0 made an unparseable process read as a root-owned child of
-/// pid 0 (the review-1 finding 23 remainder), which every uid and ancestry decision would then
-/// have trusted.
-fn parseIdentity(status: []const u8) ?Identity {
-    var ppid: ?Pid = null;
-    var uid: ?std.posix.uid_t = null;
-    var lines = std.mem.tokenizeScalar(u8, status, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "PPid:")) {
-            ppid = std.fmt.parseInt(Pid, std.mem.trim(u8, line["PPid:".len..], " \t"), 10) catch return null;
-        } else if (std.mem.startsWith(u8, line, "Uid:")) {
-            var f = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t");
-            const first = f.next() orelse return null;
-            uid = std.fmt.parseInt(std.posix.uid_t, first, 10) catch return null;
-        }
-    }
-    return .{ .ppid = ppid orelse return null, .uid = uid orelse return null };
-}
-
-pub const Identity = struct { ppid: Pid, uid: std.posix.uid_t };
-
-/// Reads a single pid's ppid + uid from `/proc/<pid>/status`. Null when the pid does not exist, the
-/// file cannot be read, or it lacks a parseable `PPid:`/`Uid:` line -- all three being facts ABOUT
-/// THE PID. An allocator failure is none of those, so it is an error rather than a null (Enix
-/// 01M2KRTY7): swallowed, it made `openCheckedPidfd` report `RefusedNoSuchProcess` for a process
-/// that was right there, which is the same "absence reads as a plausible signal" shape
-/// (docs/debugging.md rule 5) the process table had.
-pub fn identity(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?Identity {
-    const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch |e| switch (e) {
-        error.ProcessGone, error.ReadFailed => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer gpa.free(status);
-    return parseIdentity(status);
-}
-
-pub const StatFields = struct { state: u8, start_time: u64, rss_kb: u64 };
-
-/// Parses the fields `process_list`/`process_kill`/`wait` need out of an already-read
-/// `/proc/<pid>/stat`: state (field 3), start_time (field 22, clock ticks since boot), rss (field
-/// 24, pages). Splits after the LAST `)` because the `comm` field (2nd, in parens) can itself
-/// contain a space or a closing paren, which a naive space-split would misalign every field after.
-fn parseStatFields(raw: []const u8) ?StatFields {
-    const paren = std.mem.lastIndexOfScalar(u8, raw, ')') orelse return null;
-    if (paren + 2 > raw.len) return null;
-    var rest = std.mem.tokenizeScalar(u8, raw[paren + 2 ..], ' ');
-    var idx: usize = 0;
-    var state: ?u8 = null;
-    var start_time: ?u64 = null;
-    var rss_pages: ?u64 = null;
-    while (rest.next()) |tok| : (idx += 1) {
-        switch (idx) {
-            0 => state = if (tok.len != 0) tok[0] else null, // field 3
-            19 => start_time = std.fmt.parseInt(u64, tok, 10) catch null, // field 22
-            21 => { // field 24 -- nothing after this is needed
-                rss_pages = std.fmt.parseInt(u64, tok, 10) catch null;
-                break;
-            },
-            else => {},
-        }
-    }
-    return .{
-        .state = state orelse return null,
-        .start_time = start_time orelse return null,
-        .rss_kb = (rss_pages orelse return null) * std.heap.pageSize() / 1024,
-    };
-}
-
-/// Reads and parses a single pid's `/proc/<pid>/stat`. Null when the pid does not exist, the file
-/// cannot be read, or the format is unrecognized; an allocator failure is an ERROR, not a null, for
-/// the reason `identity` above states (Enix 01M2KRTY7).
-pub fn statFields(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?StatFields {
-    const raw = readProcFile(gpa, io, pid, "stat", 4096) catch |e| switch (e) {
-        error.ProcessGone, error.ReadFailed => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer gpa.free(raw);
-    return parseStatFields(raw);
-}
-
-/// `statFields(...).start_time` alone -- the value `process_kill`'s `start_time` argument and
-/// `wait`'s `process_exits` condition compare against to refuse a pid-reuse race (docs/server.md).
-/// Null when the pid does not exist right now; an error on an allocator failure, never a null that
-/// a reuse check would read as "the pid is gone" (Enix 01M2KRTY7).
-pub fn startTime(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?u64 {
-    const s = (try statFields(gpa, io, pid)) orelse return null;
-    return s.start_time;
-}
-
-/// This process's own pid (`getpid(2)`).
-pub fn selfPid() Pid {
-    return @intCast(linux.getpid());
-}
-
-/// This process's own effective uid (`geteuid(2)`) -- what a server's `process_kill` compares a
-/// target process's uid against to refuse "another uid's process" (docs/server.md).
-pub fn selfUid() std.posix.uid_t {
-    return linux.geteuid();
-}
-
-/// `selfPid()` followed by every ancestor up to and including pid 1, walking `PPid` links from
-/// `/proc/<pid>/status`, stopping early if a link cannot be read. A server's `process_kill` refuses
-/// any target pid found in this list (docs/server.md "Process and host reads": "the server's own
-/// pid and every ancestor of it ... which relocates the old shell self-kill to the session itself")
-/// -- the POLICY of refusing them is the caller's (this module's own top-of-file doc comment); this
-/// is only the read.
-pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
-    var out: std.ArrayList(Pid) = .empty;
-    errdefer out.deinit(gpa);
-    var pid = selfPid();
-    try out.append(gpa, pid);
-    while (pid != 1) {
-        const id = (try identity(gpa, io, pid)) orelse break;
-        if (id.ppid == 0 or id.ppid == pid) break;
-        pid = id.ppid;
-        try out.append(gpa, pid);
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-/// One live snapshot of `/proc`. Best-effort, and a process table is inherently racing the kernel,
-/// so the two halves of "best-effort" are stated separately:
-///
-///   * A pid that VANISHES mid-walk is SKIPPED, never an error and never a crash. The readdir
-///     enumerates pids; each of the reads that follows (`status`, `comm`, `cmdline`, `stat`, and
-///     the `exe`/`cwd` links) can find that pid already gone, and a pid can vanish between any two
-///     of them -- including AFTER an open succeeded, which Linux reports by failing the READ with
-///     ESRCH. Every one of those reads treats it as "this pid is gone or not ours" and moves on, so
-///     the walk returns every OTHER process and simply omits this one. (Enix 01M2KQQP8: ESRCH used
-///     to reach `std.posix.unexpectedErrno`, which printed a stack dump and took two test binaries
-///     down with it; `readChunkRaw` classifies it now.)
-///   * A pid whose OPTIONAL fields could not be read -- `exe`/`cwd` for a kernel thread or another
-///     uid's process, `stat` for a torn read, `cmdline` for a pid that went between reads -- is
-///     included with those fields null/empty rather than dropped; an empty `argv` is already the
-///     ordinary reading for a live kernel thread. `status` and `comm` are not optional in that
-///     sense: a pid whose identity or name could not be read is skipped, never listed nameless.
-///   * An ALLOCATION FAILURE is neither of the above and is NOT best-effort: it returns
-///     `error.OutOfMemory` and no table at all (Enix 01M2KRTY7). "Best-effort" is a claim about the
-///     KERNEL racing this walk, not a licence to under-report because the allocator gave out --
-///     classified as `ReadFailed` it dropped the pid, so memory pressure produced a shorter table
-///     that reads exactly like a quieter machine, and `process_kill`'s `count` ASSERTION
-///     (docs/server.md) then compares against that under-count. Dropping a row must mean the pid was
-///     not there.
-pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
-    var out: std.ArrayList(ProcessInfo) = .empty;
-    errdefer {
-        for (out.items) |p| {
-            gpa.free(p.comm);
-            if (p.exe) |e| gpa.free(e);
-            for (p.argv) |a| gpa.free(a);
-            gpa.free(p.argv);
-            if (p.cwd) |c| gpa.free(c);
-        }
-        out.deinit(gpa);
-    }
-
-    var dir = try Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const pid = std.fmt.parseInt(Pid, entry.name, 10) catch continue;
-
-        // `ProcessGone` is the ordinary case (the pid exited between the readdir and this read);
-        // `ReadFailed` is not, but a process table that failed whole because one entry was
-        // unreadable would be worse than one short. Both skip -- kept as separate arms so the
-        // vanished-pid contract is asserted by name in this module's tests, not inferred from a
-        // catch-all. `OutOfMemory` does NOT skip: see the third bullet of the contract above.
-        const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch |e| switch (e) {
-            error.ProcessGone, error.ReadFailed => continue,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        defer gpa.free(status);
-        // Unparseable (a kernel format this parser does not know, or a torn read): skipped, never
-        // listed with an invented uid/ppid of 0.
-        const id = parseIdentity(status) orelse continue;
-
-        // Skipped, not listed with an empty name: the pid vanished between the `status` read above
-        // and this one, and an entry whose name is "" would match nothing a caller can ask for
-        // (`killByName` compares `name()` exactly) while still inflating a `process_list` count.
-        const comm_raw = readProcFile(gpa, io, pid, "comm", 256) catch |e| switch (e) {
-            error.ProcessGone, error.ReadFailed => continue,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        // `defer`, not a plain free placed after: the freed-after form leaked `comm_raw` whenever
-        // the FALLIBLE `gpa.dupe` building `comm` itself failed (caught live by this task's own
-        // FailingAllocator sweep test) -- the `try` below returns before a same-line-later free
-        // ever runs.
-        defer gpa.free(comm_raw);
-        const comm = try gpa.dupe(u8, std.mem.trim(u8, comm_raw, " \t\r\n"));
-        // Review finding 23 (NIT, the leak half): "listProcesses leaks on OOM paths". Each of
-        // these allocations lives only in a LOCAL variable until the `out.append` below adds it to
-        // `out.items`, which is the slice the function's own top-level `errdefer` walks to free
-        // everything on an early return. If `out.append` itself is what fails (growing the list),
-        // this pid's own `comm`/`exe`/`cwd`/`argv_list` were never reachable from `out.items` and
-        // would leak silently. A per-iteration `errdefer`, scoped to this loop body, closes that:
-        // it fires on exactly the same error return the outer one does, for exactly what the outer
-        // one cannot see yet.
-        errdefer gpa.free(comm);
-
-        var exe_buf: [4096]u8 = undefined;
-        var exe_path_buf: [64]u8 = undefined;
-        const exe_path = std.fmt.bufPrint(&exe_path_buf, "/proc/{d}/exe", .{pid}) catch "";
-        const exe: ?[]const u8 = if (Io.Dir.readLinkAbsolute(io, exe_path, &exe_buf)) |n|
-            try gpa.dupe(u8, exe_buf[0..n])
-        else |_|
-            null;
-        errdefer if (exe) |e| gpa.free(e);
-
-        var cwd_buf: [4096]u8 = undefined;
-        var cwd_path_buf: [64]u8 = undefined;
-        const cwd_path = std.fmt.bufPrint(&cwd_path_buf, "/proc/{d}/cwd", .{pid}) catch "";
-        const cwd: ?[]const u8 = if (Io.Dir.readLinkAbsolute(io, cwd_path, &cwd_buf)) |n|
-            try gpa.dupe(u8, cwd_buf[0..n])
-        else |_|
-            null;
-        errdefer if (cwd) |c| gpa.free(c);
-
-        var argv_list: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (argv_list.items) |a| gpa.free(a);
-            argv_list.deinit(gpa);
-        }
-        var argv_truncated = false;
-        // A pid that vanished by now leaves `argv` empty rather than dropping the entry: `comm` and
-        // the identity above were read while it was still there, and an empty `cmdline` is ALREADY
-        // the ordinary reading for a live kernel thread, so an empty `argv` is not an anomaly this
-        // walk could report by dropping the row. NOT `readWholeFileBounded`: a `/proc/<pid>/` read
-        // goes through the procfs path so ESRCH is classified rather than handed to std (the
-        // `listProcesses` contract above).
-        // NOT `catch null`: that swallowed `OutOfMemory` into "this pid has no argv", which is the
-        // ORDINARY reading for a kernel thread -- an allocator failure would have been reported as a
-        // plausible, wrong fact about the process rather than as a failure (Enix 01M2KRTY7).
-        const cmdline_opt = readProcFileBounded(gpa, io, pid, "cmdline", max_cmdline_bytes) catch |e| switch (e) {
-            error.ProcessGone, error.ReadFailed => null,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        if (cmdline_opt) |cmdline_read| {
-            const cmdline = cmdline_read.bytes;
-            defer gpa.free(cmdline);
-            argv_truncated = cmdline_read.truncated;
-            var parts = std.mem.splitScalar(u8, cmdline, 0);
-            while (parts.next()) |part| {
-                if (part.len == 0) continue;
-                // NOT inlined as `argv_list.append(gpa, try gpa.dupe(u8, part))`: if `dupe`
-                // succeeds but `append`'s OWN internal growth allocation then fails, that inline
-                // form hands `append` a freshly-owned string it never gets to record in
-                // `argv_list.items` -- orphaned before the outer `errdefer` above (which only walks
-                // `argv_list.items`) can ever see it. Caught live by this task's own
-                // FailingAllocator sweep test. A per-iteration `errdefer` on the LOCAL `dup` closes
-                // that one-iteration gap without double-freeing anything the outer errdefer already
-                // owns (a `dup` that made it into `argv_list.items` is never freed twice: this
-                // errdefer only fires for the fail on THIS iteration, before `append` returns).
-                const dup = try gpa.dupe(u8, part);
-                errdefer gpa.free(dup);
-                try argv_list.append(gpa, dup);
-            }
-        }
-        // `toOwnedSlice` transfers ownership OUT of `argv_list` (which the errdefer above no longer
-        // has anything to free after this succeeds) into a bare slice that briefly belongs to
-        // nothing until the `out.append` below succeeds -- doing this INLINE in that append's
-        // struct literal (as the pre-fix code did) left exactly that window uncovered: if
-        // `out.append` itself failed, this slice (and every string in it) leaked, caught live by
-        // this task's own FailingAllocator sweep test above.
-        const argv_owned = try argv_list.toOwnedSlice(gpa);
-        errdefer {
-            for (argv_owned) |a| gpa.free(a);
-            gpa.free(argv_owned);
-        }
-
-        // `try`: a null here leaves `start_time`/`rss_kb`/`state` null on an otherwise-listed row,
-        // which is the right reading for a pid that went between reads and the WRONG one for an
-        // allocator failure (Enix 01M2KRTY7).
-        const stat = try statFields(gpa, io, pid);
-
-        try out.append(gpa, .{
-            .pid = pid,
-            .ppid = id.ppid,
-            .uid = id.uid,
-            .cwd = cwd,
-            .start_time = if (stat) |s| s.start_time else null,
-            .rss_kb = if (stat) |s| s.rss_kb else null,
-            .state = if (stat) |s| s.state else null,
-            .comm = comm,
-            .exe = exe,
-            .argv = argv_owned,
-            .argv_truncated = argv_truncated,
-        });
-    }
-    return out.toOwnedSlice(gpa);
-}
-
 // ── pidfd-based exit wait ─────────────────────────────────────────────────────────────────────
 
 pub const PidWaitOutcome = enum { exited, timed_out, no_such_process };
-
-pub const PidfdOpenError = error{ NoSuchProcess, InvalidPid, SystemFdQuotaExceeded, SystemResources, Unexpected };
-
-/// Opens a pidfd for `pid` (`pidfd_open(2)`). Exported so a caller that needs to poll the SAME fd
-/// repeatedly across several ticks of its own loop (`wait_tools`' `any_of`, racing a process_exits
-/// condition against a file condition on one shared poll cadence) can open once and poll many times
-/// -- re-opening a pidfd on every tick is wrong, not just wasteful: once `pid` has fully exited AND
-/// been reaped, a FRESH `pidfd_open` on it returns `NoSuchProcess` instead of "ready", so a
-/// re-open-per-tick loop can miss a fast exit and misreport it as gone rather than exited.
-pub fn openPidfd(pid: Pid) PidfdOpenError!std.posix.fd_t {
-    const rc = linux.pidfd_open(@intCast(pid), 0);
-    return switch (std.posix.errno(rc)) {
-        .SUCCESS => @intCast(rc),
-        .SRCH => error.NoSuchProcess,
-        .INVAL => error.InvalidPid,
-        .MFILE, .NFILE => error.SystemFdQuotaExceeded,
-        .NOMEM => error.SystemResources,
-        else => |e| std.posix.unexpectedErrno(e),
-    };
-}
-
-/// Polls an already-open pidfd for readability (the process has exited), bounded by `timeout`
-/// (`.none` blocks unbounded; a zero duration returns immediately). Self-bounding, so this needs no
-/// `Io.Select` race against a separate timer -- a raw pidfd has no Io-native, cancelable wait to
-/// race in the first place, and racing a blocking poll() against an Io sleep would leave the poll's
-/// task uncancelable, so `cancelDiscard` would block until the pid actually exits instead of at the
-/// timeout.
-pub fn pollPidfd(io: Io, fd: std.posix.fd_t, timeout: Io.Timeout) !bool {
-    var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    return try pollDeadline(io, &fds, timeout) > 0;
-}
-
-/// `poll(2)` bounded by `timeout` measured ONCE, as an absolute deadline: an `EINTR` re-polls with
-/// the time REMAINING. `std.posix.poll` restarts an interrupted call with its full original timeout,
-/// so a process receiving signals more often than the bound (a profiler, a busy SIGCHLD stream)
-/// could hold a bounded wait open indefinitely (wave-2 review NIT). Returns the ready count; 0 when
-/// the deadline passed first.
-pub fn pollDeadline(io: Io, fds: []std.posix.pollfd, timeout: Io.Timeout) error{ SystemResources, Unexpected }!usize {
-    const deadline = timeout.toDeadline(io);
-    while (true) {
-        const ms = timeoutMs(io, deadline);
-        const rc = linux.poll(fds.ptr, @intCast(fds.len), ms);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => return rc,
-            .INTR => if (ms == 0) return 0,
-            .NOMEM => return error.SystemResources,
-            else => |e| return std.posix.unexpectedErrno(e),
-        }
-    }
-}
-
-fn timeoutMs(io: Io, timeout: Io.Timeout) i32 {
-    return if (timeout.toDurationFromNow(io)) |dur| blk: {
-        const ms = dur.raw.toMilliseconds();
-        break :blk if (ms < 0) 0 else std.math.cast(i32, ms) orelse std.math.maxInt(i32);
-    } else -1;
-}
-
-/// A relative `Io.Timeout` of `ms` milliseconds; a negative `ms` (`timeoutMs`'s "unbounded") is
-/// `.none`.
-fn msTimeout(ms: i64) Io.Timeout {
-    if (ms < 0) return .none;
-    return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
-}
 
 /// Blocks until `pid` exits, observed through a pidfd becoming readable (docs/server.md "wait":
 /// "the process exits (observed through a pidfd, so pid reuse cannot fake it)"), or `timeout`
@@ -1071,11 +471,11 @@ fn msTimeout(ms: i64) Io.Timeout {
 /// `openPidfd`/`pollPidfd` for a caller with only ONE condition to wait on; a caller racing
 /// several conditions on a shared poll cadence (`wait_tools`' `any_of`) uses those two directly.
 pub fn waitPidExit(io: Io, pid: Pid, timeout: Io.Timeout) !PidWaitOutcome {
-    const fd = openPidfd(pid) catch |e| switch (e) {
+    const fd = platform.openHandle(pid) catch |e| switch (e) {
         error.NoSuchProcess => return .no_such_process,
         else => return e,
     };
-    defer _ = linux.close(fd);
+    defer platform.closeHandle(fd);
     return if (try pollPidfd(io, fd, timeout)) .exited else .timed_out;
 }
 
@@ -1106,47 +506,6 @@ pub fn hasMzHeader(io: Io, path: []const u8) !bool {
     var buf: [2]u8 = undefined;
     const n = try f.readPositionalAll(io, &buf, 0);
     return n == 2 and buf[0] == 'M' and buf[1] == 'Z';
-}
-
-/// Runs `wslpath -w <linux_abs_path>` by argv (never a shell) and returns its trimmed stdout: the
-/// Windows form of a Linux absolute path. `wslpath` is the authority because the automount root
-/// (`/mnt/c`, or a different drive letter/UNC layout) is host configuration this module has no
-/// business guessing at.
-pub fn translateWindowsPath(gpa: Allocator, io: Io, linux_abs_path: []const u8) ![]u8 {
-    const run = try std.process.run(gpa, io, .{ .argv = &.{ "wslpath", "-w", linux_abs_path } });
-    defer gpa.free(run.stderr);
-    errdefer gpa.free(run.stdout);
-    const ok = switch (run.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    // Review finding 4 (BUG): this used to free `run.stdout` explicitly here AND rely on the
-    // `errdefer` above -- a double free on every wslpath failure (a debug-allocator panic, release
-    // heap corruption). The `errdefer` alone already frees it on this error return; freeing it
-    // again here freed memory that is not this function's to free twice.
-    if (!ok) return error.PathTranslationFailed;
-    const trimmed = std.mem.trim(u8, run.stdout, " \t\r\n");
-    if (trimmed.len == run.stdout.len) return run.stdout;
-    const owned = try gpa.dupe(u8, trimmed);
-    gpa.free(run.stdout);
-    return owned;
-}
-
-/// Builds the Linux-to-Windows `WSLENV` value (the `/w` flag on every key) that crosses `keys` into
-/// the spawned Windows process's environment. A caller-supplied `WSLENV` key is refused by
-/// `runWindowsExe` before this is ever called -- composing it here, rather than accepting a
-/// caller's own value, is what keeps every crossing env var explicit and visible in `env_passed`
-/// (the WSLENV incident this exists to prevent: finding-20260726233657, a silently dropped `/u`-only
-/// flag on the wrong direction).
-pub fn composeWslenv(gpa: Allocator, keys: []const []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    for (keys, 0..) |k, i| {
-        if (i != 0) try out.append(gpa, ':');
-        try out.appendSlice(gpa, k);
-        try out.appendSlice(gpa, "/w");
-    }
-    return out.toOwnedSlice(gpa);
 }
 
 pub const PathArg = union(enum) {
@@ -1364,9 +723,11 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         try env_names.append(gpa, e.key);
     }
     if (env_names.items.len != 0) {
-        const wslenv = try composeWslenv(gpa, env_names.items);
-        try owned.append(gpa, wslenv);
-        try env_map.put("WSLENV", wslenv);
+        // Null on a native Windows host, whose child receives `env_map` directly.
+        if (try platform.crossingEnv(gpa, env_names.items)) |wslenv| {
+            try owned.append(gpa, wslenv);
+            try env_map.put("WSLENV", wslenv);
+        }
     }
 
     var child = try std.process.spawn(io, .{
