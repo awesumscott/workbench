@@ -26,9 +26,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
 const mcp = @import("mcp");
 const proc = @import("proc");
+const platform = @import("platform");
 
 // ---- shared result shape --------------------------------------------------------------------
 
@@ -329,126 +329,47 @@ pub const SystemStatusArgs = struct {
     mounts: []const []const u8 = &.{},
 };
 
-pub const Load = struct { one: f64, five: f64, fifteen: f64 };
+pub const Load = platform.Load;
 pub const Mem = struct { total: u64, available: u64 };
 pub const Swap = struct { total: u64, used: u64 };
 pub const DiskStatus = struct { mount: []const u8, size: u64, used: u64, available: u64 };
 
 pub const SystemStatusResult = struct {
-    load: Load,
+    /// Null where the platform has no load average (Windows).
+    load: ?Load,
     uptime_s: f64,
     mem: Mem,
     swap: Swap,
     disks: []const DiskStatus,
 };
 
-fn parseFirstFloats(text: []const u8, comptime n: usize) ?[n]f64 {
-    var out: [n]f64 = undefined;
-    var it = std.mem.tokenizeAny(u8, text, " \t\n");
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const tok = it.next() orelse return null;
-        out[i] = std.fmt.parseFloat(f64, tok) catch return null;
-    }
-    return out;
-}
-
-fn readLoadAvg(gpa: Allocator, io: Io) !Load {
-    // `try`, not a null-swallow: an allocator failure is not "the host's loadavg is unreadable"
-    // (Enix 01M2KRTY7). Same below for uptime and meminfo.
-    const text = (try proc.readWholeFile(gpa, io, "/proc/loadavg", 4096)) orelse return error.ReadFailed;
-    defer gpa.free(text);
-    const f = parseFirstFloats(text, 3) orelse return error.ParseFailed;
-    return .{ .one = f[0], .five = f[1], .fifteen = f[2] };
-}
-
-fn readUptime(gpa: Allocator, io: Io) !f64 {
-    const text = (try proc.readWholeFile(gpa, io, "/proc/uptime", 4096)) orelse return error.ReadFailed;
-    defer gpa.free(text);
-    const f = parseFirstFloats(text, 1) orelse return error.ParseFailed;
-    return f[0];
-}
-
-const Meminfo = struct { mem_total: u64, mem_available: u64, swap_total: u64, swap_free: u64 };
-
-fn meminfoFieldKb(text: []const u8, key: []const u8) ?u64 {
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, key)) continue;
-        var rest = line[key.len..];
-        rest = std.mem.trimStart(u8, rest, " \t:");
-        var it = std.mem.tokenizeAny(u8, rest, " \t");
-        const tok = it.next() orelse return null;
-        return std.fmt.parseInt(u64, tok, 10) catch null;
-    }
-    return null;
-}
-
-fn readMeminfo(gpa: Allocator, io: Io) !Meminfo {
-    const text = (try proc.readWholeFile(gpa, io, "/proc/meminfo", 64 * 1024)) orelse return error.ReadFailed;
-    defer gpa.free(text);
-    return .{
-        .mem_total = meminfoFieldKb(text, "MemTotal:") orelse return error.ParseFailed,
-        .mem_available = meminfoFieldKb(text, "MemAvailable:") orelse 0,
-        .swap_total = meminfoFieldKb(text, "SwapTotal:") orelse 0,
-        .swap_free = meminfoFieldKb(text, "SwapFree:") orelse 0,
-    };
-}
-
-const StatFs = extern struct {
-    f_type: i64,
-    f_bsize: i64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_fsid: [2]i32,
-    f_namelen: i64,
-    f_frsize: i64,
-    f_flags: i64,
-    f_spare: [4]i64,
-};
-
-fn statfsPath(gpa: Allocator, path: []const u8) !StatFs {
-    const cpath = try gpa.dupeZ(u8, path);
-    defer gpa.free(cpath);
-    var out: StatFs = undefined;
-    const rc = linux.syscall2(.statfs, @intFromPtr(cpath.ptr), @intFromPtr(&out));
-    return switch (std.posix.errno(rc)) {
-        .SUCCESS => out,
-        else => |e| std.posix.unexpectedErrno(e),
-    };
-}
-
 pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatusArgs) !Outcome(SystemStatusResult) {
     for (args.mounts) |m| if (!std.fs.path.isAbsolute(m)) return .{ .refused = .{
         .detail = try std.fmt.allocPrint(arena, "refused: mount '{s}' is not an absolute path", .{m}),
     } };
 
-    const load = try readLoadAvg(gpa, io);
-    const uptime_s = try readUptime(gpa, io);
-    const mi = try readMeminfo(gpa, io);
+    const load = try platform.loadAverage(gpa, io);
+    const uptime_s = try platform.uptimeSeconds(gpa, io);
+    const mi = try platform.memInfo(gpa, io);
 
     var disks: std.ArrayList(DiskStatus) = .empty;
     for (args.mounts) |m| {
-        const sf = statfsPath(gpa, m) catch return .{ .refused = .{
+        const sf = platform.fsStats(gpa, m) catch return .{ .refused = .{
             .detail = try std.fmt.allocPrint(arena, "refused: could not statfs '{s}'", .{m}),
         } };
-        const bsize: u64 = @intCast(sf.f_bsize);
         try disks.append(arena, .{
             .mount = try arena.dupe(u8, m),
-            .size = sf.f_blocks * bsize,
-            .used = (sf.f_blocks - sf.f_bfree) * bsize,
-            .available = sf.f_bavail * bsize,
+            .size = sf.total,
+            .used = sf.total - sf.free,
+            .available = sf.available,
         });
     }
 
     return .{ .ok = .{
         .load = load,
         .uptime_s = uptime_s,
-        .mem = .{ .total = mi.mem_total * 1024, .available = mi.mem_available * 1024 },
-        .swap = .{ .total = mi.swap_total * 1024, .used = (mi.swap_total - mi.swap_free) * 1024 },
+        .mem = .{ .total = mi.mem_total, .available = mi.mem_available },
+        .swap = .{ .total = mi.swap_total, .used = mi.swap_total - mi.swap_free },
         .disks = disks.items,
     } };
 }

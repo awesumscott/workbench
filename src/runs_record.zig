@@ -34,6 +34,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const proc = @import("proc");
+const platform = @import("platform");
 
 pub const format_version: u32 = 1;
 
@@ -102,7 +103,7 @@ pub const ExitInfo = struct {
 pub const ProcessIdentity = struct {
     shim_pid: i32,
     shim_start_time: ?u64,
-    /// The run's command. The shim spawns it with `.pgid = 0`, so its pid is also the id of the
+    /// The run's command. The shim spawns it with `.pgid = platform.own_group`, so on Linux its pid is also the id of the
     /// process group everything it starts inherits -- the group a cancel signals.
     pgid: i32,
     leader_start_time: ?u64,
@@ -167,8 +168,8 @@ pub const StartResult = struct {
     /// The SHIM process's own pid -- informational only. Liveness is never derived from this (see
     /// `runs_shim.zig`), and a caller that wants to stop the run uses `runs_cancel.cancel`, which
     /// checks the identity `process.json` records rather than trusting a bare pid.
-    pid: std.process.Child.Id,
-    /// `pid`'s `/proc/<pid>/stat` start time (field 22, clock ticks since boot), read from HERE --
+    pid: platform.Pid,
+    /// `pid`'s start time (`platform.startTime`: `/proc/<pid>/stat` field 22 on Linux), read from HERE --
     /// the parent, moments after `spawn` returns -- not from the shim's own later self-report
     /// (`process.json`'s `shim_start_time`, written only after the shim has already taken its lock
     /// and spawned the command). A caller that waits for the shim to lock (`waitShimLocked` family,
@@ -419,7 +420,7 @@ pub fn readExitInfo(allocator: Allocator, io: Io, dir: Io.Dir) !?std.json.Parsed
 }
 
 /// Creates `<root>/<repo_key>/<run_id>/` (with `logs/`), writes `run.json`, then spawns the shim
-/// (`shim_exe shim_prefix_args... <dir>`) DETACHED, in its own new process group (`.pgid = 0`) so a
+/// (`shim_exe shim_prefix_args... <dir>`) DETACHED, in its own new process group (`.pgid = platform.own_group`, where the platform has one) so a
 /// signal to the caller's process group -- a shell's Ctrl-C, a build tool's job control -- cannot
 /// reach it. Returns as soon as the shim process exists; it does not wait for the shim to acquire
 /// its lock (a tiny, inherent window -- see `runs_shim.zig`'s doc comment) or for the run's command
@@ -484,10 +485,10 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-        .pgid = 0,
+        .pgid = platform.own_group,
     });
 
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
     // Read BEFORE the reaper thread is even spawned: the tightest this parent can get to the
     // instant `spawn` handed back a live pid, so a caller anchoring identity to this value leaves
     // the smallest possible window for that pid to be reused by an unrelated process before the

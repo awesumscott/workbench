@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-11-16
+
+- **workbench is a supported `x86_64-windows-gnu` target** (Scott, Enix decision `01M7BCVCC`; carrier
+  `01M2Z0EH5`). It had never been wired for Windows, so its raw Linux calls (`pidfd_open`, `renameat2`,
+  `fsync` on a directory, `statfs`, inotify, `kill(-pgid)`, `/proc/self/*`) were scattered through eight
+  modules. They now live behind one layer, `src/platform.zig`, with a Linux implementation (the code that was
+  scattered, moved) and a Windows one (process handles and `WaitForMultipleObjects`, `TerminateProcess`,
+  Toolhelp, `MoveFileExW`); `proc`, `install`, `scratch`, `host_tools`, `wait_tools`, `git_tools` and the `runs`
+  shim call only that interface. Where Windows has no equivalent the layer says so by name or by an optional
+  result (`renameExchange` is `ExchangeUnsupported`, `system_status.load` is null, a file watch is refused) —
+  docs/server.md "Platforms". `zig build check` builds the host graph and cross-compiles every executable for
+  Windows in the same run; `zig build test-platform` is the step a Windows host runs.
+  *Landed unbuilt:* this change was written without a compile; neither build has run on it yet.
+
 ## 2026-09-20
 
 - **`exe_run` switched from a deny-list to an allowlist of Windows executables, checked by real resolved

@@ -38,14 +38,9 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
 const proc = @import("proc");
+const platform = @import("platform");
 const record = @import("runs_record.zig");
-
-/// `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9, `include/uapi/linux/pidfd.h`): deliver to the process
-/// group of the process the pidfd pins, not only to that process. Zig 0.16's `std.os.linux` does
-/// not name it.
-pub const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
 
 /// The grace the shim applies when `cancel.json` exists but cannot be parsed: a request is still a
 /// request.
@@ -88,7 +83,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         .stdin = .ignore,
         .stdout = .{ .file = stdout_f },
         .stderr = .{ .file = stderr_f },
-        .pgid = 0,
+        .pgid = platform.own_group,
     }) catch |err| {
         const finished_ms = nowMs(io);
         try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", record.ExitInfo{
@@ -102,7 +97,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
     // Failing to record the identity must not abandon the command: the run still completes and
     // records its exit, and the error is returned after that. A run without `process.json` cannot
     // be cancelled (`runs_cancel` reports `not_started`), which is the whole cost.
-    const identity_result = writeProcessIdentity(allocator, io, dir, child.id.?);
+    const identity_result = writeProcessIdentity(allocator, io, dir, platform.childPid(child.id.?));
 
     const waited = try waitWithCancel(allocator, io, dir, &child);
     const finished_ms = nowMs(io);
@@ -125,7 +120,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
     return identity_result;
 }
 
-fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: std.process.Child.Id) !void {
+fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: platform.Pid) !void {
     const self_pid = proc.selfPid();
     try record.writeJsonFileAtomic(allocator, io, dir, "process.json", record.ProcessIdentity{
         .shim_pid = self_pid,
@@ -168,7 +163,7 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
         .cancelled => {},
     }
 
-    const pgid = child.id.?;
+    const pgid = platform.childPid(child.id.?);
     const grace_ms: u32 = if (record.readCancelRequest(allocator, io, dir) catch null) |req| req.grace_ms else default_grace_ms;
     const deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
 
@@ -176,39 +171,20 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
     const term = switch (try proc.waitDeadline(child, io, grace)) {
         .term => |t| t,
         .timed_out => blk: {
-            killGroupOfChild(pgid);
+            platform.killGroupOfChild(pgid);
             break :blk try child.wait(io);
         },
     };
     // The leader is reaped now. A process group id stays allocated while any member of the group
     // remains, so `kill(-pgid)` below still names this group and no other.
-    while (groupAlive(pgid)) {
+    while (platform.groupAlive(pgid)) {
         if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) {
-            _ = linux.kill(-pgid, .KILL);
+            platform.killGroup(pgid);
             break;
         }
         try Io.sleep(io, .fromMilliseconds(20), .awake);
     }
     return .{ .term = term, .cancelled = true };
-}
-
-/// SIGKILL to the process group of this process's own unreaped child.
-fn killGroupOfChild(pid: std.process.Child.Id) void {
-    const fd = proc.openPidfd(pid) catch {
-        _ = linux.kill(-pid, .KILL);
-        return;
-    };
-    defer _ = linux.close(fd);
-    switch (std.posix.errno(linux.pidfd_send_signal(fd, .KILL, null, PIDFD_SIGNAL_PROCESS_GROUP))) {
-        .SUCCESS => {},
-        // A kernel without the group flag: the leader is unreaped, so its pid still names the group.
-        else => _ = linux.kill(-pid, .KILL),
-    }
-}
-
-/// Whether any process is left in group `pgid` (signal 0 checks without delivering).
-fn groupAlive(pgid: std.process.Child.Id) bool {
-    return std.posix.errno(linux.kill(-pgid, @enumFromInt(0))) != .SRCH;
 }
 
 fn nowMs(io: Io) i64 {
