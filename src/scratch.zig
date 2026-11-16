@@ -22,7 +22,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const platform = @import("platform");
 
 const paths = @import("roots");
 pub const config = @import("config");
@@ -529,30 +529,12 @@ pub const MvArgs = struct {
 pub const MvOk = struct { moved: []const PathPair };
 pub const MvOutcome = Outcome(MvOk);
 
-/// `renameat2(2)` by argv-free syscall, translating the errnos this module's two mv paths care
-/// about. `noreplace` sets `RENAME_NOREPLACE`, closing the exists-check-then-rename TOCTOU (review
-/// finding 20): the kernel refuses the whole operation atomically if `to_abs` exists, rather than
-/// this call trusting a separate `existsNoFollow` probe to still be true by the time it runs.
+/// `platform.rename`: the atomic rename `mv` builds on. `noreplace` closes the exists-check-then-rename
+/// TOCTOU (review finding 20): the platform refuses the whole operation atomically if `to_abs`
+/// exists, rather than this call trusting a separate `existsNoFollow` probe to still be true by the
+/// time it runs.
 fn renameViaSyscall(from_abs: []const u8, to_abs: []const u8, noreplace: bool) RenameError!void {
-    var from_buf = try std.posix.toPosixPath(from_abs);
-    var to_buf = try std.posix.toPosixPath(to_abs);
-    const rc = linux.renameat2(std.posix.AT.FDCWD, &from_buf, std.posix.AT.FDCWD, &to_buf, .{ .NOREPLACE = noreplace });
-    return switch (std.posix.errno(rc)) {
-        .SUCCESS => {},
-        .EXIST => error.PathAlreadyExists,
-        .XDEV => error.RenameAcrossMountPoints,
-        .NOENT => error.SourceNotFound,
-        .NOTEMPTY => error.DirNotEmpty,
-        .ISDIR => error.IsDir,
-        .NOTDIR => error.NotDir,
-        // Named rather than `Unexpected`, so a refusal detail that reports a failed rename (a
-        // put-back's, 01M2K32NH) says why.
-        .ACCES => error.AccessDenied,
-        .PERM => error.PermissionDenied,
-        .ROFS => error.ReadOnlyFileSystem,
-        .IO => error.InputOutput,
-        else => |e| std.posix.unexpectedErrno(e),
-    };
+    return platform.rename(from_abs, to_abs, noreplace);
 }
 
 /// A fresh name beside `abs_path` (same directory, so the same filesystem and the same scratch
@@ -716,7 +698,7 @@ fn moveEntry(io: Io, gpa: Allocator, from_abs: []const u8, to_abs: []const u8, s
 
 /// A `renameat2` step of `mv`, as a seam: production passes `renameViaSyscall`.
 const Rename = *const fn (from_abs: []const u8, to_abs: []const u8, noreplace: bool) RenameError!void;
-const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, AccessDenied, PermissionDenied, ReadOnlyFileSystem, InputOutput, NameTooLong, Unexpected };
+const RenameError = platform.RenameError;
 
 /// A tombstone removal of `mv` or `cp`, as a seam: production passes `removeAny`.
 const Remove = *const fn (io: Io, abs_path: []const u8) RemoveError!void;
@@ -928,14 +910,9 @@ fn touchFile(io: Io, abs_path: []const u8) !void {
     f.close(io);
 }
 
-/// A FIFO at `abs_path`, for review finding 18's "refuses a special file" tests -- `Io.Dir` has no
-/// wrapper for `mknod(2)`, so this goes straight to the raw syscall.
+/// A FIFO at `abs_path`, for review finding 18's "refuses a special file" tests.
 fn makeFifo(abs_path: []const u8) !void {
-    var buf = try std.posix.toPosixPath(abs_path);
-    switch (std.posix.errno(linux.mknod(&buf, linux.S.IFIFO | 0o600, 0))) {
-        .SUCCESS => {},
-        else => |e| return std.posix.unexpectedErrno(e),
-    }
+    return platform.mkfifo(abs_path);
 }
 
 fn expectRefused(outcome: anytype, reason: Refusal) !void {

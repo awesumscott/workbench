@@ -18,6 +18,7 @@ const mcp = @import("mcp");
 const roots = @import("roots");
 const build_options = @import("build_options");
 const install = @import("install");
+const platform = @import("platform");
 const selftest = @import("selftest.zig");
 const config = @import("config");
 const git_tools = @import("git_tools");
@@ -143,7 +144,10 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
     } else &.{};
 
     const self_exe: ?[]const u8 = std.process.executablePathAlloc(io, arena) catch null;
-    const bins = install.binaries(arena, io, installTarget(), self_exe, "/proc/self/exe") catch return mcp.Outcome.err("oom");
+    // The path the running image is read through: `/proc/self/exe` on Linux, which reads the running
+    // build even after the file it started from has been replaced; the executable path elsewhere.
+    const running_path = platform.selfExePath(arena, io) catch return mcp.Outcome.err("oom");
+    const bins = install.binaries(arena, io, installTarget(), self_exe, running_path) catch return mcp.Outcome.err("oom");
     return jsonOk(arena, ServerInfoResult{
         .running = bins.running,
         .source_commit = build_options.source_commit,

@@ -206,7 +206,7 @@ needs and nothing it would re-serve:
 |---|---|
 | `mcp` | the loop above; tool-table-to-schema derivation; result and refusal helpers, including the UTF-8 result text (`jsonText`, `encodeContent`); the PreToolUse hook's input parsing and fail-closed decision output |
 | `roots` | explicit-root validation and confinement (below); trk's two-way gitdir check, for servers whose parameter is a `tree` of one repository |
-| `proc` | argv spawn with explicit env and cwd; wait with a deadline; kill by pid or exact name with a count; the process table read; the Windows-exe launcher (WSLENV composition, path translation, the interpreter refusal) |
+| `proc` | argv spawn with explicit env and cwd; wait with a deadline; kill by pid or exact name with a count; the process table read; the Windows-exe launcher (WSLENV composition, path translation, the allowlist); every OS primitive through `platform` ("Platforms") |
 | `runs` | the generic run substrate (below, "Long runs") |
 | `install` | the install above ("Registration, install and updates"): the bounded build, the self-test gate, the crash-atomic promote and `prev` exchange, the install lock, and the hashed binaries and sidecars `server_info` reports; the binary name, the build command and the self-test are the caller's |
 | `edt` | the strict editor, as it already is |
@@ -222,6 +222,50 @@ build that does not need the server never fetches it, and an update is `zig fetc
 <url>#<sha>`. The host is 01M2HPM6T's answer and is only ever the value of `.url`: nothing in the
 package's layout, module names or build steps depends on where it is hosted. `.path` is refused by
 construction (01M2HJBXC).
+
+### Platforms: Linux and Windows behind one layer
+
+workbench builds and runs on `x86_64-linux` and `x86_64-windows-gnu` (Scott ruled this on 2026-11-16, Enix
+decision 01M7BCVCC, in place of declaring it Linux-only). A raw `std.os.linux`, `std.posix` or syscall call in a
+tool module is the one way to break the second target without noticing, so none is allowed there: every OS
+primitive beyond `std.Io` is stated once in `src/platform.zig`, with a Linux implementation (`platform_linux.zig`)
+and a Windows one (`platform_windows.zig`) chosen at compile time. `proc`, `install`, `scratch`, `host_tools`,
+`wait_tools`, `git_tools` and the `runs` shim call that interface and nothing else, so a module states its need
+once and each OS supplies it. `platform` is an internal module of the build, imported by name by each of them,
+because one source file may belong to only one module.
+
+| Need | Interface | Linux | Windows |
+|---|---|---|---|
+| Name a process and wait for it | `openHandle`, `closeHandle`, `waitHandles` | pidfd, `poll` | process `HANDLE`, `WaitForMultipleObjects` (a set over 64 is probed every 10 ms) |
+| Signal it | `signal`, `signalGroup` | `pidfd_send_signal`; the group form carries `PIDFD_SIGNAL_PROCESS_GROUP` | `TerminateProcess` for every `Signal`; the group form is the leader alone |
+| Supervise a spawned child | `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)` | the child's own handle; no group exists, so a group operation reaches only the leader and `groupAlive` is false |
+| File leases | none: `Io.File.lock`/`tryLock`/`unlock` | `flock` | `LockFileEx` |
+| The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; `argv` empty, `cwd` null, uid always 0, state `R`, `start_time` the creation time |
+| Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `syncDir` | `renameat2`, `fsync` on the directory | `MoveFileExW` with write-through; **no exchange**, so `renameExchange` is refused as `ExchangeUnsupported` and `server_install` reports `exchange_unsupported` |
+| Host status | `loadAverage`, `uptimeSeconds`, `memInfo`, `fsStats` | `/proc`, `statfs` | `GetTickCount64`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`; **no load average**, so `system_status.load` is null |
+| Waiting on a file | `Watcher` | inotify | none: every watch is refused and the condition takes the fixed-interval poll |
+| This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock` | `getpid`, `/proc/self/exe`, `/proc/self/environ` | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW` |
+| Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
+
+A platform that lacks a primitive says so by name or by an optional result in this interface, never by a silent
+no-op. The Windows column's gaps are the contract, not defects: a pid-reuse guard on Windows compares process
+creation times, `process_kill` signals terminate rather than ask, and `process_list`'s `argv_contains` finds
+nothing because a command line lives in the target's own memory, which workbench does not read.
+
+**The check.** `zig build check` is the row that says both targets build: the host graph's install step and
+`windows-check`, which compiles every executable (`edt`, `workbench`, `doclint`, and the `runs` shim fixture, the
+only one that reaches the `runs` module) for `x86_64-windows-gnu` from the same sources. It fails when a module
+reachable from an executable stops compiling for Windows, and its host half fails when the host build does, so
+neither arm can pass for the other. `zig build windows-check` is the Windows half alone, and a bare
+`zig build -Dtarget=x86_64-windows-gnu` builds the host graph for that target.
+
+**Tests.** Each primitive has a behaviour test in `platform.zig` that runs on the host OS and pairs the arm that
+must succeed with the arm that must refuse (an existing `noreplace` target, a pid that names nothing, a signal
+after the process is reaped). The Linux implementation's longer tests stay beside the policy that uses it, in
+`proc`, `install`, `scratch`, `host_tools` and `wait_tools`; those are POSIX programs (`sleep`, `/proc`,
+`/bin/sh`) and compile only for the host they run on. The Windows runtime proof is `zig build test-platform` on a
+Windows host: that step runs `platform.zig`'s tests alone, since `zig build test` as a whole cannot compile
+there.
 
 ### Paths: every path is absolute or relative to an explicit root
 

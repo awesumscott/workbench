@@ -65,6 +65,7 @@ const mcp = @import("mcp");
 const roots = @import("roots");
 const config = @import("config");
 const proc = @import("proc");
+const platform = @import("platform");
 
 // ── shared result shape (this codebase's usual Outcome/Refused convention: scratch.zig,
 // host_tools.zig, wait_tools.zig each keep their own small copy rather than a shared cross-family
@@ -261,20 +262,20 @@ pub const scrubbed_git_env = [_][]const u8{
 
 fn buildEnv(gpa: Allocator, io: Io, kind: EnvKind) !std.process.Environ.Map {
     // Inherit the CURRENT process environment (PATH, HOME, SSH_AUTH_SOCK, credential-helper
-    // config, ...) from /proc/self/environ -- never std.c.environ (libc-free, matching
-    // host_tools.zig's own raw-syscall statfs). Read STREAMED (`proc.readWholeFileBounded`), never
-    // `readFileAlloc`: procfs reports st_size 0, and a stat-sized read returns an empty slice with no
-    // error -- measured, every git child then inherited nothing but git's own fallback PATH (A12b).
-    // The bound is above the kernel's exec-time ceiling for argv + envp (3/4 of an 8 MiB stack);
-    // were it ever hit, the cut entry after the last NUL is dropped rather than inherited mangled.
-    const read = try proc.readWholeFileBounded(gpa, io, "/proc/self/environ", 8 << 20);
+    // config, ...) from `platform.environBlock` -- never std.c.environ (libc-free). On Linux that is
+    // /proc/self/environ read STREAMED, never `readFileAlloc`: procfs reports st_size 0, and a
+    // stat-sized read returns an empty slice with no error -- measured, every git child then
+    // inherited nothing but git's own fallback PATH (A12b). The bound is above the kernel's exec-time
+    // ceiling for argv + envp (3/4 of an 8 MiB stack); were it ever hit, the cut entry after the last
+    // NUL is dropped rather than inherited mangled.
+    const read = try platform.environBlock(gpa, io);
     defer if (read) |r| gpa.free(r.bytes);
     return buildEnvFrom(gpa, if (read) |r| wholeEntries(r) else null, kind);
 }
 
 /// The complete NUL-terminated entries of an environment block: a truncated read ends mid-entry,
 /// so everything after its last NUL is dropped.
-fn wholeEntries(r: proc.BoundedRead) []const u8 {
+fn wholeEntries(r: platform.BoundedRead) []const u8 {
     if (!r.truncated) return r.bytes;
     return r.bytes[0..(std.mem.lastIndexOfScalar(u8, r.bytes, 0) orelse 0)];
 }
@@ -427,13 +428,10 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
         .stdin = if (opts.stdin != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = 0, // its own group, so a timeout reaches the hooks git spawned
+        .pgid = platform.own_group, // its own group, so a timeout reaches the hooks git spawned
     });
     defer {
-        if (child.id) |pid| {
-            _ = std.os.linux.kill(-pid, .TERM);
-            _ = std.os.linux.kill(-pid, .CONT);
-        }
+        if (child.id) |id| platform.terminateGroup(platform.childPid(id));
         child.kill(io); // a no-op once reaped
     }
 

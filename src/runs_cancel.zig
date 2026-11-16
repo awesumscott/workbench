@@ -13,7 +13,8 @@
 //!   3. writes `cancel.json` exclusively (a second canceller gets `already_requested`), so the shim
 //!      records `cancelled` and owns the SIGKILL escalation after the grace;
 //!   4. sends SIGTERM to the command's process group through the verified pidfd
-//!      (`pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP`), never `kill(-pgid)` by number;
+//!      (`platform.signalGroup`: `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` on Linux),
+//!      never `kill(-pgid)` by number;
 //!   5. optionally waits for the shim to record the terminal state.
 //!
 //! The request is written after the check and before the signal: a request with no verified
@@ -23,8 +24,8 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
 const proc = @import("proc");
+const platform = @import("platform");
 const record = @import("runs_record.zig");
 const read = @import("runs_read.zig");
 const shim = @import("runs_shim.zig");
@@ -72,7 +73,7 @@ pub const CancelOutcome = union(enum) {
     refused: Refusal,
     /// `pidfd_send_signal` failed with this errno. The request stands, so the shim still sends
     /// SIGKILL once the grace ends.
-    send_failed: std.posix.E,
+    send_failed: platform.E,
 };
 
 pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8, run_id: []const u8, opts: CancelOptions) !CancelOutcome {
@@ -96,14 +97,14 @@ pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
 
     const shim_start = ident.shim_start_time orelse return .{ .refused = .identity_unrecorded };
     const leader_start = ident.leader_start_time orelse return .{ .refused = .identity_unrecorded };
-    if (ident.pgid > 1 and linux.getpgid(0) == @as(usize, @intCast(ident.pgid))) return .{ .refused = .own_process_group };
+    if (platform.ownGroupIs(ident.pgid)) return .{ .refused = .own_process_group };
 
     const shim_fd = proc.openCheckedPidfd(allocator, io, ident.shim_pid, shim_start) catch |e|
         return refusalOrTerminal(allocator, io, dir, e);
-    _ = linux.close(shim_fd);
+    platform.closeHandle(shim_fd);
     const leader_fd = proc.openCheckedPidfd(allocator, io, ident.pgid, leader_start) catch |e|
         return refusalOrTerminal(allocator, io, dir, e);
-    defer _ = linux.close(leader_fd);
+    defer platform.closeHandle(leader_fd);
 
     record.writeJsonFileAtomic(allocator, io, dir, "cancel.json", record.CancelRequest{
         .requested_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
@@ -114,11 +115,10 @@ pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
     };
 
     var delivered = true;
-    switch (std.posix.errno(linux.pidfd_send_signal(leader_fd, .TERM, null, shim.PIDFD_SIGNAL_PROCESS_GROUP))) {
-        .SUCCESS => {},
+    if (platform.signalGroup(leader_fd, .term)) |e| switch (e) {
         .SRCH => delivered = false,
-        else => |e| return .{ .send_failed = e },
-    }
+        else => return .{ .send_failed = e },
+    };
 
     const terminal = try waitTerminal(allocator, io, dir, opts.wait_ms);
     return .{ .signalled = .{ .delivered = delivered, .terminal = terminal } };

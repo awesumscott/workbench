@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Scott Lowe
+//! The one platform layer (docs/server.md "Platforms"). Every operating-system primitive workbench
+//! needs beyond `std.Io` -- supervising a child, signalling a process or its group, reading the
+//! process table, an atomic rename, a directory sync, free disk space, a file watch -- is stated
+//! here ONCE, with a Linux implementation (`platform_linux.zig`) and a Windows one
+//! (`platform_windows.zig`) selected at compile time. `proc`, `install`, `scratch`, `host_tools`,
+//! `wait_tools`, `git_tools` and the `runs` shim call this interface and never `std.os.linux`,
+//! `std.posix` or a raw syscall themselves, so a new platform is one new file here and no edit
+//! anywhere else.
+//!
+//! File leases need no entry: `Io.File.lock`/`tryLock`/`unlock` are `flock(2)` on Linux and
+//! `LockFileEx` on Windows inside `std`, and every lease in this tree already goes through them.
+//!
+//! The shared vocabulary (pids, the process-table row, the errno-shaped `E`, `Signal`) lives in this
+//! file; an implementation supplies only the primitives. A primitive a platform genuinely lacks
+//! (Windows has no `RENAME_EXCHANGE`, no process groups of its own, no load average) is a NAMED
+//! refusal or an optional result in this interface, never a silent no-op: the per-platform contract
+//! is in docs/server.md.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+pub const impl = switch (builtin.os.tag) {
+    .linux => @import("platform_linux.zig"),
+    .windows => @import("platform_windows.zig"),
+    else => @compileError("workbench supports linux and windows only (docs/server.md \"Platforms\")"),
+};
+
+// ── shared vocabulary ─────────────────────────────────────────────────────────────────────────
+
+/// A process id. `i32` on both platforms: a Windows process id is a `DWORD` but the system never
+/// issues one above `i32`'s range, and the on-disk run record (`process.json`) stores it as a plain
+/// integer either way.
+pub const Pid = i32;
+pub const Uid = u32;
+
+/// A pollable, closeable reference to a process (a pidfd on Linux, a process `HANDLE` on Windows).
+pub const Handle = impl.Handle;
+
+/// The platform's errno-shaped code for a failed signal delivery. Linux: `std.posix.E`. Windows: a
+/// small enum with the same member names for the cases a caller distinguishes (`SRCH`: the process
+/// is gone).
+pub const E = impl.E;
+
+pub const Signal = enum { term, int, kill };
+
+pub const OpenError = error{ NoSuchProcess, InvalidPid, AccessDenied, SystemFdQuotaExceeded, SystemResources, Unexpected };
+
+pub const Identity = struct { ppid: Pid, uid: Uid };
+
+pub const StatFields = struct { state: u8, start_time: u64, rss_kb: u64 };
+
+/// The most handles one `waitHandles` call is given.
+pub const max_wait_handles = 256;
+
+/// `spawn`'s `.pgid` value that starts the child as the leader of a NEW process group, or null where
+/// the platform has no such spawn option (the child then leads nothing and group signals reach only
+/// the leader -- `signalGroup`).
+pub const own_group: ?std.posix.pid_t = impl.own_group;
+
+pub const Load = struct { one: f64, five: f64, fifteen: f64 };
+
+pub const Meminfo = struct { mem_total: u64, mem_available: u64, swap_total: u64, swap_free: u64 };
+
+/// Filesystem totals in BYTES for the mount holding a path.
+pub const FsStats = struct { total: u64, free: u64, available: u64 };
+
+pub const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, AccessDenied, PermissionDenied, ReadOnlyFileSystem, InputOutput, NameTooLong, Unexpected };
+
+pub const ExchangeError = error{ ExchangeUnsupported, FileNotFound, AccessDenied, Unexpected, OutOfMemory };
+
+/// What a read of a process-table pseudo-file can do other than succeed (`readProcFileBounded`).
+pub const ProcReadError = error{
+    /// The process is gone, or is not ours to read. NORMAL: walking the process table races the
+    /// kernel, so a pid enumerated by one read can exit before the next. Skip the pid.
+    ProcessGone,
+    /// An I/O error, fd exhaustion, a path that would not format -- a failure of the READ itself.
+    ReadFailed,
+    /// The ALLOCATOR failed. Never skipped: it propagates (a swallowed OOM made `listProcesses`
+    /// return a SHORTER table that reads exactly like a quieter machine).
+    OutOfMemory,
+};
+
+pub const BoundedRead = struct {
+    /// At most `max_bytes` bytes (caller-owned).
+    bytes: []u8,
+    /// The file held more than `max_bytes`: `bytes` is a prefix, never the whole content.
+    truncated: bool,
+};
+
+pub const max_cmdline_bytes: usize = 1 << 20;
+
+pub const ProcessInfo = struct {
+    pid: Pid,
+    ppid: Pid,
+    uid: Uid,
+    comm: []const u8,
+    /// The resolved real path of the executable, or null when it could not be read (the process
+    /// exited between listing and reading, or belongs to another user).
+    exe: ?[]const u8,
+    /// Empty where the platform exposes no command line (Windows: reading another process's
+    /// command line means reading its memory, which workbench does not do).
+    argv: []const []const u8,
+    /// The command line held more than `max_cmdline_bytes`: `argv` is the prefix that fit.
+    argv_truncated: bool = false,
+    cwd: ?[]const u8,
+    /// A value that cannot repeat for one pid on one boot -- the guard a caller compares to refuse a
+    /// pid-reuse race (docs/server.md `process_kill`'s `start_time`, `wait`'s `process_exits`).
+    /// Linux: `/proc/<pid>/stat` field 22 (clock ticks since boot). Windows: the process creation
+    /// time (100 ns ticks since 1601). Compared only for equality with the same call's earlier
+    /// result, never across platforms. Null when it could not be read.
+    start_time: ?u64,
+    /// Resident set size in kilobytes. Null on the same failure as `start_time`.
+    rss_kb: ?u64,
+    /// The single-character process state (Linux `R`, `S`, `D`, `Z`, `T`; Windows reports `R` for a
+    /// live process and nothing finer). Null on the same failure as `start_time`.
+    state: ?u8,
+
+    /// The executable's resolved basename, falling back to `argv[0]`'s basename, then `comm` -- the
+    /// same name `killByName` matches on and `process_list` reports (docs/server.md "Process and
+    /// host reads": "A name is the executable's basename, matched exactly ... never `comm`").
+    ///
+    /// **A WSL interop (Windows) process seen from Linux has its real name in `argv[1]`**: its
+    /// `/proc/<pid>/exe` is `/init`, the binfmt_misc interpreter registered for an `MZ` header, and
+    /// `cmdline` is `["/init", "/mnt/c/Windows/System32/PING.EXE", ...]`. Detected by `exe`'s basename
+    /// being exactly "init" with an `argv[1]` present. `stripDeleted` handles the unrelated case of
+    /// a binary replaced on disk while running, where Linux appends `" (deleted)"` to the link
+    /// target.
+    pub fn name(self: ProcessInfo) []const u8 {
+        if (self.exe) |e| {
+            const base = baseName(stripDeleted(e));
+            if (std.mem.eql(u8, base, "init") and self.argv.len >= 2) {
+                return baseName(stripDeleted(self.argv[1]));
+            }
+            return base;
+        }
+        if (self.argv.len != 0) return baseName(stripDeleted(self.argv[0]));
+        return self.comm;
+    }
+};
+
+/// The last path component, split on `/` always and on `\` too on Windows: a process path read on
+/// one platform is named in that platform's own separator.
+fn baseName(p: []const u8) []const u8 {
+    return if (builtin.os.tag == .windows) std.fs.path.basenameWindows(p) else std.fs.path.basename(p);
+}
+
+fn stripDeleted(s: []const u8) []const u8 {
+    const suffix = " (deleted)";
+    if (std.mem.endsWith(u8, s, suffix)) return s[0 .. s.len - suffix.len];
+    return s;
+}
+
+/// Frees a `listProcesses` result.
+pub fn freeProcesses(gpa: Allocator, procs: []ProcessInfo) void {
+    for (procs) |p| {
+        gpa.free(p.comm);
+        if (p.exe) |e| gpa.free(e);
+        for (p.argv) |a| gpa.free(a);
+        gpa.free(p.argv);
+        if (p.cwd) |c| gpa.free(c);
+    }
+    gpa.free(procs);
+}
+
+// ── time ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Milliseconds left until `timeout`, `-1` for "unbounded" (`.none`), clamped to `[0, i32 max]`.
+pub fn timeoutMs(io: Io, timeout: Io.Timeout) i32 {
+    return if (timeout.toDurationFromNow(io)) |dur| blk: {
+        const ms = dur.raw.toMilliseconds();
+        break :blk if (ms < 0) 0 else std.math.cast(i32, ms) orelse std.math.maxInt(i32);
+    } else -1;
+}
+
+/// A relative `Io.Timeout` of `ms` milliseconds; a negative `ms` (`timeoutMs`'s "unbounded") is
+/// `.none`.
+pub fn msTimeout(ms: i64) Io.Timeout {
+    if (ms < 0) return .none;
+    return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+}
+
+// ── bounded reads of pseudo-files ─────────────────────────────────────────────────────────────
+
+/// Which read path `readBounded` uses. `.io` keeps `Io.File.readStreaming` (cancelable, correct for
+/// an ordinary file that may actually block); `.procfs` reads the fd directly through the Linux
+/// implementation so ESRCH and friends are classified instead of reaching
+/// `std.posix.unexpectedErrno` (`platform_linux.readChunkRaw`). Only Linux ever selects `.procfs`.
+pub const ReadMode = enum { io, procfs };
+
+pub fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, comptime mode: ReadMode) ProcReadError!BoundedRead {
+    var f = Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
+        // A pid that exited before the open, or another user's process whose files the kernel
+        // hides from us. Only these mean "gone or not ours"; fd exhaustion and the rest do not.
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied => return error.ProcessGone,
+        else => return error.ReadFailed,
+    };
+    defer f.close(io);
+
+    // Every early return below is paired with an explicit `out.deinit(gpa)`: an `errdefer` would
+    // fire on the error returns, but not on the `error.ProcessGone` ones that are ORDINARY.
+    var out: std.ArrayList(u8) = .empty;
+    var chunk: [4096]u8 = undefined;
+    var truncated = false;
+    while (true) {
+        const n = switch (mode) {
+            .io => f.readStreaming(io, &.{&chunk}) catch |e| switch (e) {
+                error.EndOfStream => break,
+                else => {
+                    out.deinit(gpa);
+                    return error.ReadFailed;
+                },
+            },
+            .procfs => impl.readChunkRaw(path, f, &chunk) catch |e| switch (e) {
+                error.EndOfStream => break,
+                else => |other| {
+                    out.deinit(gpa);
+                    return other;
+                },
+            },
+        };
+        if (n == 0) break;
+        const room = max_bytes - out.items.len;
+        const take = @min(n, room);
+        // NOT `return error.ReadFailed`: the only error `appendSlice` has is `OutOfMemory`, and an
+        // allocator failure is a different class from a read failure.
+        out.appendSlice(gpa, chunk[0..take]) catch |e| {
+            out.deinit(gpa);
+            return e;
+        };
+        if (take < n) {
+            truncated = true;
+            break;
+        }
+        // Full: one more read decides whether anything lies beyond the bound.
+        if (out.items.len == max_bytes) {
+            var probe: [1]u8 = undefined;
+            const extra = switch (mode) {
+                .io => f.readStreaming(io, &.{&probe}) catch 0,
+                .procfs => impl.readChunkRaw(path, f, &probe) catch 0,
+            };
+            truncated = extra != 0;
+            break;
+        }
+    }
+    const bytes = out.toOwnedSlice(gpa) catch |e| {
+        out.deinit(gpa);
+        return e;
+    };
+    return .{ .bytes = bytes, .truncated = truncated };
+}
+
+/// Reads a whole file at an absolute `path` in a growing loop, never trusting `stat`'s size (a
+/// Linux pseudo-file reports 0). `null` means the file could not be read; an ALLOCATOR failure is
+/// returned, never folded into that null.
+pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?BoundedRead {
+    return readBounded(gpa, io, path, max_bytes, .io) catch |e| switch (e) {
+        error.ProcessGone, error.ReadFailed => null,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+pub fn readWholeFile(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?[]u8 {
+    const r = (try readWholeFileBounded(gpa, io, path, max_bytes)) orelse return null;
+    return r.bytes;
+}
+
+/// Builds the Linux-to-Windows `WSLENV` value (the `/w` flag on every key) that crosses `keys` into
+/// the spawned Windows process's environment. A caller-supplied `WSLENV` key is refused by
+/// `runWindowsExe` before this is ever called -- composing it here, rather than accepting a
+/// caller's own value, is what keeps every crossing env var explicit and visible in `env_passed`
+/// (the WSLENV incident this exists to prevent: finding-20260726233657, a silently dropped `/u`-only
+/// flag on the wrong direction). Pure string work, so it lives here and not in an implementation.
+pub fn composeWslenv(gpa: Allocator, keys: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (keys, 0..) |k, i| {
+        if (i != 0) try out.append(gpa, ':');
+        try out.appendSlice(gpa, k);
+        try out.appendSlice(gpa, "/w");
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+// ── the interface, one line per primitive ─────────────────────────────────────────────────────
+
+// This process.
+pub const selfPid = impl.selfPid;
+pub const selfUid = impl.selfUid;
+/// The path of the running executable, caller-owned; null when the platform cannot say.
+pub const selfExePath = impl.selfExePath;
+/// This process's environment as one NUL-separated `KEY=VALUE` block, caller-owned; null when it
+/// could not be read.
+pub const environBlock = impl.environBlock;
+
+// The process table.
+pub const identity = impl.identity;
+pub const statFields = impl.statFields;
+pub const startTime = impl.startTime;
+pub const listProcesses = impl.listProcesses;
+pub const selfAndAncestors = impl.selfAndAncestors;
+
+// Process handles: the pidfd role.
+pub const openHandle = impl.openHandle;
+pub const closeHandle = impl.closeHandle;
+/// Waits until a handle in `handles` is ready (its process exited, or a watcher has events) or
+/// `timeout` passes; sets `ready[i]` for each ready one and returns how many (0: timed out).
+pub const waitHandles = impl.waitHandles;
+/// Delivers `signal` to the process a handle names; null when delivered, else the failure.
+pub const signal = impl.signal;
+/// Like `signal`, to the handle's whole process group where the platform has one (Linux), else to
+/// the process alone (Windows).
+pub const signalGroup = impl.signalGroup;
+
+// A child this process spawned.
+pub const childPid = impl.childPid;
+pub const openChildHandle = impl.openChildHandle;
+pub const closeChildHandle = impl.closeChildHandle;
+/// SIGKILL to the whole group a spawned child leads (`own_group`), by its leader pid.
+pub const killGroup = impl.killGroup;
+/// The polite stop for a leader's group: SIGTERM, then SIGCONT so a stopped member can act on it.
+pub const terminateGroup = impl.terminateGroup;
+/// Whether any process is left in the group `pgid` names.
+pub const groupAlive = impl.groupAlive;
+/// SIGKILL to the group of this process's own unreaped child.
+pub const killGroupOfChild = impl.killGroupOfChild;
+/// Whether this process is itself a member of group `pgid`.
+pub const ownGroupIs = impl.ownGroupIs;
+
+// Sockets.
+/// Reads up to `buf.len` bytes from a connected stream socket, waiting at most `timeout`; null when
+/// nothing arrived in time or the read failed.
+pub const socketReadTimeout = impl.socketReadTimeout;
+
+// Files.
+pub const syncDir = impl.syncDir;
+pub const renameExchange = impl.renameExchange;
+pub const rename = impl.rename;
+pub const fsStats = impl.fsStats;
+pub const loadAverage = impl.loadAverage;
+pub const uptimeSeconds = impl.uptimeSeconds;
+pub const memInfo = impl.memInfo;
+pub const mkfifo = impl.mkfifo;
+/// A stable identity for the file a `Stat` describes, to notice a file replaced under one name.
+pub const fileId = impl.fileId;
+
+// Windows-exe interop.
+pub const translateWindowsPath = impl.translateWindowsPath;
+/// The value of the variable that carries `keys` across the Linux/Windows boundary (`WSLENV`), or
+/// null where no such variable exists (a native Windows host passes the environment directly).
+pub const crossingEnv = impl.crossingEnv;
+
+/// A file-change watcher (inotify on Linux; Windows has none, so every watch is refused and the
+/// caller falls back to its fixed-interval poll).
+pub const Watcher = impl.Watcher;
+pub const WatchKind = enum { appears, content };
+
+// ── tests: one behaviour test per primitive, run on the host OS ────────────────────────────────
+//
+// Each pairs the arm that must succeed with the arm that must refuse, so a stub that always
+// succeeds or always refuses fails one of them. The Windows implementation is proven by the same
+// tests on a Windows host; on any other host it is only compiled (`zig build windows-check`).
+
+const testing = std.testing;
+
+fn sleepArgv() []const []const u8 {
+    return if (builtin.os.tag == .windows) &.{ "ping", "-n", "30", "127.0.0.1" } else &.{ "sleep", "30" };
+}
+
+fn tmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) ![]u8 {
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    return std.fs.path.join(gpa, &.{ root, name });
+}
+
+test "rename: noreplace refuses an existing target and changes nothing; without it the target is replaced" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b", .data = "B" });
+    const a = try tmpPath(gpa, io, &tmp, "a");
+    defer gpa.free(a);
+    const b = try tmpPath(gpa, io, &tmp, "b");
+    defer gpa.free(b);
+
+    try testing.expectError(error.PathAlreadyExists, rename(a, b, true));
+    const a_kept = try tmp.dir.readFileAlloc(io, "a", gpa, .limited(16));
+    defer gpa.free(a_kept);
+    const b_kept = try tmp.dir.readFileAlloc(io, "b", gpa, .limited(16));
+    defer gpa.free(b_kept);
+    try testing.expectEqualStrings("A", a_kept);
+    try testing.expectEqualStrings("B", b_kept);
+
+    try rename(a, b, false);
+    const b_now = try tmp.dir.readFileAlloc(io, "b", gpa, .limited(16));
+    defer gpa.free(b_now);
+    try testing.expectEqualStrings("A", b_now);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "a", .{}));
+
+    try testing.expectError(error.SourceNotFound, rename(a, b, true));
+}
+
+test "renameExchange: swaps two files where supported, and is refused by name -- changing nothing -- where not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b", .data = "B" });
+    const a = try tmpPath(gpa, io, &tmp, "a");
+    defer gpa.free(a);
+    const b = try tmpPath(gpa, io, &tmp, "b");
+    defer gpa.free(b);
+
+    const swapped = if (renameExchange(gpa, a, b)) |_| true else |e| switch (e) {
+        error.ExchangeUnsupported => false,
+        else => return e,
+    };
+    // Windows has no atomic exchange, so the refusal arm is the expected one there.
+    if (builtin.os.tag == .windows) try testing.expect(!swapped);
+    const a_now = try tmp.dir.readFileAlloc(io, "a", gpa, .limited(16));
+    defer gpa.free(a_now);
+    const b_now = try tmp.dir.readFileAlloc(io, "b", gpa, .limited(16));
+    defer gpa.free(b_now);
+    try testing.expectEqualStrings(if (swapped) "B" else "A", a_now);
+    try testing.expectEqualStrings(if (swapped) "A" else "B", b_now);
+}
+
+test "fsStats / memInfo / uptimeSeconds / loadAverage: real values that agree with each other" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpPath(gpa, io, &tmp, ".");
+    defer gpa.free(dir);
+
+    const fs = try fsStats(gpa, dir);
+    try testing.expect(fs.total > 0);
+    try testing.expect(fs.free <= fs.total);
+    try testing.expect(fs.available <= fs.total);
+
+    const mi = try memInfo(gpa, io);
+    try testing.expect(mi.mem_total > 0);
+    try testing.expect(mi.mem_available <= mi.mem_total);
+    try testing.expect(mi.swap_free <= mi.swap_total);
+
+    try testing.expect((try uptimeSeconds(gpa, io)) > 0);
+
+    // Windows has no load average: its absence is the contract, not a failure.
+    const load = try loadAverage(gpa, io);
+    if (builtin.os.tag == .windows) {
+        try testing.expect(load == null);
+    } else {
+        try testing.expect(load != null);
+        try testing.expect(load.?.one >= 0);
+    }
+}
+
+test "environBlock: carries PATH as a NUL-separated KEY=VALUE entry and no entry without a key" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const blk = (try environBlock(gpa, io)) orelse return error.TestUnexpectedResult;
+    defer gpa.free(blk.bytes);
+    var found_path = false;
+    var it = std.mem.splitScalar(u8, blk.bytes, 0);
+    while (it.next()) |entry| {
+        if (entry.len == 0) continue;
+        try testing.expect(entry[0] != '=');
+        try testing.expect(std.mem.indexOfScalar(u8, entry, '=') != null);
+        if (entry.len >= 5 and std.ascii.eqlIgnoreCase(entry[0..5], "PATH=")) found_path = true;
+    }
+    try testing.expect(found_path);
+}
+
+test "fileId: one file has one id; two files have two" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f1", .data = "1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "f2", .data = "2" });
+    const s1 = try tmp.dir.statFile(io, "f1", .{});
+    const s1_again = try tmp.dir.statFile(io, "f1", .{});
+    const s2 = try tmp.dir.statFile(io, "f2", .{});
+    try testing.expectEqual(fileId(s1), fileId(s1_again));
+    try testing.expect(fileId(s1) != fileId(s2));
+}
+
+test "process table: this process is listed with its stable start time; a pid that names nothing is absent" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const me = selfPid();
+    const t1 = (try startTime(gpa, io, me)) orelse return error.TestUnexpectedResult;
+    const t2 = (try startTime(gpa, io, me)).?;
+    try testing.expectEqual(t1, t2);
+    try testing.expect((try startTime(gpa, io, 0x7ffffff0)) == null);
+    try testing.expect((try identity(gpa, io, 0x7ffffff0)) == null);
+
+    const id = (try identity(gpa, io, me)).?;
+    try testing.expect(id.ppid != me);
+    const sf = (try statFields(gpa, io, me)).?;
+    try testing.expectEqual(t1, sf.start_time);
+    try testing.expect(sf.rss_kb > 0);
+
+    const ancestors = try selfAndAncestors(gpa, io);
+    defer gpa.free(ancestors);
+    try testing.expectEqual(me, ancestors[0]);
+
+    const procs = try listProcesses(gpa, io);
+    defer freeProcesses(gpa, procs);
+    var seen = false;
+    for (procs) |p| if (p.pid == me) {
+        seen = true;
+        try testing.expect(p.start_time != null and p.start_time.? == t1);
+    };
+    try testing.expect(seen);
+}
+
+test "process handle: a live child is not ready, a signal makes it ready, and a signal after it is reaped reports SRCH" {
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io); // a no-op once `wait` has reaped it
+    const h = try openHandle(childPid(child.id.?));
+    defer closeHandle(h);
+    var hs = [1]Handle{h};
+    var ready = [1]bool{true};
+
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
+    try testing.expect(!ready[0]);
+
+    try testing.expect(signal(h, .kill) == null);
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+    try testing.expect(ready[0]);
+
+    _ = try child.wait(io);
+    try testing.expectEqual(E.SRCH, signal(h, .term).?);
+}
+
+test "openHandle: a pid that names nothing is NoSuchProcess; pid 0 is InvalidPid or NoSuchProcess, never a handle" {
+    try testing.expectError(error.NoSuchProcess, openHandle(0x7ffffff0));
+    if (openHandle(0)) |h| {
+        closeHandle(h);
+        return error.TestUnexpectedResult;
+    } else |e| try testing.expect(e == error.InvalidPid or e == error.NoSuchProcess);
+}
+
+test "Watcher: a watch on a real directory reports a created entry; where there is no watcher, every watch is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const target = try tmpPath(gpa, io, &tmp, "x.txt");
+    defer gpa.free(target);
+
+    var w: Watcher = .{};
+    defer w.deinit();
+    const wd = w.add(gpa, target, .appears);
+    if (builtin.os.tag == .windows) {
+        try testing.expectEqual(@as(i32, -1), wd);
+        try testing.expect(w.handle() == null);
+        return;
+    }
+    try testing.expect(wd >= 0);
+    try testing.expect(w.handle() != null);
+
+    var fired: std.ArrayList(i32) = .empty;
+    defer fired.deinit(gpa);
+    w.drain(&fired, gpa);
+    try testing.expectEqual(@as(usize, 0), fired.items.len); // nothing happened yet
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
+    w.drain(&fired, gpa);
+    try testing.expect(fired.items.len >= 1);
+    try testing.expectEqual(wd, fired.items[0]);
+}
