@@ -1443,10 +1443,23 @@ test "readWholeFileBounded: content beyond the bound is reported truncated; cont
 }
 
 test "listProcesses: a command line longer than max_cmdline_bytes is flagged argv_truncated; an ordinary one is not" {
-    // POSIX-only: needs a command line past 128 KiB per argument, which CreateProcess cannot
-    // create (32,767 characters in all), and argv in the process table (lane win-gaps' PEB
-    // read, 2fc193a).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The long arm is POSIX-only: it needs a command line past 128 KiB per argument, which
+    // CreateProcess cannot create (32,767 characters in all, far under `max_cmdline_bytes`), so on
+    // Windows only the ordinary command line is checked: read from the PEB, not truncated.
+    if (ts.is_windows) {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        var short = try spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
+        defer _ = short.kill(io);
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        for (procs) |p| if (p.pid == platform.childPid(short.id.?)) {
+            try testing.expect(p.argv.len == 4);
+            try testing.expect(!p.argv_truncated);
+            return;
+        };
+        return error.TestUnexpectedResult;
+    }
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1507,9 +1520,13 @@ test "listProcesses finds our own spawned child by exact exe basename" {
     try testing.expect(found != null);
     const f = found.?;
     if (ts.is_windows) {
-        // Image names are case-insensitive; the Windows table carries no argv until lane win-gaps'
-        // PEB read (2fc193a) merges, so the name is the whole assertion here.
+        // Image names are case-insensitive; `argv` is the command line the spawn wrote, read back from
+        // the child's PEB and split (`ping -n 2 127.0.0.1`).
         try testing.expect(std.ascii.eqlIgnoreCase(f.name(), ts.sleep_name));
+        try testing.expectEqual(@as(usize, 4), f.argv.len);
+        try testing.expect(std.ascii.eqlIgnoreCase(f.argv[0], "ping"));
+        try testing.expectEqualStrings("-n", f.argv[1]);
+        try testing.expectEqualStrings("127.0.0.1", f.argv[3]);
         return;
     }
     try testing.expect(f.argv.len >= 1);
@@ -1713,6 +1730,46 @@ test "listProcesses: an allocation failure inside a per-pid read propagates, whe
         try testing.expect(contains(procs, selfPid()));
         try testing.expect(procs.len > 1);
     }
+}
+
+test "listProcesses (Windows): an allocation failure at any point of the table build, the PEB reads included, is OutOfMemory and leaks nothing" {
+    // POSIX-only counterpart: the `/proc` walk above. Here the table is one Toolhelp snapshot plus a
+    // `readPebStrings` per process (the argv split and the cwd copy allocate).
+    if (!ts.is_windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(10) });
+    defer _ = child.kill(io);
+
+    // Paired positive: healthy, the child's argv came out of the PEB (so the path under test ran).
+    {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        var found = false;
+        for (procs) |p| if (p.pid == platform.childPid(child.id.?)) {
+            try testing.expectEqual(@as(usize, 4), p.argv.len);
+            found = true;
+        };
+        try testing.expect(found);
+    }
+
+    // The first allocations of the walk are the first processes' names, image paths and PEB strings:
+    // each failure must surface as `OutOfMemory` (`testing.allocator` then proves nothing leaked on
+    // the way out), never a short table and never another error.
+    var induced: usize = 0;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = i });
+        if (listProcesses(failing.allocator(), io)) |procs| {
+            freeProcesses(failing.allocator(), procs);
+            try testing.expect(!failing.has_induced_failure);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(failing.has_induced_failure);
+            induced += 1;
+        }
+    }
+    try testing.expect(induced > 100);
 }
 
 test "identity/statFields/openCheckedPidfd: an allocator failure is an error, never the null that reads as 'no such process' (Enix 01M2KRTY7)" {

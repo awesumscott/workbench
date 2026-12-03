@@ -847,10 +847,10 @@ test "runBounded: a timeout with a descendant holding the stderr pipe open retur
 }
 
 test "runBounded: a child outliving the bound is reported timed_out promptly, and the grandchild it spawned dies with its process group" {
-    // POSIX-only: spawns the child and a grandchild through `sh`, counts on the process group
-    // to kill both, and reads /proc/<pid>/stat; the Windows group is lane win-gaps' Job Object
-    // (4b62e04) -- port it once it merges.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The rest of this test is POSIX-only (`sh` spawns the grandchild, `/proc/<pid>/stat` reads it);
+    // Windows has its own arm: `cmd.exe /c ping` and the Job Object, the grandchild found by its
+    // command line in the process table.
+    if (builtin.os.tag == .windows) return windowsGrandchildDiesWithGroup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -902,6 +902,59 @@ test "runBounded: a child outliving the bound is reported timed_out promptly, an
         std.debug.print("grandchild pid {d} still running 2 s after the group kill; last stat: \"{s}\"\n", .{ pid, last_stat });
         return error.GrandchildSurvived;
     }
+}
+
+/// The pid of a running `ping` whose command line carries `marker` as an argument, or null.
+fn pingWithMarker(gpa: Allocator, io: Io, marker: []const u8) !?proc.Pid {
+    const procs = try proc.listProcesses(gpa, io);
+    defer proc.freeProcesses(gpa, procs);
+    for (procs) |p| {
+        if (!std.ascii.eqlIgnoreCase(p.name(), ts.sleep_name)) continue;
+        for (p.argv) |a| if (std.mem.eql(u8, a, marker)) return p.pid;
+    }
+    return null;
+}
+
+/// Windows arm of "the grandchild dies with its process group": `cmd.exe /c ping -l <marker>` is the
+/// child and the ping its grandchild, which `runBounded`'s Job Object kill must end with it. The
+/// marker is the ping's payload size, unique to this test, so the process table names the grandchild
+/// without the test knowing its pid; a control ping with a second marker proves the lookup finds a
+/// live ping at all (an absent grandchild would otherwise pass for a broken lookup).
+fn windowsGrandchildDiesWithGroup() !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    var control = try std.process.spawn(io, .{ .argv = &.{ "ping", "-n", "31", "-l", "1014", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer control.kill(io);
+    var seen_control = false;
+    var tries: u32 = 0;
+    while (tries < 100 and !seen_control) : (tries += 1) {
+        seen_control = (try pingWithMarker(gpa, io, "1014")) != null;
+        if (!seen_control) try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    try testing.expect(seen_control);
+
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try runBounded(gpa, io, &.{ "cmd.exe", "/c", "ping", "-n", "31", "-l", "1013", "127.0.0.1" }, cwd, null, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } }, 1024);
+    try testing.expect(res.timed_out);
+    try testing.expect(res.term == null);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+
+    // TerminateJobObject ends the processes asynchronously: a bounded moment to finish.
+    var alive = true;
+    tries = 0;
+    while (tries < 100 and alive) : (tries += 1) {
+        alive = (try pingWithMarker(gpa, io, "1013")) != null;
+        if (alive) try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    try testing.expect(!alive);
+    // The control, outside the group, is untouched.
+    try testing.expect((try pingWithMarker(gpa, io, "1014")) != null);
 }
 
 /// `/proc/<pid>/stat`, read as a stream. procfs reports every file's size as 0, and `readFileAlloc`
