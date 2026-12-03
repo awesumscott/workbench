@@ -54,6 +54,9 @@ pub const RunRecord = struct {
     created_ms: i64,
 };
 
+/// `RunRecord`'s field list, walked in declaration order by `encodeRunRecord`/`decodeRunRecord`.
+const run_record_info = @typeInfo(RunRecord).@"struct";
+
 /// One line of `events.jsonl`. A fixed shape covers every event this module itself emits
 /// (`started`, and exactly one of `exited` / `signalled` / `cancelled` as the terminal event);
 /// optional fields are unset where a `kind` does not use them. `terminal: true` marks the one
@@ -181,7 +184,7 @@ pub const StartResult = struct {
 };
 
 fn runDirPath(allocator: Allocator, root: []const u8, repo_key: []const u8, run_id: []const u8) ![]u8 {
-    return std.fs.path.join(allocator, &.{ root, repo_key, run_id });
+    return Io.Dir.path.join(allocator, &.{ root, repo_key, run_id });
 }
 
 /// A lexically-sortable, filesystem-safe run id: creation time in milliseconds, then eight hex
@@ -190,7 +193,7 @@ fn generateRunId(allocator: Allocator, io: Io, created_ms: i64) ![]u8 {
     var rand_bytes: [4]u8 = undefined;
     io.random(&rand_bytes);
     const rand = std.mem.readInt(u32, &rand_bytes, .big);
-    return std.fmt.allocPrint(allocator, "{d}-{x:0>8}", .{ created_ms, rand });
+    return allocator.print("{d}-{x:0>8}", .{ created_ms, rand });
 }
 
 fn nowMs(io: Io) i64 {
@@ -261,17 +264,17 @@ pub fn encodeRunRecord(allocator: Allocator, rec: RunRecord) ![]u8 {
     errdefer out.deinit();
     var js: std.json.Stringify = .{ .writer = &out.writer };
     try js.beginObject();
-    inline for (@typeInfo(RunRecord).@"struct".fields) |f| {
-        try js.objectField(f.name);
-        switch (f.type) {
+    inline for (run_record_info.field_names, run_record_info.field_types) |name, F| {
+        try js.objectField(name);
+        switch (F) {
             []const u8, ?[]const u8 => {
-                const maybe: ?[]const u8 = @field(rec, f.name);
+                const maybe: ?[]const u8 = @field(rec, name);
                 if (maybe) |s| {
                     if (std.unicode.utf8ValidateSlice(s)) {
                         try js.write(s);
                     } else {
                         try js.write(try base64Encode(scratch, s));
-                        try js.objectField(f.name ++ encoding_suffix);
+                        try js.objectField(name ++ encoding_suffix);
                         try js.write(base64_discriminator);
                     }
                 } else try js.write(null);
@@ -281,21 +284,21 @@ pub fn encodeRunRecord(allocator: Allocator, rec: RunRecord) ![]u8 {
                 // element in base64, so the list reads back under one rule rather than a per-element
                 // sidecar array that could disagree with it in length.
                 var any_binary = false;
-                for (@field(rec, f.name)) |s| {
+                for (@field(rec, name)) |s| {
                     if (!std.unicode.utf8ValidateSlice(s)) any_binary = true;
                 }
                 try js.beginArray();
-                for (@field(rec, f.name)) |s| try js.write(if (any_binary) try base64Encode(scratch, s) else s);
+                for (@field(rec, name)) |s| try js.write(if (any_binary) try base64Encode(scratch, s) else s);
                 try js.endArray();
                 if (any_binary) {
-                    try js.objectField(f.name ++ encoding_suffix);
+                    try js.objectField(name ++ encoding_suffix);
                     try js.write(base64_discriminator);
                 }
             },
-            u32, i64 => try js.write(@field(rec, f.name)),
+            u32, i64 => try js.write(@field(rec, name)),
             // A new `RunRecord` field must state how its bytes travel, rather than silently falling
             // back to the lossy default this codec exists to replace.
-            else => @compileError("RunRecord." ++ f.name ++ ": the byte-exact codec has no rule for " ++ @typeName(f.type)),
+            else => @compileError("RunRecord." ++ name ++ ": the byte-exact codec has no rule for " ++ @typeName(F)),
         }
     }
     try js.endObject();
@@ -340,16 +343,16 @@ pub fn decodeRunRecord(allocator: Allocator, text: []const u8) !std.json.Parsed(
         else => return error.UnexpectedToken,
     };
     var rec: RunRecord = .{ .repo_key = "", .argv = &.{}, .created_ms = 0 };
-    inline for (@typeInfo(RunRecord).@"struct".fields) |f| {
-        const is_base64 = isBase64(obj.get(f.name ++ encoding_suffix));
-        if (obj.get(f.name)) |v| switch (f.type) {
+    inline for (run_record_info.field_names, run_record_info.field_types, run_record_info.field_attrs) |name, F, attrs| {
+        const is_base64 = isBase64(obj.get(name ++ encoding_suffix));
+        if (obj.get(name)) |v| switch (F) {
             []const u8 => switch (v) {
-                .string => |s| @field(rec, f.name) = try decodeStringField(a, s, is_base64),
+                .string => |s| @field(rec, name) = try decodeStringField(a, s, is_base64),
                 else => return error.UnexpectedToken,
             },
             ?[]const u8 => switch (v) {
-                .string => |s| @field(rec, f.name) = try decodeStringField(a, s, is_base64),
-                .null => @field(rec, f.name) = null,
+                .string => |s| @field(rec, name) = try decodeStringField(a, s, is_base64),
+                .null => @field(rec, name) = null,
                 else => return error.UnexpectedToken,
             },
             []const []const u8 => switch (v) {
@@ -359,16 +362,16 @@ pub fn decodeRunRecord(allocator: Allocator, text: []const u8) !std.json.Parsed(
                         .string => |s| try list.append(a, try decodeStringField(a, s, is_base64)),
                         else => return error.UnexpectedToken,
                     };
-                    @field(rec, f.name) = try list.toOwnedSlice(a);
+                    @field(rec, name) = try list.toOwnedSlice(a);
                 },
                 else => return error.UnexpectedToken,
             },
             u32, i64 => switch (v) {
-                .integer => |n| @field(rec, f.name) = std.math.cast(f.type, n) orelse return error.Overflow,
+                .integer => |n| @field(rec, name) = std.math.cast(F, n) orelse return error.Overflow,
                 else => return error.UnexpectedToken,
             },
-            else => @compileError("RunRecord." ++ f.name ++ ": the byte-exact codec has no rule for " ++ @typeName(f.type)),
-        } else if (f.default_value_ptr == null) return error.MissingField;
+            else => @compileError("RunRecord." ++ name ++ ": the byte-exact codec has no rule for " ++ @typeName(F)),
+        } else if (attrs.default_value_ptr == null) return error.MissingField;
     }
     return .{ .arena = arena, .value = rec };
 }
@@ -401,7 +404,7 @@ pub fn assertTextFree(comptime T: type) void {
     switch (@typeInfo(T)) {
         .int, .comptime_int, .float, .comptime_float, .bool, .void, .null, .@"enum", .enum_literal => {},
         .optional => |o| assertTextFree(o.child),
-        .@"struct" => |s| for (s.fields) |f| assertTextFree(f.type),
+        .@"struct" => |s| for (s.field_types) |F| assertTextFree(F),
         .array => |arr| assertTextFree(arr.child),
         else => @compileError(@typeName(T) ++ ": a plain Stringify carries only text-free records" ++
             " -- a string written through std.json.Stringify is an integer array whenever its bytes" ++
@@ -437,7 +440,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     errdefer allocator.free(dir_path);
 
     try Io.Dir.createDirPath(.cwd(), io, opts.root);
-    const repo_dir_path = try std.fs.path.join(allocator, &.{ opts.root, opts.repo_key });
+    const repo_dir_path = try Io.Dir.path.join(allocator, &.{ opts.root, opts.repo_key });
     defer allocator.free(repo_dir_path);
     try Io.Dir.createDirPath(.cwd(), io, repo_dir_path);
     try Io.Dir.createDirPath(.cwd(), io, dir_path);
@@ -449,7 +452,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     var env_names = try allocator.alloc([]const u8, opts.env.len);
     defer allocator.free(env_names);
     for (opts.env, 0..) |kv, i| {
-        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse kv.len;
+        const eq = std.mem.findScalar(u8, kv, '=') orelse kv.len;
         env_names[i] = kv[0..eq];
     }
 
@@ -473,7 +476,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     if (opts.env.len != 0) {
         env_map = std.process.Environ.Map.init(allocator);
         for (opts.env) |kv| {
-            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
             try env_map.?.put(kv[0..eq], kv[eq + 1 ..]);
         }
     }
@@ -546,17 +549,17 @@ test "run.json: every non-UTF-8 string round-trips byte-identically, carried as 
     // the reader below could not parse back (01M2KN4JZ).
     try testing.expect(std.unicode.utf8ValidateSlice(on_disk));
     for ([_][]const u8{ "repo_key", "argv", "cwd", "env_names" }) |field| {
-        const disc = try std.fmt.allocPrint(gpa, "\"{s}{s}\":\"{s}\"", .{ field, encoding_suffix, base64_discriminator });
+        const disc = try gpa.print("\"{s}{s}\":\"{s}\"", .{ field, encoding_suffix, base64_discriminator });
         defer gpa.free(disc);
-        try testing.expect(std.mem.indexOf(u8, on_disk, disc) != null);
+        try testing.expect(std.mem.find(u8, on_disk, disc) != null);
     }
 
     // Standard RFC 4648 s4, not the URL-safe variant: no `-`/`_` in the text, and the standard
     // decoder gets the exact bytes back out of it.
-    const cwd_start = std.mem.indexOf(u8, on_disk, "\"cwd\":\"").? + "\"cwd\":\"".len;
-    const cwd_end = std.mem.indexOfScalarPos(u8, on_disk, cwd_start, '"').?;
+    const cwd_start = std.mem.find(u8, on_disk, "\"cwd\":\"").? + "\"cwd\":\"".len;
+    const cwd_end = std.mem.findScalarPos(u8, on_disk, cwd_start, '"').?;
     const cwd_text = on_disk[cwd_start..cwd_end];
-    try testing.expect(std.mem.indexOfAny(u8, cwd_text, "-_") == null);
+    try testing.expect(std.mem.findAny(u8, cwd_text, "-_") == null);
     const dec = std.base64.standard.Decoder;
     const decoded = try gpa.alloc(u8, try dec.calcSizeForSlice(cwd_text));
     defer gpa.free(decoded);
@@ -597,7 +600,7 @@ test "run.json: an all-UTF-8 record is written exactly as the plain Stringify wr
     const plain = try std.json.Stringify.valueAlloc(gpa, rec, .{});
     defer gpa.free(plain);
     try testing.expectEqualStrings(plain, on_disk);
-    try testing.expect(std.mem.indexOf(u8, on_disk, encoding_suffix) == null);
+    try testing.expect(std.mem.find(u8, on_disk, encoding_suffix) == null);
 
     var back = try readRunRecord(gpa, io, tmp.dir);
     defer back.deinit();

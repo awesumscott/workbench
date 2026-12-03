@@ -205,7 +205,7 @@ pub fn base64Encode(arena: Allocator, bytes: []const u8) Allocator.Error![]const
 /// rule (std.unicode.fmtUtf8, the WHATWG decoder's behaviour); null when `bytes` is already valid.
 pub fn utf8Lossy(arena: Allocator, bytes: []const u8) Allocator.Error!?[]u8 {
     if (std.unicode.utf8ValidateSlice(bytes)) return null;
-    return try std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)});
+    return try arena.print("{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
 /// Truncates `bytes` to at most `max` bytes without splitting a UTF-8 sequence: a cut that lands
@@ -321,9 +321,9 @@ fn sanitizeWalk(comptime T: type, arena: Allocator, p: *T) Allocator.Error!Sanit
         },
         .@"struct" => |s| {
             var acc: Sanitized = .{};
-            inline for (s.fields) |f| {
-                if (!f.is_comptime) {
-                    const r = try sanitizeWalk(f.type, arena, &@field(p.*, f.name));
+            inline for (s.field_names, s.field_types, s.field_attrs) |name, F, attrs| {
+                if (!attrs.@"comptime") {
+                    const r = try sanitizeWalk(F, arena, &@field(p.*, name));
                     acc.replaced = acc.replaced or r.replaced;
                     acc.unflagged = acc.unflagged or r.unflagged;
                 }
@@ -464,9 +464,9 @@ fn typeSchema(comptime T: type) []const u8 {
         .optional => |o| "{\"anyOf\":[" ++ typeSchema(o.child) ++ ",{\"type\":\"null\"}]}",
         .@"enum" => |e| blk: {
             var s: []const u8 = "{\"type\":\"string\",\"enum\":[";
-            inline for (e.fields, 0..) |f, i| {
+            inline for (e.field_names, 0..) |name, i| {
                 if (i != 0) s = s ++ ",";
-                s = s ++ "\"" ++ escapeJson(f.name) ++ "\"";
+                s = s ++ "\"" ++ escapeJson(name) ++ "\"";
             }
             break :blk s ++ "]}";
         },
@@ -514,21 +514,21 @@ fn variantForm(comptime T: type, comptime name: []const u8) VariantForm {
     const untagged = untaggedName(T);
     if (untagged) |u| {
         var found = false;
-        for (info.fields) |f| {
-            if (f.type == void) @compileError("mcp: union " ++ @typeName(T) ++ " declares mcp_untagged, so its void variant ." ++ f.name ++ " could not be told from the untagged payload");
-            if (std.mem.eql(u8, f.name, u)) {
+        for (info.field_names, info.field_types) |fname, F| {
+            if (F == void) @compileError("mcp: union " ++ @typeName(T) ++ " declares mcp_untagged, so its void variant ." ++ fname ++ " could not be told from the untagged payload");
+            if (std.mem.eql(u8, fname, u)) {
                 found = true;
-                switch (@typeInfo(f.type)) {
-                    .@"struct", .@"union", .optional => @compileError("mcp: " ++ @typeName(T) ++ ".mcp_untagged names ." ++ u ++ ", whose payload " ++ @typeName(f.type) ++ " is object-shaped or nullable and so could not be told from a tagged form"),
+                switch (@typeInfo(F)) {
+                    .@"struct", .@"union", .optional => @compileError("mcp: " ++ @typeName(T) ++ ".mcp_untagged names ." ++ u ++ ", whose payload " ++ @typeName(F) ++ " is object-shaped or nullable and so could not be told from a tagged form"),
                     else => {},
                 }
             }
         }
         if (!found) @compileError("mcp: " ++ @typeName(T) ++ ".mcp_untagged names ." ++ u ++ ", which is not a variant");
     }
-    for (info.fields) |f| {
-        if (!std.mem.eql(u8, f.name, name)) continue;
-        if (f.type == void) return .void_string;
+    for (info.field_names, info.field_types) |fname, F| {
+        if (!std.mem.eql(u8, fname, name)) continue;
+        if (F == void) return .void_string;
         if (untagged != null and std.mem.eql(u8, untagged.?, name)) return .untagged;
         return .keyed;
     }
@@ -538,10 +538,10 @@ fn variantForm(comptime T: type, comptime name: []const u8) VariantForm {
 /// `"a", "b"` over the variants of `T` written in `form`.
 fn variantList(comptime T: type, comptime form: VariantForm) []const u8 {
     var s: []const u8 = "";
-    for (@typeInfo(T).@"union".fields) |f| {
-        if (variantForm(T, f.name) != form) continue;
+    for (@typeInfo(T).@"union".field_names) |name| {
+        if (variantForm(T, name) != form) continue;
         if (s.len != 0) s = s ++ ", ";
-        s = s ++ "\"" ++ f.name ++ "\"";
+        s = s ++ "\"" ++ name ++ "\"";
     }
     return s;
 }
@@ -584,24 +584,24 @@ fn unionSchema(comptime T: type) []const u8 {
     var entries: []const u8 = "";
     var count: usize = 0;
     var voids_emitted = false;
-    for (info.fields) |f| {
+    for (info.field_names, info.field_types) |name, F| {
         var entry: []const u8 = "";
-        switch (variantForm(T, f.name)) {
+        switch (variantForm(T, name)) {
             .void_string => {
                 if (voids_emitted) continue;
                 voids_emitted = true;
                 var tags: []const u8 = "";
-                for (info.fields) |g| {
-                    if (g.type != void) continue;
+                for (info.field_names, info.field_types) |g_name, G| {
+                    if (G != void) continue;
                     if (tags.len != 0) tags = tags ++ ",";
-                    tags = tags ++ "\"" ++ escapeJson(g.name) ++ "\"";
+                    tags = tags ++ "\"" ++ escapeJson(g_name) ++ "\"";
                 }
                 entry = "{\"type\":\"string\",\"enum\":[" ++ tags ++ "]}";
             },
-            .untagged => entry = typeSchema(f.type),
+            .untagged => entry = typeSchema(F),
             .keyed => {
-                const key = "\"" ++ escapeJson(f.name) ++ "\"";
-                entry = "{\"type\":\"object\",\"properties\":{" ++ key ++ ":" ++ typeSchema(f.type) ++ "},\"required\":[" ++ key ++ "],\"additionalProperties\":false}";
+                const key = "\"" ++ escapeJson(name) ++ "\"";
+                entry = "{\"type\":\"object\",\"properties\":{" ++ key ++ ":" ++ typeSchema(F) ++ "},\"required\":[" ++ key ++ "],\"additionalProperties\":false}";
             },
         }
         if (count != 0) entries = entries ++ ",";
@@ -618,18 +618,18 @@ fn objectSchema(comptime T: type) []const u8 {
     var props: []const u8 = "";
     var required: []const u8 = "";
     var first_req = true;
-    inline for (info.fields, 0..) |f, i| {
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, F, attrs, i| {
         if (i != 0) props = props ++ ",";
-        props = props ++ "\"" ++ escapeJson(f.name) ++ "\":" ++ typeSchema(f.type);
+        props = props ++ "\"" ++ escapeJson(name) ++ "\":" ++ typeSchema(F);
         // Required iff std.json's own `fillDefaultStructValues` (std/json/static.zig) would refuse
         // to fill it when absent -- which is ANY field with no default value, optional-TYPED or
         // not (review finding 13, 01M2JCA4H). A `?T` field is genuinely optional to a CALLER only
         // when it also carries `= null`; `?T` alone is a nullable, still-required field, and the
         // schema must say so or a client that trusts it gets an unexplained "MissingField".
-        if (f.default_value_ptr == null) {
+        if (attrs.default_value_ptr == null) {
             if (!first_req) required = required ++ ",";
             first_req = false;
-            required = required ++ "\"" ++ escapeJson(f.name) ++ "\"";
+            required = required ++ "\"" ++ escapeJson(name) ++ "\"";
         }
     }
     return "{\"type\":\"object\",\"properties\":{" ++ props ++ "},\"required\":[" ++ required ++ "],\"additionalProperties\":false}";
@@ -642,7 +642,7 @@ fn objectSchema(comptime T: type) []const u8 {
 // schema advertises, and a parse failure names only `@errorName` ("MissingField",
 // "InvalidEnumTag"), never which field. `parseValue`/`parseStruct` below walk `Args` against the
 // raw `std.json.Value` themselves, MIRRORING `typeSchema`/`objectSchema`'s own reflection --  the
-// same `@typeInfo` cases, in the same order, and the identical `field.default_value_ptr == null`
+// same `@typeInfo` cases, in the same order, and the identical `attrs.default_value_ptr == null`
 // test for "required" (finding 13, 01M2JCA4H) -- so the accepted shape and the advertised schema
 // share one type walk and cannot drift the way finding 22 found them to.
 //
@@ -658,10 +658,10 @@ fn describeValue(arena: Allocator, v: Value) Allocator.Error![]const u8 {
     return switch (v) {
         .null => "null",
         .bool => |b| if (b) "true" else "false",
-        .integer => |n| try std.fmt.allocPrint(arena, "{d}", .{n}),
-        .float => |f| try std.fmt.allocPrint(arena, "{d}", .{f}),
+        .integer => |n| try arena.print("{d}", .{n}),
+        .float => |f| try arena.print("{d}", .{f}),
         .number_string => |s| s,
-        .string => |s| try std.fmt.allocPrint(arena, "\"{s}\"", .{s}),
+        .string => |s| try arena.print("\"{s}\"", .{s}),
         .array => "an array",
         .object => "an object",
     };
@@ -671,18 +671,18 @@ fn describeValue(arena: Allocator, v: Value) Allocator.Error![]const u8 {
 /// empty) -- formatted exactly once, at the point of failure; every enclosing call in
 /// `parseValue`/`parseStruct` propagates the string unchanged rather than re-wrapping it.
 fn errAt(arena: Allocator, path: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error![]const u8 {
-    const msg = try std.fmt.allocPrint(arena, fmt, args);
+    const msg = try arena.print(fmt, args);
     if (path.len == 0) return msg;
-    return std.fmt.allocPrint(arena, "{s}: {s}", .{ path, msg });
+    return arena.print("{s}: {s}", .{ path, msg });
 }
 
 fn childPath(arena: Allocator, path: []const u8, field_name: []const u8) Allocator.Error![]const u8 {
     if (path.len == 0) return field_name;
-    return std.fmt.allocPrint(arena, "{s}.{s}", .{ path, field_name });
+    return arena.print("{s}.{s}", .{ path, field_name });
 }
 
 fn indexPath(arena: Allocator, path: []const u8, i: usize) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, i });
+    return arena.print("{s}[{d}]", .{ path, i });
 }
 
 /// `"tag1", "tag2", "tag3"` -- comptime-only (its whole body is `++` concatenation, which needs
@@ -692,9 +692,9 @@ fn indexPath(arena: Allocator, path: []const u8, i: usize) Allocator.Error![]con
 fn enumTagList(comptime T: type) []const u8 {
     const e = @typeInfo(T).@"enum";
     var s: []const u8 = "";
-    for (e.fields, 0..) |f, i| {
+    for (e.field_names, 0..) |name, i| {
         if (i != 0) s = s ++ ", ";
-        s = s ++ "\"" ++ f.name ++ "\"";
+        s = s ++ "\"" ++ name ++ "\"";
     }
     return s;
 }
@@ -746,8 +746,8 @@ fn parseValue(comptime T: type, arena: Allocator, path: []const u8, value: Value
         .@"enum" => |e| {
             const tags = comptime enumTagList(T);
             if (value != .string) return .{ .err = try errAt(arena, path, "expected one of {s}, got {s}", .{ tags, try describeValue(arena, value) }) };
-            inline for (e.fields) |f| {
-                if (std.mem.eql(u8, f.name, value.string)) return .{ .ok = @field(T, f.name) };
+            inline for (e.field_names) |name| {
+                if (std.mem.eql(u8, name, value.string)) return .{ .ok = @field(T, name) };
             }
             return .{ .err = try errAt(arena, path, "expected one of {s}, got {s}", .{ tags, try describeValue(arena, value) }) };
         },
@@ -808,13 +808,13 @@ fn parseUnion(comptime T: type, arena: Allocator, path: []const u8, value: Value
         var it = obj.iterator();
         const kv = it.next().?;
         const tag_path = try childPath(arena, path, kv.key_ptr.*);
-        inline for (info.fields) |f| {
-            if (std.mem.eql(u8, f.name, kv.key_ptr.*)) {
-                switch (comptime variantForm(T, f.name)) {
-                    .void_string => return .{ .err = try errAt(arena, tag_path, "\"{s}\" takes no payload; write it as the string \"{s}\"", .{ f.name, f.name }) },
-                    .untagged => return .{ .err = try errAt(arena, tag_path, "\"{s}\" is written bare, never as a key; expected {s}", .{ f.name, expectation }) },
-                    .keyed => return switch (try parseValue(f.type, arena, tag_path, kv.value_ptr.*)) {
-                        .ok => |v| .{ .ok = @unionInit(T, f.name, v) },
+        inline for (info.field_names, info.field_types) |name, F| {
+            if (std.mem.eql(u8, name, kv.key_ptr.*)) {
+                switch (comptime variantForm(T, name)) {
+                    .void_string => return .{ .err = try errAt(arena, tag_path, "\"{s}\" takes no payload; write it as the string \"{s}\"", .{ name, name }) },
+                    .untagged => return .{ .err = try errAt(arena, tag_path, "\"{s}\" is written bare, never as a key; expected {s}", .{ name, expectation }) },
+                    .keyed => return switch (try parseValue(F, arena, tag_path, kv.value_ptr.*)) {
+                        .ok => |v| .{ .ok = @unionInit(T, name, v) },
                         .err => |e| .{ .err = e },
                     },
                 }
@@ -823,11 +823,11 @@ fn parseUnion(comptime T: type, arena: Allocator, path: []const u8, value: Value
         return .{ .err = try errAt(arena, tag_path, "unknown variant tag; expected one of {s}", .{keyed}) };
     }
     if (value == .string and comptime variantList(T, .void_string).len != 0) {
-        inline for (info.fields) |f| {
-            if (std.mem.eql(u8, f.name, value.string)) {
-                switch (comptime variantForm(T, f.name)) {
-                    .void_string => return .{ .ok = @unionInit(T, f.name, {}) },
-                    else => return .{ .err = try errAt(arena, path, "\"{s}\" carries a payload; write it as {{\"{s}\": ...}}", .{ f.name, f.name }) },
+        inline for (info.field_names) |name| {
+            if (std.mem.eql(u8, name, value.string)) {
+                switch (comptime variantForm(T, name)) {
+                    .void_string => return .{ .ok = @unionInit(T, name, {}) },
+                    else => return .{ .err = try errAt(arena, path, "\"{s}\" carries a payload; write it as {{\"{s}\": ...}}", .{ name, name }) },
                 }
             }
         }
@@ -845,7 +845,7 @@ fn parseUnion(comptime T: type, arena: Allocator, path: []const u8, value: Value
 /// Parses one JSON object `value` as `T`, per `path`. A field present in the JSON (even as
 /// explicit `null`) is walked by `parseValue`; a field absent from the JSON uses its Zig default
 /// when it has one, or refuses "missing required field" when it does not -- the SAME
-/// `f.default_value_ptr == null` test `objectSchema` uses to decide `required` (finding 13,
+/// `attrs.default_value_ptr == null` test `objectSchema` uses to decide `required` (finding 13,
 /// 01M2JCA4H), so a field's requiredness can never disagree between the advertised schema and what
 /// this parser actually enforces. Any JSON key that names none of `T`'s fields refuses "unknown
 /// field" -- `additionalProperties: false`'s enforcement -- and is checked FIRST, since a misspelt or
@@ -856,23 +856,22 @@ fn parseStruct(comptime T: type, arena: Allocator, path: []const u8, value: Valu
     const info = @typeInfo(T).@"struct";
     var it = obj.iterator();
     outer: while (it.next()) |kv| {
-        inline for (info.fields) |f| {
-            if (std.mem.eql(u8, f.name, kv.key_ptr.*)) continue :outer;
+        inline for (info.field_names) |name| {
+            if (std.mem.eql(u8, name, kv.key_ptr.*)) continue :outer;
         }
         const bad_path = try childPath(arena, path, kv.key_ptr.*);
         return .{ .err = try errAt(arena, bad_path, "unknown field", .{}) };
     }
     var result: T = undefined;
-    inline for (info.fields) |f| {
-        const field_path = try childPath(arena, path, f.name);
-        if (obj.get(f.name)) |fv| {
-            switch (try parseValue(f.type, arena, field_path, fv)) {
-                .ok => |v| @field(result, f.name) = v,
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+        const field_path = try childPath(arena, path, name);
+        if (obj.get(name)) |fv| {
+            switch (try parseValue(F, arena, field_path, fv)) {
+                .ok => |v| @field(result, name) = v,
                 .err => |e| return .{ .err = e },
             }
-        } else if (f.default_value_ptr) |dp| {
-            const default: *const f.type = @ptrCast(@alignCast(dp));
-            @field(result, f.name) = default.*;
+        } else if (attrs.default_value_ptr != null) {
+            @field(result, name) = comptime attrs.defaultValue(F).?;
         } else {
             return .{ .err = try errAt(arena, field_path, "missing required field", .{}) };
         }
@@ -935,7 +934,7 @@ pub const Decision = union(enum) {
 /// `emitDecision` on what comes back cannot express an allow for input it could not understand.
 pub fn parseHookInput(arena: Allocator, json_bytes: []const u8) union(enum) { ok: HookInput, refused: Decision } {
     const parsed = std.json.parseFromSliceLeaky(Value, arena, json_bytes, .{}) catch |e|
-        return .{ .refused = .{ .deny = std.fmt.allocPrint(arena, "malformed hook input JSON: {s}", .{@errorName(e)}) catch "malformed hook input JSON" } };
+        return .{ .refused = .{ .deny = arena.print("malformed hook input JSON: {s}", .{@errorName(e)}) catch "malformed hook input JSON" } };
     const obj = switch (parsed) {
         .object => |o| o,
         else => return .{ .refused = .{ .deny = "hook input must be a JSON object" } },
@@ -1063,7 +1062,7 @@ pub fn Server(comptime Ctx: type) type {
         /// generic loop-level fallback, never the confinement check itself (that is `roots`'s job,
         /// applied by the real server before the write ever reaches this loop).
         fn realRootOrRaw(self: *Self, arena: Allocator, raw_root: []const u8) []const u8 {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            var buf: [Io.Dir.max_path_bytes]u8 = undefined;
             const n = Io.Dir.realPathFileAbsolute(self.io, raw_root, &buf) catch
                 return arena.dupe(u8, raw_root) catch raw_root;
             return arena.dupe(u8, buf[0..n]) catch raw_root;
@@ -1362,7 +1361,7 @@ pub fn Server(comptime Ctx: type) type {
             } else |_| {}
             var resp: std.ArrayList(u8) = .empty;
             defer resp.deinit(self.gpa);
-            const m = std.fmt.allocPrint(arena, "Server busy: {d} calls already in flight; retry once one finishes", .{self.max_inflight}) catch
+            const m = arena.print("Server busy: {d} calls already in flight; retry once one finishes", .{self.max_inflight}) catch
                 "Server busy: too many calls in flight";
             self.rpcError(arena, &resp, id, -32000, m) catch return;
             self.write_lock.lockUncancelable(self.io);
@@ -1377,8 +1376,8 @@ pub fn Server(comptime Ctx: type) type {
         fn relativeRootRefusal(self: *Self, arena: Allocator, raw_root: []const u8) Allocator.Error![]const u8 {
             const rule = "root must be an absolute path to an existing directory; a relative path, an empty string or a keyword such as \"main\" is refused";
             const hint: ?[]const u8 = if (self.root_hint) |f| f(arena, self.io) else null;
-            if (hint) |h| return std.fmt.allocPrint(arena, "root '{s}' refused: {s} -- did you mean '{s}'?", .{ raw_root, rule, h });
-            return std.fmt.allocPrint(arena, "root '{s}' refused: {s}", .{ raw_root, rule });
+            if (hint) |h| return arena.print("root '{s}' refused: {s} -- did you mean '{s}'?", .{ raw_root, rule, h });
+            return arena.print("root '{s}' refused: {s}", .{ raw_root, rule });
         }
 
         /// Answers one JSON-RPC message into `resp` (left empty for a notification). Never returns
@@ -1473,7 +1472,7 @@ pub fn Server(comptime Ctx: type) type {
                     else => return self.rpcError(arena, resp, req_id, -32602, "tools/call needs a string name"),
                 };
                 const found = self.findTool(name) orelse {
-                    const m = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
+                    const m = try arena.print("Unknown tool: {s}", .{name});
                     return self.rpcError(arena, resp, req_id, -32602, m);
                 };
                 const args: Value = switch (p.get("arguments") orelse Value.null) {
@@ -1498,7 +1497,7 @@ pub fn Server(comptime Ctx: type) type {
                 // The root rule (docs/server.md "Paths"), for every tool and before any handler or
                 // resolver sees the value: several resolvers assert an absolute path, so a relative
                 // root reaching one was a panic that took the whole server down (review A2).
-                if (args.object.get("root")) |rv| if (rv == .string and !std.fs.path.isAbsolute(rv.string)) {
+                if (args.object.get("root")) |rv| if (rv == .string and !Io.Dir.path.isAbsolute(rv.string)) {
                     try self.resultOpen(resp, req_id);
                     try self.toolResultBody(resp, try self.relativeRootRefusal(arena, rv.string), true);
                     try resp.append(self.gpa, '}');
@@ -1529,7 +1528,7 @@ pub fn Server(comptime Ctx: type) type {
                 try self.toolResultBody(resp, out.items, is_error);
                 try resp.append(self.gpa, '}');
             } else {
-                const m = try std.fmt.allocPrint(arena, "Method not found: {s}", .{method});
+                const m = try arena.print("Method not found: {s}", .{method});
                 return self.rpcError(arena, resp, req_id, -32601, m);
             }
         }
@@ -1598,10 +1597,10 @@ fn validId(id: Value) bool {
 /// registered or looked up.
 fn idKey(arena: Allocator, id: Value) Allocator.Error!?[]const u8 {
     return switch (id) {
-        .integer => |n| try std.fmt.allocPrint(arena, "i:{d}", .{n}),
-        .string => |s| try std.fmt.allocPrint(arena, "s:{s}", .{s}),
-        .number_string => |s| try std.fmt.allocPrint(arena, "n:{s}", .{s}),
-        .float => |f| try std.fmt.allocPrint(arena, "f:{x}", .{@as(u64, @bitCast(f))}),
+        .integer => |n| try arena.print("i:{d}", .{n}),
+        .string => |s| try arena.print("s:{s}", .{s}),
+        .number_string => |s| try arena.print("n:{s}", .{s}),
+        .float => |f| try arena.print("f:{x}", .{@as(u64, @bitCast(f))}),
         .null, .bool, .array, .object => null,
     };
 }
@@ -1673,7 +1672,7 @@ fn echoHandler(ctx: void, gpa: Allocator, io: Io, arena: Allocator, args: EchoAr
     _ = io;
     _ = cancel;
     if (std.mem.eql(u8, args.text, "explode")) return Outcome.err("refused: text was 'explode'");
-    const out = std.fmt.allocPrint(arena, "{s}{s}", .{ args.text, if (args.loud) "!" else "" }) catch return Outcome.err("oom");
+    const out = arena.print("{s}{s}", .{ args.text, if (args.loud) "!" else "" }) catch return Outcome.err("oom");
     _ = gpa;
     return Outcome.ok(out);
 }
@@ -1761,7 +1760,7 @@ fn killHandler(ctx: void, gpa: Allocator, io: Io, arena: Allocator, args: KillAr
     _ = gpa;
     _ = io;
     _ = cancel;
-    const out = std.fmt.allocPrint(arena, "pid={d} start_time={?d}", .{ args.pid, args.start_time }) catch return Outcome.err("oom");
+    const out = arena.print("pid={d} start_time={?d}", .{ args.pid, args.start_time }) catch return Outcome.err("oom");
     return Outcome.ok(out);
 }
 
@@ -2238,7 +2237,7 @@ test "schemaFor/parseArgsStrict agree over StrictArgs too: a nullable required f
 
 test "schemaFor: a union-bearing schema is a oneOf per union, carries no raw newline, and every union site is additionalProperties:false" {
     const schema_json = schemaFor(UnionArgs);
-    try testing.expect(std.mem.indexOfScalar(u8, schema_json, '\n') == null);
+    try testing.expect(std.mem.findScalar(u8, schema_json, '\n') == null);
     const parsed = try std.json.parseFromSlice(Value, testing.allocator, schema_json, .{});
     defer parsed.deinit();
     const props = parsed.value.object.get("properties").?.object;
@@ -2376,7 +2375,7 @@ test "mcp: tools/call succeeds, and unknown/invalid arguments come back as isErr
         const line = std.mem.trim(u8, out, "\n");
         const is_error = try expectJsonField(gpa, line, &.{ "result", "isError" }, bool);
         try testing.expect(is_error);
-        try testing.expect(std.mem.indexOf(u8, line, "\"error\"") == null); // never a protocol error
+        try testing.expect(std.mem.find(u8, line, "\"error\"") == null); // never a protocol error
     }
     // An unknown tool is a JSON-RPC error (-32602), not a silent no-op.
     {
@@ -2384,7 +2383,7 @@ test "mcp: tools/call succeeds, and unknown/invalid arguments come back as isErr
         const out = try runOnce(gpa, io, &tools, req);
         defer gpa.free(out);
         const line = std.mem.trim(u8, out, "\n");
-        try testing.expect(std.mem.indexOf(u8, line, "\"error\"") != null);
+        try testing.expect(std.mem.find(u8, line, "\"error\"") != null);
     }
     // An unknown FIELD is refused (unknown fields are never silently dropped): isError:true.
     {
@@ -2409,7 +2408,7 @@ test "mcp: an id-less notification is never answered, but the request after it s
     var lines = std.mem.tokenizeScalar(u8, out, '\n');
     const only = lines.next().?;
     try testing.expect(lines.next() == null); // exactly one response line
-    try testing.expect(std.mem.indexOf(u8, only, "\"id\":7") != null);
+    try testing.expect(std.mem.find(u8, only, "\"id\":7") != null);
 }
 
 test "mcp: malformed JSON is answered with a JSON-RPC parse error, not a crash" {
@@ -2478,9 +2477,9 @@ test "serve: a request line beyond the size cap is answered -32600 (never grown 
 
     var lines = std.mem.tokenizeScalar(u8, out, '\n');
     const first = lines.next() orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, first, "\"code\":-32600") != null);
+    try testing.expect(std.mem.find(u8, first, "\"code\":-32600") != null);
     const second = lines.next() orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, second, "\"id\":80") != null);
+    try testing.expect(std.mem.find(u8, second, "\"id\":80") != null);
     try testing.expect(lines.next() == null);
 }
 
@@ -2683,7 +2682,7 @@ test "mcp: notifications/cancelled never interrupts a write-class call, and its 
     try testing.expectEqual(@as(u32, 1), write_completed.load(.monotonic));
     try testing.expect(elapsed >= 70); // ran to completion, not cut short
     try testing.expectEqual(@as(usize, 1), countLines(out)); // never dropped: writes always answer
-    try testing.expect(std.mem.indexOf(u8, out, "\"id\":21") != null);
+    try testing.expect(std.mem.find(u8, out, "\"id\":21") != null);
 }
 
 test "mcp: two write calls on the SAME root serialize; on two DIFFERENT roots they overlap" {
@@ -2735,7 +2734,7 @@ test "mcp: stdin EOF ends an in-flight wait-class call's polling loop before its
     try testing.expect(wait_stopped_early.load(.monotonic));
     try testing.expect(elapsed < 500); // far short of the 2000ms max_ms
     try testing.expectEqual(@as(usize, 1), countLines(out));
-    try testing.expect(std.mem.indexOf(u8, out, "\"id\":40") != null);
+    try testing.expect(std.mem.find(u8, out, "\"id\":40") != null);
 }
 
 test "mcp: stdin EOF lets an in-flight write-class call finish before serve returns" {
@@ -2771,8 +2770,8 @@ test "mcp: a cancelled wait-class call and a concurrently in-flight write-class 
     try testing.expectEqual(@as(u32, 1), write_completed.load(.monotonic));
     // Only the write's response survives -- the wait's was dropped.
     try testing.expectEqual(@as(usize, 1), countLines(out));
-    try testing.expect(std.mem.indexOf(u8, out, "\"id\":51") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "\"id\":50") == null);
+    try testing.expect(std.mem.find(u8, out, "\"id\":51") != null);
+    try testing.expect(std.mem.find(u8, out, "\"id\":50") == null);
 }
 
 // ── the loop's own refusals and table hygiene (review wave 2: A2, A20, A21, NITs) ─────────────────
@@ -2819,8 +2818,8 @@ test "tools/call: a relative or empty root is refused (isError, naming the hint)
         const text = result.get("content").?.array.items[0].object.get("text").?.string;
         if (result.get("isError").?.bool) {
             refused += 1;
-            try testing.expect(std.mem.indexOf(u8, text, "absolute path") != null);
-            try testing.expect(std.mem.indexOf(u8, text, "/the/enclosing/tree") != null);
+            try testing.expect(std.mem.find(u8, text, "absolute path") != null);
+            try testing.expect(std.mem.find(u8, text, "/the/enclosing/tree") != null);
         } else {
             ran += 1;
             try testing.expectEqualStrings("written", text);
@@ -2863,9 +2862,9 @@ test "tools/call: a cancelable call refused before its handler (non-object argum
     const out = try runChecked(gpa, &srv, req);
     defer gpa.free(out);
     try testing.expectEqual(@as(u32, 0), srv.cancels.count());
-    try testing.expect(std.mem.indexOf(u8, out, "\"code\":-32602") != null); // the non-object arguments
-    try testing.expect(std.mem.indexOf(u8, out, "\"code\":-32600") != null); // the bool id
-    try testing.expect(std.mem.indexOf(u8, out, "\"id\":8") != null); // later requests still served
+    try testing.expect(std.mem.find(u8, out, "\"code\":-32602") != null); // the non-object arguments
+    try testing.expect(std.mem.find(u8, out, "\"code\":-32600") != null); // the bool id
+    try testing.expect(std.mem.find(u8, out, "\"id\":8") != null); // later requests still served
 }
 
 test "tools/call: two float ids are cancelled independently -- cancelling 1.5 never touches 2.5 (review A21)" {
@@ -2880,7 +2879,7 @@ test "tools/call: two float ids are cancelled independently -- cancelling 1.5 ne
     defer gpa.free(out);
     // 1.5 was cancelled (dropped); 2.5 was only stopped by end of input, so it IS answered.
     try testing.expectEqual(@as(usize, 1), countLines(out));
-    try testing.expect(std.mem.indexOf(u8, out, "\"id\":2.5") != null);
+    try testing.expect(std.mem.find(u8, out, "\"id\":2.5") != null);
 }
 
 test "tools/call: a cancelable call reusing an in-flight id is refused -32600 and the first call is unaffected; a null id is answered but never registered (review A21)" {
@@ -2928,8 +2927,8 @@ test "mcp: an id too large for f64 (1e400) is echoed byte for byte and a float l
     const tools = testTools();
     const out = try runOnce(gpa, io, &tools, "{\"jsonrpc\":\"2.0\",\"id\":1e400,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2e1,\"method\":\"ping\"}\n");
     defer gpa.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "inf") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "\"id\":1e400,") != null);
+    try testing.expect(std.mem.find(u8, out, "inf") == null);
+    try testing.expect(std.mem.find(u8, out, "\"id\":1e400,") != null);
     var saw_twenty = false;
     var lines = std.mem.tokenizeScalar(u8, out, '\n');
     while (lines.next()) |line| {
@@ -3094,7 +3093,7 @@ test "emitDecision: deny writes the reason and returns 2 (the hook's block exit 
     defer writer.deinit();
     const code = try emitDecision(&writer.writer, "workbench", .{ .deny = "subagent may not git_push" });
     try testing.expectEqual(@as(u8, 2), code);
-    try testing.expect(std.mem.indexOf(u8, writer.written(), "subagent may not git_push") != null);
+    try testing.expect(std.mem.find(u8, writer.written(), "subagent may not git_push") != null);
 }
 
 test "emitDecision: the deny line names the CALLER's server, not a fixed one (01M2JS4FC)" {
@@ -3106,11 +3105,11 @@ test "emitDecision: the deny line names the CALLER's server, not a fixed one (01
         defer writer.deinit();
         const code = try emitDecision(&writer.writer, name, .{ .deny = "lane_remove is orchestrator-only" });
         try testing.expectEqual(@as(u8, 2), code);
-        const want = try std.fmt.allocPrint(gpa, "{s} scope-check: denied -- lane_remove is orchestrator-only\n", .{name});
+        const want = try gpa.print("{s} scope-check: denied -- lane_remove is orchestrator-only\n", .{name});
         defer gpa.free(want);
         try testing.expectEqualStrings(want, writer.written());
         const other = names[1 - i];
-        try testing.expect(std.mem.indexOf(u8, writer.written(), other) == null);
+        try testing.expect(std.mem.find(u8, writer.written(), other) == null);
     }
 }
 
@@ -3162,7 +3161,7 @@ test "encodeContent: valid UTF-8 is carried as itself; anything else is standard
     const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfb";
     const bin = try encodeContent(arena, png);
     try testing.expectEqual(Encoding.base64, bin.encoding);
-    try testing.expect(std.mem.indexOfAny(u8, bin.text, "-_") == null); // standard alphabet, not URL-safe
+    try testing.expect(std.mem.findAny(u8, bin.text, "-_") == null); // standard alphabet, not URL-safe
     const back = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(bin.text));
     try std.base64.standard.Decoder.decode(back, bin.text);
     try testing.expectEqualSlices(u8, png, back);
