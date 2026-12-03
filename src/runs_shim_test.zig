@@ -133,8 +133,10 @@ test "a killed shim leaves the lock free; status reports crashed with no exit.js
     defer gpa.free(root);
 
     // Short-lived command: if the shim is killed while this is still running, the orphaned child
-    // exits on its own within milliseconds -- nothing lingers that this test would need to reap.
-    const result = try startTest(root, ts.brief_argv);
+    // exits on its own within a second -- nothing lingers that this test would need to reap. Long
+    // enough that the shim is still alive to be killed: a command that ends at once (`ping -n 1`) lets
+    // the run reach `exited` before the kill.
+    const result = try startTest(root, ts.sleepArgv(1));
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
 
@@ -294,21 +296,26 @@ fn fileExists(run_dir: []const u8, name: []const u8) !bool {
     return true;
 }
 
+/// The pid of a direct child of `parent`, or 0 when it has none yet.
+fn childOf(parent: platform.Pid) !platform.Pid {
+    const procs = try platform.listProcesses(gpa, io);
+    defer platform.freeProcesses(gpa, procs);
+    for (procs) |p| if (p.ppid == parent) return p.pid;
+    return 0;
+}
+
 test "cancel: a live run's whole process group gets SIGTERM, and the shim records cancelled" {
-    // POSIX-only: needs a process group that a group SIGTERM reaches (a backgrounded `sleep`
-    // member) and `sh`; the Windows process group is lane win-gaps' Job Object (4b62e04) -- un-
-    // skip once it merges.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
     // A background member of the command's group that nothing but a GROUP signal reaches: the
-    // leader is killed by SIGTERM without forwarding it.
+    // leader is killed without forwarding anything. Windows: the leader is a `cmd` waiting on a
+    // `ping` child, which only the Job Object's termination reaches.
     const script = try gpa.print("sleep 30 & echo $! > {s}/bg.pid; wait", .{root});
     defer gpa.free(script);
-    const result = try startTest(root, &.{ "sh", "-c", script });
+    const result = try startTest(root, if (ts.is_windows) &.{ "cmd", "/c", "ping -n 31 127.0.0.1 > nul" } else &.{ "sh", "-c", script });
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
 
@@ -322,7 +329,9 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
     {
         var tries: u32 = 0;
         while (tries < 500 and bg_pid == 0) : (tries += 1) {
-            if (tmp.dir.readFileAlloc(io, "bg.pid", gpa, .limited(64))) |text| {
+            if (ts.is_windows) {
+                bg_pid = try childOf(ident.pgid);
+            } else if (tmp.dir.readFileAlloc(io, "bg.pid", gpa, .limited(64))) |text| {
                 defer gpa.free(text);
                 const trimmed = std.mem.trim(u8, text, " \n");
                 if (trimmed.len != 0) bg_pid = try std.fmt.parseInt(proc.Pid, trimmed, 10);
@@ -343,7 +352,8 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
     try std.testing.expect(sig.delivered);
     const terminal = sig.terminal orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(runs.Kind.cancelled, terminal.kind);
-    try std.testing.expectEqual(@as(?u32, @backingInt(std.posix.SIG.TERM)), terminal.signal);
+    // A Windows group has no polite stop: the job is terminated, so no signal number is recorded.
+    if (!ts.is_windows) try std.testing.expectEqual(@as(?u32, @backingInt(std.posix.SIG.TERM)), terminal.signal);
 
     const bg_gone = switch (try proc.waitPidExit(io, bg_pid, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
         .exited, .no_such_process => true,
@@ -454,7 +464,7 @@ test "cancel: an exited run is a no-op reported as already_terminal; a crashed r
         try std.testing.expectEqual(runs.RunState.exited, st.state);
     }
 
-    const killed = try startTest(root, ts.brief_argv);
+    const killed = try startTest(root, ts.sleepArgv(1));
     defer gpa.free(killed.run_id);
     defer gpa.free(killed.dir);
     try waitForState(root, "t", killed.run_id, .running, 5000);

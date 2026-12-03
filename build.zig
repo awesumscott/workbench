@@ -527,3 +527,4 @@ fn finish(b: *std.Build, kind: Kind, cross_step: *std.Build.Step, exe: *std.Buil
         .cross => cross_step.dependOn(&exe.step),
     }
 }
+    test_support.addImport("platform", platform);

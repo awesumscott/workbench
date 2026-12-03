@@ -282,8 +282,9 @@ Every other module's inline tests run on both targets: `zig build test` runs the
 WSL interop from Linux). A test that exercises a POSIX-only thing (`/bin/sh` scripts, `/proc`, an ELF binutils run,
 `chmod`, an atomic path exchange, a non-UTF-8 file name) skips with `error.SkipZigTest` behind an explicit
 `builtin.os.tag` check whose comment names that thing; the rest are ported (`cmd.exe`, `ping`, Windows paths,
-`src/test_support.zig`). Tests that need what the Windows gaps above lack (process groups, a file watcher, argv and
-cwd in the process table, hard links for `promote`) skip until the primitive exists. The runtime proof needs a
+`src/test_support.zig`). Tests that need what the Windows gaps above lack (hard links for `promote`) skip until the primitive exists. A test
+that needs a change notification or a git child runs in `test_support.ScratchDir`, a directory under `%TEMP%` on
+Windows, because the watcher refuses a `\\wsl.localhost` tree. The runtime proof needs a
 drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file locks, hard-link or delete open files,
 so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
 copied to a drive letter.
