@@ -101,11 +101,11 @@ fn mask(gpa: Allocator, text: []const u8) !Masked {
     while (i < n) {
         const c = text[i];
         if (std.mem.startsWith(u8, text[i..], "//")) {
-            const j = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse n;
+            const j = std.mem.findScalarPos(u8, text, i, '\n') orelse n;
             blank(out, i, j);
             i = j;
         } else if (std.mem.startsWith(u8, text[i..], "\\\\")) { // a multiline string literal line
-            const j = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse n;
+            const j = std.mem.findScalarPos(u8, text, i, '\n') orelse n;
             if (std.mem.startsWith(u8, text[i + 2 .. j], proc_prefix)) try starts.append(gpa, i);
             blank(out, i, j);
             i = j;
@@ -228,7 +228,7 @@ pub fn scan(gpa: Allocator, text: []const u8) ![]Hit {
     var hits: std.ArrayList(Hit) = .empty;
     errdefer hits.deinit(gpa);
     // Every hit needs a `/proc/` literal, so a file without the text cannot hit.
-    if (std.mem.indexOf(u8, text, proc_prefix) == null) return hits.toOwnedSlice(gpa);
+    if (std.mem.find(u8, text, proc_prefix) == null) return hits.toOwnedSlice(gpa);
 
     const m = try mask(gpa, text);
     defer m.deinit(gpa);
@@ -367,7 +367,7 @@ const offenders =
     \\fn inlineFormat(io: Io, gpa: std.mem.Allocator, pid: i32) ![]u8 {
     \\    return Io.Dir.cwd().readFileAlloc(
     \\        io,
-    \\        try std.fmt.allocPrint(gpa, "/proc/{d}/status", .{pid}),
+    \\        try gpa.print("/proc/{d}/status", .{pid}),
     \\        gpa,
     \\        .limited(4096),
     \\    );
@@ -375,7 +375,7 @@ const offenders =
     \\
     \\fn twoLine(io: Io, gpa: std.mem.Allocator, pid_text: []const u8) ![]u8 {
     \\    var buf: [64]u8 = undefined;
-    \\    const p = try std.fmt.bufPrint(&buf, "/proc/{s}/stat", .{pid_text});
+    \\    const p = try std.mem.print(&buf, "/proc/{s}/stat", .{pid_text});
     \\    return Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4096));
     \\}
     \\
@@ -385,7 +385,7 @@ const offenders =
     \\}
     \\
     \\fn positional(io: Io, gpa: std.mem.Allocator, pid: i32) ![]u8 {
-    \\    var f = try Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(gpa, "/proc/{d}/stat", .{pid}), .{});
+    \\    var f = try Io.Dir.cwd().openFile(io, try gpa.print("/proc/{d}/stat", .{pid}), .{});
     \\    defer f.close(io);
     \\    var r = f.reader(io, &.{});
     \\    return r.interface.allocRemaining(gpa, .limited(4096));
@@ -399,7 +399,7 @@ const clean =
     \\
     \\// Io.Dir.cwd().readFileAlloc(io, "/proc/self/stat", gpa, .limited(4096)) is the bug -- a comment.
     \\fn streamed(io: Io, gpa: std.mem.Allocator, pid: i32) ![]u8 {
-    \\    var f = try Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(gpa, "/proc/{d}/stat", .{pid}), .{});
+    \\    var f = try Io.Dir.cwd().openFile(io, try gpa.print("/proc/{d}/stat", .{pid}), .{});
     \\    defer f.close(io);
     \\    var buf: [4096]u8 = undefined;
     \\    var r = f.readerStreaming(io, &buf);
@@ -418,7 +418,7 @@ const clean =
     \\}
     \\
     \\fn scopeA(buf: []u8) void {
-    \\    const p = std.fmt.bufPrint(buf, "/proc/{d}/stat", .{1}) catch return;
+    \\    const p = std.mem.print(buf, "/proc/{d}/stat", .{1}) catch return;
     \\    _ = p;
     \\}
     \\
@@ -472,9 +472,9 @@ test "checkTree: a planted offender in a nested directory FAILS, named path:line
     const r = try checkTree(gpa, io, tmp.dir, &report);
     try testing.expectEqual(@as(usize, 2), r.files);
     try testing.expectEqual(@as(usize, 5), r.hits);
-    try testing.expect(std.mem.indexOf(u8, report.items, "nested/deeper/offenders.zig:20: `readFileAlloc` of a /proc path -- return Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4096));") != null);
-    try testing.expect(std.mem.indexOf(u8, report.items, "nested/deeper/offenders.zig:31: positional `f.reader(`") != null);
-    try testing.expect(std.mem.indexOf(u8, report.items, "clean.zig") == null);
+    try testing.expect(std.mem.find(u8, report.items, "nested/deeper/offenders.zig:20: `readFileAlloc` of a /proc path -- return Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4096));") != null);
+    try testing.expect(std.mem.find(u8, report.items, "nested/deeper/offenders.zig:31: positional `f.reader(`") != null);
+    try testing.expect(std.mem.find(u8, report.items, "clean.zig") == null);
 
     // Paired positive: with the offender removed, the same tree passes.
     try tmp.dir.deleteFile(io, "nested/deeper/offenders.zig");

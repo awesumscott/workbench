@@ -146,14 +146,14 @@ fn pathOf(tool: BinInspectTool) []const u8 {
 const ValidateOutcome = union(enum) { ok: void, refused: []const u8 };
 
 fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
-    return .{ .refused = try std.fmt.allocPrint(arena, fmt, args) };
+    return .{ .refused = try arena.print(fmt, args) };
 }
 
 /// Every refusal `BinInspectArgs`'s type cannot express: an absolute `path`; non-empty `section`/
 /// `symbol`; a non-empty, bounded `addresses` list; `timeout_s` and `max_bytes` within their caps.
 fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutcome {
     const path = pathOf(args.tool);
-    if (!std.fs.path.isAbsolute(path)) return refuse(arena, "tool.{s}.path: must be an absolute path", .{@tagName(args.tool)});
+    if (!Io.Dir.path.isAbsolute(path)) return refuse(arena, "tool.{s}.path: must be an absolute path", .{@tagName(args.tool)});
 
     switch (args.tool) {
         .objdump => |a| {
@@ -188,7 +188,7 @@ fn buildArgv(arena: Allocator, tool: BinInspectTool) ![]const []const u8 {
                 try argv.append(arena, "-j");
                 try argv.append(arena, s);
             }
-            if (a.symbol) |s| try argv.append(arena, try std.fmt.allocPrint(arena, "--disassemble={s}", .{s}));
+            if (a.symbol) |s| try argv.append(arena, try arena.print("--disassemble={s}", .{s}));
             try argv.append(arena, a.path);
         },
         .nm => |a| {
@@ -435,7 +435,7 @@ test "bin_inspect args: addr2line requires at least one non-empty address, and c
         try buf.append(arena, '"');
     }
     try buf.appendSlice(arena, "]}},\"timeout_s\":5}");
-    try expectRefused(buf.items, try std.fmt.allocPrint(arena, "tool.addr2line.addresses: at most {d} addresses", .{max_addresses}));
+    try expectRefused(buf.items, try arena.print("tool.addr2line.addresses: at most {d} addresses", .{max_addresses}));
 }
 
 test "bin_inspect args: readelf's view is a closed enum, refused when not one of the four" {
@@ -444,7 +444,7 @@ test "bin_inspect args: readelf's view is a closed enum, refused when not one of
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     inline for (.{ "header", "sections", "symbols", "program_headers" }) |v| {
-        const json_text = try std.fmt.allocPrint(arena_state.allocator(), "{{\"tool\":{{\"readelf\":{{\"path\":\"/x.elf\",\"view\":\"{s}\"}}}},\"timeout_s\":5}}", .{v});
+        const json_text = try arena_state.allocator().print("{{\"tool\":{{\"readelf\":{{\"path\":\"/x.elf\",\"view\":\"{s}\"}}}},\"timeout_s\":5}}", .{v});
         const res = try resolveArgs(arena_state.allocator(), json_text);
         try testing.expect(res == .ok);
     }
@@ -459,8 +459,8 @@ test "bin_inspect args: timeout_s and max_bytes bounds" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try expectRefused(
-        try std.fmt.allocPrint(arena, "{{\"tool\":{{\"nm\":{{\"path\":\"/x.elf\"}}}},\"timeout_s\":5,\"max_bytes\":{d}}}", .{max_max_bytes + 1}),
-        try std.fmt.allocPrint(arena, "max_bytes: exceeds the {d}-byte cap", .{max_max_bytes}),
+        try arena.print("{{\"tool\":{{\"nm\":{{\"path\":\"/x.elf\"}}}},\"timeout_s\":5,\"max_bytes\":{d}}}", .{max_max_bytes + 1}),
+        try arena.print("max_bytes: exceeds the {d}-byte cap", .{max_max_bytes}),
     );
 }
 
@@ -483,7 +483,7 @@ fn callHandler(arena: Allocator, gpa: Allocator, io: Io, args: BinInspectArgs) !
 /// without depending on any fixture binary shipping with the repo. (0.16 has no `std.fs.selfExe*`
 /// helper; `Io.Dir.readLinkAbsolute` is the primitive it is built from elsewhere in this tree.)
 fn selfExePath(arena: Allocator, io: Io) ![]const u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try Io.Dir.readLinkAbsolute(io, "/proc/self/exe", &buf);
     return arena.dupe(u8, buf[0..n]);
 }
@@ -512,7 +512,7 @@ test "bin_inspect end to end: nm on this test binary's own ELF finds a real symb
     try testing.expect(stdout.len > 0);
     // Every real ELF nm inspects has at least one line whose middle field is a single symbol-type
     // letter (a real symbol table, not empty/garbage output).
-    try testing.expect(std.mem.indexOf(u8, stdout, " T ") != null or std.mem.indexOf(u8, stdout, " t ") != null or std.mem.indexOf(u8, stdout, " D ") != null or std.mem.indexOf(u8, stdout, " d ") != null);
+    try testing.expect(std.mem.find(u8, stdout, " T ") != null or std.mem.find(u8, stdout, " t ") != null or std.mem.find(u8, stdout, " D ") != null or std.mem.find(u8, stdout, " d ") != null);
 }
 
 test "bin_inspect end to end: objdump -d disassembles this test binary's .text, and a bogus symbol still exits cleanly with empty disassembly" {
@@ -527,7 +527,7 @@ test "bin_inspect end to end: objdump -d disassembles this test binary's .text, 
     const whole = try callHandler(arena, gpa, io, objdumpArgs(elf, 60));
     try testing.expect(!whole.is_error);
     const whole_out = whole.json.object.get("stdout").?.string;
-    try testing.expect(std.mem.indexOf(u8, whole_out, "Disassembly of section") != null);
+    try testing.expect(std.mem.find(u8, whole_out, "Disassembly of section") != null);
 
     // Paired negative: a symbol name that cannot exist matches nothing, so no section's disassembly
     // has any instruction under it -- objdump still emits the (now-empty) "Disassembly of section"
@@ -558,7 +558,7 @@ test "bin_inspect end to end: readelf's four views each run cleanly and print vi
         const r = try callHandler(arena, gpa, io, .{ .tool = .{ .readelf = .{ .path = self_exe, .view = c.view } }, .timeout_s = 30 });
         try testing.expect(!r.is_error);
         const stdout = r.json.object.get("stdout").?.string;
-        if (std.mem.indexOf(u8, stdout, c.needle) == null) {
+        if (std.mem.find(u8, stdout, c.needle) == null) {
             std.debug.print("view {s}: missing \"{s}\" in:\n{s}\n", .{ @tagName(c.view), c.needle, stdout });
             return error.TestUnexpectedResult;
         }
