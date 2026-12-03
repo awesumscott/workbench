@@ -393,6 +393,11 @@ fn tmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) ![]u8
     return Io.Dir.path.join(gpa, &.{ root, name });
 }
 
+test {
+    // The Windows implementation's own tests (its job registry is private to it).
+    if (builtin.target.os.tag == .windows) _ = @import("platform_windows.zig");
+}
+
 test "rename: noreplace refuses an existing target and changes nothing; without it the target is replaced" {
     const gpa = testing.allocator;
     const io = testing.io;

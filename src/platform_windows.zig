@@ -537,7 +537,7 @@ pub fn signal(h: Handle, s: Signal) ?E {
 pub fn signalGroup(h: Handle, s: Signal) ?E {
     if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) return .SRCH;
     const pid: Pid = @intCast(GetProcessId(h));
-    if (withJob(pid, bool, {}, terminateJob)) |ok| {
+    if (withJob(pid, h, bool, {}, terminateJob)) |ok| {
         if (ok) return null;
         return switch (GetLastError()) {
             ERROR_ACCESS_DENIED => .ACCES,
@@ -585,19 +585,24 @@ pub fn closeChildHandle(h: Handle) void {
     _ = h;
 }
 
-// The job registry: pid of the group leader -> its Job Object handle. A Job Object lives while any
-// handle to it or any member process exists, so holding the handle here is what lets a group be asked
-// about after its leader is gone. No `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing a handle never kills
-// anything, which keeps a detached run alive past the server that started it, as a Linux group is.
+// The job registry: (pid, creation time) of the group leader -> its Job Object handle. A Job Object
+// lives while any handle to it or any member process exists, so holding the handle here is what lets a
+// group be asked about after its leader is gone. No `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing a
+// handle never kills anything, which keeps a detached run alive past the server that started it, as a
+// Linux group is.
 //
-// An entry whose job has no process left is dead weight kept only so `killGroup`/`groupAlive` on it
-// are a clean no-op / false; entries are dropped only when the table is full and a new group needs
-// the slot (`pruneEmptyJobs`). After that drop the pid is simply unknown, never a stranger's: a
-// group operation on an unknown pid reaches only the process now holding that pid IF it has this
-// job's name (below), which a stranger cannot.
+// Windows reuses a pid as soon as every handle to its process is closed, so a pid alone does not name
+// one group. An entry is therefore keyed by the leader's pid AND creation time (as the job's name is),
+// and a lookup that can see the process now holding the pid (a handle the caller has, else one opened
+// by pid) accepts only the entry of that very process, confirmed by `IsProcessInJob`. A lookup whose
+// pid names no live process is a group whose leader is gone and reaches the newest entry for the pid
+// (a descendant of an older group of the same pid stays reachable only until a new process takes the
+// pid: then the pid names the newcomer, and an old group is unreachable by pid, never a stranger's).
+// Entries whose job has emptied (the leader is a member, so empty means the leader is gone too) are
+// dropped each time a group is formed, so a long-running server holds no entry for a finished child.
 
 const max_jobs = 64;
-const JobEntry = struct { pid: Pid, job: Handle, seq: u64 };
+const JobEntry = struct { pid: Pid, start: ?u64, job: Handle, seq: u64 };
 var jobs: [max_jobs]?JobEntry = @splat(null);
 var jobs_seq: u64 = 0;
 var jobs_lock: std.atomic.Mutex = .unlocked;
@@ -616,11 +621,38 @@ fn activeProcesses(job: Handle) ?DWORD {
     return info.ActiveProcesses;
 }
 
-/// The newest entry for `pid` (a pid is reused, so older, emptied entries may share it). Caller holds the lock.
-fn findJob(pid: Pid) ?Handle {
+fn processInJob(process: Handle, job: Handle) bool {
+    var inside: BOOL = 0;
+    return IsProcessInJob(process, job, &inside) != 0 and inside != 0;
+}
+
+/// Whether the entry is the group `process` leads: the same creation time (when both are known) and
+/// `process` is in the entry's job.
+fn entryIsGroupOf(e: JobEntry, process: Handle) bool {
+    if (e.start) |s| if (creationTime(process)) |t| if (s != t) return false;
+    return processInJob(process, e.job);
+}
+
+/// The job of the group whose leader `pid` names. `live` is a handle to the process now holding `pid`
+/// when the caller has one; without it, one is opened by pid. With a live process only its own entry
+/// qualifies; with none, the newest entry for the pid. Caller holds the lock.
+fn findJob(pid: Pid, live: ?Handle) ?Handle {
+    var opened: ?Handle = null;
+    defer if (opened) |o| {
+        _ = CloseHandle(o);
+    };
+    var process = live;
+    if (process == null) {
+        opened = openQuery(pid, 0);
+        process = opened;
+    }
     var best: ?JobEntry = null;
     for (jobs) |slot| if (slot) |e| {
-        if (e.pid == pid and (best == null or e.seq > best.?.seq)) best = e;
+        if (e.pid != pid) continue;
+        if (process) |p| {
+            if (!entryIsGroupOf(e, p)) continue;
+        }
+        if (best == null or e.seq > best.?.seq) best = e;
     };
     return if (best) |e| e.job else null;
 }
@@ -656,14 +688,9 @@ fn ensureJob(id: Handle) void {
     const pid: Pid = @intCast(GetProcessId(id));
     lockJobs();
     defer unlockJobs();
-    if (findJob(pid)) |j| {
-        var inside: BOOL = 0;
-        if (IsProcessInJob(id, j, &inside) != 0 and inside != 0) return; // already this child's group
-    }
-    const slot = freeJobSlot() orelse blk: {
-        pruneEmptyJobs();
-        break :blk freeJobSlot() orelse return;
-    };
+    if (findJob(pid, id) != null) return; // already this child's group
+    pruneEmptyJobs();
+    const slot = freeJobSlot() orelse return;
     var name_buf: [96]u16 = undefined;
     const name = jobName(&name_buf, id);
     const job = CreateJobObjectW(null, if (name) |n| n.ptr else null) orelse return;
@@ -672,21 +699,28 @@ fn ensureJob(id: Handle) void {
         return;
     }
     jobs_seq += 1;
-    jobs[slot] = .{ .pid = pid, .job = job, .seq = jobs_seq };
+    jobs[slot] = .{ .pid = pid, .start = creationTime(id), .job = job, .seq = jobs_seq };
 }
 
 /// Runs `f` on the job the leader `pid` leads: from this process's registry, else (the leader is a
-/// live process another process started) the named job its pid and creation time spell. Null when
-/// there is none. The registry lock is held across `f`, so a handle cannot be closed under it.
-fn withJob(pid: Pid, comptime T: type, ctx: anytype, comptime f: fn (@TypeOf(ctx), Handle) T) ?T {
+/// live process another process started) the named job its pid and creation time spell. `live` is a
+/// handle to the leader when the caller has one (see `findJob`). Null when there is none. The registry
+/// lock is held across `f`, so a handle cannot be closed under it.
+fn withJob(pid: Pid, live: ?Handle, comptime T: type, ctx: anytype, comptime f: fn (@TypeOf(ctx), Handle) T) ?T {
     lockJobs();
-    if (findJob(pid)) |j| {
+    if (findJob(pid, live)) |j| {
         defer unlockJobs();
         return f(ctx, j);
     }
     unlockJobs();
-    const ph = openQuery(pid, 0) orelse return null;
-    defer _ = CloseHandle(ph);
+    var opened: ?Handle = null;
+    defer if (opened) |o| {
+        _ = CloseHandle(o);
+    };
+    const ph = live orelse blk: {
+        opened = openQuery(pid, 0) orelse return null;
+        break :blk opened.?;
+    };
     if (WaitForSingleObject(ph, 0) != WAIT_TIMEOUT) return null;
     var name_buf: [96]u16 = undefined;
     const name = jobName(&name_buf, ph) orelse return null;
@@ -704,15 +738,14 @@ fn jobHasProcesses(_: void, job: Handle) bool {
 }
 
 fn selfInJob(_: void, job: Handle) bool {
-    var inside: BOOL = 0;
-    return IsProcessInJob(windows.GetCurrentProcess(), job, &inside) != 0 and inside != 0;
+    return processInJob(windows.GetCurrentProcess(), job);
 }
 
 /// Terminates every process in the group the leader `pgid` leads. A pid with no known job (none could
 /// be formed for it) falls back to the leader alone, which the caller still holds unreaped on every
 /// path that reaches this (a reaped, unregistered pid names whatever was issued it since).
 pub fn killGroup(pgid: Pid) void {
-    if (withJob(pgid, bool, {}, terminateJob) != null) return;
+    if (withJob(pgid, null, bool, {}, terminateJob) != null) return;
     const h = openHandle(pgid) catch return;
     defer closeHandle(h);
     _ = signal(h, .kill);
@@ -726,7 +759,7 @@ pub fn terminateGroup(pgid: Pid) void {
 /// Whether the job still has an active process. True while the leader runs, as on Linux; the callers
 /// ask after the leader is reaped, to learn whether anything it spawned is left.
 pub fn groupAlive(pgid: Pid) bool {
-    return withJob(pgid, bool, {}, jobHasProcesses) orelse false;
+    return withJob(pgid, null, bool, {}, jobHasProcesses) orelse false;
 }
 
 pub fn killGroupOfChild(pid: Pid) void {
@@ -735,7 +768,7 @@ pub fn killGroupOfChild(pid: Pid) void {
 
 /// Whether this process is itself a member of the group the leader `pgid` leads.
 pub fn ownGroupIs(pgid: Pid) bool {
-    return withJob(pgid, bool, {}, selfInJob) orelse false;
+    return withJob(pgid, null, bool, {}, selfInJob) orelse false;
 }
 
 // ── sockets ──────────────────────────────────────────────────────────────────────────────────────
@@ -1083,3 +1116,38 @@ pub const Watcher = struct {
         }
     }
 };
+
+test "job registry: a stale entry carrying another process's job is not used for a live handle that is not in it" {
+    const io = std.testing.io;
+    const argv: []const []const u8 = &.{ "ping", "-n", "30", "127.0.0.1" };
+    var a = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer a.kill(io);
+    var b = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer b.kill(io);
+    _ = childPid(a.id.?);
+    const b_pid = childPid(b.id.?);
+
+    // The stale entry a reused pid would meet: B's pid, A's creation time and A's (live) job. Looked up
+    // by pid alone it is the newest entry for B's pid, which is the bug being guarded.
+    var a_job: ?Handle = null;
+    lockJobs();
+    for (jobs) |slot| if (slot) |e| {
+        if (e.pid == @as(Pid, @intCast(GetProcessId(a.id.?)))) a_job = e.job;
+    };
+    const forged = freeJobSlot() orelse return error.SkipZigTest;
+    jobs_seq += 1;
+    jobs[forged] = .{ .pid = b_pid, .start = creationTime(a.id.?), .job = a_job.?, .seq = jobs_seq };
+    unlockJobs();
+    defer {
+        lockJobs();
+        jobs[forged] = null; // the handle belongs to A's own entry
+        unlockJobs();
+    }
+
+    try std.testing.expect(signalGroup(b.id.?, .kill) == null);
+    try std.testing.expectEqual(WAIT_OBJECT_0, WaitForSingleObject(b.id.?, 5000));
+    try std.testing.expectEqual(WAIT_TIMEOUT, WaitForSingleObject(a.id.?, 100)); // A's group was not touched
+    // By pid alone, B's process is gone-or-exited and its own entry (not the stale one) is its group.
+    try std.testing.expect(!groupAlive(b_pid));
+    try std.testing.expect(groupAlive(@intCast(GetProcessId(a.id.?))));
+}
