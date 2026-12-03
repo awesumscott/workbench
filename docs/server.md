@@ -243,20 +243,30 @@ because one source file may belong to only one module.
 | Need | Interface | Linux | Windows |
 |---|---|---|---|
 | Name a process and wait for it | `openHandle`, `closeHandle`, `waitHandles` | pidfd, `poll` | process `HANDLE`, `WaitForMultipleObjects` (a set over 64 is probed every 10 ms) |
-| Signal it | `signal`, `signalGroup` | `pidfd_send_signal`; the group form carries `PIDFD_SIGNAL_PROCESS_GROUP` | `TerminateProcess` for every `Signal`; the group form is the leader alone |
-| Supervise a spawned child | `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)` | the child's own handle; no group exists, so a group operation reaches only the leader and `groupAlive` is false |
+| Signal it | `signal`, `signalGroup` | `pidfd_send_signal`; the group form carries `PIDFD_SIGNAL_PROCESS_GROUP` | `TerminateProcess` for every `Signal`; the group form is `TerminateJobObject` on the job the process leads (the leader alone when it leads none) |
+| Supervise a spawned child | `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)` | the child's own handle, and a Job Object formed after the spawn by the first `childPid`/`openChildHandle` (`own_group` stays null: Windows has no group spawn option). `killGroup`/`terminateGroup` are `TerminateJobObject` (there is no polite stop), `groupAlive` is the job's `ActiveProcesses > 0`, `ownGroupIs` is `IsProcessInJob` on this process. The job handle lives in a 64-slot registry keyed by the leader's pid, so the group is askable after the leader is reaped; the job is also named by the leader's pid and creation time, so another process (the server cancelling a run the shim started) reaches it from a handle to the leader. No kill-on-close: a group outlives the process that formed it, as a Linux group does |
 | File leases | none: `Io.File.lock`/`tryLock`/`unlock` | `flock` | `LockFileEx` |
-| The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; `argv` empty, `cwd` null, uid always 0, state `R`, `start_time` the creation time |
+| The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; uid always 0, state `R`, `start_time` the creation time. `argv` and `cwd` come from the target's own memory: `NtQueryInformationProcess(ProcessBasicInformation)` gives the PEB, `ReadProcessMemory` fetches `ProcessParameters`, and `std.process.Args.Iterator.Windows` splits the command line (post-2008 C runtime rules, not `CommandLineToArgvW`'s). The open needs `PROCESS_QUERY_INFORMATION \| PROCESS_VM_READ`: a process that refuses it (another user's, protected, System, elevated when we are not), one that exits mid-read, and a 32-bit WOW64 process (x86_64 PEB only) read as empty `argv` and null `cwd`, which is the platform saying "unreadable", never an invented value; `cwd` loses its trailing separator except at a drive root |
 | Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `syncDir` | `renameat2`, `fsync` on the directory | `MoveFileExW` with write-through; **no exchange**, so `renameExchange` is refused as `ExchangeUnsupported` and `server_install` reports `exchange_unsupported` |
 | Host status | `loadAverage`, `uptimeSeconds`, `memInfo`, `fsStats` | `/proc`, `statfs` | `GetTickCount64`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`; **no load average**, so `system_status.load` is null |
-| Waiting on a file | `Watcher` | inotify | none: every watch is refused and the condition takes the fixed-interval poll |
+| Waiting on a file | `Watcher` | inotify | `ReadDirectoryChangesW`, one overlapped request per watched directory (up to 32) completing into one manual-reset event that `Watcher.handle()` returns, so `waitHandles` waits on it as on the inotify fd. Like inotify it watches the file's parent directory and shares one watch per directory. `.appears` also wakes on a delete or rename-away (the filter cannot tell), and the directory is not watched recursively. A directory that cannot be watched is refused (-1) and the condition polls: one that does not exist, past 32 directories, or on a filesystem with no change notification (a `\\wsl.localhost` share answers `ERROR_INVALID_FUNCTION`; the twin of the Linux `/mnt/` refusal) |
 | This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock` | `getpid`, `/proc/self/exe`, `/proc/self/environ` | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW` |
 | Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
 
 A platform that lacks a primitive says so by name or by an optional result in this interface, never by a silent
 no-op. The Windows column's gaps are the contract, not defects: a pid-reuse guard on Windows compares process
 creation times, `process_kill` signals terminate rather than ask, and `process_list`'s `argv_contains` finds
-nothing because a command line lives in the target's own memory, which workbench does not read.
+nothing in a process whose memory cannot be read (see the process-table row), which is not "no match" but "not
+readable".
+
+**The Windows group is formed after the spawn, so one race remains.** `std.process.spawn` does not start a child
+suspended: it runs from the moment `CreateProcess` returns until the `AssignProcessToJobObject` in the first
+`childPid` call lands, one kernel call later. A grandchild it spawned inside that window is outside the job and a
+group kill does not reach it. The window is tens of microseconds and a child needs its image loaded before it can
+spawn anything (milliseconds); `platform.zig`'s group-kill test (`cmd.exe /c ping`) put the grandchild in the job on
+20 of 20 runs. The race is documented, not closed. A job that cannot be formed (the 64-slot registry holds 64 live
+groups, or the child is already in a job that forbids nesting, i.e. Windows 7) leaves the child leading nothing:
+group operations then reach the leader alone.
 
 **The check.** `zig build check` is the row that says both targets build: the host graph's install step and
 `windows-check`, which compiles every executable (`edt`, `workbench`, `doclint`, and the `runs` shim fixture, the

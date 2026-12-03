@@ -57,8 +57,9 @@ pub const StatFields = struct { state: u8, start_time: u64, rss_kb: u64 };
 pub const max_wait_handles = 256;
 
 /// `spawn`'s `.pgid` value that starts the child as the leader of a NEW process group, or null where
-/// the platform has no such spawn option (the child then leads nothing and group signals reach only
-/// the leader -- `signalGroup`).
+/// the platform has no such spawn option. Null does not mean "no group": Windows forms the group (a Job
+/// Object) after the spawn, in the first `childPid`/`openChildHandle` call for the child, so a caller
+/// passes this value to `spawn` and calls `childPid` right after, on both platforms.
 pub const own_group: ?std.posix.pid_t = impl.own_group;
 
 pub const Load = struct { one: f64, five: f64, fifteen: f64 };
@@ -101,8 +102,9 @@ pub const ProcessInfo = struct {
     /// The resolved real path of the executable, or null when it could not be read (the process
     /// exited between listing and reading, or belongs to another user).
     exe: ?[]const u8,
-    /// Empty where the platform exposes no command line (Windows: reading another process's
-    /// command line means reading its memory, which workbench does not do).
+    /// Empty where the command line cannot be read: Linux, a process of another user; Windows, a
+    /// process this one may not open for memory reads, and a 32-bit (WOW64) process (docs/server.md
+    /// "Platforms").
     argv: []const []const u8,
     /// The command line held more than `max_cmdline_bytes`: `argv` is the prefix that fit.
     argv_truncated: bool = false,
@@ -311,19 +313,21 @@ pub const closeHandle = impl.closeHandle;
 pub const waitHandles = impl.waitHandles;
 /// Delivers `signal` to the process a handle names; null when delivered, else the failure.
 pub const signal = impl.signal;
-/// Like `signal`, to the handle's whole process group where the platform has one (Linux), else to
-/// the process alone (Windows).
+/// Like `signal`, to the handle's whole process group: the process group on Linux, the Job Object the
+/// process leads on Windows (the process alone when it leads none).
 pub const signalGroup = impl.signalGroup;
 
 // A child this process spawned.
 pub const childPid = impl.childPid;
 pub const openChildHandle = impl.openChildHandle;
 pub const closeChildHandle = impl.closeChildHandle;
-/// SIGKILL to the whole group a spawned child leads (`own_group`), by its leader pid.
+/// SIGKILL to the whole group a spawned child leads (`own_group`), by its leader pid. Windows:
+/// `TerminateJobObject`.
 pub const killGroup = impl.killGroup;
 /// The polite stop for a leader's group: SIGTERM, then SIGCONT so a stopped member can act on it.
+/// Windows has no polite stop: the group is terminated.
 pub const terminateGroup = impl.terminateGroup;
-/// Whether any process is left in the group `pgid` names.
+/// Whether any process is left in the group `pgid` names (Windows: the job has an active process).
 pub const groupAlive = impl.groupAlive;
 /// SIGKILL to the group of this process's own unreaped child.
 pub const killGroupOfChild = impl.killGroupOfChild;
@@ -353,8 +357,8 @@ pub const translateWindowsPath = impl.translateWindowsPath;
 /// null where no such variable exists (a native Windows host passes the environment directly).
 pub const crossingEnv = impl.crossingEnv;
 
-/// A file-change watcher (inotify on Linux; Windows has none, so every watch is refused and the
-/// caller falls back to its fixed-interval poll).
+/// A file-change watcher (inotify on Linux, `ReadDirectoryChangesW` on Windows). `add` returns -1 for
+/// a watch that cannot be had, and that condition falls back to the caller's fixed-interval poll.
 pub const Watcher = impl.Watcher;
 pub const WatchKind = enum { appears, content };
 
@@ -540,6 +544,115 @@ test "process handle: a live child is not ready, a signal makes it ready, and a 
     try testing.expectEqual(E.SRCH, signal(h, .term).?);
 }
 
+/// A command whose child spawns a grandchild and waits: the process the group kill must reach.
+fn grandchildArgv() []const []const u8 {
+    return if (builtin.target.os.tag == .windows)
+        &.{ "cmd.exe", "/c", "ping", "-n", "30", "127.0.0.1" }
+    else
+        &.{ "/bin/sh", "-c", "sleep 30; :" };
+}
+
+fn findChildOf(gpa: Allocator, io: Io, parent: Pid) !Pid {
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        for (procs) |p| if (p.ppid == parent) return p.pid;
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "process group: killing the leader's group reaches its grandchild and not a bystander; a pid that leads nothing has no group" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    try testing.expect(!groupAlive(0x7ffffff0));
+
+    var bystander = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = own_group });
+    defer bystander.kill(io);
+    const by_pid = childPid(bystander.id.?);
+    const by_h = try openChildHandle(bystander.id.?);
+    defer closeChildHandle(by_h);
+
+    // Both ways a caller reaches a group: by the leader's pid (`killGroup`) and by a handle to the leader (`signalGroup`).
+    for ([_]bool{ false, true }) |by_handle| {
+        var child = try std.process.spawn(io, .{ .argv = grandchildArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = own_group });
+        defer child.kill(io);
+        const pid = childPid(child.id.?);
+        const gc_pid = try findChildOf(gpa, io, pid);
+        const gc = try openHandle(gc_pid);
+        defer closeHandle(gc);
+        try testing.expect(groupAlive(pid));
+
+        if (by_handle) {
+            const lh = try openChildHandle(child.id.?);
+            defer closeChildHandle(lh);
+            try testing.expect(signalGroup(lh, .kill) == null);
+        } else {
+            killGroup(pid);
+        }
+
+        var hs = [1]Handle{gc};
+        var ready = [1]bool{false};
+        try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+        _ = try child.wait(io);
+        var tries: usize = 0;
+        while (groupAlive(pid) and tries < 100) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
+        try testing.expect(!groupAlive(pid));
+    }
+
+    // The bystander shares nothing with the groups killed above.
+    var hs = [1]Handle{try openHandle(by_pid)};
+    defer closeHandle(hs[0]);
+    var ready = [1]bool{true};
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
+    try testing.expect(groupAlive(by_pid));
+    terminateGroup(by_pid);
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+}
+
+test "process table: a child's argv and cwd are read from its own memory; a process that cannot be opened reads as empty and null" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var wdir = try WatchDir.init(gpa, io);
+    defer wdir.deinit(gpa, io);
+    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .cwd = .{ .path = wdir.root }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const pid = childPid(child.id.?);
+
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        for (procs) |p| if (p.pid == pid) {
+            // A child still starting up has not published its parameters yet: look again.
+            if (p.argv.len == 0) break;
+            try testing.expectEqual(sleepArgv().len, p.argv.len);
+            for (sleepArgv()[1..], p.argv[1..]) |want, got| try testing.expectEqualStrings(want, got);
+            try testing.expectEqualStrings(sleepArgv()[0], baseName(p.argv[0]));
+            try testing.expect(p.cwd != null);
+            try testing.expect(std.ascii.eqlIgnoreCase(wdir.root, p.cwd.?));
+            return checkUnreadable(gpa, io);
+        };
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// The refusal arm: Windows' System process (pid 4) cannot be opened for memory reads, so it is
+/// listed with no command line and no directory rather than dropped or given invented ones.
+fn checkUnreadable(gpa: Allocator, io: Io) !void {
+    if (builtin.target.os.tag != .windows) return;
+    const procs = try listProcesses(gpa, io);
+    defer freeProcesses(gpa, procs);
+    for (procs) |p| if (p.pid == 4) {
+        try testing.expectEqual(@as(usize, 0), p.argv.len);
+        try testing.expect(p.cwd == null);
+        return;
+    };
+    return error.TestUnexpectedResult;
+}
+
 test "openHandle: a pid that names nothing is NoSuchProcess; pid 0 is InvalidPid or NoSuchProcess, never a handle" {
     try testing.expectError(error.NoSuchProcess, openHandle(0x7ffffff0));
     if (openHandle(0)) |h| {
@@ -548,32 +661,96 @@ test "openHandle: a pid that names nothing is NoSuchProcess; pid 0 is InvalidPid
     } else |e| try testing.expect(e == error.InvalidPid or e == error.NoSuchProcess);
 }
 
-test "Watcher: a watch on a real directory reports a created entry; where there is no watcher, every watch is refused" {
+fn dupeRealPath(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
+    const z = try dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(z);
+    return gpa.dupe(u8, z);
+}
+
+/// A scratch directory on a local disk. Windows: under `%TEMP%`, because the test tree may sit on a
+/// `\\wsl.localhost` share, which carries no change notification (a `Watcher` refuses it by design)
+/// and cannot be a process's working directory. Elsewhere: `testing.tmpDir`.
+const WatchDir = struct {
+    dir: Io.Dir,
+    root: []u8,
+    base: ?Io.Dir = null,
+    sub: []u8 = &.{},
+    tmp: ?testing.TmpDir = null,
+
+    fn init(gpa: Allocator, io: Io) !WatchDir {
+        if (builtin.target.os.tag != .windows) {
+            var t = testing.tmpDir(.{});
+            errdefer t.cleanup();
+            return .{ .dir = t.dir, .root = try dupeRealPath(gpa, io, t.dir), .tmp = t };
+        }
+        const blk = (try environBlock(gpa, io)) orelse return error.SkipZigTest;
+        defer gpa.free(blk.bytes);
+        var temp: ?[]const u8 = null;
+        var it = std.mem.splitScalar(u8, blk.bytes, 0);
+        while (it.next()) |entry| if (entry.len > 5 and std.ascii.eqlIgnoreCase(entry[0..5], "TEMP=")) {
+            temp = entry[5..];
+        };
+        var rnd: [6]u8 = undefined;
+        io.random(&rnd);
+        const sub = try std.fmt.allocPrint(gpa, "workbench-platform-test-{x}", .{rnd});
+        errdefer gpa.free(sub);
+        var base = try Io.Dir.openDirAbsolute(io, temp orelse return error.SkipZigTest, .{});
+        errdefer base.close(io);
+        const dir = try base.createDirPathOpen(io, sub, .{});
+        return .{ .dir = dir, .root = try Io.Dir.path.join(gpa, &.{ temp.?, sub }), .base = base, .sub = sub };
+    }
+
+    fn deinit(self: *WatchDir, gpa: Allocator, io: Io) void {
+        if (self.tmp) |*t| {
+            t.cleanup();
+        } else {
+            self.dir.close(io);
+            self.base.?.deleteTree(io, self.sub) catch {};
+            self.base.?.close(io);
+            gpa.free(self.sub);
+        }
+        gpa.free(self.root);
+    }
+};
+
+test "Watcher: a watch reports a created entry through its waitable handle, a second watch on the directory shares the descriptor, and a directory that does not exist is refused" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const target = try tmpPath(gpa, io, &tmp, "x.txt");
+    var wdir = try WatchDir.init(gpa, io);
+    defer wdir.deinit(gpa, io);
+    const target = try Io.Dir.path.join(gpa, &.{ wdir.root, "x.txt" });
     defer gpa.free(target);
+    const other = try Io.Dir.path.join(gpa, &.{ wdir.root, "y.txt" });
+    defer gpa.free(other);
+    const missing = try Io.Dir.path.join(gpa, &.{ wdir.root, "no-such-dir", "z.txt" });
+    defer gpa.free(missing);
 
     var w: Watcher = .{};
     defer w.deinit();
+    try testing.expect(w.handle() == null); // lazily created: no watch, no instance
+    try testing.expectEqual(@as(i32, -1), w.add(gpa, missing, .appears));
     const wd = w.add(gpa, target, .appears);
-    if (builtin.target.os.tag == .windows) {
-        try testing.expectEqual(@as(i32, -1), wd);
-        try testing.expect(w.handle() == null);
-        return;
-    }
     try testing.expect(wd >= 0);
-    try testing.expect(w.handle() != null);
+    try testing.expectEqual(wd, w.add(gpa, other, .content)); // same directory, one watch
+    const h = w.handle() orelse return error.TestUnexpectedResult;
 
     var fired: std.ArrayList(i32) = .empty;
     defer fired.deinit(gpa);
     w.drain(&fired, gpa);
     try testing.expectEqual(@as(usize, 0), fired.items.len); // nothing happened yet
+    var hs = [1]Handle{h};
+    var ready = [1]bool{true};
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
+    try testing.expect(!ready[0]);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
+    try wdir.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
     w.drain(&fired, gpa);
     try testing.expect(fired.items.len >= 1);
     try testing.expectEqual(wd, fired.items[0]);
+
+    // Drained and re-armed: the handle is quiet again, and the next change wakes it again.
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
+    try wdir.dir.writeFile(io, .{ .sub_path = "y.txt", .data = "2" });
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
 }

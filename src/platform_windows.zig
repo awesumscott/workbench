@@ -31,7 +31,9 @@ pub const Handle = windows.HANDLE;
 /// with meaning: the process had already exited.
 pub const E = enum { SUCCESS, SRCH, ACCES, INVAL, UNKNOWN };
 
-/// Windows has no spawn-time process group (a Job Object would be the nearest thing and is not used).
+/// Windows has no spawn option that starts a child as a group leader, so the spawn passes nothing. The
+/// group is a Job Object formed right AFTER the spawn, by the first `childPid` or `openChildHandle`
+/// call for the child (see "a child this process spawned").
 pub const own_group: ?std.posix.pid_t = null;
 
 const max_kernel_wait = 64;
@@ -41,8 +43,12 @@ const BOOL = i32;
 
 const PROCESS_TERMINATE: DWORD = 0x0001;
 const PROCESS_VM_READ: DWORD = 0x0010;
+const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const SYNCHRONIZE: DWORD = 0x00100000;
+const JOB_OBJECT_TERMINATE: DWORD = 0x0008;
+const JOB_OBJECT_QUERY: DWORD = 0x0004;
+const JobObjectBasicAccountingInformation: c_int = 1;
 
 const WAIT_OBJECT_0: DWORD = 0;
 const WAIT_TIMEOUT: DWORD = 258;
@@ -91,6 +97,17 @@ const ProcessMemoryCounters = extern struct {
     PeakPagefileUsage: usize,
 };
 
+const JobBasicAccounting = extern struct {
+    TotalUserTime: i64,
+    TotalKernelTime: i64,
+    ThisPeriodTotalUserTime: i64,
+    ThisPeriodTotalKernelTime: i64,
+    TotalPageFaultCount: DWORD,
+    TotalProcesses: DWORD,
+    ActiveProcesses: DWORD,
+    TotalTerminatedProcesses: DWORD,
+};
+
 const MemoryStatusEx = extern struct {
     dwLength: DWORD,
     dwMemoryLoad: DWORD,
@@ -123,6 +140,13 @@ extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn GlobalMemoryStatusEx(status: *MemoryStatusEx) callconv(.winapi) BOOL;
 extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]u16;
 extern "kernel32" fn FreeEnvironmentStringsW(block: [*]u16) callconv(.winapi) BOOL;
+extern "kernel32" fn ReadProcessMemory(h: Handle, base: ?*const anyopaque, buf: *anyopaque, size: usize, read: ?*usize) callconv(.winapi) BOOL;
+extern "kernel32" fn CreateJobObjectW(attrs: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
+extern "kernel32" fn OpenJobObjectW(access: DWORD, inherit: BOOL, name: [*:0]const u16) callconv(.winapi) ?Handle;
+extern "kernel32" fn AssignProcessToJobObject(job: Handle, process: Handle) callconv(.winapi) BOOL;
+extern "kernel32" fn TerminateJobObject(job: Handle, exit_code: c_uint) callconv(.winapi) BOOL;
+extern "kernel32" fn QueryInformationJobObject(job: Handle, class: c_int, info: *anyopaque, len: DWORD, returned: ?*DWORD) callconv(.winapi) BOOL;
+extern "kernel32" fn IsProcessInJob(process: Handle, job: ?Handle, result: *BOOL) callconv(.winapi) BOOL;
 
 // ── this process ─────────────────────────────────────────────────────────────────────────────────
 
@@ -273,8 +297,9 @@ fn imagePath(gpa: Allocator, h: Handle) !?[]u8 {
 }
 
 /// One Toolhelp snapshot. A process the caller may not open still appears, with `exe`, `start_time`,
-/// `rss_kb` and `state` null; `argv` is always empty (a command line lives in the target's own
-/// memory) and `cwd` always null. `comm` and `name()` are the snapshot's image basename.
+/// `rss_kb` and `state` null. `argv` and `cwd` are read from the target's own memory (`readPebStrings`);
+/// where that is refused they are empty and null -- the platform saying "unreadable", the same reading
+/// a Linux process of another user gives. `comm` and `name()` are the snapshot's image basename.
 pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
     _ = io;
     var out: std.ArrayList(ProcessInfo) = .empty;
@@ -282,6 +307,9 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         for (out.items) |p| {
             gpa.free(p.comm);
             if (p.exe) |e| gpa.free(e);
+            for (p.argv) |a| gpa.free(a);
+            gpa.free(p.argv);
+            if (p.cwd) |c| gpa.free(c);
         }
         out.deinit(gpa);
     }
@@ -298,6 +326,83 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         if (Process32NextW(snap, &e) == 0) break;
     }
     return out.toOwnedSlice(gpa);
+}
+
+const PebStrings = struct { argv: [][]u8, cwd: ?[]u8 };
+
+fn readRemote(h: Handle, addr: usize, comptime T: type, out: *T) bool {
+    return ReadProcessMemory(h, @ptrFromInt(addr), out, @sizeOf(T), null) != 0;
+}
+
+/// The wide text a remote `UNICODE_STRING` names, or null when it cannot be read whole.
+fn readRemoteString(gpa: Allocator, h: Handle, us: windows.UNICODE_STRING) error{OutOfMemory}!?[]u16 {
+    if (us.Length == 0) return try gpa.alloc(u16, 0);
+    const buf_addr = @intFromPtr(us.Buffer orelse return null);
+    const wide = try gpa.alloc(u16, us.Length / 2);
+    errdefer gpa.free(wide);
+    var got: usize = 0;
+    if (ReadProcessMemory(h, @ptrFromInt(buf_addr), wide.ptr, wide.len * 2, &got) == 0 or got != wide.len * 2) {
+        gpa.free(wide);
+        return null;
+    }
+    return wide;
+}
+
+/// A process's command line (split into `argv`) and current directory, read from its own memory:
+/// `NtQueryInformationProcess(ProcessBasicInformation)` gives the PEB, whose `ProcessParameters`
+/// carry both strings, and `ReadProcessMemory` fetches them. It opens the process with
+/// `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, which a process of another user, a protected or
+/// system process, and an elevated process (from a non-elevated caller) refuse: that, a process that
+/// exits mid-read, and a 32-bit (WOW64) process -- whose parameters sit behind a 32-bit PEB this
+/// reader does not walk -- give empty `argv` and null `cwd`. An allocator failure is the one error.
+///
+/// `argv` is the command line split by `std.process.Args.Iterator.Windows` (the post-2008 C runtime
+/// rules; `CommandLineToArgvW` keeps the pre-2008 ones). `argv[0]` is the text the parent put there,
+/// not necessarily a path. `cwd` has its trailing separator trimmed, except for a drive root (`C:\`).
+fn readPebStrings(gpa: Allocator, pid: Pid) error{OutOfMemory}!PebStrings {
+    const none: PebStrings = .{ .argv = &.{}, .cwd = null };
+    if (pid <= 4) return none; // Idle and System have no user-mode PEB
+    const h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, @intCast(pid)) orelse return none;
+    defer _ = CloseHandle(h);
+
+    var wow: usize = 0;
+    if (windows.ntdll.NtQueryInformationProcess(h, .Wow64Information, &wow, @sizeOf(usize), null) != .SUCCESS or wow != 0) return none;
+    var pbi: windows.PROCESS.BASIC_INFORMATION = undefined;
+    if (windows.ntdll.NtQueryInformationProcess(h, .BasicInformation, &pbi, @sizeOf(@TypeOf(pbi)), null) != .SUCCESS) return none;
+
+    var params_ptr: usize = 0;
+    if (!readRemote(h, @intFromPtr(pbi.PebBaseAddress) + @offsetOf(windows.PEB, "ProcessParameters"), usize, &params_ptr) or params_ptr == 0) return none;
+    var cur: windows.CURDIR = undefined;
+    var cmd: windows.UNICODE_STRING = undefined;
+    if (!readRemote(h, params_ptr + @offsetOf(windows.RTL_USER_PROCESS_PARAMETERS, "CurrentDirectory"), windows.CURDIR, &cur)) return none;
+    if (!readRemote(h, params_ptr + @offsetOf(windows.RTL_USER_PROCESS_PARAMETERS, "CommandLine"), windows.UNICODE_STRING, &cmd)) return none;
+
+    const cwd_w = (try readRemoteString(gpa, h, cur.DosPath)) orelse return none;
+    defer gpa.free(cwd_w);
+    const cmd_w = (try readRemoteString(gpa, h, cmd)) orelse return none;
+    defer gpa.free(cmd_w);
+
+    var trimmed: []const u16 = cwd_w;
+    if (trimmed.len > 3 and trimmed[trimmed.len - 1] == '\\') trimmed = trimmed[0 .. trimmed.len - 1];
+    const cwd = std.unicode.utf16LeToUtf8Alloc(gpa, trimmed) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    errdefer if (cwd) |c| gpa.free(c);
+
+    var argv: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (argv.items) |a| gpa.free(a);
+        argv.deinit(gpa);
+    }
+    var it = try std.process.Args.Iterator.Windows.init(gpa, cmd_w);
+    defer it.deinit();
+    while (it.next()) |arg| {
+        const copy = try gpa.dupe(u8, arg);
+        errdefer gpa.free(copy);
+        try argv.append(gpa, copy);
+    }
+    return .{ .argv = try argv.toOwnedSlice(gpa), .cwd = cwd };
 }
 
 fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const ProcessEntry) !void {
@@ -326,14 +431,21 @@ fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const Proce
         }
     }
 
+    const peb = try readPebStrings(gpa, pid);
+    errdefer {
+        for (peb.argv) |a| gpa.free(a);
+        gpa.free(peb.argv);
+        if (peb.cwd) |c| gpa.free(c);
+    }
+
     try out.append(gpa, .{
         .pid = pid,
         .ppid = @intCast(e.th32ParentProcessID),
         .uid = 0,
         .comm = comm,
         .exe = exe,
-        .argv = &.{},
-        .cwd = null,
+        .argv = peb.argv,
+        .cwd = peb.cwd,
         .start_time = start_time,
         .rss_kb = rss_kb,
         .state = state,
@@ -403,53 +515,213 @@ pub fn signal(h: Handle, s: Signal) ?E {
     };
 }
 
-/// The leader only, and only while the caller still holds it unreaped (a recorded pid names
-/// whatever was issued it since): a Windows child leads no process group (`own_group` is null), so there is no
-/// group to reach and its descendants are not terminated with it.
+/// The whole job the handle's process leads when one exists (`TerminateJobObject`, found by the leader's
+/// pid in this process's registry or, from another process, by the job's name); otherwise the leader
+/// alone. A leader that has already exited is `SRCH`, as on Linux: the handle's pid no longer names a
+/// group leader, and its descendants are reached through `killGroup` while the registry still knows the
+/// job.
 pub fn signalGroup(h: Handle, s: Signal) ?E {
+    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) return .SRCH;
+    const pid: Pid = @intCast(GetProcessId(h));
+    if (withJob(pid, bool, {}, terminateJob)) |ok| {
+        if (ok) return null;
+        return switch (GetLastError()) {
+            ERROR_ACCESS_DENIED => .ACCES,
+            else => .UNKNOWN,
+        };
+    }
     return signal(h, s);
 }
 
 // ── a child this process spawned ─────────────────────────────────────────────────────────────────
 
 /// `std.process.Child.id` is already the process handle on Windows.
+///
+/// The first call for a child (here or in `openChildHandle`) also forms its group: a Job Object is
+/// created and the child assigned to it, so `killGroup`, `terminateGroup`, `groupAlive` and
+/// `ownGroupIs` mean the same here as `kill(-pgid)` does on Linux -- the leader and every process it
+/// spawns from then on, however deep. Every caller calls `childPid` right after the spawn.
+///
+/// **The race.** `std.process.spawn` does not start the child suspended, so the child runs from the
+/// moment `CreateProcess` returns until `AssignProcessToJobObject` lands. A grandchild it spawns inside
+/// that window is outside the job and a group kill does not reach it. The window is one kernel call
+/// after the spawn returns (tens of microseconds); a child needs its own image loaded and initialised
+/// before it can spawn anything, which takes milliseconds, and the group-kill test below
+/// (`cmd.exe /c ping`) puts the grandchild in the job on every run. The race is real, not closed: a
+/// child that forks in its very first instructions can escape.
+///
+/// A job that cannot be formed (the registry is full of live groups, or the child already sits in a job
+/// that does not allow nesting, which is every job on Windows 7) leaves the child leading nothing: group
+/// operations then reach the leader alone, as on every Windows build before this one.
 pub fn childPid(id: std.process.Child.Id) Pid {
+    ensureJob(id);
     return @intCast(GetProcessId(id));
 }
 
 pub fn openChildHandle(id: std.process.Child.Id) OpenError!Handle {
+    ensureJob(id);
     return id;
 }
 
-/// The child's own handle is owned by `std.process.Child` and closed by its `wait`/`kill`.
+/// The child's own handle is owned by `std.process.Child` and closed by its `wait`/`kill`. The job
+/// handle is not this handle: it lives in the registry (below) for the group's whole life, because
+/// `groupAlive` and `killGroup` are asked by pid AFTER the leader is reaped, when no handle to it
+/// remains.
 pub fn closeChildHandle(h: Handle) void {
     _ = h;
 }
 
+// The job registry: pid of the group leader -> its Job Object handle. A Job Object lives while any
+// handle to it or any member process exists, so holding the handle here is what lets a group be asked
+// about after its leader is gone. No `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing a handle never kills
+// anything, which keeps a detached run alive past the server that started it, as a Linux group is.
+//
+// An entry whose job has no process left is dead weight kept only so `killGroup`/`groupAlive` on it
+// are a clean no-op / false; entries are dropped only when the table is full and a new group needs
+// the slot (`pruneEmptyJobs`). After that drop the pid is simply unknown, never a stranger's: a
+// group operation on an unknown pid reaches only the process now holding that pid IF it has this
+// job's name (below), which a stranger cannot.
+
+const max_jobs = 64;
+const JobEntry = struct { pid: Pid, job: Handle, seq: u64 };
+var jobs: [max_jobs]?JobEntry = @splat(null);
+var jobs_seq: u64 = 0;
+var jobs_lock: std.atomic.Mutex = .unlocked;
+
+fn lockJobs() void {
+    while (!jobs_lock.tryLock()) std.Thread.yield() catch {};
+}
+
+fn unlockJobs() void {
+    jobs_lock.unlock();
+}
+
+fn activeProcesses(job: Handle) ?DWORD {
+    var info: JobBasicAccounting = undefined;
+    if (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, @sizeOf(JobBasicAccounting), null) == 0) return null;
+    return info.ActiveProcesses;
+}
+
+/// The newest entry for `pid` (a pid is reused, so older, emptied entries may share it). Caller holds the lock.
+fn findJob(pid: Pid) ?Handle {
+    var best: ?JobEntry = null;
+    for (jobs) |slot| if (slot) |e| {
+        if (e.pid == pid and (best == null or e.seq > best.?.seq)) best = e;
+    };
+    return if (best) |e| e.job else null;
+}
+
+fn freeJobSlot() ?usize {
+    for (jobs, 0..) |slot, i| if (slot == null) return i;
+    return null;
+}
+
+fn pruneEmptyJobs() void {
+    for (&jobs) |*slot| if (slot.*) |e| {
+        if ((activeProcesses(e.job) orelse 1) == 0) {
+            _ = CloseHandle(e.job);
+            slot.* = null;
+        }
+    };
+}
+
+/// The job's name, unique to one process for the whole boot: pid AND creation time, so a reused pid
+/// never names an earlier process's job. It is what lets another process (the server cancelling a run
+/// the shim started) reach the group; null when the creation time could not be read (the job is then
+/// reachable only from this process's registry).
+fn jobName(buf: *[96]u16, process: Handle) ?[:0]const u16 {
+    var text: [80]u8 = undefined;
+    const t = creationTime(process) orelse return null;
+    const s = std.fmt.bufPrint(&text, "workbench-job-{d}-{x}", .{ GetProcessId(process), t }) catch return null;
+    const n = std.unicode.utf8ToUtf16Le(buf[0 .. buf.len - 1], s) catch return null;
+    buf[n] = 0;
+    return buf[0..n :0];
+}
+
+fn ensureJob(id: Handle) void {
+    const pid: Pid = @intCast(GetProcessId(id));
+    lockJobs();
+    defer unlockJobs();
+    if (findJob(pid)) |j| {
+        var inside: BOOL = 0;
+        if (IsProcessInJob(id, j, &inside) != 0 and inside != 0) return; // already this child's group
+    }
+    const slot = freeJobSlot() orelse blk: {
+        pruneEmptyJobs();
+        break :blk freeJobSlot() orelse return;
+    };
+    var name_buf: [96]u16 = undefined;
+    const name = jobName(&name_buf, id);
+    const job = CreateJobObjectW(null, if (name) |n| n.ptr else null) orelse return;
+    if (AssignProcessToJobObject(job, id) == 0) {
+        _ = CloseHandle(job);
+        return;
+    }
+    jobs_seq += 1;
+    jobs[slot] = .{ .pid = pid, .job = job, .seq = jobs_seq };
+}
+
+/// Runs `f` on the job the leader `pid` leads: from this process's registry, else (the leader is a
+/// live process another process started) the named job its pid and creation time spell. Null when
+/// there is none. The registry lock is held across `f`, so a handle cannot be closed under it.
+fn withJob(pid: Pid, comptime T: type, ctx: anytype, comptime f: fn (@TypeOf(ctx), Handle) T) ?T {
+    lockJobs();
+    if (findJob(pid)) |j| {
+        defer unlockJobs();
+        return f(ctx, j);
+    }
+    unlockJobs();
+    const ph = openQuery(pid, 0) orelse return null;
+    defer _ = CloseHandle(ph);
+    if (WaitForSingleObject(ph, 0) != WAIT_TIMEOUT) return null;
+    var name_buf: [96]u16 = undefined;
+    const name = jobName(&name_buf, ph) orelse return null;
+    const j = OpenJobObjectW(JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY, 0, name.ptr) orelse return null;
+    defer _ = CloseHandle(j);
+    return f(ctx, j);
+}
+
+fn terminateJob(_: void, job: Handle) bool {
+    return TerminateJobObject(job, 1) != 0;
+}
+
+fn jobHasProcesses(_: void, job: Handle) bool {
+    return (activeProcesses(job) orelse 0) > 0;
+}
+
+fn selfInJob(_: void, job: Handle) bool {
+    var inside: BOOL = 0;
+    return IsProcessInJob(windows.GetCurrentProcess(), job, &inside) != 0 and inside != 0;
+}
+
+/// Terminates every process in the group the leader `pgid` leads. A pid with no known job (none could
+/// be formed for it) falls back to the leader alone, which the caller still holds unreaped on every
+/// path that reaches this (a reaped, unregistered pid names whatever was issued it since).
 pub fn killGroup(pgid: Pid) void {
+    if (withJob(pgid, bool, {}, terminateJob) != null) return;
     const h = openHandle(pgid) catch return;
     defer closeHandle(h);
     _ = signal(h, .kill);
 }
 
+/// Windows has no polite stop for a process, so the group is terminated: `killGroup`.
 pub fn terminateGroup(pgid: Pid) void {
     killGroup(pgid);
 }
 
-/// Always false: a Windows child leads no group, and every caller asks only after it has reaped the
-/// leader. Opening the recorded pid instead would name whatever process was issued that pid since.
+/// Whether the job still has an active process. True while the leader runs, as on Linux; the callers
+/// ask after the leader is reaped, to learn whether anything it spawned is left.
 pub fn groupAlive(pgid: Pid) bool {
-    _ = pgid;
-    return false;
+    return withJob(pgid, bool, {}, jobHasProcesses) orelse false;
 }
 
 pub fn killGroupOfChild(pid: Pid) void {
     killGroup(pid);
 }
 
+/// Whether this process is itself a member of the group the leader `pgid` leads.
 pub fn ownGroupIs(pgid: Pid) bool {
-    _ = pgid;
-    return false;
+    return withJob(pgid, bool, {}, selfInJob) orelse false;
 }
 
 // ── sockets ──────────────────────────────────────────────────────────────────────────────────────
@@ -574,29 +846,176 @@ pub fn crossingEnv(gpa: Allocator, keys: []const []const u8) !?[]u8 {
 
 // ── file watching ────────────────────────────────────────────────────────────────────────────────
 
-/// There is no watcher: every `add` is refused, which sends the condition to the caller's
-/// fixed-interval poll -- the same path a Linux condition takes when inotify is unavailable.
-pub const Watcher = struct {
-    pub fn deinit(self: *Watcher) void {
-        _ = self;
+const FILE_LIST_DIRECTORY: DWORD = 0x0001;
+const FILE_SHARE_ALL: DWORD = 0x7; // read | write | delete: watching never blocks anyone else
+const OPEN_EXISTING: DWORD = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+const FILE_FLAG_OVERLAPPED: DWORD = 0x40000000;
+const FILE_NOTIFY_CHANGE_FILE_NAME: DWORD = 0x1;
+const FILE_NOTIFY_CHANGE_DIR_NAME: DWORD = 0x2;
+const FILE_NOTIFY_CHANGE_SIZE: DWORD = 0x8;
+const FILE_NOTIFY_CHANGE_LAST_WRITE: DWORD = 0x10;
+const ERROR_IO_INCOMPLETE: DWORD = 996;
+
+const Overlapped = extern struct {
+    Internal: usize = 0,
+    InternalHigh: usize = 0,
+    Offset: DWORD = 0,
+    OffsetHigh: DWORD = 0,
+    hEvent: ?Handle = null,
+};
+
+extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: DWORD, share: DWORD, attrs: ?*anyopaque, disposition: DWORD, flags: DWORD, template: ?Handle) callconv(.winapi) Handle;
+extern "kernel32" fn ReadDirectoryChangesW(dir: Handle, buf: *anyopaque, len: DWORD, subtree: BOOL, filter: DWORD, returned: ?*DWORD, ov: *Overlapped, completion: ?*anyopaque) callconv(.winapi) BOOL;
+extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: BOOL, initial: BOOL, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
+extern "kernel32" fn ResetEvent(h: Handle) callconv(.winapi) BOOL;
+extern "kernel32" fn CancelIoEx(h: Handle, ov: ?*Overlapped) callconv(.winapi) BOOL;
+extern "kernel32" fn GetOverlappedResult(h: Handle, ov: *Overlapped, transferred: *DWORD, wait: BOOL) callconv(.winapi) BOOL;
+
+const max_watches = 32;
+
+/// One watched directory: the handle, the pending `ReadDirectoryChangesW` and the buffer it writes
+/// into. Heap-allocated, never moved: the kernel holds the `Overlapped` and the buffer's addresses
+/// until the request completes or is cancelled.
+const Watch = struct {
+    dir: Handle,
+    ov: Overlapped,
+    filter: DWORD,
+    /// The request is outstanding. False after a failed re-arm or an error completion: the watch then
+    /// reports nothing more, as an inotify watch does once its directory is deleted.
+    armed: bool,
+    path: []u8,
+    buf: [2048]u8 align(4),
+
+    fn arm(self: *Watch, event: Handle) bool {
+        self.ov = .{ .hEvent = event };
+        self.armed = ReadDirectoryChangesW(self.dir, &self.buf, self.buf.len, 0, self.filter, null, &self.ov, null) != 0;
+        return self.armed;
     }
 
+    /// Cancels the outstanding request and waits for the kernel to let go of `ov` and `buf`.
+    fn stop(self: *Watch) void {
+        if (!self.armed) return;
+        _ = CancelIoEx(self.dir, &self.ov);
+        var n: DWORD = 0;
+        _ = GetOverlappedResult(self.dir, &self.ov, &n, 1);
+        self.armed = false;
+    }
+};
+
+/// The ONE watcher a `wait` call uses for all of its file conditions: a `ReadDirectoryChangesW` per
+/// watched directory, all completing into one manual-reset event that `handle()` returns, so
+/// `waitHandles` waits on the watcher exactly as it waits on the Linux inotify fd.
+///
+/// Semantics match the Linux `Watcher`: `add` watches `path`'s PARENT directory (so a file that does
+/// not exist yet can wake the wait), two conditions in one directory share one watch (the same
+/// descriptor comes back, with the wider filter), the instance is created lazily on the first watch,
+/// and `drain` reports each changed directory's descriptor without inspecting names -- the caller
+/// re-verifies real state after every drain. Two Windows differences, both safe under that rule:
+/// `.appears` also wakes on a delete or rename-away (the filter cannot tell create from delete), and
+/// the directory is watched non-recursively.
+///
+/// A change between a request's completion and `drain` re-arming it is not queued by the kernel, so
+/// `drain` re-arms BEFORE the caller's re-check: anything lost in that gap predates the re-check and
+/// is seen by it. A kernel buffer overflow (a completion carrying zero bytes) is reported like any
+/// change. `add` refuses (-1), and the condition polls, for a directory that cannot be opened, past
+/// `max_watches` directories, and for a directory on a filesystem that carries no change notification:
+/// a `\\wsl.localhost\...` share answers `ReadDirectoryChangesW` with `ERROR_INVALID_FUNCTION`, the
+/// Windows twin of the Linux refusal of a `/mnt/` path.
+pub const Watcher = struct {
+    event: ?Handle = null,
+    init_failed: bool = false,
+    gpa: ?Allocator = null,
+    watches: [max_watches]?*Watch = @splat(null),
+
+    pub fn deinit(self: *Watcher) void {
+        const gpa = self.gpa orelse return;
+        for (&self.watches) |*slot| if (slot.*) |w| {
+            w.stop();
+            _ = CloseHandle(w.dir);
+            gpa.free(w.path);
+            gpa.destroy(w);
+            slot.* = null;
+        };
+        if (self.event) |e| _ = CloseHandle(e);
+        self.event = null;
+    }
+
+    /// The event to wait on, or null while no watch has been added.
     pub fn handle(self: *const Watcher) ?Handle {
-        _ = self;
-        return null;
+        return self.event;
     }
 
     pub fn add(self: *Watcher, gpa: Allocator, path: []const u8, kind: P.WatchKind) i32 {
-        _ = self;
-        _ = gpa;
-        _ = path;
-        _ = kind;
-        return -1;
+        const dir = Io.Dir.path.dirnameWindows(path) orelse return -1;
+        const filter: DWORD = switch (kind) {
+            .appears => FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+            .content => FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+        };
+        if (self.event == null) {
+            if (self.init_failed) return -1;
+            self.event = CreateEventW(null, 1, 0, null) orelse {
+                self.init_failed = true;
+                return -1;
+            };
+            self.gpa = gpa;
+        }
+        const event = self.event.?;
+
+        var free_slot: ?usize = null;
+        for (self.watches, 0..) |slot, i| {
+            const w = slot orelse {
+                if (free_slot == null) free_slot = i;
+                continue;
+            };
+            if (!std.ascii.eqlIgnoreCase(w.path, dir)) continue;
+            if (w.filter | filter == w.filter) return @intCast(i);
+            w.stop();
+            w.filter |= filter;
+            return if (w.arm(event)) @intCast(i) else -1;
+        }
+        const idx = free_slot orelse return -1;
+
+        const wide = std.unicode.utf8ToUtf16LeAllocZ(gpa, dir) catch return -1;
+        defer gpa.free(wide);
+        const dh = CreateFileW(wide.ptr, FILE_LIST_DIRECTORY, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, null);
+        if (isInvalid(dh)) return -1;
+        const w = gpa.create(Watch) catch {
+            _ = CloseHandle(dh);
+            return -1;
+        };
+        w.* = .{ .dir = dh, .ov = .{}, .filter = filter, .armed = false, .path = gpa.dupe(u8, dir) catch {
+            _ = CloseHandle(dh);
+            gpa.destroy(w);
+            return -1;
+        }, .buf = undefined };
+        if (!w.arm(event)) {
+            _ = CloseHandle(dh);
+            gpa.free(w.path);
+            gpa.destroy(w);
+            return -1;
+        }
+        self.watches[idx] = w;
+        return @intCast(idx);
     }
 
+    /// Clears the event, then reports and re-arms every directory whose request has completed.
     pub fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) void {
-        _ = self;
-        _ = fired;
-        _ = gpa;
+        const event = self.event orelse return;
+        // Reset BEFORE looking: a completion after the reset re-signals the event, so none is lost.
+        _ = ResetEvent(event);
+        for (self.watches, 0..) |slot, i| {
+            const w = slot orelse continue;
+            if (!w.armed) continue;
+            var n: DWORD = 0;
+            if (GetOverlappedResult(w.dir, &w.ov, &n, 0) == 0) {
+                if (GetLastError() == ERROR_IO_INCOMPLETE) continue; // nothing yet
+                w.armed = false; // the request failed (the directory is gone): report it once, then stop
+                fired.append(gpa, @intCast(i)) catch {};
+                continue;
+            }
+            fired.append(gpa, @intCast(i)) catch {};
+            _ = w.arm(event);
+        }
     }
 };
