@@ -612,9 +612,11 @@ pub const WindowsRunRefusal = error{
 
 /// Resolves `path` (already checked absolute by the caller) to its real, symlink-free form, as a
 /// plain, correctly-sized `[]u8` a bare `gpa.free` can free. `Io.Dir.realPathFileAbsoluteAlloc`
-/// returns `[:0]u8` (via `dupeSentinel(u8, s, 0)`), whose underlying allocation is ONE BYTE LARGER than `.len`
-/// alone would suggest -- measured live: freeing that value after re-slicing it to `[]u8` panics
-/// the debug allocator ("Allocation size 35 bytes does not match free size 34"). Duping into a
+/// returns `[:0]u8` (via `dupeSentinel(u8, s, 0)`), whose underlying allocation is ONE BYTE LARGER
+/// than `.len` alone would suggest -- measured live on 0.16: freeing that value after re-slicing it
+/// to `[]u8` panicked the debug allocator ("Allocation size 35 bytes does not match free size 34").
+/// 0.17.1's `realPathFileAbsoluteAlloc` is unchanged, and its `SafeAllocator` likewise panics on
+/// an allocation mismatch. Duping into a
 /// fresh, sentinel-free allocation (the same pattern `roots.zig`'s own `realPath` helper uses)
 /// means every caller here can treat this like any other owned `[]u8` string in this module.
 fn realPathAlloc(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
@@ -1838,8 +1840,8 @@ test "translateWindowsPath calls the real wslpath -w when this host has WSL inte
 
 test "translateWindowsPath: a wslpath failure frees run.stdout exactly once (review finding 4, BUG)" {
     // Before the fix, `errdefer gpa.free(run.stdout)` PLUS an explicit `gpa.free(run.stdout)` on
-    // this exact path double-freed on every wslpath failure -- a `testing.allocator` (a
-    // GeneralPurposeAllocator with double-free detection) panics the whole test binary on this
+    // this exact path double-freed on every wslpath failure -- `testing.allocator` (a
+    // `SafeAllocator`, which panics on a double free) brings the whole test binary down on this
     // path pre-fix; passing here (a clean `error.PathTranslationFailed`, no crash) is the
     // regression signal.
     const gpa = testing.allocator;

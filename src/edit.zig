@@ -250,7 +250,7 @@ pub const ValidateResult = struct {
 /// clean whole-plan refusal instead of a half-apply.
 pub fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !ValidateResult {
     std.debug.assert(out.len >= plan.edits.len);
-    var bufs: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    var bufs: std.array_hash_map.String([]u8) = .empty;
     defer bufs.deinit(gpa);
     var all_ok = true;
 

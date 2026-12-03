@@ -24,7 +24,8 @@ pub fn collect(allocator: std.mem.Allocator, io: Io, port: u16, run_id: []const 
     var w = stream.writer(io, &send_buf);
     var r = stream.reader(io, &recv_buf);
 
-    const request = try allocator.print("GET /runs/{s}/feed?after={d} HTTP/1.1\r\n" ++
+    const request = try allocator.print(
+        "GET /runs/{s}/feed?after={d} HTTP/1.1\r\n" ++
             "Host: 127.0.0.1\r\n" ++
             "Connection: Upgrade\r\n" ++
             "Upgrade: websocket\r\n" ++

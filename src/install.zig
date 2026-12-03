@@ -884,7 +884,8 @@ fn fixtureCheckout(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
 /// `<stage>/bin/srv`. `exit_code` nonzero fails the "build" after printing to stderr instead.
 fn fakeBuilder(gpa: Allocator, io: Io, dir: []const u8, content: []const u8, exit_code: u8) ![]const []const u8 {
     const script = try Io.Dir.path.join(gpa, &.{ dir, try gpa.print("fake-build-{s}-{d}.sh", .{ content, exit_code }) });
-    const body = try gpa.print(\\#!/bin/sh
+    const body = try gpa.print(
+        \\#!/bin/sh
         \\printf '%s\n' "$BUILD_MARK" > "{s}/build-env"
         \\if [ {d} -ne 0 ]; then echo "error: fake compile failure" >&2; exit {d}; fi
         \\mkdir -p "$1/bin" && printf '{s}' > "$1/bin/srv"
