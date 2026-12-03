@@ -1198,7 +1198,7 @@ fn waitUntilStopped(pid: Pid) !void {
         var info = std.mem.zeroes(linux.siginfo_t);
         const rc = linux.waitid(.PID, pid, &info, linux.W.STOPPED | linux.W.NOWAIT, null);
         switch (std.posix.errno(rc)) {
-            .SUCCESS => return testing.expectEqual(@intFromEnum(linux.CLD.STOPPED), info.code),
+            .SUCCESS => return testing.expectEqual(@backingInt(linux.CLD.STOPPED), info.code),
             .INTR => continue,
             else => |e| return std.posix.unexpectedErrno(e),
         }
@@ -2180,8 +2180,8 @@ test "readWholeFile: an allocation failure partway through frees everything accu
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const data = "x" ** 20000;
-    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = data });
+    const data: [20000]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = &data });
     const path = try tmp.dir.realPathFileAlloc(io, "big.txt", testing.allocator);
     defer testing.allocator.free(path);
 

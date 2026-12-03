@@ -325,7 +325,7 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
     try std.testing.expect(sig.delivered);
     const terminal = sig.terminal orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(runs.Kind.cancelled, terminal.kind);
-    try std.testing.expectEqual(@as(?u32, @intFromEnum(std.posix.SIG.TERM)), terminal.signal);
+    try std.testing.expectEqual(@as(?u32, @backingInt(std.posix.SIG.TERM)), terminal.signal);
 
     const bg_gone = switch (try proc.waitPidExit(io, bg_pid, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
         .exited, .no_such_process => true,
@@ -367,7 +367,7 @@ test "cancel: a group that ignores SIGTERM gets SIGKILL from the shim once the g
     const elapsed_ms = @divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - start_ns, std.time.ns_per_ms);
     const terminal = try terminalOf(outcome);
     try std.testing.expectEqual(runs.Kind.cancelled, terminal.kind);
-    try std.testing.expectEqual(@as(?u32, @intFromEnum(std.posix.SIG.KILL)), terminal.signal);
+    try std.testing.expectEqual(@as(?u32, @backingInt(std.posix.SIG.KILL)), terminal.signal);
     try std.testing.expect(elapsed_ms >= 300);
 }
 

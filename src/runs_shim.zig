@@ -104,8 +104,8 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
 
     var exit_info: record.ExitInfo = switch (waited.term) {
         .exited => |code| .{ .kind = .exited, .exit_code = code, .finished_ms = finished_ms },
-        .signal => |sig| .{ .kind = .signalled, .signal = @intFromEnum(sig), .finished_ms = finished_ms },
-        .stopped => |sig| .{ .kind = .signalled, .signal = @intFromEnum(sig), .finished_ms = finished_ms },
+        .signal => |sig| .{ .kind = .signalled, .signal = @backingInt(sig), .finished_ms = finished_ms },
+        .stopped => |sig| .{ .kind = .signalled, .signal = @backingInt(sig), .finished_ms = finished_ms },
         .unknown => |code| .{ .kind = .unknown, .exit_code = @truncate(code), .finished_ms = finished_ms },
     };
     if (waited.cancelled) exit_info.kind = .cancelled;

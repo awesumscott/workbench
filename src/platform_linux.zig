@@ -507,7 +507,7 @@ pub fn terminateGroup(pgid: Pid) void {
 
 /// Whether any process is left in group `pgid` (signal 0 checks without delivering).
 pub fn groupAlive(pgid: Pid) bool {
-    return std.posix.errno(linux.kill(-pgid, @enumFromInt(0))) != .SRCH;
+    return std.posix.errno(linux.kill(-pgid, @fromBackingInt(0))) != .SRCH;
 }
 
 pub fn killGroupOfChild(pid: Pid) void {

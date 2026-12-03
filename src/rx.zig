@@ -29,7 +29,7 @@ const Piece = struct {
     kind: enum { literal, any, class },
     ch: u8 = 0,
     /// Class membership, indexed by byte. Only meaningful for .class.
-    set: [256]bool = [_]bool{false} ** 256,
+    set: [256]bool = @splat(false),
     /// Greedy quantifier applied to this piece.
     quant: enum { one, star, plus, question } = .one,
 };

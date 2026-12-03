@@ -655,7 +655,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         };
         const bound: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(bound_ms), .clock = .awake } };
 
-        var woke_by_own_fd = [_]bool{false} ** (max_any_of_members + 1);
+        var woke_by_own_fd: [max_any_of_members + 1]bool = @splat(false);
         fired_wds.clearRetainingCapacity();
         if (poll_len > 0) {
             const ready = platform.waitHandles(io, wait_handles[0..poll_len], wait_ready[0..poll_len], bound) catch 0;

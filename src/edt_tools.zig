@@ -924,14 +924,14 @@ test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file nam
 
     // Hunk 0 is Latin-1; hunk 1 is UTF-8 and long enough that the 72-byte teaser cuts it, with the
     // cut landing inside a euro sign.
-    const long_side = "x" ** 67 ++ "\xe2\x82\xac" ++ "y" ** 10;
+    const long_side = @as([67]u8, @splat('x')) ++ "\xe2\x82\xac" ++ @as([10]u8, @splat('y'));
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "<<<<<<< HEAD\ncaf\xe9\n=======\ntheirs\n>>>>>>> b\nmid\n<<<<<<< HEAD\n" ++ long_side ++ "\n=======\ncaf\xc3\xa9\n>>>>>>> b\n" });
     const list = try std.json.parseFromSliceLeaky(std.json.Value, arena, edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined).text, .{});
     const hunks = list.object.get("hunks").?.array.items;
     // (A preview collapses each newline run to one space, so a one-line side ends in a space.)
     try testing.expectEqualStrings("caf\u{FFFD} ", hunks[0].object.get("head_preview").?.string);
     try testing.expect(hunks[0].object.get("lossy").?.bool);
-    try testing.expectEqualStrings("x" ** 67 ++ "...", hunks[1].object.get("head_preview").?.string);
+    try testing.expectEqualStrings(&(@as([67]u8, @splat('x')) ++ "..."), hunks[1].object.get("head_preview").?.string);
     try testing.expectEqualStrings("caf\xc3\xa9 ", hunks[1].object.get("incoming_preview").?.string);
     try testing.expect(!hunks[1].object.get("lossy").?.bool);
 

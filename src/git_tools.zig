@@ -540,7 +540,7 @@ fn fileContent(arena: Allocator, raw: []const u8, more: bool, max_bytes: u32) !F
 fn termExitCode(term: std.process.Child.Term) i32 {
     return switch (term) {
         .exited => |c| c,
-        .signal => |s| -@as(i32, @intCast(@intFromEnum(s))),
+        .signal => |s| -@as(i32, @intCast(@backingInt(s))),
         .stopped, .unknown => -1,
     };
 }
