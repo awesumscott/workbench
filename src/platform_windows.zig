@@ -694,6 +694,15 @@ fn ensureJob(id: Handle) void {
     var name_buf: [96]u16 = undefined;
     const name = jobName(&name_buf, id);
     const job = CreateJobObjectW(null, if (name) |n| n.ptr else null) orelse return;
+    // A named job that already existed is not ours: its name carries this process's pid and creation
+    // time, so only a process that computed the name in advance could have made it. `CreateJobObjectW`
+    // then returns a handle to THAT job (`ERROR_ALREADY_EXISTS`); adopting it would put the child in
+    // a job someone else can terminate, so the child leads no group instead. `GetLastError` is read
+    // before any other call can overwrite it.
+    if (name != null and GetLastError() == ERROR_ALREADY_EXISTS) {
+        _ = CloseHandle(job);
+        return;
+    }
     if (AssignProcessToJobObject(job, id) == 0) {
         _ = CloseHandle(job);
         return;
