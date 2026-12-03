@@ -806,6 +806,15 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         };
     }
 
+    // An early stop (timeout, cancel, byte limit) ends the child BEFORE `mr.deinit` runs. On Windows
+    // `Batch.cancel` (Threaded.zig `batchCancel`) first sleeps alertably until SOME APC arrives, and
+    // only then cancels the pending pipe reads; a read that is pending on a child still running
+    // completes only when the child writes or exits, so a quiet pipe (ping's stderr) held a cancelled
+    // call for the child's whole life (29 s against a 30-ping run). Terminating the child closes its
+    // pipe ends, which completes every pending read at once. A no-op once reaped, so the deferred
+    // `child.kill` above stays the cleanup for every other path.
+    if (timed_out or truncated or cancelled) child.kill(io);
+
     // Review finding 8 (RISK): the OLD shape returned `stdout: &.{}, stderr: &.{}` on timeout (and
     // discarded everything on a byte-limit overflow via `error.StreamTooLong`) -- whatever was
     // already read is real data the caller asked for and is never thrown away here, in ANY of
@@ -2183,11 +2192,6 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
 }
 
 test "runWindowsExe: an already-requested cancellation ends the call almost immediately, never waiting for the timeout (docs/server.md exe_run: a cancelled call terminates its child)" {
-    // Gap, cause not diagnosed: on Windows the call returns cancelled but takes over 5 s
-    // against a 30 s `ping`, where the already-requested flag must end it at the first tick.
-    // The timeout twin of this test passes on Windows, so the cancel path
-    // (waitDeadlineCancelable / the read loop's cancel check) is where to look.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;

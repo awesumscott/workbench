@@ -268,6 +268,13 @@ spawn anything (milliseconds); `platform.zig`'s group-kill test (`cmd.exe /c pin
 groups, or the child is already in a job that forbids nesting, i.e. Windows 7) leaves the child leading nothing:
 group operations then reach the leader alone.
 
+**A stopped `exe_run` ends its child before it tears down the pipe readers.** `std.Io.Batch.cancel` on Windows
+sleeps alertably until some APC arrives before it cancels the pending pipe reads, and a read pending on a child that is
+still running completes only when the child writes or exits. A cancelled `exe_run` whose child had a quiet pipe (`ping`'s
+stderr) therefore waited out the child's whole life (29 s against `ping -n 30`). On a timeout, a cancel or a byte limit
+`runWindowsExe` now terminates the child first, which closes its pipe ends and completes the reads at once; the cancelled
+call returns within the first 100 ms tick.
+
 **The check.** `zig build check` is the row that says both targets build: the host graph's install step and
 `windows-check`, which compiles every executable (`edt`, `workbench`, `doclint`, and the `runs` shim fixture, the
 only one that reaches the `runs` module) for `x86_64-windows-gnu` from the same sources. It fails when a module
