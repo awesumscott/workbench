@@ -8,8 +8,9 @@
 //! builds from the one answering the call (skew is expected: "the hook runs the installed binary on
 //! every call", `docs/server.md` "Registration, install and updates"). Each binary's source comes
 //! from the `.build.json` sidecar `install` writes beside it, reported only when the sidecar names
-//! that binary's hash. `source_commit` is compiled in (`build.zig`: `git rev-parse HEAD` in the
-//! checkout being built, "unknown" outside one) and describes THIS running binary.
+//! that binary's hash. `source_commit` is compiled in (the make-phase `source_commit` module
+//! `build.zig` generates: `git rev-parse HEAD` in the checkout being built, "unknown" outside one)
+//! and describes THIS running binary.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -17,6 +18,7 @@ const Io = std.Io;
 const mcp = @import("mcp");
 const roots = @import("roots");
 const build_options = @import("build_options");
+const source_commit = @import("source_commit").value;
 const install = @import("install");
 const platform = @import("platform");
 const selftest = @import("selftest.zig");
@@ -75,7 +77,7 @@ pub var install_prefix: []const u8 = "";
 pub const binary_name = "workbench";
 
 /// The install build, run in the source checkout; `install` appends the stage prefix.
-pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=ReleaseSafe", "--prefix" };
+pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=safe", "--prefix" };
 
 fn installTarget() install.Target {
     return .{ .prefix = install_prefix, .binary_name = binary_name };
@@ -150,7 +152,7 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
     const bins = install.binaries(arena, io, installTarget(), self_exe, running_path) catch return mcp.Outcome.err("oom");
     return jsonOk(arena, ServerInfoResult{
         .running = bins.running,
-        .source_commit = build_options.source_commit,
+        .source_commit = source_commit,
         .installed = bins.installed,
         .prev = bins.prev,
         .running_is_installed = bins.running_is_installed,
@@ -269,7 +271,7 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     try testing.expect(!out.is_error);
     const empty = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, out.text, .{});
     try testing.expectEqualStrings(&self_id, empty.running.build_id.?);
-    try testing.expectEqualStrings(build_options.source_commit, empty.source_commit);
+    try testing.expectEqualStrings(source_commit, empty.source_commit);
     try testing.expect(!empty.installed.present and empty.installed.build_id == null);
     try testing.expect(!empty.running_is_installed);
 

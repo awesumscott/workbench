@@ -24,16 +24,38 @@ pub fn build(b: *std.Build) void {
     check.dependOn(b.getInstallStep());
     check.dependOn(windows_check);
 
+    // `source_commit` -- `git rev-parse HEAD` of the checkout being built FROM, compiled into the
+    // `workbench` binary for `server_info`. Produced in the MAKE phase by a host helper, never by a
+    // configure-time `git` call: Zig 0.17 caches the configure phase, and `b.runFallible` does not
+    // poison that cache, so a configure-time commit goes stale at the first new commit. Poisoning it
+    // instead (`b.graph.poisonCache()`) reconfigures on every invocation and poisons the configuration
+    // of every project depending on this package. `has_side_effects` reruns only this step each
+    // build; an unchanged commit regenerates identical bytes, so nothing importing it recompiles.
+    // The cwd is the build root, where the helper requires a `.git` of its own (`src/
+    // source_commit_main.zig`), so a package unpacked inside another repository reports "unknown".
+    const source_commit_exe = b.addExecutable(.{
+        .name = "source-commit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/source_commit_main.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const source_commit_run = b.addRunArtifact(source_commit_exe);
+    source_commit_run.setCwd(b.path("."));
+    source_commit_run.has_side_effects = true;
+    const source_commit = source_commit_run.captureStdOut(.{ .basename = "source_commit.zig" });
+
     const windows_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
-    addGraph(b, target, optimize, .host, windows_check);
-    addGraph(b, windows_target, optimize, .cross, windows_check);
+    addGraph(b, target, optimize, .host, windows_check, source_commit);
+    addGraph(b, windows_target, optimize, .cross, windows_check, source_commit);
 }
 
 /// One module graph for `target`. `.host` registers the exported modules, the install, run and test
 /// steps; `.cross` builds the same graph with internal modules only and hangs each executable on
 /// `cross_step`, so nothing is installed or run for the cross target and no step name is registered
 /// twice.
-fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kind: Kind, cross_step: *std.Build.Step) void {
+fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, kind: Kind, cross_step: *std.Build.Step, source_commit: std.Build.LazyPath) void {
     // The platform-free library module (importable by a host project's adoption -- the future
     // workbench MCP server, 01M29TNCR -- and by the CLI below).
     const edt = addMod(b, kind, "edt", .{
@@ -125,15 +147,15 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     const exe = b.addExecutable(.{ .name = "edt", .root_module = exe_mod });
     // Install edt. Default lands in `zig-out/bin/edt`. To deploy onto your PATH, use Zig's built-in
     // install prefix (cross-platform, picks `edt.exe` on Windows automatically):
-    //   zig build --prefix ~/.local -Doptimize=ReleaseSafe   -> ~/.local/bin/edt
-    //   zig build --prefix C:\Tools -Doptimize=ReleaseSafe   -> C:\Tools\bin\edt.exe
+    //   zig build --prefix ~/.local -Doptimize=safe   -> ~/.local/bin/edt
+    //   zig build --prefix C:\Tools -Doptimize=safe   -> C:\Tools\bin\edt.exe
     // If your PATH dir is flat (no trailing `bin`), drop the exe straight in with
-    //   zig build --prefix <dir> --prefix-exe-dir . -Doptimize=ReleaseSafe -> <dir>/edt
+    //   zig build --prefix <dir> --prefix-exe-dir . -Doptimize=safe -> <dir>/edt
     finish(b, kind, cross_step, exe);
 
     if (kind == .host) {
         const run = b.addRunArtifact(exe);
-        if (b.args) |args| run.addArgs(args);
+        run.addPassthruArgs();
         b.step("run", "Run the edt CLI (pass args after --)").dependOn(&run.step);
     }
 
@@ -351,9 +373,11 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     // The procfs-read guard (Enix 01M2K666T): a test that walks `src/` and fails on a stat-sized
     // whole-file read of a `/proc` path, which procfs's st_size 0 turns into an empty slice. Enix
     // guards its own tree with `scripts/procfs-read-guard.py`; workbench has no scripts tree, so the
-    // same scan runs here. `src_dir` is absolute, so the population never depends on the run's cwd.
+    // same scan runs here. `src_dir` is absolute, so the population never depends on the run's cwd;
+    // `addOptionPathDirectory` also makes the test depend on `src/`'s contents, so an edit anywhere
+    // under `src/` reruns the scan rather than replaying a cached pass.
     const procfs_guard_opts = b.addOptions();
-    procfs_guard_opts.addOption([]const u8, "src_dir", b.pathFromRoot("src"));
+    procfs_guard_opts.addOptionPathDirectory("src_dir", b.path("src"));
     const procfs_guard = b.createModule(.{
         .root_source_file = b.path("src/procfs_read_guard.zig"),
         .target = target,
@@ -401,21 +425,18 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     // (server_info/server_install), `git_tools` (git_*) and `exe_tools` (exe_run) --
     // `src/registry.zig` is the one place a new family's line goes.
     //
-    // version/source_commit are embedded at COMPILE time, and both are functions of the source alone,
-    // so a configure with no source change writes the same options file and every compile importing
-    // it stays cached. `version` is the package's `build.zig.zon` `.version`, sent as the MCP
-    // `serverInfo.version` (docs/server.md "Versioning and pinning"); the binary's build id is
-    // `server_info`'s SHA-256 and nothing else (the `install` module's doc comment). source_commit is
-    // `git rev-parse HEAD` in the checkout being built FROM -- "unknown" outside a git checkout (a
-    // tarball, a CI export) rather than failing the build over it.
+    // version and source_commit are embedded at COMPILE time, and both are functions of the source
+    // alone, so a build with no source change leaves every compile importing them cached. `version`
+    // is the package's `build.zig.zon` `.version`, sent as the MCP `serverInfo.version`
+    // (docs/server.md "Versioning and pinning"); the binary's build id is `server_info`'s SHA-256 and
+    // nothing else (the `install` module's doc comment). `source_commit` is the make-phase module
+    // `build` generates (see there) -- "unknown" outside a git checkout (a tarball, a CI export)
+    // rather than failing the build over it.
     const workbench_version: []const u8 = @import("build.zig.zon").version;
-    var workbench_git_code: u8 = undefined;
-    const workbench_source_commit_raw = b.runAllowFail(&.{ "git", "rev-parse", "HEAD" }, &workbench_git_code, .ignore) catch b.dupe("unknown");
-    const workbench_source_commit = std.mem.trim(u8, workbench_source_commit_raw, " \t\r\n");
+    const source_commit_mod = b.createModule(.{ .root_source_file = source_commit, .target = target, .optimize = optimize });
 
     const workbench_opts = b.addOptions();
     workbench_opts.addOption([]const u8, "version", workbench_version);
-    workbench_opts.addOption([]const u8, "source_commit", workbench_source_commit);
     // Empty in the real executable (never read outside a `test` block, see `selftest.zig`); the
     // TEST module below overrides it with the actually-built exe's own path, mirroring `runs`'s
     // own `test_shim_path` pattern (`runs_test_shim_exe.getEmittedBin()`) so a test build can
@@ -436,6 +457,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         .{ .name = "exe_tools", .module = exe_tools },
         .{ .name = "platform", .module = platform },
         .{ .name = "build_options", .module = workbench_opts.createModule() },
+        .{ .name = "source_commit", .module = source_commit_mod },
     };
     const workbench_exe_mod = b.createModule(.{
         .root_source_file = b.path("src/workbench_main.zig"),
@@ -448,7 +470,6 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
 
     const workbench_test_opts = b.addOptions();
     workbench_test_opts.addOption([]const u8, "version", workbench_version);
-    workbench_test_opts.addOption([]const u8, "source_commit", workbench_source_commit);
     workbench_test_opts.addOptionPath("workbench_test_bin_path", workbench_exe.getEmittedBin());
 
     const workbench_test_imports = [_]std.Build.Module.Import{
@@ -465,6 +486,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         .{ .name = "exe_tools", .module = exe_tools },
         .{ .name = "platform", .module = platform },
         .{ .name = "build_options", .module = workbench_test_opts.createModule() },
+        .{ .name = "source_commit", .module = source_commit_mod },
     };
     const workbench_test_mod = b.createModule(.{
         .root_source_file = b.path("src/workbench_main.zig"),

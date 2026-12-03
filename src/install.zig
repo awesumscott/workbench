@@ -95,7 +95,7 @@ pub const Selftest = struct {
 
 pub const Build = struct {
     /// The build command. The stage prefix is appended as its last argument, so it ends with
-    /// `--prefix` (e.g. `zig build -Doptimize=ReleaseSafe --prefix`).
+    /// `--prefix` (e.g. `zig build -Doptimize=safe --prefix`).
     argv: []const []const u8,
     /// The source checkout the build runs in; its git state is the sidecar's `source`.
     cwd: []const u8,

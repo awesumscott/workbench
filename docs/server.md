@@ -86,7 +86,7 @@ new ones.
   that wrote this doc: the user-scope `session-rag` server's tool was listed by name and its schema
   fetched only on use), so an unused server costs a project a list of names, not their schemas.
 - **Updates never touch a running server.** `server_install(source)` (orchestrator-only) builds workbench
-  from the named source checkout as `zig build -Doptimize=ReleaseSafe --prefix <prefix>/stage`, moves
+  from the named source checkout as `zig build -Doptimize=safe --prefix <prefix>/stage`, moves
   that build's own output to a staging name beside the installed binary (so a concurrent build writing
   the checkout's `zig-out` can never be copied in its place), runs `selftest` against it, keeps the
   current binary as `workbench.prev`, and renames the new one into place. A rename leaves every running server on its old
@@ -113,6 +113,11 @@ new ones.
   `initialize`'s `serverInfo.version` is the package's `build.zig.zon` `.version` (below), which names a
   release rather than a build. A configure-time id also changed the options module on every `zig build`
   configure and recompiled everything importing it; the version is a function of the source.
+  `server_info`'s `source_commit` (HEAD of the checkout built from, "unknown" outside a checkout) is
+  produced at make time by a host helper (`src/source_commit_main.zig`) that `zig build` reruns every
+  build, never by a configure-time `git` call: Zig 0.17 caches the configure phase, and a commit read
+  there stays at the HEAD of the last reconfigure. An unchanged commit regenerates identical bytes, so
+  nothing importing it recompiles.
 - **The install build is bounded, and one install runs at a time.** `zig build` gets 600 s (leaving the
   self-test inside the 900 s survivable call), runs in its own process group and is killed as a group at
   the bound, so the compiler processes it spawned die with it, and has its stderr drained continuously
