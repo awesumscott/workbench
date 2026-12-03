@@ -79,6 +79,9 @@ fn setHome(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
+    // Before anything can install over this image: `server_info` hashes the build this process runs, which
+    // on Windows only a handle opened at startup still names after an install (`platform.pinSelfImage`).
+    platform.pinSelfImage();
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();

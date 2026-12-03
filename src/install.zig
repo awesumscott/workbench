@@ -22,6 +22,15 @@
 //! without the exchange refuses the swap and changes nothing. The staged binary and each sidecar are
 //! fsync'd before the rename that publishes them, and the directory after it.
 //!
+//! **Windows makes the same promises by other means.** A running image's file cannot be replaced or
+//! deleted there, only renamed, or unlinked while it has another name, and there is no atomic
+//! exchange. `promote` is unchanged in shape because its hard link already gives current a second
+//! name before staging is renamed over it. A `prev` that is itself a running image (a session
+//! started before the last install) is renamed aside to `<name>.retired.<n>` instead of replaced, and
+//! deleted by a later install once that process has exited. `platform.renameExchange` is three
+//! renames there (`a` exists throughout, `b` is absent for one step), so `swapPrev` starts by
+//! finishing one a crash interrupted (`platform.recoverExchange`).
+//!
 //! **The build id is the binary's SHA-256.** The question `server_info` exists to answer is whether
 //! the running server is the installed build, and only a value both sides compute the same way answers
 //! it: the running process hashes `/proc/self/exe` (the inode it started from, even after an install
@@ -123,6 +132,8 @@ pub const Paths = struct {
     prev_meta: []const u8,
     stage_prefix: []const u8,
     lock: []const u8,
+    /// The binary's file name; `retired` names start with it (`retired_marker`).
+    name: []const u8,
 
     /// `gpa` is an arena: the paths are never individually freed.
     pub fn init(gpa: Allocator, target: Target) !Paths {
@@ -138,6 +149,7 @@ pub const Paths = struct {
             .prev_meta = try binPath(gpa, bin_dir, name, ".prev.build.json"),
             .stage_prefix = try Io.Dir.path.join(gpa, &.{ target.prefix, "stage" }),
             .lock = try Io.Dir.path.join(gpa, &.{ target.prefix, "install.lock" }),
+            .name = name,
         };
     }
 
@@ -158,12 +170,59 @@ fn deleteIfExists(io: Io, path: []const u8) void {
     Io.Dir.deleteFileAbsolute(io, path) catch {};
 }
 
+/// Every rename here is `platform.rename`: Windows' `MoveFileExW` renames a running image, which std's
+/// rename (it opens the source with delete access) answers `FileBusy`.
+fn renameOver(from: []const u8, to: []const u8) !void {
+    try platform.rename(from, to, false);
+}
+
+/// The suffix of the name a running `prev` is moved to when it cannot be replaced.
+const retired_marker = ".retired.";
+
+/// Deletes every `<name>.retired.<n>` it can: a retired image whose process has exited goes, one still
+/// running stays for the next install. Never an error.
+fn sweepRetired(gpa: Allocator, io: Io, p: Paths) void {
+    var dir = Io.Dir.openDirAbsolute(io, p.bin_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, p.name)) continue;
+        if (!std.mem.startsWith(u8, entry.name[p.name.len..], retired_marker)) continue;
+        names.append(gpa, gpa.dupe(u8, entry.name) catch continue) catch continue;
+    }
+    for (names.items) |n| dir.deleteFile(io, n) catch {};
+}
+
+/// `from` becomes `to`, replacing it. Where the file at `to` is a running image the platform refuses to
+/// replace (`AccessDenied`: Windows), `to` is renamed to a retired name first -- allowed for a running
+/// image -- and `from` takes the free name: `to` is absent between the two renames.
+fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []const u8) !void {
+    platform.rename(from, to, false) catch |e| switch (e) {
+        error.AccessDenied => {
+            var n: u32 = 0;
+            const retired = while (true) : (n += 1) {
+                const candidate = try gpa.print("{s}{s}{d}", .{ p.current, retired_marker, n });
+                if (!fileExists(io, candidate)) break candidate;
+            };
+            try platform.rename(to, retired, true);
+            try platform.rename(from, to, true);
+        },
+        else => return e,
+    };
+}
+
 /// The lowercase hex SHA-256 of the file at `path` -- the build id (module doc comment).
 pub fn hashFile(io: Io, path: []const u8) ![64]u8 {
     var f = try Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
+    return hashOpenFile(io, f);
+}
+
+/// `hashFile` of an open file, read from its start.
+pub fn hashOpenFile(io: Io, f: Io.File) ![64]u8 {
     var buf: [64 * 1024]u8 = undefined;
-    var r = f.readerStreaming(io, &buf);
+    var r = f.reader(io, &buf);
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var chunk: [64 * 1024]u8 = undefined;
     while (true) {
@@ -208,12 +267,13 @@ fn writeTextAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !
         try f.writeStreamingAll(io, data);
         try f.sync(io);
     }
-    try Io.Dir.renameAbsolute(tmp, path, io);
+    try renameOver(tmp, path);
 }
 
 pub const SwapError = error{
-    /// The filesystem or platform under the prefix has no atomic exchange of two paths (`renameat2`
-    /// with `RENAME_EXCHANGE` on Linux; Windows has none); nothing was changed.
+    /// The filesystem under the prefix offers neither an atomic exchange of two paths (`renameat2` with
+    /// `RENAME_EXCHANGE`) nor the hard links Windows' three-rename exchange is built on; nothing was
+    /// changed.
     ExchangeUnsupported,
 };
 
@@ -233,7 +293,8 @@ const Fault = struct {
 
 /// Publishes `p.staging` as `p.current`, keeping the previous current (and its sidecar) as `p.prev`.
 /// Every step is one atomic operation and none removes `p.current`, so a crash after any step leaves a
-/// runnable binary, and re-running the promote completes it.
+/// runnable binary, and re-running the promote completes it. (Windows, a running `p.prev`: `prev` is
+/// absent between two of the steps; `prev_new`, a link of current, makes the retry safe.)
 fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fault) !void {
     try syncPath(io, p.staging);
     // A leftover from a crash between the link and its rename below; `hardLink` refuses an existing
@@ -243,7 +304,7 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
         const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch null;
         try platform.hardLink(p.current, p.prev_new);
         try fault.at(1);
-        try Io.Dir.renameAbsolute(p.prev_new, p.prev, io);
+        try renameOverRetiring(gpa, io, p, p.prev_new, p.prev);
         // rename(2) is a successful no-op when both names link one inode -- the state a retry after a
         // crash past this step starts from -- so the extra name can survive and is removed here.
         deleteIfExists(io, p.prev_new);
@@ -251,14 +312,16 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
         if (cur_meta) |m| try writeTextAtomic(gpa, io, p.prev_meta, m) else deleteIfExists(io, p.prev_meta);
         try fault.at(3);
     }
-    try Io.Dir.renameAbsolute(p.staging, p.current, io);
+    try renameOver(p.staging, p.current);
     try fault.at(4);
     try writeTextAtomic(gpa, io, p.cur_meta, sidecar_json);
     syncDir(io, p.bin_dir);
 }
 
-/// Makes `p.prev` current. With a current binary present the two are exchanged in ONE
-/// `renameat2(RENAME_EXCHANGE)`, so both names exist at every instant; with none, `prev` is renamed
+/// Makes `p.prev` current. With a current binary present the two are exchanged by `platform.renameExchange`:
+/// ONE `renameat2(RENAME_EXCHANGE)` on Linux, so both names exist at every instant; three renames on
+/// Windows, where `current` exists at every instant and `prev` is absent between two of them
+/// (`platform.recoverExchange` finishes a crash there); with none, `prev` is renamed
 /// into place. The sidecars follow the binaries -- exchanged, never rewritten from each other's
 /// content, so each keeps the provenance of the binary it was written for.
 fn swapPrev(gpa: Allocator, io: Io, p: Paths, fault: Fault) !void {
@@ -270,16 +333,16 @@ fn swapPrev(gpa: Allocator, io: Io, p: Paths, fault: Fault) !void {
         if (cur_meta_exists and prev_meta_exists) {
             try exchange(gpa, p.cur_meta, p.prev_meta);
         } else if (prev_meta_exists) {
-            try Io.Dir.renameAbsolute(p.prev_meta, p.cur_meta, io);
+            try renameOver(p.prev_meta, p.cur_meta);
         } else if (cur_meta_exists) {
-            try Io.Dir.renameAbsolute(p.cur_meta, p.prev_meta, io);
+            try renameOver(p.cur_meta, p.prev_meta);
         }
         try fault.at(2);
     } else {
-        try Io.Dir.renameAbsolute(p.prev, p.current, io);
+        try renameOver(p.prev, p.current);
         try fault.at(1);
         if (prev_meta_exists) {
-            try Io.Dir.renameAbsolute(p.prev_meta, p.cur_meta, io);
+            try renameOver(p.prev_meta, p.cur_meta);
         } else {
             deleteIfExists(io, p.cur_meta);
         }
@@ -436,7 +499,7 @@ pub const Outcome = union(enum) {
     selftest_failed: []const u8,
     /// A `prev` request with no `<name>.prev` installed.
     no_prev,
-    /// A `prev` request on a filesystem without `RENAME_EXCHANGE`; nothing was changed.
+    /// A `prev` request on a filesystem with neither `RENAME_EXCHANGE` nor hard links (`SwapError`); nothing was changed.
     exchange_unsupported,
     /// Another install holds `<prefix>/install.lock`.
     install_in_progress,
@@ -461,6 +524,12 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
     defer lock_file.close(io);
     if (!try lock_file.tryLock(io, .exclusive)) return .install_in_progress;
     defer lock_file.unlock(io);
+
+    // Held under the lock, so nothing else is mid-install: an exchange a crash interrupted is finished
+    // before either name is read, and retired images of exited processes go.
+    try platform.recoverExchange(gpa, p.current, p.prev);
+    try platform.recoverExchange(gpa, p.cur_meta, p.prev_meta);
+    sweepRetired(gpa, io, p);
 
     const build = switch (request) {
         .prev => {
@@ -498,7 +567,7 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
     }
 
     const built = try Io.Dir.path.join(gpa, &.{ p.stage_prefix, "bin", target.binary_name });
-    Io.Dir.renameAbsolute(built, p.staging, io) catch |e|
+    renameOver(built, p.staging) catch |e|
         return .{ .stage_failed = try gpa.print("the build exited 0 but {s} could not be staged: {t}", .{ built, e }) };
 
     const st = try selftest.run(selftest.context, gpa, io, p.staging);
@@ -573,20 +642,37 @@ fn eqlOpt(a: ?[]const u8, b: ?[]const u8) bool {
     return a != null and b != null and std.mem.eql(u8, a.?, b.?);
 }
 
-/// The running binary alone: `self_exe` is the path to report and `self_exe_open` the path to hash
+/// Where the running binary's bytes are read from.
+pub const RunningImage = union(enum) {
+    /// The file this process is running from, however its names have changed since it started
+    /// (`platform.openSelfImage`): the one answer that survives an install.
+    process,
+    /// A file of the caller's choosing (a test's stand-in).
+    file: []const u8,
+};
+
+/// The running binary alone: `self_exe` is the path to report and `image` says where to hash it from
 /// (see `binaries`). For a caller with no install prefix to look under.
-pub fn runningInfo(gpa: Allocator, io: Io, self_exe: ?[]const u8, self_exe_open: []const u8) !RunningInfo {
-    const id: ?[]const u8 = if (hashFile(io, self_exe_open)) |h| try gpa.dupe(u8, &h) else |_| null;
+pub fn runningInfo(gpa: Allocator, io: Io, self_exe: ?[]const u8, image: RunningImage) !RunningInfo {
+    const hashed: ?[64]u8 = switch (image) {
+        .file => |path| hashFile(io, path) catch null,
+        .process => blk: {
+            var f = platform.openSelfImage(io) catch break :blk null;
+            defer f.close(io);
+            break :blk hashOpenFile(io, f) catch null;
+        },
+    };
+    const id: ?[]const u8 = if (hashed) |h| try gpa.dupe(u8, &h) else null;
     return .{ .path = self_exe, .build_id = id };
 }
 
 /// The running, installed and previous binaries, each by hash. `self_exe` is the path to report for
-/// the running binary and `self_exe_open` the path to hash: `/proc/self/exe` in real use, which opens
-/// the inode this process started from even after a rename replaced its name. A test passes a file of
-/// its choosing for both.
-pub fn binaries(gpa: Allocator, io: Io, target: Target, self_exe: ?[]const u8, self_exe_open: []const u8) !Binaries {
+/// the running binary and `image` where its bytes are read from: `.process` in real use, which is the
+/// file this process started from even after an install replaced or renamed its name (Linux
+/// `/proc/self/exe`, Windows a handle kept open since startup). A test passes a file of its choosing.
+pub fn binaries(gpa: Allocator, io: Io, target: Target, self_exe: ?[]const u8, image: RunningImage) !Binaries {
     const p = try Paths.init(gpa, target);
-    const running = try runningInfo(gpa, io, self_exe, self_exe_open);
+    const running = try runningInfo(gpa, io, self_exe, image);
     const running_id = running.build_id;
     const installed = binaryInfo(gpa, io, p.current, p.cur_meta);
     const prev = binaryInfo(gpa, io, p.prev, p.prev_meta);
@@ -607,12 +693,15 @@ const ts = @import("test_support");
 /// A fresh `<tmp>/<name>/bin` holding current ("OLD"), prev ("OLDER") and a staged "NEW", each with a
 /// sidecar naming its content's hash -- stand-in binaries, since `promote`/`swapPrev` only rename and
 /// link them.
+/// The fixture binary's name: runnable where a program is found by its suffix.
+const fixture_binary = "srv" ++ ts.exe_suffix;
+
 fn fixturePaths(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) !Paths {
     // `promote` hard-links, which a `\\wsl.localhost` share refuses (`HardLinksUnsupported`); a drive letter works.
     try ts.skipIfUnc(io, tmp.dir);
     try tmp.dir.createDirPath(io, name);
     const root = try tmp.dir.realPathFileAlloc(io, name, gpa);
-    const p = try Paths.init(gpa, .{ .prefix = root, .binary_name = "srv" });
+    const p = try Paths.init(gpa, .{ .prefix = root, .binary_name = fixture_binary });
     try Io.Dir.cwd().createDirPath(io, p.bin_dir);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "OLD" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_meta, .data = try sidecarFor(gpa, io, p.current, "old") });
@@ -739,9 +828,6 @@ test "promote: an uninterrupted install makes staging current and the old curren
 }
 
 test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an uninterrupted swap exchanges binaries and sidecars and inverts itself" {
-    // POSIX-only: swapPrev needs an atomic exchange of two paths, which Windows lacks (refused
-    // as ExchangeUnsupported, docs/server.md "Platforms").
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -776,9 +862,6 @@ test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an
 }
 
 test "swapPrev: the sidecars are exchanged whole, so fields beyond the build id travel with their binary" {
-    // POSIX-only: swapPrev needs an atomic exchange of two paths, which Windows lacks (refused
-    // as ExchangeUnsupported, docs/server.md "Platforms").
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -792,6 +875,129 @@ test "swapPrev: the sidecars are exchanged whole, so fields beyond the build id 
     try swapPrev(gpa, io, p, .{});
     try expectContent(gpa, io, p.prev_meta, cur_before);
     try expectContent(gpa, io, p.cur_meta, prev_before);
+}
+
+/// A runnable file at `path` whose bytes are the system sleeper's plus `tag` (so two differ), and a
+/// child running from it: the file is that process's image, which Windows will neither replace nor
+/// delete.
+fn runImage(io: Io, path: []const u8, tag: []const u8) !std.process.Child {
+    // A copy keeps the executable bit; the tag, appended, makes two images differ.
+    try Io.Dir.copyFileAbsolute(ts.sleep_exe_path, path, io, .{});
+    {
+        var f = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, tag, (try f.stat(io)).size);
+    }
+    var argv: [4][]const u8 = undefined;
+    return std.process.spawn(io, .{ .argv = ts.sleepArgvExe(&argv, path, 30), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+}
+
+fn retiredCount(io: Io, p: Paths) !usize {
+    var dir = try Io.Dir.openDirAbsolute(io, p.bin_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var n: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (std.mem.find(u8, e.name, retired_marker) != null) n += 1;
+    }
+    return n;
+}
+
+test "promote with the current AND the previous binary running: the install completes, the running previous image is retired rather than replaced, and a later sweep removes it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "running");
+    // Both names are live images: a session started before the last install runs from prev, the
+    // server doing this install from current.
+    var prev_child = try runImage(io, p.prev, "P");
+    defer prev_child.kill(io);
+    var cur_child = try runImage(io, p.current, "C");
+    defer cur_child.kill(io);
+    const cur_id = try hashFile(io, p.current);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_meta, .data = try sidecarFor(gpa, io, p.current, "old") });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_meta, .data = try sidecarFor(gpa, io, p.prev, "older") });
+
+    try promote(gpa, io, p, try sidecarFor(gpa, io, p.staging, "new"), .{});
+    try expectContent(gpa, io, p.current, "NEW");
+    try expectPair(gpa, io, p.current, p.cur_meta, "new");
+    // prev is the build that was current -- the running image's own bytes -- with its sidecar.
+    try testing.expectEqualStrings(&cur_id, &(try hashFile(io, p.prev)));
+    try expectPair(gpa, io, p.prev, p.prev_meta, "old");
+    try testing.expect(!fileExists(io, p.staging));
+    try testing.expect(!fileExists(io, p.prev_new));
+    // Windows cannot replace the previous running image: it was moved aside. Linux replaced it.
+    try testing.expectEqual(@as(usize, if (ts.is_windows) 1 else 0), try retiredCount(io, p));
+
+    // Still running: the sweep removes nothing it cannot. Once it exits, it removes the image.
+    sweepRetired(gpa, io, p);
+    try testing.expectEqual(@as(usize, if (ts.is_windows) 1 else 0), try retiredCount(io, p));
+    prev_child.kill(io);
+    sweepRetired(gpa, io, p);
+    try testing.expectEqual(@as(usize, 0), try retiredCount(io, p));
+}
+
+test "swapPrev with both binaries running exchanges them and their sidecars, and swaps back" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "swaprunning");
+    var prev_child = try runImage(io, p.prev, "P");
+    defer prev_child.kill(io);
+    var cur_child = try runImage(io, p.current, "C");
+    defer cur_child.kill(io);
+    const cur_id = try hashFile(io, p.current);
+    const prev_id = try hashFile(io, p.prev);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_meta, .data = try sidecarFor(gpa, io, p.current, "cur") });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_meta, .data = try sidecarFor(gpa, io, p.prev, "prv") });
+
+    try swapPrev(gpa, io, p, .{});
+    try testing.expectEqualStrings(&prev_id, &(try hashFile(io, p.current)));
+    try testing.expectEqualStrings(&cur_id, &(try hashFile(io, p.prev)));
+    try expectPair(gpa, io, p.current, p.cur_meta, "prv");
+    try expectPair(gpa, io, p.prev, p.prev_meta, "cur");
+    try testing.expect(!fileExists(io, try gpa.print("{s}{s}", .{ p.prev, platform.exchange_parked_suffix })));
+
+    try swapPrev(gpa, io, p, .{});
+    try testing.expectEqualStrings(&cur_id, &(try hashFile(io, p.current)));
+    try testing.expectEqualStrings(&prev_id, &(try hashFile(io, p.prev)));
+}
+
+test "installOrSwap prev: an exchange a crash left between its renames (current replaced, prev absent, its content parked) is finished before the request is read" {
+    // Windows only: Linux's exchange is one atomic call and parks nothing.
+    if (!ts.is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try ts.skipIfUnc(io, tmp.dir);
+    const target: Target = .{ .prefix = try Io.Dir.path.join(gpa, &.{ home, "prefix" }), .binary_name = fixture_binary };
+    const p = try Paths.init(gpa, target);
+    try Io.Dir.cwd().createDirPath(io, p.bin_dir);
+    // The state after step 2 of an exchange of current ("OLD") and prev ("GOOD-OLDER"): current is the
+    // old prev, prev absent, the old current parked.
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "GOOD-OLDER" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try gpa.print("{s}{s}", .{ p.prev, platform.exchange_parked_suffix }), .data = "GOOD-OLD" });
+    var probe: Probe = .{ .gpa = gpa };
+
+    const swapped = try installOrSwap(gpa, io, target, .prev, probe.selftest());
+    // Recovery put "GOOD-OLD" back as prev, so the request found one and swapped it in.
+    try testing.expect(swapped == .swapped);
+    try expectContent(gpa, io, p.current, "GOOD-OLD");
+    try expectContent(gpa, io, p.prev, "GOOD-OLDER");
+    try testing.expect(!fileExists(io, try gpa.print("{s}{s}", .{ p.prev, platform.exchange_parked_suffix })));
 }
 
 test "runBounded: a child writing far more than the tail to stderr is drained to completion, keeping only the tail" {
@@ -1127,9 +1333,6 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
 }
 
 test "installOrSwap prev: no prev refuses; a held install lock refuses a concurrent install and changes nothing; a self-tested prev swaps back; a prev that fails its self-test does not" {
-    // POSIX-only: swapping to prev needs an atomic exchange of two paths, which Windows lacks
-    // (refused as ExchangeUnsupported, docs/server.md "Platforms").
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -1137,6 +1340,8 @@ test "installOrSwap prev: no prev refuses; a held install lock refuses a concurr
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
+    // The install lock and the exchange's hard link both need a drive letter, not a `\\wsl.localhost` share.
+    try ts.skipIfUnc(io, tmp.dir);
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     const target: Target = .{ .prefix = try Io.Dir.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
     const p = try Paths.init(gpa, target);
@@ -1185,7 +1390,7 @@ test "binaries: the running binary's hash, the installed and prev builds with ve
     // Nothing installed: every field says so, nothing fabricated.
     const running = try Io.Dir.path.join(gpa, &.{ home, "running" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = running, .data = "RUNNING" });
-    const empty = try binaries(gpa, io, target, running, running);
+    const empty = try binaries(gpa, io, target, running, .{ .file = running });
     try testing.expect(!empty.installed.present);
     try testing.expect(empty.installed.build_id == null);
     try testing.expect(!empty.installed.sidecar_mismatch);
@@ -1199,7 +1404,7 @@ test "binaries: the running binary's hash, the installed and prev builds with ve
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev, .data = "OLDER" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_meta, .data = try sidecarFor(gpa, io, p.prev, "older") });
 
-    const info = try binaries(gpa, io, target, running, running);
+    const info = try binaries(gpa, io, target, running, .{ .file = running });
     try testing.expect(info.running_is_installed);
     try testing.expect(!info.running_is_prev);
     try testing.expectEqualStrings("cur", info.installed.source.?.commit.?);
@@ -1209,13 +1414,13 @@ test "binaries: the running binary's hash, the installed and prev builds with ve
     // no source.
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.cur_meta, .data = try sidecarFor(gpa, io, p.prev, "older") });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.prev_meta, .data = "{not json" });
-    const mismatched = try binaries(gpa, io, target, running, running);
+    const mismatched = try binaries(gpa, io, target, running, .{ .file = running });
     try testing.expect(mismatched.installed.sidecar_mismatch and mismatched.installed.source == null);
     try testing.expect(mismatched.prev.sidecar_mismatch and mismatched.prev.source == null);
 
     // A different binary is running (a session started before the install): neither.
     const other = try Io.Dir.path.join(gpa, &.{ home, "other" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = other, .data = "OTHER" });
-    const skew = try binaries(gpa, io, target, other, other);
+    const skew = try binaries(gpa, io, target, other, .{ .file = other });
     try testing.expect(!skew.running_is_installed and !skew.running_is_prev);
 }

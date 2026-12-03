@@ -158,11 +158,8 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
     } else &.{};
 
     const self_exe: ?[]const u8 = std.process.executablePathAlloc(io, arena) catch null;
-    // The path the running image is read through: `/proc/self/exe` on Linux, which reads the running
-    // build even after the file it started from has been replaced; the executable path elsewhere.
-    const running_path = platform.selfExePath(arena, io) catch return mcp.Outcome.err("oom");
     const target = installTarget() orelse {
-        const running = install.runningInfo(arena, io, self_exe, running_path) catch return mcp.Outcome.err("oom");
+        const running = install.runningInfo(arena, io, self_exe, .process) catch return mcp.Outcome.err("oom");
         return jsonOk(arena, ServerInfoResult{
             .running = running,
             .source_commit = source_commit,
@@ -174,7 +171,7 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
             .config_files_read = config_files_read,
         });
     };
-    const bins = install.binaries(arena, io, target, self_exe, running_path) catch return mcp.Outcome.err("oom");
+    const bins = install.binaries(arena, io, target, self_exe, .process) catch return mcp.Outcome.err("oom");
     return jsonOk(arena, ServerInfoResult{
         .running = bins.running,
         .source_commit = source_commit,
@@ -299,6 +296,9 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     const out = serverInfoHandler({}, gpa, io, arena, .{}, undefined);
     try testing.expect(!out.is_error);
     const empty = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, out.text, .{});
+    // An image on a share that cannot be opened by file id (`\\wsl.localhost`) is not pinned, and the running
+    // build is then reported as unknown (docs/server.md "Registration, install and updates").
+    if (ts.is_windows and empty.running.build_id == null) return error.SkipZigTest;
     try testing.expectEqualStrings(&self_id, empty.running.build_id.?);
     try testing.expectEqualStrings(source_commit, empty.source_commit);
     try testing.expect(!empty.installed.?.present and empty.installed.?.build_id == null);
@@ -349,13 +349,6 @@ test "server_tools: server_install refuses a relative source and a prev with not
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), .data = "BROKEN" });
     try Io.Dir.copyFileAbsolute(real_bin, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name ++ ".prev" }), io, .{});
     const swapped = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
-    if (ts.is_windows) {
-        // Windows has no atomic exchange of two paths, so the swap is refused as `exchange_unsupported`
-        // after the prev passed its selftest (docs/server.md "Platforms"); the refusals above hold on both.
-        try testing.expect(swapped.is_error);
-        try testing.expect(std.mem.find(u8, swapped.text, "exchange_unsupported") != null);
-        return;
-    }
     if (swapped.is_error) std.debug.print("server_install prev: {s}\n", .{swapped.text});
     try testing.expect(!swapped.is_error);
     try testing.expect(std.mem.find(u8, swapped.text, "\"swapped\"") != null);
