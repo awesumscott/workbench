@@ -20,6 +20,7 @@
 //! directory so no test ever touches the real `$HOME`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const platform = @import("platform");
@@ -171,9 +172,10 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
 
     var prefixes: std.ArrayList([]const u8) = .empty;
     {
-        var end: usize = 1; // skip the leading '/'
+        // Past the root: `/` on POSIX, `C:\` or `\\server\share\` on Windows -- a root is never created.
+        var end: usize = Io.Dir.path.parsePath(normalized).root.len;
         while (end <= normalized.len) {
-            const slash = std.mem.findScalarPos(u8, normalized, end, '/') orelse normalized.len;
+            const slash = std.mem.findAnyPos(u8, normalized, end, paths.path_seps) orelse normalized.len;
             if (slash > end or slash == normalized.len) {
                 // Guard against a doubled separator; ordinary case is slash > 1-past-start.
             }
@@ -378,7 +380,7 @@ fn copyTree(io: Io, gpa: Allocator, src_abs: []const u8, dst_abs: []const u8) !v
 /// mistaken for being inside `/root/scratch`.
 fn isPathOrAncestor(a: []const u8, b: []const u8) bool {
     if (std.mem.eql(u8, a, b)) return true;
-    return b.len > a.len and std.mem.startsWith(u8, b, a) and b[a.len] == '/';
+    return b.len > a.len and std.mem.startsWith(u8, b, a) and Io.Dir.path.isSep(b[a.len]);
 }
 
 /// Every filesystem step `cp` takes through a seam rather than directly; `.{}` is production.
@@ -859,6 +861,7 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
 // use (`~/.config/workbench/config.json`'s `scratch` list), never injected as a bypass parameter.
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 const TestEnv = struct {
     tmp: testing.TmpDir,
@@ -898,7 +901,7 @@ fn setupTestEnv(gpa: Allocator, io: Io) !TestEnv {
     const outside = try Io.Dir.path.join(gpa, &.{ home, "outside" });
     errdefer gpa.free(outside);
 
-    const cfg = try gpa.print("{{\"scratch\": [\"{s}\", \"{s}\"]}}", .{ root_a, root_b });
+    const cfg = try std.json.Stringify.valueAlloc(gpa, .{ .scratch = &[_][]const u8{ root_a, root_b } }, .{});
     defer gpa.free(cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
 
@@ -1034,7 +1037,7 @@ test "fs_mkdir: a symlinked ancestor pointing outside every root is refused" {
 
     const link_path = try Io.Dir.path.join(gpa, &.{ env.root_a, "escape-link" });
     defer gpa.free(link_path);
-    try Io.Dir.symLinkAbsolute(io, env.outside, link_path, .{ .is_directory = true });
+    try ts.symLinkAbsolute(io, env.outside, link_path, .{ .is_directory = true });
 
     const via_link = try Io.Dir.path.join(gpa, &.{ link_path, "newdir" });
     defer gpa.free(via_link);
@@ -1150,7 +1153,7 @@ test "fs_rm: removes a symlink inside a root that points outside it, and never f
 
     const link_path = try Io.Dir.path.join(gpa, &.{ env.root_a, "outward-link" });
     defer gpa.free(link_path);
-    try Io.Dir.symLinkAbsolute(io, victim, link_path, .{});
+    try ts.symLinkAbsolute(io, victim, link_path, .{});
 
     const outcome = try rm(io, gpa, env.home, .{ .path = link_path });
     switch (outcome) {
@@ -1183,7 +1186,7 @@ test "fs_rm: a symlink-then-`..` escape is refused, not silently resolved to som
 
     const link_path = try Io.Dir.path.join(gpa, &.{ env.root_a, "escape-link" });
     defer gpa.free(link_path);
-    try Io.Dir.symLinkAbsolute(io, env.outside, link_path, .{ .is_directory = true });
+    try ts.symLinkAbsolute(io, env.outside, link_path, .{ .is_directory = true });
 
     const victim = try Io.Dir.path.join(gpa, &.{ env.home, "victim.txt" });
     defer gpa.free(victim);
@@ -1240,7 +1243,9 @@ fn setupGlobTestEnv(gpa: Allocator, io: Io) !GlobTestEnv {
     try tmp.dir.createDirPath(io, "claude-1000/sess/iter/scratchpad");
     try tmp.dir.createDirPath(io, "claude-1000/sess/iter/scratchpad-evil");
 
-    const cfg = try gpa.print("{{\"scratch\": [\"{s}/claude-*/*/*/scratchpad\"]}}", .{home});
+    const glob_root = try gpa.print("{s}/claude-*/*/*/scratchpad", .{home});
+    defer gpa.free(glob_root);
+    const cfg = try std.json.Stringify.valueAlloc(gpa, .{ .scratch = &[_][]const u8{glob_root} }, .{});
     defer gpa.free(cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
 
@@ -1570,7 +1575,7 @@ test "fs_cp: a RELATIVE symlink is copied verbatim, so it resolves inside the CO
     try touchFile(io, target);
     const link = try Io.Dir.path.join(gpa, &.{ src, "link.txt" });
     defer gpa.free(link);
-    try Io.Dir.cwd().symLink(io, "real.txt", link, .{}); // a RELATIVE target (symLinkAbsolute asserts an absolute target)
+    try ts.symLink(io, "real.txt", link, .{}); // a RELATIVE target (symLinkAbsolute asserts an absolute target)
 
     const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "destdir" });
     defer gpa.free(to);
@@ -1783,7 +1788,7 @@ test "fs_cp: a `from` symlink to a directory is overlap-checked on the directory
     try writeSmall(io, f, "f");
     const link = try Io.Dir.path.join(gpa, &.{ env.root_a, "link" });
     defer gpa.free(link);
-    try Io.Dir.symLinkAbsolute(io, dir, link, .{ .is_directory = true });
+    try ts.symLinkAbsolute(io, dir, link, .{ .is_directory = true });
 
     // Before the fix the overlap check compared `root_a/link` (the dirent) with `root_a/dir/sub`,
     // found no overlap, and `copyTree` walked `dir` while creating `dir/sub` inside it.
@@ -1797,7 +1802,7 @@ test "fs_cp: a `from` symlink to a directory is overlap-checked on the directory
     // A dangling `from` link is a missing source.
     const dangling = try Io.Dir.path.join(gpa, &.{ env.root_a, "dangling" });
     defer gpa.free(dangling);
-    try Io.Dir.cwd().symLink(io, "no-such-target", dangling, .{});
+    try ts.symLink(io, "no-such-target", dangling, .{});
     const elsewhere = try Io.Dir.path.join(gpa, &.{ env.root_b, "x" });
     defer gpa.free(elsewhere);
     const missing = try cp(io, gpa, env.home, .{ .from = dangling, .to = elsewhere });

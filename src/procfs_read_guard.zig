@@ -29,6 +29,7 @@
 //! No allowlist: Enix's script carries one for its own tree; workbench's `src/` has no excused hit.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
@@ -356,6 +357,7 @@ pub fn checkTree(gpa: Allocator, io: Io, dir: Io.Dir, report: *std.ArrayList(u8)
 // the same scan, is not) ────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 const offenders =
     \\const std = @import("std");
@@ -463,6 +465,8 @@ test "checkTree: a planted offender in a nested directory FAILS, named path:line
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
+    // Walking a directory fails on a `\\wsl.localhost` share (passes on a drive letter).
+    try ts.skipIfUnc(io, tmp.dir);
     try tmp.dir.createDirPath(io, "nested/deeper");
     try tmp.dir.writeFile(io, .{ .sub_path = "clean.zig", .data = clean });
     try tmp.dir.writeFile(io, .{ .sub_path = "nested/deeper/offenders.zig", .data = offenders });
@@ -473,8 +477,15 @@ test "checkTree: a planted offender in a nested directory FAILS, named path:line
     const r = try checkTree(gpa, io, tmp.dir, &report);
     try testing.expectEqual(@as(usize, 2), r.files);
     try testing.expectEqual(@as(usize, 5), r.hits);
-    try testing.expect(std.mem.find(u8, report.items, "nested/deeper/offenders.zig:20: `readFileAlloc` of a /proc path -- return Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4096));") != null);
-    try testing.expect(std.mem.find(u8, report.items, "nested/deeper/offenders.zig:31: positional `f.reader(`") != null);
+    // The walk reports the path in the platform's own separator.
+    const offender_path = try Io.Dir.path.join(gpa, &.{ "nested", "deeper", "offenders.zig" });
+    defer gpa.free(offender_path);
+    const hit20 = try gpa.print("{s}:20: `readFileAlloc` of a /proc path -- return Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4096));", .{offender_path});
+    defer gpa.free(hit20);
+    const hit31 = try gpa.print("{s}:31: positional `f.reader(`", .{offender_path});
+    defer gpa.free(hit31);
+    try testing.expect(std.mem.find(u8, report.items, hit20) != null);
+    try testing.expect(std.mem.find(u8, report.items, hit31) != null);
     try testing.expect(std.mem.find(u8, report.items, "clean.zig") == null);
 
     // Paired positive: with the offender removed, the same tree passes.

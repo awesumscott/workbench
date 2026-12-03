@@ -57,6 +57,7 @@
 //! total by `settle_budget_ms`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
@@ -270,12 +271,15 @@ fn parseTasklistPids(gpa: Allocator, csv: []const u8) ![]i64 {
     return out.toOwnedSlice(gpa);
 }
 
+/// `tasklist.exe` as the host reaches it: through WSL's `/mnt/c` mount from Linux, directly on Windows.
+const tasklist_exe = if (builtin.os.tag == .windows) "C:\\Windows\\System32\\tasklist.exe" else "/mnt/c/Windows/System32/tasklist.exe";
+
 /// Runs `tasklist.exe /FI "IMAGENAME eq <name>" /FO CSV /NH` by argv, bounded by `timeout_ms`.
 fn tasklistQuery(_: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8, timeout_ms: i64) ?[]i64 {
     const filter = gpa.print("IMAGENAME eq {s}", .{image_name}) catch return null;
     defer gpa.free(filter);
     const run = std.process.run(gpa, io, .{
-        .argv = &.{ "/mnt/c/Windows/System32/tasklist.exe", "/FI", filter, "/FO", "CSV", "/NH" },
+        .argv = &.{ tasklist_exe, "/FI", filter, "/FO", "CSV", "/NH" },
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
     }) catch return null;
     defer gpa.free(run.stdout);
@@ -366,6 +370,7 @@ pub const tool_table = [_]mcp.Tool(void){
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 fn parseObj(arena: Allocator, json_text: []const u8) !Value {
     const parsed = try std.json.parseFromSlice(Value, arena, json_text, .{});
@@ -500,7 +505,7 @@ test "exe_run args: timeout_s bounds and stdout_max_bytes validation" {
 }
 
 fn realWindowsExe(io: Io) ?[]const u8 {
-    const p = "/mnt/c/Windows/System32/whoami.exe";
+    const p = ts.system32("whoami.exe");
     Io.Dir.accessAbsolute(io, p, .{}) catch return null;
     return p;
 }
@@ -521,17 +526,9 @@ fn allowlistHome(gpa: Allocator, io: Io, entries: []const []const u8) !struct { 
     errdefer gpa.free(home);
     try tmp.dir.createDirPath(io, ".config/workbench");
 
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    try list.appendSlice(gpa, "{\"exe\": [");
-    for (entries, 0..) |e, i| {
-        if (i != 0) try list.appendSlice(gpa, ", ");
-        try list.appendSlice(gpa, "\"");
-        try list.appendSlice(gpa, e);
-        try list.appendSlice(gpa, "\"");
-    }
-    try list.appendSlice(gpa, "]}");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = list.items });
+    const cfg = try std.json.Stringify.valueAlloc(gpa, .{ .exe = entries }, .{});
+    defer gpa.free(cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
 
     return .{ .tmp = tmp, .home = home };
 }
@@ -552,7 +549,7 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const json_text = try arena.print("{{\"exe\": \"{s}\", \"timeout_s\": 15}}", .{exe});
+    const json_text = try arena.print("{{\"exe\": {f}, \"timeout_s\": 15}}", .{std.json.fmt(exe, .{})});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};
@@ -620,7 +617,7 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     const not_pe = try Io.Dir.path.join(gpa, &.{ dir_path, "notreally.exe" });
     defer gpa.free(not_pe);
 
-    const json_text = try arena.print("{{\"exe\": \"{s}\", \"timeout_s\": 5}}", .{not_pe});
+    const json_text = try arena.print("{{\"exe\": {f}, \"timeout_s\": 5}}", .{std.json.fmt(not_pe, .{})});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};
@@ -653,7 +650,7 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     const fake_cmd = try Io.Dir.path.join(gpa, &.{ dir_path, "cmd.exe" });
     defer gpa.free(fake_cmd);
 
-    const json_text = try arena.print("{{\"exe\": \"{s}\", \"timeout_s\": 5}}", .{fake_cmd});
+    const json_text = try arena.print("{{\"exe\": {f}, \"timeout_s\": 5}}", .{std.json.fmt(fake_cmd, .{})});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};
@@ -667,7 +664,7 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
 test "exe_run: bounded with timed_out, and the underlying Windows process is confirmed gone (measured, not assumed)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    Io.Dir.accessAbsolute(io, "/mnt/c/Windows/System32/PING.EXE", .{}) catch return error.SkipZigTest;
+    Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -677,7 +674,7 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     // would also match any other PING.EXE on the host (a sibling lane running this same test).
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const bytes = (try proc.readWholeFile(gpa, io, "/mnt/c/Windows/System32/PING.EXE", 16 << 20)) orelse return error.SkipZigTest;
+    const bytes = (try proc.readWholeFile(gpa, io, ts.system32("PING.EXE"), 16 << 20)) orelse return error.SkipZigTest;
     defer gpa.free(bytes);
     const name = try arena.print("wbping{d}x{d}.exe", .{ proc.selfPid(), @as(u64, @intCast(Io.Timestamp.now(io, .awake).nanoseconds)) % 1_000_000 });
     {
@@ -697,7 +694,7 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     home_dir = fx.home;
     defer home_dir = saved_home;
 
-    const json_text = try arena.print("{{\"exe\": \"{s}\", \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{exe});
+    const json_text = try arena.print("{{\"exe\": {f}, \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{std.json.fmt(exe, .{})});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};

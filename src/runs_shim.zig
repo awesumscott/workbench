@@ -218,7 +218,9 @@ fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, next_seq: *u64, args: 
     const with_nl = try allocator.print("{s}\n", .{line});
     defer allocator.free(with_nl);
 
-    var f = try dir.openFile(io, "events.jsonl", .{ .mode = .write_only });
+    // Read access too: `stat` below needs FILE_READ_ATTRIBUTES, which a Windows write-only open does
+    // not grant (the shim died with AccessDenied before it ran the command).
+    var f = try dir.openFile(io, "events.jsonl", .{ .mode = .read_write });
     defer f.close(io);
     const st = try f.stat(io);
     try f.writePositionalAll(io, with_nl, st.size);

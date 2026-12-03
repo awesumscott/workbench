@@ -22,6 +22,7 @@
 //! filesystem walk for the default-policy tests).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -263,9 +264,10 @@ pub fn decide(arena: Allocator, io: Io, raw_tool_name: []const u8, tool_input: s
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 fn rootInputValue(arena: Allocator, root: []const u8) !std.json.Value {
-    const text = try arena.print("{{\"root\":\"{s}\"}}", .{root});
+    const text = try arena.print("{{\"root\":{f}}}", .{std.json.fmt(root, .{})});
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
 }
 
@@ -469,20 +471,20 @@ test "scope: an edt_* file or glob target that lands in a main checkout is denie
 
     const Case = struct { json: []const u8, denied: bool };
     const cases = comptime [_]Case{
-        .{ .json = "{{\"root\":\"{s}\",\"file\":\"proj/CLAUDE.md\"}}", .denied = true },
-        .{ .json = "{{\"root\":\"{s}\",\"file\":\"proj/new-file.md\"}}", .denied = true },
-        .{ .json = "{{\"root\":\"{s}\",\"glob\":\"proj/docs/*.md\"}}", .denied = true },
-        .{ .json = "{{\"root\":\"{s}\",\"glob\":\"*/CLAUDE.md\"}}", .denied = true },
-        .{ .json = "{{\"root\":\"{s}\",\"glob\":\"**/*.md\"}}", .denied = true },
-        .{ .json = "{{\"root\":\"{s}\",\"edits\":[{{\"file\":\"notes/a.md\",\"count\":1}},{{\"glob\":\"p*/**\",\"count\":1}}]}}", .denied = true },
-        .{ .json = "{{\"root\":\"{s}\",\"file\":\"notes/a.md\"}}", .denied = false },
-        .{ .json = "{{\"root\":\"{s}\",\"glob\":\"notes/**/*.md\"}}", .denied = false },
-        .{ .json = "{{\"root\":\"{s}\",\"glob\":\"*.md\"}}", .denied = false },
-        .{ .json = "{{\"root\":\"{s}\",\"glob\":\"zig-out/**\"}}", .denied = false },
-        .{ .json = "{{\"root\":\"{s}\",\"edits\":[{{\"file\":\"notes/a.md\",\"count\":1}},{{\"glob\":\"n*/**\",\"count\":1}}]}}", .denied = false },
+        .{ .json = "{{\"root\":{f},\"file\":\"proj/CLAUDE.md\"}}", .denied = true },
+        .{ .json = "{{\"root\":{f},\"file\":\"proj/new-file.md\"}}", .denied = true },
+        .{ .json = "{{\"root\":{f},\"glob\":\"proj/docs/*.md\"}}", .denied = true },
+        .{ .json = "{{\"root\":{f},\"glob\":\"*/CLAUDE.md\"}}", .denied = true },
+        .{ .json = "{{\"root\":{f},\"glob\":\"**/*.md\"}}", .denied = true },
+        .{ .json = "{{\"root\":{f},\"edits\":[{{\"file\":\"notes/a.md\",\"count\":1}},{{\"glob\":\"p*/**\",\"count\":1}}]}}", .denied = true },
+        .{ .json = "{{\"root\":{f},\"file\":\"notes/a.md\"}}", .denied = false },
+        .{ .json = "{{\"root\":{f},\"glob\":\"notes/**/*.md\"}}", .denied = false },
+        .{ .json = "{{\"root\":{f},\"glob\":\"*.md\"}}", .denied = false },
+        .{ .json = "{{\"root\":{f},\"glob\":\"zig-out/**\"}}", .denied = false },
+        .{ .json = "{{\"root\":{f},\"edits\":[{{\"file\":\"notes/a.md\",\"count\":1}},{{\"glob\":\"n*/**\",\"count\":1}}]}}", .denied = false },
     };
     inline for (cases) |c| {
-        const text = try arena.print(c.json, .{outer});
+        const text = try arena.print(c.json, .{std.json.fmt(outer, .{})});
         const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
         const d = decide(arena, io, "edt_apply", input, true);
         if (c.denied) {
@@ -496,9 +498,12 @@ test "scope: an edt_* file or glob target that lands in a main checkout is denie
         }
     }
 
-    // The review's own shape: root "/" with a relative file path into the main checkout.
-    const from_slash = try arena.print("{{\"root\":\"/\",\"file\":\"{s}/proj/CLAUDE.md\"}}", .{outer[1..]});
-    try expectDeniedMain(decide(arena, io, "edt_replace", try std.json.parseFromSliceLeaky(std.json.Value, arena, from_slash, .{}), true));
+    // The review's own shape: root "/" with a relative file path into the main checkout. "/" names
+    // no volume on Windows, so this shape is POSIX-only there.
+    if (!ts.is_windows) {
+        const from_slash = try arena.print("{{\"root\":\"/\",\"file\":{f}}}", .{std.json.fmt(try std.fmt.allocPrint(arena, "{s}/proj/CLAUDE.md", .{outer[1..]}), .{})});
+        try expectDeniedMain(decide(arena, io, "edt_replace", try std.json.parseFromSliceLeaky(std.json.Value, arena, from_slash, .{}), true));
+    }
 }
 
 test "scope: a glob whose walk exceeds max_glob_check_dirs is denied as too broad rather than left unchecked" {
@@ -506,6 +511,8 @@ test "scope: a glob whose walk exceeds max_glob_check_dirs is denied as too broa
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    // Creating the `.git` file fails with DELETE_PENDING on a `\\wsl.localhost` share (passes on a drive letter).
+    try ts.skipIfUnc(io, tmp.dir);
     try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: /nonexistent/.git/worktrees/x\n" });
     try tmp.dir.createDirPath(io, "a/b/c/d");
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -517,7 +524,7 @@ test "scope: a glob whose walk exceeds max_glob_check_dirs is denied as too broa
     const saved = max_glob_check_dirs;
     defer max_glob_check_dirs = saved;
 
-    const text = try arena.print("{{\"root\":\"{s}\",\"glob\":\"**/*.md\"}}", .{buf[0..n]});
+    const text = try arena.print("{{\"root\":{f},\"glob\":\"**/*.md\"}}", .{std.json.fmt(buf[0..n], .{})});
     const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     max_glob_check_dirs = 4; // exactly the four directories: still checked, allowed
     try testing.expect(decide(arena, io, "edt_apply", input, true) == .allow);
