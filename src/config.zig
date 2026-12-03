@@ -854,13 +854,16 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
 // behaving exactly as before.
 //
 // A small, server-wide, mutex-guarded record: LAST-WRITER-WINS per resolved root, never a history.
-// **Always backed by `std.heap.page_allocator`, never a caller's `gpa`.** This record outlives any
-// one call (by design -- it is the server's own state, not a call's), and a plain server process
-// never asks it to account for leaks. Fixing the allocator here (rather than accepting whichever
+// **Always backed by `record_gpa` (`std.heap.smp_allocator`), never a caller's `gpa`.** This record
+// outlives any one call (by design -- it is the server's own state, not a call's), and a plain server
+// process never asks it to account for leaks. `smp_allocator` rather than `page_allocator`: the
+// record is many small strings, and `page_allocator` spent a whole mmap'd page on each (decision
+// 01M8X1VZCM). Fixing the allocator here (rather than accepting whichever
 // `gpa` a given call happens to carry) also means it is not `testing.allocator`'s business: dozens of
 // unrelated tests exercise a config-reading handler and would otherwise have to remember to reset
 // this record before their own leak check, for state they never asked about.
 
+const record_gpa = std.heap.smp_allocator;
 var config_files_mutex: Io.Mutex = .init;
 var config_files_by_root: std.StringHashMapUnmanaged([]const []const u8) = .empty;
 
@@ -869,7 +872,7 @@ var config_files_by_root: std.StringHashMapUnmanaged([]const []const u8) = .empt
 /// record silently rather than failing the caller's actual tool call -- this is observability, not
 /// correctness, and `server_info`'s own doc never promises a complete history, only the last call.
 pub fn recordConfigFilesRead(io: Io, root_real: []const u8, files: []const []const u8) void {
-    const gpa = std.heap.page_allocator;
+    const gpa = record_gpa;
     const owned_files = gpa.alloc([]const u8, files.len) catch return;
     var filled: usize = 0;
     for (files) |f| {
@@ -916,7 +919,7 @@ pub fn configFilesFor(io: Io, arena: Allocator, root_real: []const u8) Allocator
 /// Test-only: clears the record so one test's writes cannot leak into another's assertions. Never
 /// called outside a test.
 pub fn resetConfigFilesRecordForTest(io: Io) void {
-    const gpa = std.heap.page_allocator;
+    const gpa = record_gpa;
     config_files_mutex.lockUncancelable(io);
     defer config_files_mutex.unlock(io);
     var it = config_files_by_root.iterator();

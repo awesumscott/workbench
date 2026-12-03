@@ -27,6 +27,10 @@
     its site: the pidfd-based `waitDeadline` (a cancelled `child.wait` still nulls `child.id` unreaped),
     the procfs read guard (`readFileAlloc` still reads 0 bytes of `/proc/self/stat`),
     `PIDFD_SIGNAL_PROCESS_GROUP` (still absent from `std.os.linux`) and the `kernel32` externs.
+  - *Adopted* (owner rulings): `config.zig`'s server-wide config-file record allocates from
+    `std.heap.smp_allocator`, not `page_allocator`, which spent an mmap'd page per small string
+    (`01M8X1VZCM`). Not adopted: `zig build -fincremental --watch` as the documented dev loop, since a
+    resident watch build breaks the shared host's one-build-at-a-time rule (`01M8X1VZD`).
   - *Verified on 0.17.1:* `zig build` and `zig build test` (503/503) in debug and `-Doptimize=safe`;
     `zig build check`; `zig build test-platform -Dtarget=x86_64-windows-gnu` (9/9, run through WSL
     interop); the cross-built `.exe`s import every declared `kernel32` function from `KERNEL32.dll`.
