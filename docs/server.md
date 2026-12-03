@@ -528,7 +528,7 @@ push, history rewriting) is not refused per call; it has no tool.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `process_list` | filters: `name` (exact), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
+| `process_list` | filters: `name` (exact; ASCII-case-insensitive on Windows, as `process_kill` matches), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
 | `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
 | `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
 | `disk_usage` | `path`, `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |

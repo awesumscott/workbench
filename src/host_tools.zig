@@ -125,7 +125,7 @@ pub fn processList(gpa: Allocator, io: Io, arena: Allocator, args: ProcessListAr
 
     var out: std.ArrayList(ProcessEntry) = .empty;
     for (procs) |p| {
-        if (args.name) |n| if (!std.mem.eql(u8, p.name(), n)) continue;
+        if (args.name) |n| if (!platform.processNameEql(p.name(), n)) continue;
         if (args.argv_contains) |needle| {
             var found = false;
             for (p.argv) |a| {
@@ -584,6 +584,27 @@ test "processList: name filter finds our spawned child and excludes an unrelated
 
     const none = try processList(gpa, io, arena, .{ .name = "definitely-not-a-real-binary-name" });
     for (none) |p| try testing.expect(p.pid != pid);
+}
+
+test "processList: the name filter matches as process_kill does (case-insensitive on Windows, exact on Linux)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(1) });
+    defer _ = child.kill(io);
+    const pid = platform.childPid(child.id.?);
+
+    const recased = try arena.dupe(u8, ts.sleep_name);
+    for (recased) |*c| c.* = if (std.ascii.isUpper(c.*)) std.ascii.toLower(c.*) else std.ascii.toUpper(c.*);
+    const found = try processList(gpa, io, arena, .{ .name = recased });
+    var seen = false;
+    for (found) |p| if (p.pid == pid) {
+        seen = true;
+    };
+    try testing.expectEqual(ts.is_windows, seen);
 }
 
 test "processList: argv_contains and ppid/descendants_of filters" {
