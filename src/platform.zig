@@ -393,6 +393,11 @@ fn tmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) ![]u8
     return Io.Dir.path.join(gpa, &.{ root, name });
 }
 
+test {
+    // The Windows implementation's own tests (its job registry is private to it).
+    if (builtin.target.os.tag == .windows) _ = @import("platform_windows.zig");
+}
+
 test "rename: noreplace refuses an existing target and changes nothing; without it the target is replaced" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -828,4 +833,50 @@ test "Watcher: a watch reports a created entry through its waitable handle, a se
     try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
     try wdir.dir.writeFile(io, .{ .sub_path = "y.txt", .data = "2" });
     try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+}
+
+test "Watcher: stopping or widening one watch while another watch's completion has already set the shared event leaves both working" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var wdir = try WatchDir.init(gpa, io);
+    defer wdir.deinit(gpa, io);
+    try wdir.dir.createDirPath(io, "sub");
+    const a = try Io.Dir.path.join(gpa, &.{ wdir.root, "a.txt" });
+    defer gpa.free(a);
+    const b = try Io.Dir.path.join(gpa, &.{ wdir.root, "sub", "b.txt" });
+    defer gpa.free(b);
+
+    var w: Watcher = .{};
+    defer w.deinit();
+    const wa = w.add(gpa, a, .appears);
+    const wb = w.add(gpa, b, .appears);
+    try testing.expect(wa >= 0 and wb >= 0 and wa != wb);
+    const h = w.handle() orelse return error.TestUnexpectedResult;
+
+    // B fires: the shared event is now set, which is what made the old stop() return before A's
+    // cancelled request had completed.
+    try wdir.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "1" });
+    var hs = [1]Handle{h};
+    var ready = [1]bool{true};
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+
+    // Widening A's filter stops and re-arms A while the event is set and B's completion is undrained.
+    try testing.expectEqual(wa, w.add(gpa, a, .content));
+
+    var fired: std.ArrayList(i32) = .empty;
+    defer fired.deinit(gpa);
+    w.drain(&fired, gpa);
+    try testing.expect(std.mem.indexOfScalar(i32, fired.items, wb) != null);
+    try testing.expect(std.mem.indexOfScalar(i32, fired.items, wa) == null);
+
+    // A, re-armed with the wider filter, still reports; B was re-armed by the drain and reports again.
+    fired.clearRetainingCapacity();
+    try wdir.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "1" });
+    try wdir.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "22" });
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+    try Io.sleep(io, .fromMilliseconds(100), .awake);
+    w.drain(&fired, gpa);
+    try testing.expect(std.mem.indexOfScalar(i32, fired.items, wa) != null);
+    // Leave with the event set and both requests pending: deinit must wait for both completions.
+    try wdir.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "333" });
 }
