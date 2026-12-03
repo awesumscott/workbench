@@ -373,9 +373,11 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     // The procfs-read guard (Enix 01M2K666T): a test that walks `src/` and fails on a stat-sized
     // whole-file read of a `/proc` path, which procfs's st_size 0 turns into an empty slice. Enix
     // guards its own tree with `scripts/procfs-read-guard.py`; workbench has no scripts tree, so the
-    // same scan runs here. `src_dir` is absolute, so the population never depends on the run's cwd;
-    // `addOptionPathDirectory` also makes the test depend on `src/`'s contents, so an edit anywhere
-    // under `src/` reruns the scan rather than replaying a cached pass.
+    // same scan runs here. `addOptionPathDirectory` renders `src_dir` relative to the maker's cwd
+    // ("src" when `zig build` runs in the build root, absolute from anywhere else -- measured on
+    // 0.17.1), and the test inherits that cwd, so the population is the same from any directory. It
+    // also makes the test depend on `src/`'s contents, so an edit anywhere under `src/` reruns the
+    // scan rather than replaying a cached pass.
     const procfs_guard_opts = b.addOptions();
     procfs_guard_opts.addOptionPathDirectory("src_dir", b.path("src"));
     const procfs_guard = b.createModule(.{
