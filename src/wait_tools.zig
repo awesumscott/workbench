@@ -760,12 +760,12 @@ test "wait: process_exits returns satisfied when the process exits before the bo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = ts.brief_argv });
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(1) }); // long enough that a loaded host still starts the wait first
     const pid = platform.childPid(child.id.?);
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .process_exits = .{ .pid = pid } },
-        .timeout_s = 1.5,
+        .timeout_s = 5.0,
     }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
@@ -941,15 +941,16 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    // A watchable directory: `mode` names the path that woke the call, and a member whose file
+    // cannot be watched (a `\\wsl.localhost` tmpDir) puts the call on the poll tick, where an exit
+    // noticed during a tick's evaluation is legitimately reported "poll".
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "log.txt" });
     defer gpa.free(file_path);
 
-    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(1) }); // exits within the bound, never writes PASS; long enough that the wait starts first
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(2) }); // exits within the bound, never writes PASS; long enough that a loaded host starts the wait first
     const pid = platform.childPid(child.id.?);
 
     const result = try wait(gpa, io, arena, .{
