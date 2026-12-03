@@ -165,21 +165,51 @@ pub fn githeadSha(names: []const []const u8) ?[]const u8 {
 /// reached by design (docs/server.md "Platforms").
 pub const linux_layer_file = "src/platform_linux.zig";
 
+/// How much of a file an allowlist entry exempts.
+pub const ReachScope = enum {
+    /// Every line.
+    whole_file,
+    /// Only the lines from the file's first top-level `test` on: its test section, including the helpers
+    /// the tests use. Production code above it still may not name `std.os.linux`.
+    from_first_test,
+};
+
 /// Files other than the layer that may name `std.os.linux`, each with the reason. Every entry is a
 /// debt or a fixture, never a convenience: a new tool-module use is moved behind `platform`, not added
 /// here.
-pub const linux_reach_allowlist = [_]struct { path: []const u8, reason: []const u8 }{
+pub const linux_reach_allowlist = [_]struct { path: []const u8, scope: ReachScope, reason: []const u8 }{
     .{
         .path = "src/proc.zig",
-        .reason = "its `linux` alias is used only by the host tests of the Linux implementation (pidfd, waitid, " ++
-            "signal and pipe tests), which skip on Windows",
+        .scope = .from_first_test,
+        .reason = "its test section's `linux` alias is used only by the host tests of the Linux implementation " ++
+            "(pidfd, waitid, signal and pipe tests), which skip on Windows",
     },
 };
 
-/// Whether `path` (relative to the repository root, `/`-separated) may name `std.os.linux`.
-pub fn linuxReachAllowed(path: []const u8) bool {
+/// The 1-based line of the first top-level `test` in `source` (a line that starts, at column 0, with
+/// `test` and a space or a quote), or null when there is none. A multi-line string line starts with
+/// `\\` after its indent, so it can never be mistaken for one.
+pub fn firstTestLine(source: []const u8) ?usize {
+    var it = std.mem.splitScalar(u8, source, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        n += 1;
+        if (std.mem.startsWith(u8, line, "test ") or std.mem.startsWith(u8, line, "test\"")) return n;
+    }
+    return null;
+}
+
+/// Whether line `line` of `source`, the file at `path` (relative to the repository root, `/`-separated),
+/// may name `std.os.linux`.
+pub fn linuxReachAllowed(path: []const u8, source: []const u8, line: usize) bool {
     if (std.mem.eql(u8, path, linux_layer_file)) return true;
-    for (linux_reach_allowlist) |a| if (std.mem.eql(u8, path, a.path)) return true;
+    for (linux_reach_allowlist) |a| {
+        if (!std.mem.eql(u8, path, a.path)) continue;
+        switch (a.scope) {
+            .whole_file => return true,
+            .from_first_test => return if (firstTestLine(source)) |t| line >= t else false,
+        }
+    }
     return false;
 }
 
@@ -279,11 +309,26 @@ test "findLinuxReach: std.os.linux, an os alias and a bare linux alias are found
     for (want, got) |w, g| try std.testing.expectEqual(w, g.line);
 }
 
-test "linuxReachAllowed: the layer and each listed file, nothing else" {
-    try std.testing.expect(linuxReachAllowed("src/platform_linux.zig"));
-    try std.testing.expect(linuxReachAllowed("src/proc.zig"));
-    try std.testing.expect(!linuxReachAllowed("src/workbench_main.zig"));
-    try std.testing.expect(!linuxReachAllowed("src/platform.zig"));
+test "linuxReachAllowed: the layer everywhere, a listed file only in its allowed scope, nothing else" {
+    const src =
+        \\const linux = std.os.linux;
+        \\fn prod() void { _ = linux.getpid(); }
+        \\
+        \\test "t" {
+        \\    _ = linux.getpid();
+        \\}
+        \\
+    ;
+    try std.testing.expectEqual(@as(?usize, 4), firstTestLine(src));
+    try std.testing.expect(firstTestLine("const a = 1;\n") == null);
+    try std.testing.expect(linuxReachAllowed("src/platform_linux.zig", src, 1));
+    // proc.zig: its test section only; the alias and a production call above the first test are not.
+    try std.testing.expect(!linuxReachAllowed("src/proc.zig", src, 1));
+    try std.testing.expect(!linuxReachAllowed("src/proc.zig", src, 2));
+    try std.testing.expect(linuxReachAllowed("src/proc.zig", src, 5));
+    try std.testing.expect(!linuxReachAllowed("src/proc.zig", "const a = 1;\n", 1));
+    try std.testing.expect(!linuxReachAllowed("src/workbench_main.zig", src, 5));
+    try std.testing.expect(!linuxReachAllowed("src/platform.zig", src, 5));
     for (linux_reach_allowlist) |a| try std.testing.expect(a.reason.len > 20);
 }
 

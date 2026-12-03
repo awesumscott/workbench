@@ -32,7 +32,6 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux; // the host tests of the Linux implementation only
 const builtin = @import("builtin");
 const platform = @import("platform");
 
@@ -1221,6 +1220,7 @@ test "killPidChecked: refuses pid 1 and a start_time mismatch; a correct call si
 }
 
 test "killPidChecked: a process that has already exited (an unreaped zombie) is refused as gone, never reported signalled (A19)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: needs an unreaped zombie (Windows has none: a process is gone the moment it
     // exits) and a pidfd.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -1242,6 +1242,7 @@ test "killPidChecked: a process that has already exited (an unreaped zombie) is 
 }
 
 test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped process) and null for a delivered one (A19)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: needs pidfd_send_signal's ESRCH on a reaped task and a raw pidfd.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1267,6 +1268,7 @@ test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped proc
 /// (measured 2026-09-15, Enix 01M2K803M: 23 of 400 runs under a parallel `zig build test`, every one
 /// reaped as CLD_KILLED by signal 15). Once stopped, a SIGTERM stays pending until SIGCONT.
 fn waitUntilStopped(pid: Pid) !void {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     while (true) {
         var info = std.mem.zeroes(linux.siginfo_t);
         const rc = linux.waitid(.PID, pid, &info, linux.W.STOPPED | linux.W.NOWAIT, null);
@@ -1369,6 +1371,7 @@ fn eintrHandler(_: std.posix.SIG) callconv(.c) void {
 }
 
 test "pollDeadline: an EINTR re-polls with the REMAINING time, never restarting the full timeout" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: needs poll(2) interrupted by a signal (EINTR) and a pipe fd; the Windows wait
     // is WaitForMultipleObjects.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -1713,6 +1716,7 @@ test "listProcesses: an allocation failure inside a per-pid read propagates, whe
 }
 
 test "identity/statFields/openCheckedPidfd: an allocator failure is an error, never the null that reads as 'no such process' (Enix 01M2KRTY7)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: asserts on the Linux /proc reads and a raw pidfd.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The `?`-returning readers are where the ripple lands, and they had the same defect in a form
