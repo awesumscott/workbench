@@ -756,29 +756,176 @@ pub fn crossingEnv(gpa: Allocator, keys: []const []const u8) !?[]u8 {
 
 // ── file watching ────────────────────────────────────────────────────────────────────────────────
 
-/// There is no watcher: every `add` is refused, which sends the condition to the caller's
-/// fixed-interval poll -- the same path a Linux condition takes when inotify is unavailable.
-pub const Watcher = struct {
-    pub fn deinit(self: *Watcher) void {
-        _ = self;
+const FILE_LIST_DIRECTORY: DWORD = 0x0001;
+const FILE_SHARE_ALL: DWORD = 0x7; // read | write | delete: watching never blocks anyone else
+const OPEN_EXISTING: DWORD = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+const FILE_FLAG_OVERLAPPED: DWORD = 0x40000000;
+const FILE_NOTIFY_CHANGE_FILE_NAME: DWORD = 0x1;
+const FILE_NOTIFY_CHANGE_DIR_NAME: DWORD = 0x2;
+const FILE_NOTIFY_CHANGE_SIZE: DWORD = 0x8;
+const FILE_NOTIFY_CHANGE_LAST_WRITE: DWORD = 0x10;
+const ERROR_IO_INCOMPLETE: DWORD = 996;
+
+const Overlapped = extern struct {
+    Internal: usize = 0,
+    InternalHigh: usize = 0,
+    Offset: DWORD = 0,
+    OffsetHigh: DWORD = 0,
+    hEvent: ?Handle = null,
+};
+
+extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: DWORD, share: DWORD, attrs: ?*anyopaque, disposition: DWORD, flags: DWORD, template: ?Handle) callconv(.winapi) Handle;
+extern "kernel32" fn ReadDirectoryChangesW(dir: Handle, buf: *anyopaque, len: DWORD, subtree: BOOL, filter: DWORD, returned: ?*DWORD, ov: *Overlapped, completion: ?*anyopaque) callconv(.winapi) BOOL;
+extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: BOOL, initial: BOOL, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
+extern "kernel32" fn ResetEvent(h: Handle) callconv(.winapi) BOOL;
+extern "kernel32" fn CancelIoEx(h: Handle, ov: ?*Overlapped) callconv(.winapi) BOOL;
+extern "kernel32" fn GetOverlappedResult(h: Handle, ov: *Overlapped, transferred: *DWORD, wait: BOOL) callconv(.winapi) BOOL;
+
+const max_watches = 32;
+
+/// One watched directory: the handle, the pending `ReadDirectoryChangesW` and the buffer it writes
+/// into. Heap-allocated, never moved: the kernel holds the `Overlapped` and the buffer's addresses
+/// until the request completes or is cancelled.
+const Watch = struct {
+    dir: Handle,
+    ov: Overlapped,
+    filter: DWORD,
+    /// The request is outstanding. False after a failed re-arm or an error completion: the watch then
+    /// reports nothing more, as an inotify watch does once its directory is deleted.
+    armed: bool,
+    path: []u8,
+    buf: [2048]u8 align(4),
+
+    fn arm(self: *Watch, event: Handle) bool {
+        self.ov = .{ .hEvent = event };
+        self.armed = ReadDirectoryChangesW(self.dir, &self.buf, self.buf.len, 0, self.filter, null, &self.ov, null) != 0;
+        return self.armed;
     }
 
+    /// Cancels the outstanding request and waits for the kernel to let go of `ov` and `buf`.
+    fn stop(self: *Watch) void {
+        if (!self.armed) return;
+        _ = CancelIoEx(self.dir, &self.ov);
+        var n: DWORD = 0;
+        _ = GetOverlappedResult(self.dir, &self.ov, &n, 1);
+        self.armed = false;
+    }
+};
+
+/// The ONE watcher a `wait` call uses for all of its file conditions: a `ReadDirectoryChangesW` per
+/// watched directory, all completing into one manual-reset event that `handle()` returns, so
+/// `waitHandles` waits on the watcher exactly as it waits on the Linux inotify fd.
+///
+/// Semantics match the Linux `Watcher`: `add` watches `path`'s PARENT directory (so a file that does
+/// not exist yet can wake the wait), two conditions in one directory share one watch (the same
+/// descriptor comes back, with the wider filter), the instance is created lazily on the first watch,
+/// and `drain` reports each changed directory's descriptor without inspecting names -- the caller
+/// re-verifies real state after every drain. Two Windows differences, both safe under that rule:
+/// `.appears` also wakes on a delete or rename-away (the filter cannot tell create from delete), and
+/// the directory is watched non-recursively.
+///
+/// A change between a request's completion and `drain` re-arming it is not queued by the kernel, so
+/// `drain` re-arms BEFORE the caller's re-check: anything lost in that gap predates the re-check and
+/// is seen by it. A kernel buffer overflow (a completion carrying zero bytes) is reported like any
+/// change. `add` refuses (-1), and the condition polls, for a directory that cannot be opened, past
+/// `max_watches` directories, and for a directory on a filesystem that carries no change notification:
+/// a `\\wsl.localhost\...` share answers `ReadDirectoryChangesW` with `ERROR_INVALID_FUNCTION`, the
+/// Windows twin of the Linux refusal of a `/mnt/` path.
+pub const Watcher = struct {
+    event: ?Handle = null,
+    init_failed: bool = false,
+    gpa: ?Allocator = null,
+    watches: [max_watches]?*Watch = @splat(null),
+
+    pub fn deinit(self: *Watcher) void {
+        const gpa = self.gpa orelse return;
+        for (&self.watches) |*slot| if (slot.*) |w| {
+            w.stop();
+            _ = CloseHandle(w.dir);
+            gpa.free(w.path);
+            gpa.destroy(w);
+            slot.* = null;
+        };
+        if (self.event) |e| _ = CloseHandle(e);
+        self.event = null;
+    }
+
+    /// The event to wait on, or null while no watch has been added.
     pub fn handle(self: *const Watcher) ?Handle {
-        _ = self;
-        return null;
+        return self.event;
     }
 
     pub fn add(self: *Watcher, gpa: Allocator, path: []const u8, kind: P.WatchKind) i32 {
-        _ = self;
-        _ = gpa;
-        _ = path;
-        _ = kind;
-        return -1;
+        const dir = Io.Dir.path.dirnameWindows(path) orelse return -1;
+        const filter: DWORD = switch (kind) {
+            .appears => FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+            .content => FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+        };
+        if (self.event == null) {
+            if (self.init_failed) return -1;
+            self.event = CreateEventW(null, 1, 0, null) orelse {
+                self.init_failed = true;
+                return -1;
+            };
+            self.gpa = gpa;
+        }
+        const event = self.event.?;
+
+        var free_slot: ?usize = null;
+        for (self.watches, 0..) |slot, i| {
+            const w = slot orelse {
+                if (free_slot == null) free_slot = i;
+                continue;
+            };
+            if (!std.ascii.eqlIgnoreCase(w.path, dir)) continue;
+            if (w.filter | filter == w.filter) return @intCast(i);
+            w.stop();
+            w.filter |= filter;
+            return if (w.arm(event)) @intCast(i) else -1;
+        }
+        const idx = free_slot orelse return -1;
+
+        const wide = std.unicode.utf8ToUtf16LeAllocZ(gpa, dir) catch return -1;
+        defer gpa.free(wide);
+        const dh = CreateFileW(wide.ptr, FILE_LIST_DIRECTORY, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, null);
+        if (isInvalid(dh)) return -1;
+        const w = gpa.create(Watch) catch {
+            _ = CloseHandle(dh);
+            return -1;
+        };
+        w.* = .{ .dir = dh, .ov = .{}, .filter = filter, .armed = false, .path = gpa.dupe(u8, dir) catch {
+            _ = CloseHandle(dh);
+            gpa.destroy(w);
+            return -1;
+        }, .buf = undefined };
+        if (!w.arm(event)) {
+            _ = CloseHandle(dh);
+            gpa.free(w.path);
+            gpa.destroy(w);
+            return -1;
+        }
+        self.watches[idx] = w;
+        return @intCast(idx);
     }
 
+    /// Clears the event, then reports and re-arms every directory whose request has completed.
     pub fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) void {
-        _ = self;
-        _ = fired;
-        _ = gpa;
+        const event = self.event orelse return;
+        // Reset BEFORE looking: a completion after the reset re-signals the event, so none is lost.
+        _ = ResetEvent(event);
+        for (self.watches, 0..) |slot, i| {
+            const w = slot orelse continue;
+            if (!w.armed) continue;
+            var n: DWORD = 0;
+            if (GetOverlappedResult(w.dir, &w.ov, &n, 0) == 0) {
+                if (GetLastError() == ERROR_IO_INCOMPLETE) continue; // nothing yet
+                w.armed = false; // the request failed (the directory is gone): report it once, then stop
+                fired.append(gpa, @intCast(i)) catch {};
+                continue;
+            }
+            fired.append(gpa, @intCast(i)) catch {};
+            _ = w.arm(event);
+        }
     }
 };

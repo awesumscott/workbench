@@ -356,8 +356,8 @@ pub const translateWindowsPath = impl.translateWindowsPath;
 /// null where no such variable exists (a native Windows host passes the environment directly).
 pub const crossingEnv = impl.crossingEnv;
 
-/// A file-change watcher (inotify on Linux; Windows has none, so every watch is refused and the
-/// caller falls back to its fixed-interval poll).
+/// A file-change watcher (inotify on Linux, `ReadDirectoryChangesW` on Windows). `add` returns -1 for
+/// a watch that cannot be had, and that condition falls back to the caller's fixed-interval poll.
 pub const Watcher = impl.Watcher;
 pub const WatchKind = enum { appears, content };
 
@@ -618,32 +618,96 @@ test "openHandle: a pid that names nothing is NoSuchProcess; pid 0 is InvalidPid
     } else |e| try testing.expect(e == error.InvalidPid or e == error.NoSuchProcess);
 }
 
-test "Watcher: a watch on a real directory reports a created entry; where there is no watcher, every watch is refused" {
+fn dupeRealPath(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
+    const z = try dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(z);
+    return gpa.dupe(u8, z);
+}
+
+/// A scratch directory a `Watcher` can watch. Windows: under `%TEMP%` (a local disk), because the
+/// test tree may sit on a `\\wsl.localhost` share, which carries no change notification and is refused
+/// by design. Elsewhere: `testing.tmpDir`.
+const WatchDir = struct {
+    dir: Io.Dir,
+    root: []u8,
+    base: ?Io.Dir = null,
+    sub: []u8 = &.{},
+    tmp: ?testing.TmpDir = null,
+
+    fn init(gpa: Allocator, io: Io) !WatchDir {
+        if (builtin.target.os.tag != .windows) {
+            var t = testing.tmpDir(.{});
+            errdefer t.cleanup();
+            return .{ .dir = t.dir, .root = try dupeRealPath(gpa, io, t.dir), .tmp = t };
+        }
+        const blk = (try environBlock(gpa, io)) orelse return error.SkipZigTest;
+        defer gpa.free(blk.bytes);
+        var temp: ?[]const u8 = null;
+        var it = std.mem.splitScalar(u8, blk.bytes, 0);
+        while (it.next()) |entry| if (entry.len > 5 and std.ascii.eqlIgnoreCase(entry[0..5], "TEMP=")) {
+            temp = entry[5..];
+        };
+        var rnd: [6]u8 = undefined;
+        io.random(&rnd);
+        const sub = try std.fmt.allocPrint(gpa, "workbench-platform-test-{x}", .{rnd});
+        errdefer gpa.free(sub);
+        var base = try Io.Dir.openDirAbsolute(io, temp orelse return error.SkipZigTest, .{});
+        errdefer base.close(io);
+        const dir = try base.createDirPathOpen(io, sub, .{});
+        return .{ .dir = dir, .root = try Io.Dir.path.join(gpa, &.{ temp.?, sub }), .base = base, .sub = sub };
+    }
+
+    fn deinit(self: *WatchDir, gpa: Allocator, io: Io) void {
+        if (self.tmp) |*t| {
+            t.cleanup();
+        } else {
+            self.dir.close(io);
+            self.base.?.deleteTree(io, self.sub) catch {};
+            self.base.?.close(io);
+            gpa.free(self.sub);
+        }
+        gpa.free(self.root);
+    }
+};
+
+test "Watcher: a watch reports a created entry through its waitable handle, a second watch on the directory shares the descriptor, and a directory that does not exist is refused" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const target = try tmpPath(gpa, io, &tmp, "x.txt");
+    var wdir = try WatchDir.init(gpa, io);
+    defer wdir.deinit(gpa, io);
+    const target = try Io.Dir.path.join(gpa, &.{ wdir.root, "x.txt" });
     defer gpa.free(target);
+    const other = try Io.Dir.path.join(gpa, &.{ wdir.root, "y.txt" });
+    defer gpa.free(other);
+    const missing = try Io.Dir.path.join(gpa, &.{ wdir.root, "no-such-dir", "z.txt" });
+    defer gpa.free(missing);
 
     var w: Watcher = .{};
     defer w.deinit();
+    try testing.expect(w.handle() == null); // lazily created: no watch, no instance
+    try testing.expectEqual(@as(i32, -1), w.add(gpa, missing, .appears));
     const wd = w.add(gpa, target, .appears);
-    if (builtin.target.os.tag == .windows) {
-        try testing.expectEqual(@as(i32, -1), wd);
-        try testing.expect(w.handle() == null);
-        return;
-    }
     try testing.expect(wd >= 0);
-    try testing.expect(w.handle() != null);
+    try testing.expectEqual(wd, w.add(gpa, other, .content)); // same directory, one watch
+    const h = w.handle() orelse return error.TestUnexpectedResult;
 
     var fired: std.ArrayList(i32) = .empty;
     defer fired.deinit(gpa);
     w.drain(&fired, gpa);
     try testing.expectEqual(@as(usize, 0), fired.items.len); // nothing happened yet
+    var hs = [1]Handle{h};
+    var ready = [1]bool{true};
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
+    try testing.expect(!ready[0]);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
+    try wdir.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
     w.drain(&fired, gpa);
     try testing.expect(fired.items.len >= 1);
     try testing.expectEqual(wd, fired.items[0]);
+
+    // Drained and re-armed: the handle is quiet again, and the next change wakes it again.
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
+    try wdir.dir.writeFile(io, .{ .sub_path = "y.txt", .data = "2" });
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
 }
