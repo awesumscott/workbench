@@ -101,7 +101,9 @@ new ones.
   (`platform.hardLink`: `linkat`, or `CreateHardLinkW` on Windows) to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
   current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` of the
   binaries and another of their sidecars -- a filesystem without it refuses the swap and changes
-  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them, and
+  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them (the staged
+  file is opened read-only on Linux, where `fsync` needs no write access and a read-only or running file must still
+  sync; Windows opens it read-write because `FlushFileBuffers` refuses a read-only handle), and
   each sidecar is written by temp file and rename. A crash can leave a sidecar describing another
   binary, never a missing binary, and `server_info` reports that as a mismatch (below).
 - **The build id is the binary's SHA-256.** `server_info` exists to answer whether the running server is

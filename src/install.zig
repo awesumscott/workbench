@@ -184,9 +184,10 @@ pub fn hashOrNull(gpa: Allocator, io: Io, path: []const u8) ?[]const u8 {
 }
 
 fn syncPath(io: Io, path: []const u8) !void {
-    // Write access, though nothing is written: `FlushFileBuffers` on Windows refuses a handle opened
-    // read-only (AccessDenied), which failed every promote there; `fsync(2)` takes either.
-    var f = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    // Windows only: `FlushFileBuffers` refuses a handle opened read-only (AccessDenied), which failed
+    // every promote there. `fsync(2)` takes a read-only handle, and asking for write access on Linux
+    // would fail on a read-only staged file (EACCES) or a running binary (ETXTBSY) for nothing.
+    var f = try Io.Dir.cwd().openFile(io, path, .{ .mode = if (builtin.os.tag == .windows) .read_write else .read_only });
     defer f.close(io);
     try f.sync(io);
 }
@@ -689,6 +690,20 @@ test "promote: a crash after ANY step leaves a binary, and re-running completes 
             try testing.expect(info.source == null);
         }
     }
+}
+
+test "syncPath: a read-only staged file syncs on Linux (no write access is asked for)" {
+    // Windows asks for write access on purpose (`FlushFileBuffers` refuses a read-only handle), so a
+    // read-only file is the one case it cannot sync.
+    if (ts.is_windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "staged", .data = "NEW", .flags = .{ .permissions = Io.File.Permissions.default_file.setReadOnly(true) } });
+    const path = try tmp.dir.realPathFileAlloc(io, "staged", gpa);
+    defer gpa.free(path);
+    try syncPath(io, path);
 }
 
 test "promote: an uninterrupted install makes staging current and the old current prev, with no leftovers; a first install creates no prev" {
