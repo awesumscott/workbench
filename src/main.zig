@@ -177,7 +177,9 @@ pub fn main(init: std.process.Init) !void {
     defer err_out.flush() catch {};
 
     var argl: std.ArrayList([]const u8) = .empty;
-    var args_it = init.minimal.args.iterate();
+    // `iterateAllocator`, not `iterate`: the Windows command line must be decoded into a buffer.
+    var args_it = try init.minimal.args.iterateAllocator(init.arena.allocator());
+    defer args_it.deinit();
     while (args_it.next()) |a| try argl.append(gpa, a);
     const argv = argl.items;
 

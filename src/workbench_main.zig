@@ -72,7 +72,9 @@ pub fn main(init: std.process.Init) !void {
     // `arena` (never freed until process exit, per `std.process.Init`'s own doc comment) -- a
     // one-shot CLI's argv list has no reason to pay for `gpa`'s leak accounting.
     var argl: std.ArrayList([]const u8) = .empty;
-    var args_it = init.minimal.args.iterate();
+    // `iterateAllocator`, not `iterate`: the Windows command line must be decoded into a buffer.
+    var args_it = try init.minimal.args.iterateAllocator(arena);
+    defer args_it.deinit();
     while (args_it.next()) |a| try argl.append(arena, a);
     const argv = argl.items;
 

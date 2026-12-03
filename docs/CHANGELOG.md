@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-02
+
+- **`zig build windows-check` builds** (trk `01M8X2A4Y`). The 2026-11-16 Windows port landed unbuilt and
+  its cross-build had never passed: measured on Zig 0.16.0 at `c66153e`, every executable's `main` called
+  `std.process.Args.iterate`, a compile error on Windows (the command line must be decoded into an
+  allocated buffer, so `iterateAllocator`), and `exe_run`'s refusal switch named
+  `error.PathTranslationFailed`, which the Windows `translateWindowsPath` never declared. The four `main`s
+  now use `iterateAllocator` on their arena, and the Windows `translateWindowsPath` declares the same error
+  set as the Linux one (docs/server.md "Platforms": one interface). Cross-built only: no Windows host or Wine
+  has run the result.
+
 ## 2026-11-16
 
 - **workbench is a supported `x86_64-windows-gnu` target** (Scott, Enix decision `01M7BCVCC`; carrier

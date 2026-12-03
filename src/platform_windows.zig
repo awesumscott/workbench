@@ -555,8 +555,10 @@ pub fn memInfo(gpa: Allocator, io: Io) !P.Meminfo {
 
 // ── Windows-exe interop ──────────────────────────────────────────────────────────────────────────
 
-/// A native Windows host's paths are already Windows paths.
-pub fn translateWindowsPath(gpa: Allocator, io: Io, abs_path: []const u8) ![]u8 {
+/// A native Windows host's paths are already Windows paths. Never fails with
+/// `error.PathTranslationFailed`, but names it: the error set is part of the one interface
+/// (`platform.zig`), and `exe_run` handles that error by name on every platform.
+pub fn translateWindowsPath(gpa: Allocator, io: Io, abs_path: []const u8) (Allocator.Error || error{PathTranslationFailed})![]u8 {
     _ = io;
     return gpa.dupe(u8, abs_path);
 }
