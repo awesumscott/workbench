@@ -74,6 +74,16 @@ const ERROR_TOO_MANY_LINKS: DWORD = 1142;
 
 const FileTime = extern struct { low: DWORD, high: DWORD };
 
+/// `AFD_POLL_INFO` with one handle. `events`: RECEIVE, RECEIVE_EXPEDITED, DISCONNECT, ABORT, LOCAL_CLOSE,
+/// CONNECT_FAIL -- the last four make a read return (0 or an error) rather than wait.
+const AfdPollInfo = extern struct {
+    timeout: i64,
+    handle_count: u32,
+    exclusive: u32,
+    handle: extern struct { handle: Handle, events: u32, status: i32 },
+};
+const AFD_POLL_READABLE: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x100;
+
 const ProcessEntry = extern struct {
     dwSize: DWORD,
     cntUsage: DWORD,
@@ -730,10 +740,38 @@ pub fn ownGroupIs(pgid: Pid) bool {
 
 // ── sockets ──────────────────────────────────────────────────────────────────────────────────────
 
+/// std's `Socket.receiveTimeout` is a timed batch operation, and its Windows backend answers every
+/// timed `net_receive` with `ConcurrencyUnavailable` (Threaded.zig: "TODO integrate with overlapped
+/// I/O"): the read never starts, so a timed read through std never delivers. `SO_RCVTIMEO` is not
+/// involved, and neither are Winsock calls: std's socket is a bare `\Device\Afd` endpoint that
+/// `ws2_32` rejects (`WSAENOTSOCK`, measured). The bound is therefore the AFD poll std itself
+/// would issue, `IOCTL_AFD_POLL` with the kernel's own timeout, followed by a stream `net_read`
+/// that finds the data already there.
 pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) ?usize {
-    const msg = socket.receiveTimeout(io, buf, timeout) catch return null;
-    if (msg.data.len == 0) return null;
-    return msg.data.len;
+    const ms = P.timeoutMs(io, timeout.toDeadline(io));
+    const event = CreateEventW(null, 0, 0, null) orelse return null;
+    defer _ = CloseHandle(event);
+    var info = AfdPollInfo{
+        // Negative is relative, in 100 ns; the maximum is "never".
+        .timeout = if (ms < 0) std.math.maxInt(i64) else -@as(i64, ms) * 10_000,
+        .handle_count = 1,
+        .exclusive = 0,
+        .handle = .{ .handle = socket.handle, .events = AFD_POLL_READABLE, .status = 0 },
+    };
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    const rc = windows.ntdll.NtDeviceIoControlFile(socket.handle, event, null, null, &iosb, windows.IOCTL.AFD.POLL, &info, @sizeOf(AfdPollInfo), &info, @sizeOf(AfdPollInfo));
+    if (rc == .PENDING) {
+        // The kernel completes the poll at its own timeout, so this wait is bounded by `ms`.
+        if (WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0) return null;
+    } else if (rc != .SUCCESS) return null;
+    if (iosb.u.Status != .SUCCESS or info.handle_count == 0 or info.handle.events == 0) return null;
+    // The data is already there, so this read returns at once. (`Socket.receive` is the datagram
+    // call and answers a stream socket `INVALID_PARAMETER`; `net_read` is the stream one.)
+    var bufs = [1][]u8{buf};
+    const res = io.operate(.{ .net_read = .{ .socket_handle = socket.handle, .data = &bufs } }) catch return null;
+    const got = res.net_read catch return null;
+    if (got.data_len == 0) return null;
+    return got.data_len;
 }
 
 // ── files ────────────────────────────────────────────────────────────────────────────────────────

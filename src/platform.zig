@@ -541,6 +541,34 @@ test "fileId: one file has one id; two files have two" {
     try testing.expect(fileId(s1) != fileId(s2));
 }
 
+test "socketReadTimeout: nothing to read times out, data arrives, a closed peer reads as null" {
+    const io = testing.io;
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    var client = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var peer = try server.accept(io);
+    var buf: [16]u8 = undefined;
+    const short: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } };
+    const long: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+    const t0 = Io.Timestamp.now(io, .awake);
+    try testing.expect(socketReadTimeout(io, &client.socket, &buf, short) == null);
+    const waited = t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(waited >= 100 and waited < 3000);
+
+    var wbuf: [16]u8 = undefined;
+    var w = peer.writer(io, &wbuf);
+    try w.interface.writeAll("hi");
+    try w.interface.flush();
+    const n = socketReadTimeout(io, &client.socket, &buf, long) orelse return error.NoData;
+    try testing.expectEqualStrings("hi", buf[0..n]);
+
+    peer.close(io);
+    try testing.expect(socketReadTimeout(io, &client.socket, &buf, long) == null);
+}
+
 test "process table: this process is listed with its stable start time; a pid that names nothing is absent" {
     const gpa = testing.allocator;
     const io = testing.io;
