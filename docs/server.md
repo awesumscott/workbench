@@ -273,7 +273,7 @@ group operations then reach the leader alone.
 sleeps alertably until some APC arrives before it cancels the pending pipe reads, and a read pending on a child that is
 still running completes only when the child writes or exits. A cancelled `exe_run` whose child had a quiet pipe (`ping`'s
 stderr) therefore waited out the child's whole life (29 s against `ping -n 30`). On a timeout, a cancel or a byte limit
-`runWindowsExe` now terminates the child first, which closes its pipe ends and completes the reads at once; the cancelled
+`runWindowsExe` now kills the child's group first (`settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows) and only then reaps it, which closes its pipe ends and completes the reads at once, and never signals a group id whose leader is already reaped; the cancelled
 call returns within the first 100 ms tick. The same rule holds for every bounded child whose output is read through a
 `MultiReader` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`): on an early stop `proc.settleReads`
 ends the child's whole group and cancels the pending reads BEFORE the output slices are taken, because the kernel owns a

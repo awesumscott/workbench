@@ -760,6 +760,10 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
+        // Linux: the child leads its own group, so the group kill below reaches a descendant that
+        // holds the pipes and can never name a stranger's group. Windows: null (the Job Object is
+        // formed by `childPid`).
+        .pgid = platform.own_group,
     });
     defer child.kill(io); // safe as a bare defer in every path below: a no-op once already reaped
     // Right after the spawn (on Windows this forms the group a descendant is killed through).
@@ -827,18 +831,19 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         };
     }
 
-    // An early stop (timeout, cancel, byte limit) ends the child BEFORE `mr.deinit` runs. On Windows
-    // `Batch.cancel` (Threaded.zig `batchCancel`) first sleeps alertably until SOME APC arrives, and
-    // only then cancels the pending pipe reads; a read that is pending on a child still running
-    // completes only when the child writes or exits, so a quiet pipe (ping's stderr) held a cancelled
-    // call for the child's whole life (29 s against a 30-ping run). Terminating the child closes its
-    // pipe ends, which completes every pending read at once. A no-op once reaped, so the deferred
-    // `child.kill` above stays the cleanup for every other path.
+    // An early stop (timeout, cancel, byte limit) ends the child's whole group BEFORE `mr.deinit`
+    // runs. On Windows `Batch.cancel` (Threaded.zig `batchCancel`) first sleeps alertably until SOME
+    // APC arrives, and only then cancels the pending pipe reads; a read that is pending on a child
+    // still running completes only when the child writes or exits, so a quiet pipe (ping's stderr)
+    // held a cancelled call for the child's whole life (29 s against a 30-ping run). Killing the group
+    // (the leader alone when none could be formed) closes the pipe ends, which completes every
+    // pending read at once, and a descendant's too: and the reads are cancelled before `toOwnedSlice`
+    // frees the buffers they aim at (`settleReads`). The leader is still unreaped here, so on Linux
+    // `kill(-pgid)` names its group and no other; the `child.kill` after it only reaps. A no-op once
+    // reaped, so the deferred `child.kill` above stays the cleanup for every other path.
     if (timed_out or truncated or cancelled) {
-        child.kill(io);
-        // The child's own death closes ITS pipe ends, not a descendant's: the group goes too, and the
-        // reads are cancelled, before `toOwnedSlice` frees the buffers they aim at (`settleReads`).
         settleReads(io, &mr, pgid, .kill);
+        child.kill(io);
     }
 
     // Review finding 8 (RISK): the OLD shape returned `stdout: &.{}, stderr: &.{}` on timeout (and
