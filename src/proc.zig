@@ -1732,9 +1732,8 @@ test "listProcesses: an allocation failure inside a per-pid read propagates, whe
     }
 }
 
-test "listProcesses (Windows): an allocation failure at any point of the table build, the PEB reads included, is OutOfMemory and leaks nothing" {
-    // POSIX-only counterpart: the `/proc` walk above. Here the table is one Toolhelp snapshot plus a
-    // `readPebStrings` per process (the argv split and the cwd copy allocate).
+test "readPebStrings (Windows): an allocation failure at any point of the PEB read is OutOfMemory and leaks nothing" {
+    // POSIX-only counterpart: the `/proc` walk above.
     if (!ts.is_windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1753,23 +1752,34 @@ test "listProcesses (Windows): an allocation failure at any point of the table b
         try testing.expect(found);
     }
 
-    // The first allocations of the walk are the first processes' names, image paths and PEB strings:
-    // each failure must surface as `OutOfMemory` (`testing.allocator` then proves nothing leaked on
-    // the way out), never a short table and never another error.
+    // The table walk allocates for hundreds of processes before (and between) the PEB reads, so a
+    // fail-index sweep of `listProcesses` never reaches them for a child of ours. Sweep the reader
+    // itself on our own child, whose PEB is readable: every index below the allocations it makes must
+    // surface as `OutOfMemory` (`testing.allocator` proves nothing leaked on the way out), until one
+    // index lets it succeed.
+    const pid = platform.childPid(child.id.?);
     var induced: usize = 0;
     var i: usize = 0;
-    while (i < 120) : (i += 1) {
+    while (true) : (i += 1) {
         var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = i });
-        if (listProcesses(failing.allocator(), io)) |procs| {
-            freeProcesses(failing.allocator(), procs);
+        if (platform.impl.readPebStrings(failing.allocator(), pid)) |peb| {
+            defer {
+                for (peb.argv) |a| failing.allocator().free(a);
+                failing.allocator().free(peb.argv);
+                if (peb.cwd) |c| failing.allocator().free(c);
+            }
             try testing.expect(!failing.has_induced_failure);
+            try testing.expectEqual(@as(usize, 4), peb.argv.len); // the read really ran to the end
+            try testing.expect(peb.cwd != null);
+            break;
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             try testing.expect(failing.has_induced_failure);
             induced += 1;
         }
+        try testing.expect(i < 64); // far more than the reader allocates: it is not terminating
     }
-    try testing.expect(induced > 100);
+    try testing.expect(induced >= 3); // cwd string, command-line string, argv pieces at least
 }
 
 test "identity/statFields/openCheckedPidfd: an allocator failure is an error, never the null that reads as 'no such process' (Enix 01M2KRTY7)" {

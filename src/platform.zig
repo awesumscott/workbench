@@ -853,6 +853,9 @@ test "Watcher: stopping or widening one watch while another watch's completion h
     try testing.expect(wa >= 0 and wb >= 0 and wa != wb);
     const h = w.handle() orelse return error.TestUnexpectedResult;
 
+    // This is a smoke test of the path, not a reproduction: on a local NTFS volume a cancelled
+    // request completes synchronously, so it also passes on the pre-fix `stop()`. The race needs a
+    // redirector or network share, where the cancel completes asynchronously.
     // B fires: the shared event is now set, which is what made the old stop() return before A's
     // cancelled request had completed.
     try wdir.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "1" });
