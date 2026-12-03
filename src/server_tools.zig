@@ -221,6 +221,7 @@ pub const InstallResult = union(enum) {
     build_failed: install.BuildFailure,
     stage_failed: InstallFailure,
     selftest_failed: InstallFailure,
+    recovery_failed: InstallFailure,
     no_prev,
     exchange_unsupported,
     install_in_progress,
@@ -229,6 +230,7 @@ pub const InstallResult = union(enum) {
         return switch (outcome) {
             .stage_failed => |d| .{ .stage_failed = .{ .detail = d } },
             .selftest_failed => |d| .{ .selftest_failed = .{ .detail = d } },
+            .recovery_failed => |d| .{ .recovery_failed = .{ .detail = d } },
             inline else => |payload, tag| @unionInit(InstallResult, @tagName(tag), payload),
         };
     }
@@ -290,6 +292,7 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    platform.pinSelfImage(); // `main` does this first thing; a test binary has no main of its own
     const self_exe = try platform.selfExePath(arena, io);
     const self_id = try install.hashFile(io, self_exe);
 
