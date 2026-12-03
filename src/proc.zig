@@ -586,6 +586,9 @@ pub const WindowsRunResult = struct {
     /// The env var NAMES that crossed into the child (never values) -- `run.json`'s own choice,
     /// mirrored here for the same reason (`runs_record.RunRecord.env_names`'s doc comment).
     env_passed: [][]const u8,
+    /// The group the child led (`platform.childPid`), for `platform.groupMembers` after a timeout or
+    /// cancel.
+    group_leader: platform.Pid = 0,
 };
 
 /// The refusals `runWindowsExe` itself names (its full return type also carries whatever
@@ -604,10 +607,12 @@ pub const WindowsRunRefusal = error{
     /// An `env` key is empty, or contains `=`, `:`, `/` or a NUL byte (review finding 9: any of
     /// these corrupts the Linux `KEY=VALUE` line, the composed `WSLENV` key list, or both).
     EnvKeyInvalid,
-    /// Two `env` entries name the same key (review finding 9: the second silently wins in the
+    /// Two `env` entries name the same key, compared ASCII-case-insensitively (review finding 9: the second silently wins in the
     /// built map while `WSLENV` and `env_passed` would still list the key twice).
     EnvKeyDuplicate,
     PathTranslationFailed,
+    /// Native Windows: the user's default environment block could not be read.
+    UserEnvironmentUnavailable,
 };
 
 /// Resolves `path` (already checked absolute by the caller) to its real, symlink-free form, as a
@@ -700,7 +705,9 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         if (!validEnvKey(e.key)) return error.EnvKeyInvalid;
     }
     for (opts.env, 0..) |e, i| {
-        for (opts.env[0..i]) |prior| if (std.mem.eql(u8, prior.key, e.key)) return error.EnvKeyDuplicate;
+        // Case-insensitive on both hosts: natively Windows folds case (the child would see only the
+        // later one), and interop merges by its own rule, so neither spelling pair can mean two variables.
+        for (opts.env[0..i]) |prior| if (std.ascii.eqlIgnoreCase(prior.key, e.key)) return error.EnvKeyDuplicate;
     }
 
     var owned: std.ArrayList([]u8) = .empty;
@@ -731,10 +738,15 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
     // same WSL interop path: an EXPLICIT, EMPTY `environ_map` still launches the child successfully
     // ("newnuc\scott", matching every other variant tried) -- WSL interop needs no `WSL_INTEROP`,
     // `PATH`, or any other var present in the child's own environment to work, so "the environment
-    // is exactly `env`" needs no extra plumbing added on top: an empty `env` now means a genuinely
-    // empty child environment, not a full inherited one.
+    // is exactly `env`" needs no extra plumbing added on top: an empty `env` now means an empty
+    // CALLER contribution, not a full inherited one. (The child still starts from the user's default
+    // Windows environment -- see `seedUserEnvironment` below.)
     var env_map: std.process.Environ.Map = .init(gpa);
     defer env_map.deinit();
+    // The user's default Windows environment is the base on both hosts (WSL interop supplies it
+    // there, `CreateEnvironmentBlock` here); the server's own environment is never inherited, and
+    // the caller's `env` keys are layered on top, winning on a case-insensitive key match.
+    try platform.seedUserEnvironment(&env_map);
     for (opts.env) |e| {
         const val = if (e.is_path) blk: {
             const w = try translateWindowsPath(gpa, io, e.value);
@@ -892,6 +904,7 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .cancelled = cancelled,
         .truncated = truncated,
         .env_passed = try env_names.toOwnedSlice(gpa),
+        .group_leader = pgid,
     };
 }
 
@@ -2098,6 +2111,13 @@ test "runWindowsExe refuses two env entries naming the same key (review finding 
         .{ .key = "FOO", .value = "2" },
     } });
     try testing.expectError(error.EnvKeyDuplicate, res);
+
+    // The same key in another case is the same variable to Windows, so it is a duplicate too.
+    const cased = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{
+        .{ .key = "TMP", .value = "a" },
+        .{ .key = "tmp", .value = "b" },
+    } });
+    try testing.expectError(error.EnvKeyDuplicate, cased);
 }
 
 test "runWindowsExe refuses a relative exe outright (review finding 10's floor)" {
@@ -2259,6 +2279,85 @@ test "runWindowsExe runs a real Windows PE directly through WSL interop and capt
     try testing.expect(!res.timed_out);
     try testing.expect(res.term != null);
     try testing.expect(res.stdout.len > 0);
+}
+
+/// Whether `set`'s output has a line `KEY=value` (key case-insensitive, as on Windows).
+fn setOutputHas(out: []const u8, key: []const u8, value: ?[]const u8) bool {
+    var it = std.mem.tokenizeAny(u8, out, "\r\n");
+    while (it.next()) |line| {
+        if (line.len <= key.len or line[key.len] != '=') continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..key.len], key)) continue;
+        return if (value) |v| std.mem.eql(u8, line[key.len + 1 ..], v) else true;
+    }
+    return false;
+}
+
+extern "kernel32" fn SetEnvironmentVariableW(name: [*:0]const u16, value: ?[*:0]const u16) callconv(.winapi) i32;
+
+test "runWindowsExe: the child starts from the user's default Windows environment (SystemRoot present), a caller key overrides a default one, and the server's own variables never cross" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const cmd = ts.system32("cmd.exe");
+    Io.Dir.accessAbsolute(io, cmd, .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, cmd);
+    defer gpa.free(real);
+
+    // A server-only variable: set in THIS process before the spawn, never named in `env`.
+    const server_only = std.unicode.utf8ToUtf16LeStringLiteral("WORKBENCH_SERVER_ONLY_PROBE");
+    if (builtin.os.tag == .windows) {
+        try testing.expect(SetEnvironmentVariableW(server_only, std.unicode.utf8ToUtf16LeStringLiteral("leak")) != 0);
+    }
+    defer if (builtin.os.tag == .windows) {
+        _ = SetEnvironmentVariableW(server_only, null);
+    };
+
+    const args = [_]PathArg{ .{ .text = "/c" }, .{ .text = "set" } };
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
+
+    const plain = try runWindowsExe(gpa, io, .{ .exe = cmd, .allowlist = &.{real}, .args = &args, .timeout = timeout });
+    defer gpa.free(plain.stdout);
+    defer gpa.free(plain.stderr);
+    defer gpa.free(plain.env_passed);
+    try testing.expect(setOutputHas(plain.stdout, "SystemRoot", null));
+    // Windows only: a WSL host has no portable way to set a variable in this process, so the probe
+    // would not exist and the assertion would pass vacuously.
+    if (builtin.os.tag == .windows) try testing.expect(!setOutputHas(plain.stdout, "WORKBENCH_SERVER_ONLY_PROBE", null));
+    try testing.expectEqual(@as(usize, 0), plain.env_passed.len);
+
+    const over = try runWindowsExe(gpa, io, .{
+        .exe = cmd,
+        .allowlist = &.{real},
+        .args = &args,
+        .env = &.{.{ .key = "TMP", .value = "zzz" }},
+        .timeout = timeout,
+    });
+    defer gpa.free(over.stdout);
+    defer gpa.free(over.stderr);
+    defer gpa.free(over.env_passed);
+    try testing.expect(setOutputHas(over.stdout, "TMP", "zzz"));
+    try testing.expect(setOutputHas(over.stdout, "SystemRoot", null));
+    try testing.expectEqual(@as(usize, 1), over.env_passed.len);
+    try testing.expectEqualStrings("TMP", over.env_passed[0]);
+
+    // Natively the match is case-insensitive, as Windows' own: `Tmp` replaces `TMP`, never joins it.
+    if (builtin.os.tag != .windows) return;
+    const cased = try runWindowsExe(gpa, io, .{
+        .exe = cmd,
+        .allowlist = &.{real},
+        .args = &args,
+        .env = &.{.{ .key = "tMp", .value = "yyy" }},
+        .timeout = timeout,
+    });
+    defer gpa.free(cased.stdout);
+    defer gpa.free(cased.stderr);
+    defer gpa.free(cased.env_passed);
+    try testing.expect(setOutputHas(cased.stdout, "TMP", "yyy"));
+    var n: usize = 0;
+    var it = std.mem.tokenizeAny(u8, cased.stdout, "\r\n");
+    while (it.next()) |line| if (line.len > 3 and std.ascii.eqlIgnoreCase(line[0..4], "tmp=")) {
+        n += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), n);
 }
 
 test "runWindowsExe: a timeout is a REAL total bound, and output already read is never discarded (review finding 8)" {

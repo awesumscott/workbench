@@ -308,6 +308,31 @@ pub const selfExePath = impl.selfExePath;
 /// could not be read.
 pub const environBlock = impl.environBlock;
 
+/// Puts the user's default Windows environment into `map` before a caller's `env` is layered on top
+/// (native Windows: `CreateEnvironmentBlock`; a WSL host: nothing, interop supplies it).
+pub const seedUserEnvironment = impl.seedUserEnvironment;
+
+/// The names `homeDir` consults, in order (`HOME` on Linux; `HOME` then `USERPROFILE` on Windows).
+pub const home_env_vars = impl.home_env_vars;
+
+/// The user's home directory, resolved once from `env`: the first of `home_env_vars` that is set to
+/// an ABSOLUTE path (on Windows a drive-letter or UNC path: a rooted `/c/Users/u` has no drive). Null when none is -- unset, empty and relative values all count as unset, so a
+/// caller can never be handed a path it would have to resolve against the cwd. The result borrows
+/// from `env`.
+pub fn homeDir(env: *const std.process.Environ.Map) ?[]const u8 {
+    for (home_env_vars) |name| {
+        const v = env.get(name) orelse continue;
+        if (impl.isHomePath(v)) return v;
+    }
+    return null;
+}
+
+/// What a tool says when `homeDir` found nothing: names every variable that was consulted.
+pub const no_home_detail = switch (builtin.target.os.tag) {
+    .windows => "no absolute home directory: neither HOME nor USERPROFILE is set to an absolute path",
+    else => "no absolute home directory: HOME is not set to an absolute path",
+};
+
 // The process table.
 pub const identity = impl.identity;
 pub const statFields = impl.statFields;
@@ -334,6 +359,10 @@ pub const closeChildHandle = impl.closeChildHandle;
 /// SIGKILL to the whole group a spawned child leads (`own_group`), by its leader pid. Windows:
 /// `TerminateJobObject`.
 pub const killGroup = impl.killGroup;
+/// The pids alive in the group the leader `pgid` leads -- exactly the group's, never a same-named
+/// stranger's -- caller-owned. Null when the platform cannot list a group (Linux: the Windows job of
+/// an `exe_run` child is out of sight, so the caller falls back to `tasklist.exe` by image name).
+pub const groupMembers = impl.groupMembers;
 /// The polite stop for a leader's group: SIGTERM, then SIGCONT so a stopped member can act on it.
 /// Windows has no polite stop: the group is terminated.
 pub const terminateGroup = impl.terminateGroup;
@@ -517,6 +546,49 @@ test "fsStats / memInfo / uptimeSeconds / loadAverage: real values that agree wi
     }
 }
 
+test "homeDir: the first absolute variable wins; unset, empty and relative values are skipped" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    const abs_a = if (builtin.os.tag == .windows) "C:\\Users\\a" else "/home/a";
+    const abs_b = if (builtin.os.tag == .windows) "C:\\Users\\b" else "/home/b";
+
+    try std.testing.expect(homeDir(&env) == null);
+    try env.put("HOME", "");
+    try std.testing.expect(homeDir(&env) == null);
+    try env.put("HOME", "relative/home");
+    try std.testing.expect(homeDir(&env) == null);
+    try env.put("HOME", abs_a);
+    try std.testing.expectEqualStrings(abs_a, homeDir(&env).?);
+
+    if (builtin.os.tag == .windows) {
+        // USERPROFILE is the fallback, never an override of an absolute HOME.
+        try env.put("USERPROFILE", abs_b);
+        try std.testing.expectEqualStrings(abs_a, homeDir(&env).?);
+        // A rooted path with no drive (what a POSIX-flavoured shell exports) is not a home.
+        try env.put("HOME", "/c/Users/a");
+        try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
+        try env.put("HOME", "\\Users\\a");
+        try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
+        try env.put("HOME", "//server/share/a");
+        try std.testing.expectEqualStrings("//server/share/a", homeDir(&env).?);
+        // No share, or a device namespace: not a home.
+        try env.put("HOME", "\\\\server");
+        try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
+        try env.put("HOME", "\\\\?\\C:\\Users\\a");
+        try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
+        _ = env.swapRemove("HOME");
+        try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
+        try env.put("USERPROFILE", "Users\\b");
+        try std.testing.expect(homeDir(&env) == null);
+    } else {
+        // USERPROFILE means nothing on Linux.
+        _ = env.swapRemove("HOME");
+        try env.put("USERPROFILE", abs_b);
+        try std.testing.expect(homeDir(&env) == null);
+    }
+}
+
 test "environBlock: carries PATH as a NUL-separated KEY=VALUE entry and no entry without a key" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -689,6 +761,39 @@ test "process group: killing the leader's group reaches its grandchild and not a
     try testing.expect(groupAlive(by_pid));
     terminateGroup(by_pid);
     try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+}
+
+test "groupMembers: a group lists its own processes and not a same-image stranger; Linux says it cannot list" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    if (builtin.os.tag != .windows) {
+        try testing.expect((try groupMembers(gpa, 1)) == null);
+        return;
+    }
+    // Two children of the same image: only the first is formed into a job (`childPid`).
+    var stranger = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer stranger.kill(io);
+    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const pid = childPid(child.id.?);
+
+    // A pid that leads no job is "cannot say" (null), never an empty list.
+    try testing.expect((try groupMembers(gpa, 0x7ffffff0)) == null);
+
+    const live = (try groupMembers(gpa, pid)).?;
+    defer gpa.free(live);
+    // Exactly the group's one process: the stranger, same image, is alive and not in the list.
+    try testing.expectEqual(@as(usize, 1), live.len);
+    try testing.expectEqual(pid, live[0]);
+
+    killGroup(pid);
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const now = (try groupMembers(gpa, pid)).?;
+        defer gpa.free(now);
+        if (now.len == 0) break;
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    } else return error.TestUnexpectedResult;
 }
 
 test "process table: a child's argv and cwd are read from its own memory; a process that cannot be opened reads as empty and null" {

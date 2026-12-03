@@ -62,6 +62,7 @@ const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 const ERROR_FILE_NOT_FOUND: DWORD = 2;
 const ERROR_PATH_NOT_FOUND: DWORD = 3;
 const ERROR_ACCESS_DENIED: DWORD = 5;
+const ERROR_MORE_DATA: DWORD = 234;
 const ERROR_NOT_SAME_DEVICE: DWORD = 17;
 const ERROR_WRITE_PROTECT: DWORD = 19;
 const ERROR_INVALID_FUNCTION: DWORD = 1;
@@ -163,6 +164,31 @@ extern "kernel32" fn QueryInformationJobObject(job: Handle, class: c_int, info: 
 extern "kernel32" fn IsProcessInJob(process: Handle, job: ?Handle, result: *BOOL) callconv(.winapi) BOOL;
 
 // ── this process ─────────────────────────────────────────────────────────────────────────────────
+
+/// The variables that name the user's home directory, in the order they are tried: `HOME` when a
+/// POSIX-flavoured shell set it, else the native `USERPROFILE`.
+pub const home_env_vars = [_][]const u8{ "HOME", "USERPROFILE" };
+
+/// Whether `path` names a home directory on its own: `X:\...` or `X:/...`, or a `\\server\share`
+/// UNC path. A rooted path with no drive (`\Users\u`, or the `/c/Users/u` a POSIX-flavoured shell
+/// exports) is "absolute" to `std` but resolves against the current drive, so it is not.
+pub fn isHomePath(path: []const u8) bool {
+    const sep = struct {
+        fn is(c: u8) bool {
+            return c == '\\' or c == '/';
+        }
+    }.is;
+    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and sep(path[2])) return true;
+    // `\\server\share[\...]`: both parts named. `\\x` has no share, and `\\?\` / `\\.\` are device
+    // namespaces, not a home.
+    if (path.len < 5 or !sep(path[0]) or !sep(path[1])) return false;
+    const rest = path[2..];
+    var it = std.mem.tokenizeAny(u8, rest, "\\/");
+    const server = it.next() orelse return false;
+    const share = it.next() orelse return false;
+    if (std.mem.eql(u8, server, "?") or std.mem.eql(u8, server, ".")) return false;
+    return share.len > 0 and !sep(rest[0]);
+}
 
 pub fn selfPid() Pid {
     return @intCast(GetCurrentProcessId());
@@ -623,6 +649,36 @@ fn activeProcesses(job: Handle) ?DWORD {
     return info.ActiveProcesses;
 }
 
+const JobObjectBasicProcessIdList: c_int = 3;
+
+/// The pids in `job` right now (`JobObjectBasicProcessIdList`), caller-owned; null when the query
+/// fails, which is "cannot say", never "empty". The list is a header of two counts and then one
+/// pointer-sized id each. A buffer too small fails with `ERROR_MORE_DATA`, and one that succeeds can
+/// still hold fewer ids than were assigned (a process joined between sizing and reading), so either
+/// repeats the call with room for the larger count.
+fn jobProcessIds(gpa: Allocator, job: Handle) error{OutOfMemory}!?[]Pid {
+    const max_ids: usize = 1 << 20;
+    var cap: usize = 64;
+    while (true) {
+        const words = try gpa.alloc(usize, 1 + cap); // [assigned: DWORD, in_list: DWORD] is one word, then ids
+        defer gpa.free(words);
+        if (QueryInformationJobObject(job, JobObjectBasicProcessIdList, words.ptr, @intCast(words.len * @sizeOf(usize)), null) == 0) {
+            if (GetLastError() != ERROR_MORE_DATA or cap >= max_ids) return null;
+            cap *= 2;
+            continue;
+        }
+        const header: *const [2]DWORD = @ptrCast(words.ptr);
+        if (header[0] > header[1] and cap < max_ids) {
+            cap = @min(max_ids, @max(cap * 2, @as(usize, header[0]) + 16));
+            continue;
+        }
+        const n = @min(header[1], cap);
+        const out = try gpa.alloc(Pid, n);
+        for (out, words[1..][0..n]) |*o, w| o.* = @intCast(w);
+        return out;
+    }
+}
+
 fn processInJob(process: Handle, job: Handle) bool {
     var inside: BOOL = 0;
     return IsProcessInJob(process, job, &inside) != 0 and inside != 0;
@@ -759,6 +815,22 @@ fn jobHasProcesses(_: void, job: Handle) bool {
 
 fn selfInJob(_: void, job: Handle) bool {
     return processInJob(windows.GetCurrentProcess(), job);
+}
+
+/// The processes still alive in the group the leader `pgid` leads, and no others: a same-named process
+/// that was never in the job is not listed. A job that is seen and holds nothing is an empty list.
+/// Null means "cannot say" and the caller must not read it as empty: the query failed, or the leader
+/// leads no job (none could be formed, the name collided, or the emptied job was dropped from the
+/// registry by a later group's formation and the leader is reaped). Askable after the leader is
+/// reaped, like `groupAlive`.
+pub fn groupMembers(gpa: Allocator, pgid: Pid) error{OutOfMemory}!?[]Pid {
+    const Ctx = struct {
+        gpa: Allocator,
+        fn f(self: @This(), job: Handle) ?[]Pid {
+            return jobProcessIds(self.gpa, job) catch null;
+        }
+    };
+    return withJob(pgid, null, ?[]Pid, Ctx{ .gpa = gpa }, Ctx.f) orelse null;
 }
 
 /// Terminates every process in the group the leader `pgid` leads. The leader may already be reaped
@@ -954,6 +1026,29 @@ pub fn memInfo(gpa: Allocator, io: Io) !P.Meminfo {
 pub fn translateWindowsPath(gpa: Allocator, io: Io, abs_path: []const u8) (Allocator.Error || error{PathTranslationFailed})![]u8 {
     _ = io;
     return gpa.dupe(u8, abs_path);
+}
+
+extern "advapi32" fn OpenProcessToken(process: Handle, access: DWORD, token: *Handle) callconv(.winapi) BOOL;
+extern "userenv" fn CreateEnvironmentBlock(block: *?*anyopaque, token: ?Handle, inherit: BOOL) callconv(.winapi) BOOL;
+extern "userenv" fn DestroyEnvironmentBlock(block: *anyopaque) callconv(.winapi) BOOL;
+
+const TOKEN_QUERY: DWORD = 0x0008;
+const TOKEN_DUPLICATE: DWORD = 0x0002;
+
+/// Fills `map` with this user's DEFAULT environment block (`CreateEnvironmentBlock` for the process
+/// token, `bInherit` false): SystemRoot, windir, Path, TEMP, USERPROFILE, ... -- what a freshly
+/// logged-on user's program starts with, and what WSL interop supplies on a WSL host. NOT this
+/// process's own environment, which can carry a parent's tokens. Keys are matched case-insensitively
+/// by the map, so a caller's `put` afterwards overrides. A failure to read the block is an error:
+/// a child silently started without SystemRoot is the failure this exists to prevent.
+pub fn seedUserEnvironment(map: *std.process.Environ.Map) error{ OutOfMemory, UserEnvironmentUnavailable }!void {
+    var token: Handle = undefined;
+    if (OpenProcessToken(windows.GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token) == 0) return error.UserEnvironmentUnavailable;
+    defer _ = CloseHandle(token);
+    var block: ?*anyopaque = null;
+    if (CreateEnvironmentBlock(&block, token, 0) == 0 or block == null) return error.UserEnvironmentUnavailable;
+    defer _ = DestroyEnvironmentBlock(block.?);
+    try map.putWindowsBlock(.{ .ptr = @ptrCast(@alignCast(block.?)) });
 }
 
 /// A native Windows host passes the environment to its child directly; no variable carries it.

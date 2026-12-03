@@ -643,14 +643,30 @@ fn docFields(arena: Allocator, cell: []const u8) ![]const DocField {
     return out.toOwnedSlice(arena);
 }
 
+/// The lines of `md` under the heading line `heading` (compared whole, CR-tolerant: a Windows
+/// checkout with `core.autocrlf` ends every line `\r\n`), up to the next line that starts a heading.
+/// Null when no line is that heading. The returned span is a slice of `md`.
+fn docSection(md: []const u8, heading: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    var start: ?usize = null;
+    while (pos < md.len) {
+        const nl = std.mem.findScalarPos(u8, md, pos, '\n') orelse md.len;
+        const line = std.mem.trimEnd(u8, md[pos..nl], "\r");
+        if (start) |s| {
+            if (std.mem.startsWith(u8, line, "#")) return md[s..pos];
+        } else if (std.mem.eql(u8, line, heading)) start = @min(nl + 1, md.len);
+        pos = nl + 1;
+    }
+    return if (start) |s| md[s..] else null;
+}
+
 /// The table rows under `md`'s `#### edt` heading, up to the next heading.
 fn docEdtRows(arena: Allocator, md: []const u8) ![]const DocRow {
-    const heading = "\n#### edt\n";
-    const start = (std.mem.find(u8, md, heading) orelse return error.DocSectionMissing) + heading.len;
-    const end = std.mem.findPos(u8, md, start, "\n#") orelse md.len;
+    const section = docSection(md, "#### edt") orelse return error.DocSectionMissing;
     var rows: std.ArrayList(DocRow) = .empty;
-    var lines = std.mem.splitScalar(u8, md[start..end], '\n');
-    while (lines.next()) |line| {
+    var lines = std.mem.splitScalar(u8, section, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
         if (!std.mem.startsWith(u8, line, "| `")) continue;
         const cells = try docCells(arena, line);
         if (cells.len < 2) return error.DocRowMalformed;
@@ -705,6 +721,23 @@ fn checkDocParity(arena: Allocator, md: []const u8) !void {
             if (!listed) return docMismatch("{s}: takes {s}, which the doc does not list", .{ p.tool, f_name });
         }
     }
+}
+
+test "edt_tools: the doc parity parser reads a CRLF checkout of docs/server.md the same as an LF one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const crlf = try std.mem.replaceOwned(u8, arena, server_md, "\n", "\r\n");
+    try testing.expect(std.mem.find(u8, crlf, "\r\n#### edt\r\n") != null);
+    try checkDocParity(arena, crlf);
+    const lf_rows = try docEdtRows(arena, server_md);
+    const crlf_rows = try docEdtRows(arena, crlf);
+    try testing.expectEqual(lf_rows.len, crlf_rows.len);
+    for (lf_rows, crlf_rows) |a, b| {
+        try testing.expectEqual(a.tools.len, b.tools.len);
+        try testing.expectEqual(a.fields.len, b.fields.len);
+    }
+    try testing.expectError(error.DocSectionMissing, docEdtRows(arena, "# x\r\n#### edtx\r\n"));
 }
 
 test "edt_tools: docs/server.md's edt table lists exactly each tool's inputs, with matching requiredness (01M2JS5XC)" {

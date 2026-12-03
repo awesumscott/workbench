@@ -47,7 +47,12 @@
 //! cover (a Windows process that has already spawned a detached child of ITS OWN by the time it is
 //! killed).
 //!
-//! **Those pids are matched by image name, so they are candidates, not an identity** (wave-2 review
+//! **On native Windows the list is exact**: the child leads a Job Object (`platform_windows.zig`), so
+//! `platform.groupMembers` lists the job's own live processes and an unrelated process of the same
+//! image is never reported, nor does a settle check wait on one. The rest of this comment is the WSL
+//! host, which cannot see a Windows job.
+//!
+//! **On a WSL host those pids are matched by image name, so they are candidates, not an identity** (wave-2 review
 //! A28). WSL interop exposes no Windows pid for the process it launched, and `tasklist.exe` filters
 //! by image name only, so any same-named Windows process -- a sibling lane's `enixnet.exe`, another
 //! agent's `PING.EXE` -- matches too. The field is therefore a LIST of every same-named process still
@@ -64,12 +69,14 @@ const Value = std.json.Value;
 const mcp = @import("mcp");
 const proc = @import("proc");
 const config = @import("config");
+const platform = @import("platform");
 
-/// The caller's `$HOME`, absolute -- the same seam `scratch_tools.zig`'s own `home_dir` is
-/// (`workbench_main.zig`'s `main` sets it once from the real environment; every test here instead
+/// The caller's home directory, absolute -- the same seam `scratch_tools.zig`'s own `home_dir` is
+/// (`workbench_main.zig`'s `main` sets it once from `platform.homeDir`; every test here instead
 /// points it at a `testing.tmpDir` fixture, so no test run ever resolves against the real
-/// `~/.config/workbench/config.json`).
-pub var home_dir: []const u8 = "";
+/// `~/.config/workbench/config.json`). Null when the environment names none: `exe_run` then refuses,
+/// since the allowlist's host half cannot be located.
+pub var home_dir: ?[]const u8 = null;
 
 /// `docs/server.md`: "every `timeout_s` is required, and is capped at 900 s, the measured
 /// survivable stdio call (01M2GTT47)".
@@ -218,7 +225,7 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
     return .{ .ok = .{ .exe = a.exe, .args = args, .cwd = a.cwd, .env = env, .timeout_s = a.timeout_s, .stdout_max_bytes = a.stdout_max_bytes } };
 }
 
-// ---- still_running_windows_pids (tasklist.exe, argv, never a shell) ------------------------------
+// ---- still_running_windows_pids (the run's own job natively; tasklist.exe on a WSL host) ----------
 
 /// The whole settle window's budget: every `tasklist.exe` run and every pause between them fits
 /// inside it, so a timed-out or cancelled call returns at most this long after its own bound
@@ -226,6 +233,22 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
 const settle_budget_ms: i64 = 5000;
 const settle_attempts: usize = 5;
 const settle_pause_ms: i64 = 200;
+
+/// The query's context for a run: the group its child led.
+const GroupQuery = struct { leader: platform.Pid };
+
+/// The run's own group when the platform can list one (native Windows: the child's Job Object, so an
+/// unrelated process of the same image is never reported); else `tasklistQuery` by image name, the
+/// only view a WSL host has of a Windows process (`ctx` is a `*const GroupQuery`).
+fn groupOrImageQuery(ctx: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8, timeout_ms: i64) ?[]i64 {
+    const g: *const GroupQuery = @ptrCast(@alignCast(ctx.?));
+    const members = (platform.groupMembers(gpa, g.leader) catch return null) orelse
+        return tasklistQuery(null, gpa, io, image_name, timeout_ms);
+    defer gpa.free(members);
+    const out = gpa.alloc(i64, members.len) catch return null;
+    for (out, members) |*o, m| o.* = m;
+    return out;
+}
 
 /// One `tasklist.exe` image-name query: the pids it found, or null when it could not be run or
 /// read within `timeout_ms` (caller-owned slice).
@@ -316,7 +339,8 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     // restart needed after an edit" rule, the same one `config.scratchRootsFor` already follows) --
     // never a caller-facing parameter, exactly as `scratch.zig`'s scratch roots are config, not an
     // argument, so an unlisted `exe` cannot be walked around by simply asking for it differently.
-    const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home_dir) catch return mcp.Outcome.err("exe_run: could not read config");
+    const home = home_dir orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
+    const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home) catch return mcp.Outcome.err("exe_run: could not read config");
     defer config.freeExeAllowlist(gpa, allowlist);
 
     const start = Io.Timestamp.now(io, .awake);
@@ -340,6 +364,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
         error.EnvKeyInvalid => return mcp.Outcome.err("an env key is empty or contains '=', ':', '/', or NUL"),
         error.EnvKeyDuplicate => return mcp.Outcome.err("two env entries name the same key"),
         error.PathTranslationFailed => return mcp.Outcome.err("wslpath -w failed to translate a `path` value"),
+        error.UserEnvironmentUnavailable => return mcp.Outcome.err("exe_run: the user's default Windows environment could not be read (CreateEnvironmentBlock failed)"),
         else => return mcp.Outcome.err("exe_run failed"),
     };
     defer gpa.free(result.stdout);
@@ -349,7 +374,8 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     var still_running: []i64 = &.{};
     defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
-        still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), tasklistQuery, null, settle_budget_ms);
+        var group: GroupQuery = .{ .leader = result.group_leader };
+        still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), groupOrImageQuery, &group, settle_budget_ms);
     }
 
     const text = resultText(arena, result, pa.stdout_max_bytes, elapsedMs(start, io), still_running) catch return mcp.Outcome.err("oom");
@@ -361,7 +387,7 @@ pub const tool_table = [_]mcp.Tool(void){
         void,
         ExeRunArgs,
         "exe_run",
-        "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The environment is exactly `env` ([{key, value}]). `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
+        "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The program starts from the user's default Windows environment with `env` ([{key, value}]) layered on top; the server's own environment never crosses. `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
         .{ .read_only = false, .destructive = false, .is_write = false },
         exeRunHandler,
     ),
@@ -513,9 +539,8 @@ fn realWindowsExe(io: Io) ?[]const u8 {
 /// A fixture `$HOME` whose `~/.config/workbench/config.json` allowlists exactly `entries` (absolute
 /// paths) for `exe_run` -- the same host-config shape `scratch.zig`'s own `setupTestEnv` uses for
 /// scratch roots (`config.zig`, "Config"). Every test that drives the handler needs SOME absolute
-/// `home_dir` even when it does not care about the allowlist result: `config.exeAllowlistFor` asserts
-/// its `home_abs` is absolute, so a test that left `home_dir` at its zero-value `""` would trip that
-/// assert rather than exercise anything. Caller sets `home_dir` to the returned `home`, restores it,
+/// `home_dir` even when it does not care about the allowlist result: with none (`null`) the handler
+/// refuses before reaching anything the test is about. Caller sets `home_dir` to the returned `home`, restores it,
 /// frees `home`, and `cleanup()`s the returned tmp dir.
 fn allowlistHome(gpa: Allocator, io: Io, entries: []const []const u8) !struct { tmp: std.testing.TmpDir, home: []const u8 } {
     var tmp = testing.tmpDir(.{});
@@ -709,6 +734,75 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     // The measured mechanism (this file's module doc comment): killing the interop child ends the
     // real Windows process, so no process of this unique name is still running.
     try testing.expectEqual(@as(usize, 0), parsed.value.still_running_windows_pids.len);
+}
+
+test "exe_run natively: an unrelated process of the same image is never listed as still running, and the call returns promptly" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest; // a WSL host can only match by image name
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const ping = ts.system32("PING.EXE");
+    Io.Dir.accessAbsolute(io, ping, .{}) catch return error.SkipZigTest;
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, ping, gpa);
+    defer gpa.free(real);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fx = try allowlistHome(gpa, io, &.{real});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    const saved_home = home_dir;
+    home_dir = fx.home;
+    defer home_dir = saved_home;
+
+    // The stranger: the very same image, alive for the whole call, in no job of ours.
+    var stranger = try std.process.spawn(io, .{ .argv = &.{ ping, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer stranger.kill(io);
+
+    const json_text = try arena.print("{{\"exe\": {f}, \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 1}}", .{std.json.fmt(ping, .{})});
+    const args_json = try parseObj(arena, json_text);
+    var cancel: mcp.Cancel = .{};
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const start = Io.Timestamp.now(io, .awake);
+    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const wall_ms = elapsedMs(start, io);
+    try testing.expect(!is_error);
+    const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
+    try testing.expect(parsed.value.timed_out);
+    try testing.expectEqual(@as(usize, 0), parsed.value.still_running_windows_pids.len);
+    // The 1 s bound plus the process teardown; the old image-name settle loop added ~2 s here.
+    try testing.expect(wall_ms < 2500);
+}
+
+test "groupOrImageQuery natively answers from the run's job: exactly its own process, with a same-image stranger alive, and confirmed-empty once it is killed" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest; // a WSL host has no job to list
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const ping = ts.system32("PING.EXE");
+    Io.Dir.accessAbsolute(io, ping, .{}) catch return error.SkipZigTest;
+    const argv = [_][]const u8{ ping, "-n", "30", "127.0.0.1" };
+    var stranger = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer stranger.kill(io);
+    var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    var group: GroupQuery = .{ .leader = platform.childPid(child.id.?) };
+
+    // By image name this would list both pings; the job lists only ours.
+    const live = groupOrImageQuery(&group, gpa, io, "PING.EXE", 5000).?;
+    defer gpa.free(live);
+    try testing.expectEqualSlices(i64, &.{group.leader}, live);
+
+    platform.killGroup(group.leader);
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const now = groupOrImageQuery(&group, gpa, io, "PING.EXE", 5000).?;
+        defer gpa.free(now);
+        if (now.len == 0) return;
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "exe_run args: an unknown top-level, env-entry or path-object key is refused, naming its path; every known key still parses (A27)" {

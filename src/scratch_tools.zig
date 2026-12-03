@@ -12,7 +12,7 @@
 //! explicit parameter rather than reading the environment itself (`scratch.zig`'s own doc comment:
 //! "A future server's thin wrapper resolves that once per call from the real environment; tests
 //! pass a fixture directory so no test ever touches the real `$HOME`."). `workbench_main.zig`'s
-//! `main` sets `home_dir` once, from `std.process.Init.environ_map.get("HOME")`, before starting
+//! `main` sets `home_dir` once, from `platform.homeDir(environ_map)`, before starting
 //! `serve`; every test in this repository instead points it at a `testing.tmpDir` fixture, so no
 //! test run ever resolves against the real `~/.local/share/workbench` or `~/.claude*`.
 
@@ -21,8 +21,16 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
 const scratch = @import("scratch");
+const platform = @import("platform");
 
-pub var home_dir: []const u8 = "";
+/// The user's home directory (`platform.homeDir`), null when the environment names no absolute one.
+/// Then every verb refuses (`noHome`): the host config that holds the scratch roots cannot be
+/// located, and a guessed location would be a cwd-relative path.
+pub var home_dir: ?[]const u8 = null;
+
+fn noHome(comptime tool: []const u8) mcp.Outcome {
+    return mcp.Outcome.err(tool ++ ": " ++ platform.no_home_detail ++ "; the host config ~/.config/workbench/config.json cannot be located");
+}
 
 const jsonOk = mcp.jsonOk;
 
@@ -49,7 +57,8 @@ fn refusal(arena: Allocator, r: scratch.Refused) mcp.Outcome {
 
 fn fsMkdirHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.MkdirArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
-    const res = scratch.mkdir(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_mkdir: I/O error");
+    const home = home_dir orelse return noHome("fs_mkdir");
+    const res = scratch.mkdir(io, arena, home, args) catch return mcp.Outcome.err("fs_mkdir: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
         .refused => |r| refusal(arena, r),
@@ -58,7 +67,8 @@ fn fsMkdirHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scrat
 
 fn fsRmHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.RmArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
-    const res = scratch.rm(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_rm: I/O error");
+    const home = home_dir orelse return noHome("fs_rm");
+    const res = scratch.rm(io, arena, home, args) catch return mcp.Outcome.err("fs_rm: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
         .refused => |r| refusal(arena, r),
@@ -67,7 +77,8 @@ fn fsRmHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.
 
 fn fsCpHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.CpArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
-    const res = scratch.cp(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_cp: I/O error");
+    const home = home_dir orelse return noHome("fs_cp");
+    const res = scratch.cp(io, arena, home, args) catch return mcp.Outcome.err("fs_cp: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
         .refused => |r| refusal(arena, r),
@@ -76,7 +87,8 @@ fn fsCpHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.
 
 fn fsMvHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: scratch.MvArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
-    const res = scratch.mv(io, arena, home_dir, args) catch return mcp.Outcome.err("fs_mv: I/O error");
+    const home = home_dir orelse return noHome("fs_mv");
+    const res = scratch.mv(io, arena, home, args) catch return mcp.Outcome.err("fs_mv: I/O error");
     return switch (res) {
         .ok => |ok| jsonOk(arena, ok),
         .refused => |r| refusal(arena, r),

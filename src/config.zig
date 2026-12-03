@@ -143,7 +143,7 @@ pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8)
 /// `docs/server.md`), gpa-duped. An absent file means no host scratch roots -- not an error. A
 /// malformed file IS an error. Caller owns the returned slice and every string in it.
 pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(Io.Dir.path.isAbsolute(home_abs));
+    if (!Io.Dir.path.isAbsolute(home_abs)) return error.HomeNotAbsolute;
     const cfg_path = try Io.Dir.path.join(gpa, &.{ home_abs, host_config_relpath });
     defer gpa.free(cfg_path);
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
@@ -265,7 +265,7 @@ pub fn loadProjectExeAllowlist(io: Io, gpa: Allocator, tree_top_abs: []const u8)
 /// `docs/server.md`), gpa-duped. An absent file means no host exe-allowlist entries -- not an error.
 /// Caller owns the returned slice and every string in it.
 pub fn loadHostExeAllowlist(io: Io, gpa: Allocator, home_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(Io.Dir.path.isAbsolute(home_abs));
+    if (!Io.Dir.path.isAbsolute(home_abs)) return error.HomeNotAbsolute;
     const cfg_path = try Io.Dir.path.join(gpa, &.{ home_abs, host_config_relpath });
     defer gpa.free(cfg_path);
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
@@ -744,7 +744,7 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
 /// Read `<home_abs>/.config/workbench/config.json` as the full host schema, strictly: `scratch` and
 /// `exe` are the host facts (docs/server.md "Config"), so any other top-level key is unknown.
 pub fn loadHostConfig(io: Io, gpa: Allocator, home_abs: []const u8) !ConfigResult(HostConfig) {
-    std.debug.assert(Io.Dir.path.isAbsolute(home_abs));
+    if (!Io.Dir.path.isAbsolute(home_abs)) return error.HomeNotAbsolute;
     const cfg_path = try Io.Dir.path.join(gpa, &.{ home_abs, host_config_relpath });
     defer gpa.free(cfg_path);
 
@@ -1205,6 +1205,18 @@ test "loadHostScratchRoots: present config is read as literal absolute entries" 
     defer freeScratchRoots(gpa, roots);
     try testing.expectEqual(@as(usize, 1), roots.len);
     try testing.expectEqualStrings("/host/cache/enix", roots[0]);
+}
+
+test "the three host-config readers refuse a non-absolute home as HomeNotAbsolute, never an assert (environment input)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_][]const u8{ "", "relative/home", ".local" }) |home| {
+        try testing.expectError(error.HomeNotAbsolute, loadHostScratchRoots(io, gpa, home));
+        try testing.expectError(error.HomeNotAbsolute, loadHostExeAllowlist(io, gpa, home));
+        try testing.expectError(error.HomeNotAbsolute, loadHostConfig(io, gpa, home));
+        try testing.expectError(error.HomeNotAbsolute, scratchRootsFor(io, gpa, if (builtin.os.tag == .windows) "C:\\x" else "/x", home));
+        try testing.expectError(error.HomeNotAbsolute, exeAllowlistFor(io, gpa, if (builtin.os.tag == .windows) "C:\\x.exe" else "/x.exe", home));
+    }
 }
 
 test "loadHostScratchRoots: a non-absolute entry is a hard error naming the file/key, never a debug-assert crash (review finding 5)" {
