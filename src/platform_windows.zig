@@ -31,7 +31,9 @@ pub const Handle = windows.HANDLE;
 /// with meaning: the process had already exited.
 pub const E = enum { SUCCESS, SRCH, ACCES, INVAL, UNKNOWN };
 
-/// Windows has no spawn-time process group (a Job Object would be the nearest thing and is not used).
+/// Windows has no spawn option that starts a child as a group leader, so the spawn passes nothing. The
+/// group is a Job Object formed right AFTER the spawn, by the first `childPid` or `openChildHandle`
+/// call for the child (see "a child this process spawned").
 pub const own_group: ?std.posix.pid_t = null;
 
 const max_kernel_wait = 64;
@@ -43,6 +45,9 @@ const PROCESS_TERMINATE: DWORD = 0x0001;
 const PROCESS_VM_READ: DWORD = 0x0010;
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const SYNCHRONIZE: DWORD = 0x00100000;
+const JOB_OBJECT_TERMINATE: DWORD = 0x0008;
+const JOB_OBJECT_QUERY: DWORD = 0x0004;
+const JobObjectBasicAccountingInformation: c_int = 1;
 
 const WAIT_OBJECT_0: DWORD = 0;
 const WAIT_TIMEOUT: DWORD = 258;
@@ -91,6 +96,17 @@ const ProcessMemoryCounters = extern struct {
     PeakPagefileUsage: usize,
 };
 
+const JobBasicAccounting = extern struct {
+    TotalUserTime: i64,
+    TotalKernelTime: i64,
+    ThisPeriodTotalUserTime: i64,
+    ThisPeriodTotalKernelTime: i64,
+    TotalPageFaultCount: DWORD,
+    TotalProcesses: DWORD,
+    ActiveProcesses: DWORD,
+    TotalTerminatedProcesses: DWORD,
+};
+
 const MemoryStatusEx = extern struct {
     dwLength: DWORD,
     dwMemoryLoad: DWORD,
@@ -123,6 +139,12 @@ extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn GlobalMemoryStatusEx(status: *MemoryStatusEx) callconv(.winapi) BOOL;
 extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]u16;
 extern "kernel32" fn FreeEnvironmentStringsW(block: [*]u16) callconv(.winapi) BOOL;
+extern "kernel32" fn CreateJobObjectW(attrs: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
+extern "kernel32" fn OpenJobObjectW(access: DWORD, inherit: BOOL, name: [*:0]const u16) callconv(.winapi) ?Handle;
+extern "kernel32" fn AssignProcessToJobObject(job: Handle, process: Handle) callconv(.winapi) BOOL;
+extern "kernel32" fn TerminateJobObject(job: Handle, exit_code: c_uint) callconv(.winapi) BOOL;
+extern "kernel32" fn QueryInformationJobObject(job: Handle, class: c_int, info: *anyopaque, len: DWORD, returned: ?*DWORD) callconv(.winapi) BOOL;
+extern "kernel32" fn IsProcessInJob(process: Handle, job: ?Handle, result: *BOOL) callconv(.winapi) BOOL;
 
 // ── this process ─────────────────────────────────────────────────────────────────────────────────
 
@@ -403,53 +425,213 @@ pub fn signal(h: Handle, s: Signal) ?E {
     };
 }
 
-/// The leader only, and only while the caller still holds it unreaped (a recorded pid names
-/// whatever was issued it since): a Windows child leads no process group (`own_group` is null), so there is no
-/// group to reach and its descendants are not terminated with it.
+/// The whole job the handle's process leads when one exists (`TerminateJobObject`, found by the leader's
+/// pid in this process's registry or, from another process, by the job's name); otherwise the leader
+/// alone. A leader that has already exited is `SRCH`, as on Linux: the handle's pid no longer names a
+/// group leader, and its descendants are reached through `killGroup` while the registry still knows the
+/// job.
 pub fn signalGroup(h: Handle, s: Signal) ?E {
+    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) return .SRCH;
+    const pid: Pid = @intCast(GetProcessId(h));
+    if (withJob(pid, bool, {}, terminateJob)) |ok| {
+        if (ok) return null;
+        return switch (GetLastError()) {
+            ERROR_ACCESS_DENIED => .ACCES,
+            else => .UNKNOWN,
+        };
+    }
     return signal(h, s);
 }
 
 // ── a child this process spawned ─────────────────────────────────────────────────────────────────
 
 /// `std.process.Child.id` is already the process handle on Windows.
+///
+/// The first call for a child (here or in `openChildHandle`) also forms its group: a Job Object is
+/// created and the child assigned to it, so `killGroup`, `terminateGroup`, `groupAlive` and
+/// `ownGroupIs` mean the same here as `kill(-pgid)` does on Linux -- the leader and every process it
+/// spawns from then on, however deep. Every caller calls `childPid` right after the spawn.
+///
+/// **The race.** `std.process.spawn` does not start the child suspended, so the child runs from the
+/// moment `CreateProcess` returns until `AssignProcessToJobObject` lands. A grandchild it spawns inside
+/// that window is outside the job and a group kill does not reach it. The window is one kernel call
+/// after the spawn returns (tens of microseconds); a child needs its own image loaded and initialised
+/// before it can spawn anything, which takes milliseconds, and the group-kill test below
+/// (`cmd.exe /c ping`) puts the grandchild in the job on every run. The race is real, not closed: a
+/// child that forks in its very first instructions can escape.
+///
+/// A job that cannot be formed (the registry is full of live groups, or the child already sits in a job
+/// that does not allow nesting, which is every job on Windows 7) leaves the child leading nothing: group
+/// operations then reach the leader alone, as on every Windows build before this one.
 pub fn childPid(id: std.process.Child.Id) Pid {
+    ensureJob(id);
     return @intCast(GetProcessId(id));
 }
 
 pub fn openChildHandle(id: std.process.Child.Id) OpenError!Handle {
+    ensureJob(id);
     return id;
 }
 
-/// The child's own handle is owned by `std.process.Child` and closed by its `wait`/`kill`.
+/// The child's own handle is owned by `std.process.Child` and closed by its `wait`/`kill`. The job
+/// handle is not this handle: it lives in the registry (below) for the group's whole life, because
+/// `groupAlive` and `killGroup` are asked by pid AFTER the leader is reaped, when no handle to it
+/// remains.
 pub fn closeChildHandle(h: Handle) void {
     _ = h;
 }
 
+// The job registry: pid of the group leader -> its Job Object handle. A Job Object lives while any
+// handle to it or any member process exists, so holding the handle here is what lets a group be asked
+// about after its leader is gone. No `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing a handle never kills
+// anything, which keeps a detached run alive past the server that started it, as a Linux group is.
+//
+// An entry whose job has no process left is dead weight kept only so `killGroup`/`groupAlive` on it
+// are a clean no-op / false; entries are dropped only when the table is full and a new group needs
+// the slot (`pruneEmptyJobs`). After that drop the pid is simply unknown, never a stranger's: a
+// group operation on an unknown pid reaches only the process now holding that pid IF it has this
+// job's name (below), which a stranger cannot.
+
+const max_jobs = 64;
+const JobEntry = struct { pid: Pid, job: Handle, seq: u64 };
+var jobs: [max_jobs]?JobEntry = @splat(null);
+var jobs_seq: u64 = 0;
+var jobs_lock: std.atomic.Mutex = .unlocked;
+
+fn lockJobs() void {
+    while (!jobs_lock.tryLock()) std.Thread.yield() catch {};
+}
+
+fn unlockJobs() void {
+    jobs_lock.unlock();
+}
+
+fn activeProcesses(job: Handle) ?DWORD {
+    var info: JobBasicAccounting = undefined;
+    if (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, @sizeOf(JobBasicAccounting), null) == 0) return null;
+    return info.ActiveProcesses;
+}
+
+/// The newest entry for `pid` (a pid is reused, so older, emptied entries may share it). Caller holds the lock.
+fn findJob(pid: Pid) ?Handle {
+    var best: ?JobEntry = null;
+    for (jobs) |slot| if (slot) |e| {
+        if (e.pid == pid and (best == null or e.seq > best.?.seq)) best = e;
+    };
+    return if (best) |e| e.job else null;
+}
+
+fn freeJobSlot() ?usize {
+    for (jobs, 0..) |slot, i| if (slot == null) return i;
+    return null;
+}
+
+fn pruneEmptyJobs() void {
+    for (&jobs) |*slot| if (slot.*) |e| {
+        if ((activeProcesses(e.job) orelse 1) == 0) {
+            _ = CloseHandle(e.job);
+            slot.* = null;
+        }
+    };
+}
+
+/// The job's name, unique to one process for the whole boot: pid AND creation time, so a reused pid
+/// never names an earlier process's job. It is what lets another process (the server cancelling a run
+/// the shim started) reach the group; null when the creation time could not be read (the job is then
+/// reachable only from this process's registry).
+fn jobName(buf: *[96]u16, process: Handle) ?[:0]const u16 {
+    var text: [80]u8 = undefined;
+    const t = creationTime(process) orelse return null;
+    const s = std.fmt.bufPrint(&text, "workbench-job-{d}-{x}", .{ GetProcessId(process), t }) catch return null;
+    const n = std.unicode.utf8ToUtf16Le(buf[0 .. buf.len - 1], s) catch return null;
+    buf[n] = 0;
+    return buf[0..n :0];
+}
+
+fn ensureJob(id: Handle) void {
+    const pid: Pid = @intCast(GetProcessId(id));
+    lockJobs();
+    defer unlockJobs();
+    if (findJob(pid)) |j| {
+        var inside: BOOL = 0;
+        if (IsProcessInJob(id, j, &inside) != 0 and inside != 0) return; // already this child's group
+    }
+    const slot = freeJobSlot() orelse blk: {
+        pruneEmptyJobs();
+        break :blk freeJobSlot() orelse return;
+    };
+    var name_buf: [96]u16 = undefined;
+    const name = jobName(&name_buf, id);
+    const job = CreateJobObjectW(null, if (name) |n| n.ptr else null) orelse return;
+    if (AssignProcessToJobObject(job, id) == 0) {
+        _ = CloseHandle(job);
+        return;
+    }
+    jobs_seq += 1;
+    jobs[slot] = .{ .pid = pid, .job = job, .seq = jobs_seq };
+}
+
+/// Runs `f` on the job the leader `pid` leads: from this process's registry, else (the leader is a
+/// live process another process started) the named job its pid and creation time spell. Null when
+/// there is none. The registry lock is held across `f`, so a handle cannot be closed under it.
+fn withJob(pid: Pid, comptime T: type, ctx: anytype, comptime f: fn (@TypeOf(ctx), Handle) T) ?T {
+    lockJobs();
+    if (findJob(pid)) |j| {
+        defer unlockJobs();
+        return f(ctx, j);
+    }
+    unlockJobs();
+    const ph = openQuery(pid, 0) orelse return null;
+    defer _ = CloseHandle(ph);
+    if (WaitForSingleObject(ph, 0) != WAIT_TIMEOUT) return null;
+    var name_buf: [96]u16 = undefined;
+    const name = jobName(&name_buf, ph) orelse return null;
+    const j = OpenJobObjectW(JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY, 0, name.ptr) orelse return null;
+    defer _ = CloseHandle(j);
+    return f(ctx, j);
+}
+
+fn terminateJob(_: void, job: Handle) bool {
+    return TerminateJobObject(job, 1) != 0;
+}
+
+fn jobHasProcesses(_: void, job: Handle) bool {
+    return (activeProcesses(job) orelse 0) > 0;
+}
+
+fn selfInJob(_: void, job: Handle) bool {
+    var inside: BOOL = 0;
+    return IsProcessInJob(windows.GetCurrentProcess(), job, &inside) != 0 and inside != 0;
+}
+
+/// Terminates every process in the group the leader `pgid` leads. A pid with no known job (none could
+/// be formed for it) falls back to the leader alone, which the caller still holds unreaped on every
+/// path that reaches this (a reaped, unregistered pid names whatever was issued it since).
 pub fn killGroup(pgid: Pid) void {
+    if (withJob(pgid, bool, {}, terminateJob) != null) return;
     const h = openHandle(pgid) catch return;
     defer closeHandle(h);
     _ = signal(h, .kill);
 }
 
+/// Windows has no polite stop for a process, so the group is terminated: `killGroup`.
 pub fn terminateGroup(pgid: Pid) void {
     killGroup(pgid);
 }
 
-/// Always false: a Windows child leads no group, and every caller asks only after it has reaped the
-/// leader. Opening the recorded pid instead would name whatever process was issued that pid since.
+/// Whether the job still has an active process. True while the leader runs, as on Linux; the callers
+/// ask after the leader is reaped, to learn whether anything it spawned is left.
 pub fn groupAlive(pgid: Pid) bool {
-    _ = pgid;
-    return false;
+    return withJob(pgid, bool, {}, jobHasProcesses) orelse false;
 }
 
 pub fn killGroupOfChild(pid: Pid) void {
     killGroup(pid);
 }
 
+/// Whether this process is itself a member of the group the leader `pgid` leads.
 pub fn ownGroupIs(pgid: Pid) bool {
-    _ = pgid;
-    return false;
+    return withJob(pgid, bool, {}, selfInJob) orelse false;
 }
 
 // ── sockets ──────────────────────────────────────────────────────────────────────────────────────
