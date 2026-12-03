@@ -479,17 +479,8 @@ fn callHandler(arena: Allocator, gpa: Allocator, io: Io, args: BinInspectArgs) !
     return .{ .is_error = is_error, .json = parsed };
 }
 
-/// This test binary's own ELF path, via `/proc/self/exe` -- a real, always-present ELF to inspect
-/// without depending on any fixture binary shipping with the repo. (0.16 has no `std.fs.selfExe*`
-/// helper; `Io.Dir.readLinkAbsolute` is the primitive it is built from elsewhere in this tree.)
-fn selfExePath(arena: Allocator, io: Io) ![]const u8 {
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const n = try Io.Dir.readLinkAbsolute(io, "/proc/self/exe", &buf);
-    return arena.dupe(u8, buf[0..n]);
-}
-
 /// A small, real, always-present ELF for the tests that care about DISASSEMBLY SIZE -- unlike the
-/// test binary itself (`selfExePath`, which bundles every module's tests into one Debug executable
+/// test binary itself (`std.process.executablePathAlloc`, which bundles every module's tests into one Debug executable
 /// several times bigger than `max_max_bytes`, per this file's own truncation test).
 fn smallElfPath(io: Io) ?[]const u8 {
     const p = "/bin/true";
@@ -504,7 +495,7 @@ test "bin_inspect end to end: nm on this test binary's own ELF finds a real symb
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const self_exe = selfExePath(arena, io) catch return error.SkipZigTest;
+    const self_exe = std.process.executablePathAlloc(io, arena) catch return error.SkipZigTest;
 
     const r = try callHandler(arena, gpa, io, .{ .tool = .{ .nm = .{ .path = self_exe } }, .timeout_s = 30, .max_bytes = 32 << 20 });
     try testing.expect(!r.is_error);
@@ -545,7 +536,7 @@ test "bin_inspect end to end: readelf's four views each run cleanly and print vi
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const self_exe = selfExePath(arena, io) catch return error.SkipZigTest;
+    const self_exe = std.process.executablePathAlloc(io, arena) catch return error.SkipZigTest;
 
     const Case = struct { view: ReadelfView, needle: []const u8 };
     const cases = [_]Case{
@@ -571,7 +562,7 @@ test "bin_inspect end to end: addr2line resolves an address in this test binary 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const self_exe = selfExePath(arena, io) catch return error.SkipZigTest;
+    const self_exe = std.process.executablePathAlloc(io, arena) catch return error.SkipZigTest;
 
     const one = try callHandler(arena, gpa, io, .{ .tool = .{ .addr2line = .{ .path = self_exe, .addresses = &.{"0x1000"} } }, .timeout_s = 30 });
     try testing.expect(!one.is_error);
@@ -637,7 +628,7 @@ test "bin_inspect: timeout_s bounds a run that would otherwise run long, reporti
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const self_exe = selfExePath(arena, io) catch return error.SkipZigTest;
+    const self_exe = std.process.executablePathAlloc(io, arena) catch return error.SkipZigTest;
 
     // A generous timeout on a small binary does not time out (paired positive establishing the
     // baseline this file's own module doc comment claims: "a timeout is data, not an error" only
