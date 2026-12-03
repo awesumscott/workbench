@@ -322,7 +322,7 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
         var mr_buffer: Io.File.MultiReader.Buffer(1) = undefined;
         var mr: Io.File.MultiReader = undefined;
         mr.init(gpa, io, mr_buffer.toStreams(), &.{child.stderr.?});
-        defer mr.deinit();
+        defer proc.deinitReads(io, &mr);
         const r = mr.reader(0);
         while (true) {
             mr.fill(4096, deadline) catch |err| switch (err) {

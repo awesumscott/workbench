@@ -271,16 +271,22 @@ spawn anything (milliseconds); `platform.zig`'s group-kill test (`cmd.exe /c pin
 groups, or the child is already in a job that forbids nesting, i.e. Windows 7) leaves the child leading nothing:
 group operations then reach the leader alone.
 
-**A stopped `exe_run` ends its child before it tears down the pipe readers.** `std.Io.Batch.cancel` on Windows
-sleeps alertably until some APC arrives before it cancels the pending pipe reads, and a read pending on a child that is
-still running completes only when the child writes or exits. A cancelled `exe_run` whose child had a quiet pipe (`ping`'s
-stderr) therefore waited out the child's whole life (29 s against `ping -n 30`). On a timeout, a cancel or a byte limit
-`runWindowsExe` now kills the child's group first (`settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows) and only then reaps it, which closes its pipe ends and completes the reads at once, and never signals a group id whose leader is already reaped; the cancelled
-call returns within the first 100 ms tick. The same rule holds for every bounded child whose output is read through a
-`MultiReader` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`): on an early stop `proc.settleReads`
-ends the child's whole group and cancels the pending reads BEFORE the output slices are taken, because the kernel owns a
-pending read's buffer and `toOwnedSlice` frees it; a descendant that outlives its leader and holds the pipes would otherwise
-write into freed memory.
+**A stopped `exe_run` ends its child, and no pipe reader teardown waits for one.** std issues each Windows pipe read as
+`NtReadFile` with an APC completion routine, and `std.Io.Batch.cancel` opens (Threaded.zig `batchCancel`) with an
+alertable sleep that has no timeout (`waitForApcOrAlert`): only an APC on the cancelling thread ends it, and a read pending
+on a quiet pipe posts its APC only when data arrives or every writer closes. A cancel while a child or descendant still held
+the pipe therefore waited out its whole life (20 s against a 20 s `ping`; 29 s for `exe_run`, 30 s for a git hook's
+`sleep 30`), and it was not the `NtCancelIoFileEx` that is slow: issued on the same pending read it completes it as
+`CANCELLED` in under a millisecond. `MultiReader.deinit` cancels the same way, so every early return from a read loop
+had the stall. `proc.cancelReads` queues a no-op APC on the thread first (`platform.wakeBatchCancel`, only when the batch has a
+pending read) so the sleep returns at once, and every `MultiReader` user (`runWindowsExe`, `git_tools`, `install`'s bounded
+build, `bin_inspect`, `selftest`) tears down through `proc.deinitReads`. This holds with no group to kill (a full 64-slot
+registry leaves the child leading nothing, so `killGroup` by pid is a no-op). A timeout, a cancel or a byte limit also ends the
+child's group first (`proc.settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows), because the
+stop must end the child anyway, and cancels the pending reads BEFORE the output slices are taken: the kernel owns a pending
+read's buffer and `toOwnedSlice` frees it, so a descendant that outlives its leader and holds the pipes would otherwise write
+into freed memory. A group id whose leader is already reaped is never signalled; a cancelled `exe_run` returns within the
+first 100 ms tick.
 
 **The home directory is resolved once, through the platform layer.** `platform.homeDir` takes the first of
 `home_env_vars` that is set to an absolute path: `HOME` on Linux; `HOME`, then `USERPROFILE`, on Windows, where a

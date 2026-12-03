@@ -366,6 +366,10 @@ pub const groupMembers = impl.groupMembers;
 /// The polite stop for a leader's group: SIGTERM, then SIGCONT so a stopped member can act on it.
 /// Windows has no polite stop: the group is terminated.
 pub const terminateGroup = impl.terminateGroup;
+/// Queues a no-op APC on the calling thread so the alertable wait that opens `std.Io.Batch.cancel` on
+/// Windows returns at once instead of sleeping until a pending read completes ("Platforms"). Call it
+/// only when the batch has a pending operation (the APC is otherwise left queued). A no-op on Linux.
+pub const wakeBatchCancel = impl.wakeBatchCancel;
 /// Whether any process is left in the group `pgid` names (Windows: the job has an active process).
 pub const groupAlive = impl.groupAlive;
 /// SIGKILL to the group of this process's own unreaped child.

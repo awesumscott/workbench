@@ -840,6 +840,16 @@ pub fn killGroup(pgid: Pid) void {
     _ = withJob(pgid, null, bool, {}, terminateJob);
 }
 
+fn noopApc(_: ?*anyopaque, _: *windows.IO_STATUS_BLOCK, _: windows.ULONG) callconv(.winapi) void {}
+
+/// `std.Io.Batch.cancel` opens with an alertable sleep with no timeout (Threaded.zig `batchCancel`,
+/// `waitForApcOrAlert`) that only an APC ends, and a pending pipe read posts its APC only when data
+/// arrives or every writer closes. An APC queued to this thread first is delivered by that very sleep, so
+/// the cancel proceeds at once. Call only with a pending operation in the batch.
+pub fn wakeBatchCancel() void {
+    _ = windows.ntdll.NtQueueApcThread(windows.GetCurrentThread(), &noopApc, null, null, null);
+}
+
 /// Windows has no polite stop for a process, so the group is terminated: `killGroup`.
 pub fn terminateGroup(pgid: Pid) void {
     killGroup(pgid);

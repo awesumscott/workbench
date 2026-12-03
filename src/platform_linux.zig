@@ -521,6 +521,8 @@ pub fn killGroup(pgid: Pid) void {
     _ = linux.kill(-pgid, .KILL);
 }
 
+pub fn wakeBatchCancel() void {}
+
 pub fn terminateGroup(pgid: Pid) void {
     _ = linux.kill(-pgid, .TERM);
     _ = linux.kill(-pgid, .CONT);
