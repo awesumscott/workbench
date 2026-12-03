@@ -164,6 +164,23 @@ extern "kernel32" fn IsProcessInJob(process: Handle, job: ?Handle, result: *BOOL
 
 // ── this process ─────────────────────────────────────────────────────────────────────────────────
 
+/// The variables that name the user's home directory, in the order they are tried: `HOME` when a
+/// POSIX-flavoured shell set it, else the native `USERPROFILE`.
+pub const home_env_vars = [_][]const u8{ "HOME", "USERPROFILE" };
+
+/// Whether `path` names a home directory on its own: `X:\...` or `X:/...`, or a `\\server\share`
+/// UNC path. A rooted path with no drive (`\Users\u`, or the `/c/Users/u` a POSIX-flavoured shell
+/// exports) is "absolute" to `std` but resolves against the current drive, so it is not.
+pub fn isHomePath(path: []const u8) bool {
+    const sep = struct {
+        fn is(c: u8) bool {
+            return c == '\\' or c == '/';
+        }
+    }.is;
+    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and sep(path[2])) return true;
+    return path.len >= 3 and sep(path[0]) and sep(path[1]) and !sep(path[2]);
+}
+
 pub fn selfPid() Pid {
     return @intCast(GetCurrentProcessId());
 }

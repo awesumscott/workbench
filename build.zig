@@ -372,6 +372,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
             .{ .name = "mcp", .module = mcp },
             .{ .name = "proc", .module = proc },
             .{ .name = "config", .module = config },
+            .{ .name = "platform", .module = platform },
         },
     });
     const exe_tools_test = b.addTest(.{ .root_module = exe_tools });

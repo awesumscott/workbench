@@ -282,6 +282,18 @@ ends the child's whole group and cancels the pending reads BEFORE the output sli
 pending read's buffer and `toOwnedSlice` frees it; a descendant that outlives its leader and holds the pipes would otherwise
 write into freed memory.
 
+**The home directory is resolved once, through the platform layer.** `platform.homeDir` takes the first of
+`home_env_vars` that is set to an absolute path: `HOME` on Linux; `HOME`, then `USERPROFILE`, on Windows, where a
+native shell normally leaves `HOME` unset and a POSIX-flavoured one may set it to `/c/Users/...` (rooted but not
+a drive-less path, so it is skipped: `HOME` must be `X:\...` or a UNC path). An unset, empty or relative value counts as unset, so no path is ever resolved against
+the cwd. `main` calls it once and hands the result to `fs_*`, `exe_run` and the install prefix. The per-user layout is
+`~`-relative on both platforms, under that resolved home: `~/.config/workbench/config.json` and
+`~/.local/share/workbench/bin/workbench` (`workbench.exe` on Windows; `.prev` and the sidecars follow the file name),
+not `%APPDATA%`/`%LOCALAPPDATA%`. When no variable yields an absolute home, nothing asserts: `exe_run` and every `fs_*`
+verb refuse with `no absolute home directory: neither HOME nor USERPROFILE is set to an absolute path` (Linux: `HOME
+is not set...`) and say which file cannot be located, `server_install` refuses likewise, and `server_info` still
+answers with `installed` and `prev` null and `install_unavailable` naming the cause. The server stays up.
+
 **The check.** `zig build check` is the row that says both targets build: the host graph's install step and
 `windows-check`, which compiles every executable (`edt`, `workbench`, `doclint`, and the `runs` shim fixture, the
 only one that reaches the `runs` module) for `x86_64-windows-gnu` from the same sources. It fails when a module

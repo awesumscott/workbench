@@ -202,6 +202,27 @@ pub fn startTime(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?u64 {
     return s.start_time;
 }
 
+/// Nothing to seed: the Windows process `exe_run` starts through WSL interop already receives the
+/// user's default Windows environment from interop itself, and `env` crosses over it via `WSLENV`.
+pub fn seedUserEnvironment(map: *std.process.Environ.Map) error{ OutOfMemory, UserEnvironmentUnavailable }!void {
+    _ = map;
+}
+
+/// Null: this platform cannot list a Windows job's processes. A WSL host sees a Windows process only
+/// through `tasklist.exe`, by image name, which `exe_run` falls back to (docs/server.md "exe_run").
+pub fn groupMembers(gpa: Allocator, pgid: Pid) error{OutOfMemory}!?[]Pid {
+    _ = gpa;
+    _ = pgid;
+    return null;
+}
+
+/// The variables that name the user's home directory, in the order they are tried.
+pub const home_env_vars = [_][]const u8{"HOME"};
+
+pub fn isHomePath(path: []const u8) bool {
+    return path.len > 0 and path[0] == '/';
+}
+
 /// This process's own pid (`getpid(2)`).
 pub fn selfPid() Pid {
     return @intCast(linux.getpid());

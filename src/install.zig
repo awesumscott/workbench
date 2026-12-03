@@ -573,17 +573,25 @@ fn eqlOpt(a: ?[]const u8, b: ?[]const u8) bool {
     return a != null and b != null and std.mem.eql(u8, a.?, b.?);
 }
 
+/// The running binary alone: `self_exe` is the path to report and `self_exe_open` the path to hash
+/// (see `binaries`). For a caller with no install prefix to look under.
+pub fn runningInfo(gpa: Allocator, io: Io, self_exe: ?[]const u8, self_exe_open: []const u8) !RunningInfo {
+    const id: ?[]const u8 = if (hashFile(io, self_exe_open)) |h| try gpa.dupe(u8, &h) else |_| null;
+    return .{ .path = self_exe, .build_id = id };
+}
+
 /// The running, installed and previous binaries, each by hash. `self_exe` is the path to report for
 /// the running binary and `self_exe_open` the path to hash: `/proc/self/exe` in real use, which opens
 /// the inode this process started from even after a rename replaced its name. A test passes a file of
 /// its choosing for both.
 pub fn binaries(gpa: Allocator, io: Io, target: Target, self_exe: ?[]const u8, self_exe_open: []const u8) !Binaries {
     const p = try Paths.init(gpa, target);
-    const running_id: ?[]const u8 = if (hashFile(io, self_exe_open)) |h| try gpa.dupe(u8, &h) else |_| null;
+    const running = try runningInfo(gpa, io, self_exe, self_exe_open);
+    const running_id = running.build_id;
     const installed = binaryInfo(gpa, io, p.current, p.cur_meta);
     const prev = binaryInfo(gpa, io, p.prev, p.prev_meta);
     return .{
-        .running = .{ .path = self_exe, .build_id = running_id },
+        .running = running,
         .installed = installed,
         .prev = prev,
         .running_is_installed = eqlOpt(running_id, installed.build_id),

@@ -64,12 +64,14 @@ const Value = std.json.Value;
 const mcp = @import("mcp");
 const proc = @import("proc");
 const config = @import("config");
+const platform = @import("platform");
 
-/// The caller's `$HOME`, absolute -- the same seam `scratch_tools.zig`'s own `home_dir` is
-/// (`workbench_main.zig`'s `main` sets it once from the real environment; every test here instead
+/// The caller's home directory, absolute -- the same seam `scratch_tools.zig`'s own `home_dir` is
+/// (`workbench_main.zig`'s `main` sets it once from `platform.homeDir`; every test here instead
 /// points it at a `testing.tmpDir` fixture, so no test run ever resolves against the real
-/// `~/.config/workbench/config.json`).
-pub var home_dir: []const u8 = "";
+/// `~/.config/workbench/config.json`). Null when the environment names none: `exe_run` then refuses,
+/// since the allowlist's host half cannot be located.
+pub var home_dir: ?[]const u8 = null;
 
 /// `docs/server.md`: "every `timeout_s` is required, and is capped at 900 s, the measured
 /// survivable stdio call (01M2GTT47)".
@@ -316,7 +318,8 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     // restart needed after an edit" rule, the same one `config.scratchRootsFor` already follows) --
     // never a caller-facing parameter, exactly as `scratch.zig`'s scratch roots are config, not an
     // argument, so an unlisted `exe` cannot be walked around by simply asking for it differently.
-    const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home_dir) catch return mcp.Outcome.err("exe_run: could not read config");
+    const home = home_dir orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
+    const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home) catch return mcp.Outcome.err("exe_run: could not read config");
     defer config.freeExeAllowlist(gpa, allowlist);
 
     const start = Io.Timestamp.now(io, .awake);
@@ -513,9 +516,8 @@ fn realWindowsExe(io: Io) ?[]const u8 {
 /// A fixture `$HOME` whose `~/.config/workbench/config.json` allowlists exactly `entries` (absolute
 /// paths) for `exe_run` -- the same host-config shape `scratch.zig`'s own `setupTestEnv` uses for
 /// scratch roots (`config.zig`, "Config"). Every test that drives the handler needs SOME absolute
-/// `home_dir` even when it does not care about the allowlist result: `config.exeAllowlistFor` asserts
-/// its `home_abs` is absolute, so a test that left `home_dir` at its zero-value `""` would trip that
-/// assert rather than exercise anything. Caller sets `home_dir` to the returned `home`, restores it,
+/// `home_dir` even when it does not care about the allowlist result: with none (`null`) the handler
+/// refuses before reaching anything the test is about. Caller sets `home_dir` to the returned `home`, restores it,
 /// frees `home`, and `cleanup()`s the returned tmp dir.
 fn allowlistHome(gpa: Allocator, io: Io, entries: []const []const u8) !struct { tmp: std.testing.TmpDir, home: []const u8 } {
     var tmp = testing.tmpDir(.{});
