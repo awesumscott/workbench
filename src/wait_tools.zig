@@ -316,13 +316,13 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
         },
         .file_exists => |fe| {
             const p = fe.path;
-            if (!std.fs.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
+            if (!Io.Dir.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
             const wd = watcher.add(gpa, p, .appears);
             return .{ .ok = .{ .kind = .file_exists, .path = p, .wd = wd } };
         },
         .file_line => |fl| {
             const p = fl.path;
-            if (!std.fs.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
+            if (!Io.Dir.path.isAbsolute(p)) return .{ .refused = "refused: path must be absolute" };
             if ((fl.contains != null) == (fl.regex != null)) return .{ .refused = "file_line requires exactly one of `contains` or `regex`" };
 
             var compiled: ?rx.Regex = null;
@@ -354,13 +354,13 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
             const path_text = componentText(uri.path);
             const query_text = if (uri.query) |q| componentText(q) else null;
             const request_target = if (query_text) |q|
-                try std.fmt.allocPrint(gpa, "{s}?{s}", .{ if (path_text.len == 0) "/" else path_text, q })
+                try gpa.print("{s}?{s}", .{ if (path_text.len == 0) "/" else path_text, q })
             else if (path_text.len == 0)
                 try gpa.dupe(u8, "/")
             else
                 try gpa.dupe(u8, path_text);
             errdefer gpa.free(request_target);
-            const host_header = try std.fmt.allocPrint(gpa, "{s}:{d}", .{ host_text, port });
+            const host_header = try gpa.print("{s}:{d}", .{ host_text, port });
 
             return .{ .ok = .{ .kind = .http_ok, .http = .{ .addr = addr, .path = request_target, .host_header = host_header, .expect_status = ho.expect_status } } };
         },
@@ -379,7 +379,7 @@ const Hit = union(enum) {
 /// responder). Deliberately tolerant of the minor-version digit count.
 fn parseStatusLine(buf: []const u8) ?u16 {
     if (!std.mem.startsWith(u8, buf, "HTTP/")) return null;
-    const sp = std.mem.indexOfScalar(u8, buf, ' ') orelse return null;
+    const sp = std.mem.findScalar(u8, buf, ' ') orelse return null;
     const rest = buf[sp + 1 ..];
     if (rest.len < 3) return null;
     return std.fmt.parseInt(u16, rest[0..3], 10) catch null;
@@ -428,7 +428,7 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
 const zero_timeout: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
 
 fn lineMatches(cond: *const Cond, line: []const u8) bool {
-    if (cond.contains) |c| return std.mem.indexOf(u8, line, c) != null;
+    if (cond.contains) |c| return std.mem.find(u8, line, c) != null;
     if (cond.regex) |r| return rx.find(r, line, 0) != null;
     return false;
 }
@@ -474,7 +474,7 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
                 if (n == 0) return null;
                 const chunk = buf[0..n];
                 var line_start: usize = 0;
-                while (std.mem.indexOfScalarPos(u8, chunk, line_start, '\n')) |nl| {
+                while (std.mem.findScalarPos(u8, chunk, line_start, '\n')) |nl| {
                     const seg = chunk[line_start..nl];
                     const line: []const u8 = if (cond.partial.items.len == 0) seg[0..@min(seg.len, max_line_bytes)] else blk: {
                         try appendPartial(gpa, cond, seg);
@@ -678,7 +678,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
                     .process_exits => for (poll_entry[0..poll_len], 0..) |entry_idx, slot| {
                         if (entry_idx == i and woke_by_own_fd[slot]) mode = "pidfd";
                     },
-                    .file_exists, .file_line => if (e.cond.wd >= 0 and std.mem.indexOfScalar(i32, fired_wds.items, e.cond.wd) != null) {
+                    .file_exists, .file_line => if (e.cond.wd >= 0 and std.mem.findScalar(i32, fired_wds.items, e.cond.wd) != null) {
                         mode = "inotify";
                     },
                     .http_ok => {},
@@ -804,7 +804,7 @@ test "wait: file_exists is satisfied once the file appears" {
     defer tmp.cleanup();
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "marker" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "marker" });
     defer gpa.free(file_path);
 
     // Not there yet: a short wait times out.
@@ -842,9 +842,9 @@ test "01M2JST7B: wait's observed file_line is a lossy JSON string for a Latin-1 
     try tmp.dir.writeFile(io, .{ .sub_path = "long.txt", .data = long });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const log_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const log_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(log_path);
-    const long_path = try std.fs.path.join(gpa, &.{ dir_path, "long.txt" });
+    const long_path = try Io.Dir.path.join(gpa, &.{ dir_path, "long.txt" });
     defer gpa.free(long_path);
 
     const Observe = struct {
@@ -881,7 +881,7 @@ test "wait: file_line honours from:end -- a line already in the file does not sa
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "stale PASS line\n" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
     const from_end = try wait(gpa, io, arena, .{
@@ -911,7 +911,7 @@ test "wait: file_line's observed.offset handoff means a second wait never re-rea
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "hello world\n" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
     const first = try wait(gpa, io, arena, .{
@@ -944,7 +944,7 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
     var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "0.1" } }); // exits quickly, never writes PASS
@@ -976,7 +976,7 @@ test "wait: any_of returns via file_line when the write wins the race" {
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "PASS already there\n" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
     var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } }); // outlives the bound
@@ -1114,7 +1114,7 @@ test "wait: file_line with edt's regex subset matches, and an unsupported patter
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "count=42 done\n" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
     const matched = try wait(gpa, io, arena, .{
@@ -1157,7 +1157,7 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
     // A background writer appends the matching line 0.3s after this wait has already started
@@ -1165,7 +1165,7 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     // the poll fallback (20ms ticks) were doing the work instead of inotify, `mode` would read
     // "poll", not "inotify" -- the direct proof the coordinator asked for, stronger than timing
     // alone (elapsed_s is also asserted, as a generous secondary check).
-    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.3; echo PASS >> {s}", .{file_path});
+    const cmd = try gpa.print("sleep 0.3; echo PASS >> {s}", .{file_path});
     defer gpa.free(cmd);
     var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
     defer _ = writer.kill(io);
@@ -1192,10 +1192,10 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     defer tmp.cleanup();
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "marker" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "marker" });
     defer gpa.free(file_path);
 
-    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.3; touch {s}", .{file_path});
+    const cmd = try gpa.print("sleep 0.3; touch {s}", .{file_path});
     defer gpa.free(cmd);
     var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
     defer _ = writer.kill(io);
@@ -1223,14 +1223,14 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const file_path = try std.fs.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
     var long_lived = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } }); // outlives the bound
     defer _ = long_lived.kill(io);
     const pid = long_lived.id.?;
 
-    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.2; echo PASS >> {s}", .{file_path});
+    const cmd = try gpa.print("sleep 0.2; echo PASS >> {s}", .{file_path});
     defer gpa.free(cmd);
     var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
     defer _ = writer.kill(io);
@@ -1261,16 +1261,16 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     // skip (a capability gap, not a host-LOAD flake) if this host does not.
     _ = Io.Dir.cwd().statFile(io, "/mnt/c", .{}) catch return error.SkipZigTest;
 
-    const unique_dir = try std.fmt.allocPrint(gpa, "/mnt/c/wbtest-wait-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    const unique_dir = try gpa.print("/mnt/c/wbtest-wait-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
     defer gpa.free(unique_dir);
     try Io.Dir.cwd().createDirPath(io, unique_dir);
     defer Io.Dir.cwd().deleteTree(io, unique_dir) catch {};
 
-    const file_path = try std.fs.path.join(gpa, &.{ unique_dir, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ unique_dir, "log.txt" });
     defer gpa.free(file_path);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = "" });
 
-    const cmd = try std.fmt.allocPrint(gpa, "sleep 0.1; echo PASS >> {s}", .{file_path});
+    const cmd = try gpa.print("sleep 0.1; echo PASS >> {s}", .{file_path});
     defer gpa.free(cmd);
     var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
     defer _ = writer.kill(io);
@@ -1297,7 +1297,7 @@ test "Watcher.add: refuses a /mnt/ path outright, without ever creating an inoti
 fn tmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) ![]const u8 {
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    return std.fs.path.join(gpa, &.{ dir_path, name });
+    return Io.Dir.path.join(gpa, &.{ dir_path, name });
 }
 
 const WaitThread = struct {
@@ -1462,10 +1462,10 @@ test "wait: an any_of of several file conditions holds ONE inotify instance, not
     var members: [6]AnyOfMember = undefined;
     var paths: [6][]const u8 = undefined;
     for (0..6) |i| {
-        const dir_name = try std.fmt.allocPrint(gpa, "d{d}", .{i});
+        const dir_name = try gpa.print("d{d}", .{i});
         defer gpa.free(dir_name);
         try tmp.dir.createDirPath(io, dir_name);
-        const rel = try std.fmt.allocPrint(gpa, "d{d}/ready", .{i});
+        const rel = try gpa.print("d{d}/ready", .{i});
         defer gpa.free(rel);
         paths[i] = try tmpPath(gpa, io, &tmp, rel);
         members[i] = if (i % 2 == 0) .{ .file_exists = .{ .path = paths[i] } } else .{ .file_line = .{ .path = paths[i], .contains = "PASS", .from = .start } };
@@ -1525,7 +1525,7 @@ test "wait: a requested cancellation ends the wait promptly with cancelled=true,
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir);
-    const never = try std.fs.path.join(gpa, &.{ dir, "never-created" });
+    const never = try Io.Dir.path.join(gpa, &.{ dir, "never-created" });
     defer gpa.free(never);
 
     // Requested before the call: returns at the first check, far inside a 30 s bound.
@@ -1661,7 +1661,7 @@ test "wait: http_ok is satisfied by a real 200 response, and observed.http_statu
 
     var srv = try TestHttpServer.start(io);
     defer srv.stop(io);
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    const url = try gpa.print("http://127.0.0.1:{d}/health", .{srv.port});
     defer gpa.free(url);
     try srv.serve(io, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
 
@@ -1684,7 +1684,7 @@ test "wait: http_ok's expect_status must match -- a 503 does not satisfy expect_
 
     var srv = try TestHttpServer.start(io);
     defer srv.stop(io);
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    const url = try gpa.print("http://127.0.0.1:{d}/health", .{srv.port});
     defer gpa.free(url);
     try srv.serve(io, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
 
@@ -1709,7 +1709,7 @@ test "wait: http_ok's expect_status omitted accepts a non-200 response, matching
 
     var srv = try TestHttpServer.start(io);
     defer srv.stop(io);
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    const url = try gpa.print("http://127.0.0.1:{d}/health", .{srv.port});
     defer gpa.free(url);
     try srv.serve(io, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
 
@@ -1731,7 +1731,7 @@ test "wait: any_of(http_ok, process_exits) is satisfied by whichever fires first
 
     var srv = try TestHttpServer.start(io);
     defer srv.stop(io);
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/health", .{srv.port});
+    const url = try gpa.print("http://127.0.0.1:{d}/health", .{srv.port});
     defer gpa.free(url);
     try srv.serve(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
 

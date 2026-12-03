@@ -215,7 +215,7 @@ fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, next_seq: *u64, args: 
     comptime record.assertTextFree(record.Event);
     const line = try std.json.Stringify.valueAlloc(allocator, ev, .{});
     defer allocator.free(line);
-    const with_nl = try std.fmt.allocPrint(allocator, "{s}\n", .{line});
+    const with_nl = try allocator.print("{s}\n", .{line});
     defer allocator.free(with_nl);
 
     var f = try dir.openFile(io, "events.jsonl", .{ .mode = .write_only });

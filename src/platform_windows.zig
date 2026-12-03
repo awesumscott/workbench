@@ -252,7 +252,7 @@ pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
     while (out.items.len < 256) {
         const id = (try identity(gpa, io, pid)) orelse break;
         if (id.ppid == 0 or id.ppid == pid) break;
-        if (std.mem.indexOfScalar(Pid, out.items, id.ppid) != null) break;
+        if (std.mem.findScalar(Pid, out.items, id.ppid) != null) break;
         pid = id.ppid;
         try out.append(gpa, pid);
     }
@@ -300,7 +300,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
 
 fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const ProcessEntry) !void {
     const pid: Pid = @intCast(e.th32ProcessID);
-    const name_len = std.mem.indexOfScalar(u16, &e.szExeFile, 0) orelse e.szExeFile.len;
+    const name_len = std.mem.findScalar(u16, &e.szExeFile, 0) orelse e.szExeFile.len;
     const comm = std.unicode.utf16LeToUtf8Alloc(gpa, e.szExeFile[0..name_len]) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return, // an unconvertible name: skipped, never listed nameless

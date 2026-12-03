@@ -15,7 +15,7 @@ const io = std.testing.io;
 const gpa = std.testing.allocator;
 
 fn absPathOf(dir: Io.Dir) ![]u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try dir.realPath(io, &buf);
     return gpa.dupe(u8, buf[0..n]);
 }
@@ -288,7 +288,7 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
 
     // A background member of the command's group that nothing but a GROUP signal reaches: the
     // leader is killed by SIGTERM without forwarding it.
-    const script = try std.fmt.allocPrint(gpa, "sleep 30 & echo $! > {s}/bg.pid; wait", .{root});
+    const script = try gpa.print("sleep 30 & echo $! > {s}/bg.pid; wait", .{root});
     defer gpa.free(script);
     const result = try startTest(root, &.{ "sh", "-c", script });
     defer gpa.free(result.run_id);

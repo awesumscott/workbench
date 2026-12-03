@@ -128,7 +128,7 @@ pub fn processList(gpa: Allocator, io: Io, arena: Allocator, args: ProcessListAr
         if (args.argv_contains) |needle| {
             var found = false;
             for (p.argv) |a| {
-                if (std.mem.indexOf(u8, a, needle) != null) {
+                if (std.mem.find(u8, a, needle) != null) {
                     found = true;
                     break;
                 }
@@ -266,7 +266,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
         };
         if (result.send_error) |errno| {
             if (errno == .SRCH) return .{ .refused = refused(killRefusalText(error.RefusedNoSuchProcess)) };
-            return .{ .refused = .{ .detail = try std.fmt.allocPrint(arena, "refused: signal delivery failed ({t}) -- nothing was signalled", .{errno}) } };
+            return .{ .refused = .{ .detail = try arena.print("refused: signal delivery failed ({t}) -- nothing was signalled", .{errno}) } };
         }
 
         return .{ .ok = .{
@@ -292,7 +292,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
             .matched = try arena.dupe(i32, res.matched),
         } },
         .refused => |r| return .{ .refused = .{
-            .detail = try std.fmt.allocPrint(arena, "{s} (pid {d} of the {d} matches) -- nothing was signalled", .{ killRefusalText(r.reason), r.pid, res.matched.len }),
+            .detail = try arena.print("{s} (pid {d} of the {d} matches) -- nothing was signalled", .{ killRefusalText(r.reason), r.pid, res.matched.len }),
             .matched = try arena.dupe(i32, res.matched),
         } },
         .signalled => |s| {
@@ -344,8 +344,8 @@ pub const SystemStatusResult = struct {
 };
 
 pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatusArgs) !Outcome(SystemStatusResult) {
-    for (args.mounts) |m| if (!std.fs.path.isAbsolute(m)) return .{ .refused = .{
-        .detail = try std.fmt.allocPrint(arena, "refused: mount '{s}' is not an absolute path", .{m}),
+    for (args.mounts) |m| if (!Io.Dir.path.isAbsolute(m)) return .{ .refused = .{
+        .detail = try arena.print("refused: mount '{s}' is not an absolute path", .{m}),
     } };
 
     const load = try platform.loadAverage(gpa, io);
@@ -355,7 +355,7 @@ pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatus
     var disks: std.ArrayList(DiskStatus) = .empty;
     for (args.mounts) |m| {
         const sf = platform.fsStats(gpa, m) catch return .{ .refused = .{
-            .detail = try std.fmt.allocPrint(arena, "refused: could not statfs '{s}'", .{m}),
+            .detail = try arena.print("refused: could not statfs '{s}'", .{m}),
         } };
         try disks.append(arena, .{
             .mount = try arena.dupe(u8, m),
@@ -454,7 +454,7 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
                 const sub = top.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
                 const level = stack.items.len;
                 const path: ?[]const u8 = if (level <= list_depth and top.path != null)
-                    std.fs.path.join(arena, &.{ top.path.?, entry.name }) catch |e| {
+                    Io.Dir.path.join(arena, &.{ top.path.?, entry.name }) catch |e| {
                         sub.close(io);
                         return e;
                     }
@@ -483,21 +483,21 @@ fn lessDesc(_: void, a: DiskUsageEntry, b: DiskUsageEntry) bool {
 /// total passed off as the real one.
 pub fn diskUsage(gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, cancel: ?*const mcp.Cancel) !Outcome([]DiskUsageEntry) {
     _ = gpa;
-    if (!std.fs.path.isAbsolute(args.path)) return .{ .refused = .{
-        .detail = try std.fmt.allocPrint(arena, "refused: path '{s}' is not an absolute path", .{args.path}),
+    if (!Io.Dir.path.isAbsolute(args.path)) return .{ .refused = .{
+        .detail = try arena.print("refused: path '{s}' is not an absolute path", .{args.path}),
     } };
     const depth = @min(args.depth, max_disk_usage_depth);
 
     const root_path = try arena.dupe(u8, args.path);
     const st = Io.Dir.cwd().statFile(io, root_path, .{ .follow_symlinks = false }) catch |e| return .{ .refused = .{
-        .detail = try std.fmt.allocPrint(arena, "refused: could not stat '{s}': {t}", .{ root_path, e }),
+        .detail = try arena.print("refused: could not stat '{s}': {t}", .{ root_path, e }),
     } };
 
     var out: std.ArrayList(DiskUsageEntry) = .empty;
     const total: u64 = switch (st.kind) {
         .directory => blk: {
             var dir = Io.Dir.openDirAbsolute(io, root_path, .{ .iterate = true }) catch |e| return .{ .refused = .{
-                .detail = try std.fmt.allocPrint(arena, "refused: could not open '{s}': {t}", .{ root_path, e }),
+                .detail = try arena.print("refused: could not open '{s}': {t}", .{ root_path, e }),
             } };
             defer dir.close(io);
             break :blk switch (try walkTotals(arena, io, dir, root_path, depth, max_disk_usage_s * std.time.ms_per_s, cancel, &out)) {
@@ -545,14 +545,14 @@ const testing = std.testing;
 fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
     const bytes = (try proc.readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20)) orelse return error.SleepBinaryNotFound;
     defer gpa.free(bytes);
-    const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    const name = try gpa.print("wbtest-sleep-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
     defer gpa.free(name);
     var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
     defer f.close(io);
     try f.writeStreamingAll(io, bytes);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    return std.fs.path.join(gpa, &.{ dir_path, name });
+    return Io.Dir.path.join(gpa, &.{ dir_path, name });
 }
 
 test "tool_table: one entry per docs/server.md 'Process and host reads' row" {
@@ -682,7 +682,7 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
     try testing.expect(clean_utf8_dir);
 
     // process_kill by pid reports the name read from /proc: a copy of `sleep` under a Latin-1 name.
-    const sleep_copy = try std.fs.path.join(gpa, &.{ root_path, "sl\xe9ep" });
+    const sleep_copy = try Io.Dir.path.join(gpa, &.{ root_path, "sl\xe9ep" });
     defer gpa.free(sleep_copy);
     try Io.Dir.copyFileAbsolute("/bin/sleep", sleep_copy, io, .{});
     var odd = try proc.spawn(io, gpa, .{ .argv = &.{ sleep_copy, "5" } });
@@ -824,7 +824,7 @@ test "processKill: name form with an exact count kills and reports still_running
     // 2026-09-15, on this shared dev host).
     const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
     defer gpa.free(unique_path);
-    const unique_name = try arena.dupe(u8, std.fs.path.basename(unique_path));
+    const unique_name = try arena.dupe(u8, Io.Dir.path.basename(unique_path));
 
     var child = try proc.spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
     const pid = child.id.?;
@@ -942,7 +942,7 @@ test "diskUsage: depth 2 lists the nested directory with its own total, and deep
     const Want = struct { suffix: []const u8, bytes: u64 };
     const want = [_]Want{ .{ .suffix = "", .bytes = 7 }, .{ .suffix = "/a", .bytes = 7 }, .{ .suffix = "/a/b", .bytes = 6 } };
     for (want) |w| {
-        const path = try std.fmt.allocPrint(arena, "{s}{s}", .{ root_path, w.suffix });
+        const path = try arena.print("{s}{s}", .{ root_path, w.suffix });
         var found = false;
         for (r.ok) |e| if (std.mem.eql(u8, e.path, path)) {
             try testing.expectEqual(w.bytes, e.bytes);
@@ -969,7 +969,7 @@ test "diskUsage: a requested cancellation stops the walk with a refusal, never a
     var stopped: mcp.Cancel = .{ .state = .init(.stop) };
     const r = try diskUsage(gpa, io, arena, .{ .path = root_path }, &stopped);
     try testing.expect(r == .refused);
-    try testing.expect(std.mem.indexOf(u8, r.refused.detail, "cancelled") != null);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "cancelled") != null);
 
     var idle: mcp.Cancel = .{};
     const ok = try diskUsage(gpa, io, arena, .{ .path = root_path }, &idle);
@@ -999,12 +999,12 @@ test "diskUsage: a tree deeper than max_disk_usage_walk_depth is refused; one ex
     const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root_path);
 
-    const ok_path = try std.fs.path.join(arena, &.{ root_path, "ok" });
+    const ok_path = try Io.Dir.path.join(arena, &.{ root_path, "ok" });
     const ok = try diskUsage(gpa, io, arena, .{ .path = ok_path }, null);
     try testing.expect(ok == .ok);
     try testing.expectEqual(@as(u64, 1), ok.ok[0].bytes);
 
-    const deep_path = try std.fs.path.join(arena, &.{ root_path, "deep" });
+    const deep_path = try Io.Dir.path.join(arena, &.{ root_path, "deep" });
     const deep = try diskUsage(gpa, io, arena, .{ .path = deep_path }, null);
     try testing.expect(deep == .refused);
 }

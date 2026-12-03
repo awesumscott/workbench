@@ -177,25 +177,25 @@ fn validEnvKey(key: []const u8) bool {
 }
 
 fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
-    return .{ .refused = try std.fmt.allocPrint(arena, fmt, args) };
+    return .{ .refused = try arena.print(fmt, args) };
 }
 
 /// Every refusal the `ExeRunArgs` type cannot express, each naming the JSON path it is about in the
 /// strict parser's own `<path>: <message>` form: an absolute `exe`, `cwd` and `path` value; an env
 /// key that is valid and not `WSLENV`; `timeout_s` within 0..900; a positive `stdout_max_bytes`.
 fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
-    if (!std.fs.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be an absolute Linux path", .{});
+    if (!Io.Dir.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be an absolute Linux path", .{});
 
     const args = try arena.alloc(proc.PathArg, a.args.len);
     for (a.args, args, 0..) |in, *out, i| switch (in) {
         .text => |t| out.* = .{ .text = t },
         .path => |p| {
-            if (!std.fs.path.isAbsolute(p)) return refuse(arena, "args[{d}].path: must be an absolute Linux path", .{i});
+            if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "args[{d}].path: must be an absolute Linux path", .{i});
             out.* = .{ .path = p };
         },
     };
 
-    if (a.cwd) |c| if (!std.fs.path.isAbsolute(c)) return refuse(arena, "cwd: must be an absolute Linux path", .{});
+    if (a.cwd) |c| if (!Io.Dir.path.isAbsolute(c)) return refuse(arena, "cwd: must be an absolute Linux path", .{});
 
     const env = try arena.alloc(proc.EnvEntry, a.env.len);
     for (a.env, env, 0..) |in, *out, i| {
@@ -204,7 +204,7 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
         switch (in.value) {
             .text => |t| out.* = .{ .key = in.key, .value = t, .is_path = false },
             .path => |p| {
-                if (!std.fs.path.isAbsolute(p)) return refuse(arena, "env[{d}].value.path: must be an absolute Linux path", .{i});
+                if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "env[{d}].value.path: must be an absolute Linux path", .{i});
                 out.* = .{ .key = in.key, .value = p, .is_path = true };
             },
         }
@@ -272,7 +272,7 @@ fn parseTasklistPids(gpa: Allocator, csv: []const u8) ![]i64 {
 
 /// Runs `tasklist.exe /FI "IMAGENAME eq <name>" /FO CSV /NH` by argv, bounded by `timeout_ms`.
 fn tasklistQuery(_: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8, timeout_ms: i64) ?[]i64 {
-    const filter = std.fmt.allocPrint(gpa, "IMAGENAME eq {s}", .{image_name}) catch return null;
+    const filter = gpa.print("IMAGENAME eq {s}", .{image_name}) catch return null;
     defer gpa.free(filter);
     const run = std.process.run(gpa, io, .{
         .argv = &.{ "/mnt/c/Windows/System32/tasklist.exe", "/FI", filter, "/FO", "CSV", "/NH" },
@@ -345,7 +345,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     var still_running: []i64 = &.{};
     defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
-        still_running = stillRunningWindowsPidsSettled(gpa, io, std.fs.path.basename(pa.exe), tasklistQuery, null, settle_budget_ms);
+        still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), tasklistQuery, null, settle_budget_ms);
     }
 
     const text = resultText(arena, result, pa.stdout_max_bytes, elapsedMs(start, io), still_running) catch return mcp.Outcome.err("oom");
@@ -380,7 +380,7 @@ test "tool_table: one entry, matching docs/server.md's exe_run row" {
 test "exe_run's schema is exactly mcp.schemaFor(ExeRunArgs): valid JSON with no raw newline byte (mcp.zig splices it into one JSON-RPC line), additionalProperties:false at the top and in every env entry, args elements a string-or-{path} oneOf" {
     const schema = tool_table[0].schema;
     try testing.expectEqualStrings(mcp.schemaFor(ExeRunArgs), schema);
-    try testing.expect(std.mem.indexOfScalar(u8, schema, '\n') == null);
+    try testing.expect(std.mem.findScalar(u8, schema, '\n') == null);
     const parsed = try std.json.parseFromSlice(Value, testing.allocator, schema, .{});
     defer parsed.deinit();
     const top = parsed.value.object;
@@ -515,7 +515,7 @@ fn realWindowsExe(io: Io) ?[]const u8 {
 fn allowlistHome(gpa: Allocator, io: Io, entries: []const []const u8) !struct { tmp: std.testing.TmpDir, home: []const u8 } {
     var tmp = testing.tmpDir(.{});
     errdefer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home = try gpa.dupe(u8, buf[0..n]);
     errdefer gpa.free(home);
@@ -552,7 +552,7 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const json_text = try std.fmt.allocPrint(arena, "{{\"exe\": \"{s}\", \"timeout_s\": 15}}", .{exe});
+    const json_text = try arena.print("{{\"exe\": \"{s}\", \"timeout_s\": 15}}", .{exe});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};
@@ -617,10 +617,10 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     try tmp.dir.writeFile(io, .{ .sub_path = "notreally.exe", .data = "not a PE" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const not_pe = try std.fs.path.join(gpa, &.{ dir_path, "notreally.exe" });
+    const not_pe = try Io.Dir.path.join(gpa, &.{ dir_path, "notreally.exe" });
     defer gpa.free(not_pe);
 
-    const json_text = try std.fmt.allocPrint(arena, "{{\"exe\": \"{s}\", \"timeout_s\": 5}}", .{not_pe});
+    const json_text = try arena.print("{{\"exe\": \"{s}\", \"timeout_s\": 5}}", .{not_pe});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};
@@ -650,10 +650,10 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     try tmp.dir.writeFile(io, .{ .sub_path = "cmd.exe", .data = "MZ fake header" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const fake_cmd = try std.fs.path.join(gpa, &.{ dir_path, "cmd.exe" });
+    const fake_cmd = try Io.Dir.path.join(gpa, &.{ dir_path, "cmd.exe" });
     defer gpa.free(fake_cmd);
 
-    const json_text = try std.fmt.allocPrint(arena, "{{\"exe\": \"{s}\", \"timeout_s\": 5}}", .{fake_cmd});
+    const json_text = try arena.print("{{\"exe\": \"{s}\", \"timeout_s\": 5}}", .{fake_cmd});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};
@@ -661,7 +661,7 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     defer out.deinit(gpa);
     const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
-    try testing.expect(std.mem.indexOf(u8, out.items, "not on the configured allowlist") != null);
+    try testing.expect(std.mem.find(u8, out.items, "not on the configured allowlist") != null);
 }
 
 test "exe_run: bounded with timed_out, and the underlying Windows process is confirmed gone (measured, not assumed)" {
@@ -679,14 +679,14 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     defer tmp.cleanup();
     const bytes = (try proc.readWholeFile(gpa, io, "/mnt/c/Windows/System32/PING.EXE", 16 << 20)) orelse return error.SkipZigTest;
     defer gpa.free(bytes);
-    const name = try std.fmt.allocPrint(arena, "wbping{d}x{d}.exe", .{ proc.selfPid(), @as(u64, @intCast(Io.Timestamp.now(io, .awake).nanoseconds)) % 1_000_000 });
+    const name = try arena.print("wbping{d}x{d}.exe", .{ proc.selfPid(), @as(u64, @intCast(Io.Timestamp.now(io, .awake).nanoseconds)) % 1_000_000 });
     {
         var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
         defer f.close(io);
         try f.writeStreamingAll(io, bytes);
     }
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const exe = try std.fs.path.join(arena, &.{ dir_path, name });
+    const exe = try Io.Dir.path.join(arena, &.{ dir_path, name });
 
     // The generated copy's path is known only now, at runtime -- a SEPARATE fixture home allowlists
     // exactly it (the ping-copy's own tmpDir is unrelated to this one and holds no config of its own).
@@ -697,7 +697,7 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     home_dir = fx.home;
     defer home_dir = saved_home;
 
-    const json_text = try std.fmt.allocPrint(arena, "{{\"exe\": \"{s}\", \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{exe});
+    const json_text = try arena.print("{{\"exe\": \"{s}\", \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{exe});
     const args_json = try parseObj(arena, json_text);
 
     var cancel: mcp.Cancel = .{};

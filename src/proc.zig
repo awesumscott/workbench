@@ -70,7 +70,7 @@ const timeoutMs = platform.timeoutMs;
 const msTimeout = platform.msTimeout;
 
 /// The Linux-implementation names the host tests below reach for.
-const lx = if (builtin.os.tag == .linux) platform.impl else struct {};
+const lx = if (builtin.target.os.tag == .linux) platform.impl else struct {};
 const sendSignal = platform.signal;
 const pollDeadline = lx.pollDeadline;
 const parseIdentity = lx.parseIdentity;
@@ -116,7 +116,7 @@ pub fn spawn(io: Io, gpa: Allocator, opts: SpawnOptions) !std.process.Child {
             // used to be silently DROPPED here (`orelse continue`) rather than refused -- part of
             // review finding 9's "env keys never validated": a malformed entry should never just
             // vanish from the child's environment with no signal at all.
-            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.MalformedEnvEntry;
+            const eq = std.mem.findScalar(u8, kv, '=') orelse return error.MalformedEnvEntry;
             try env_map.?.put(kv[0..eq], kv[eq + 1 ..]);
         }
     }
@@ -322,7 +322,7 @@ fn awaitExits(gpa: Allocator, io: Io, fds: []const platform.Handle, exited: []bo
                 exited[i] = true;
             };
         }
-        if (std.mem.indexOfScalar(bool, exited, false) == null) return false;
+        if (std.mem.findScalar(bool, exited, false) == null) return false;
         if (cancel) |c| if (c.isRequested(c.ctx)) return true;
         if (remaining_ms >= 0 and remaining_ms <= tick_ms) return false;
     }
@@ -611,7 +611,7 @@ pub const WindowsRunRefusal = error{
 
 /// Resolves `path` (already checked absolute by the caller) to its real, symlink-free form, as a
 /// plain, correctly-sized `[]u8` a bare `gpa.free` can free. `Io.Dir.realPathFileAbsoluteAlloc`
-/// returns `[:0]u8` (via `dupeZ`), whose underlying allocation is ONE BYTE LARGER than `.len`
+/// returns `[:0]u8` (via `dupeSentinel(u8, s, 0)`), whose underlying allocation is ONE BYTE LARGER than `.len`
 /// alone would suggest -- measured live: freeing that value after re-slicing it to `[]u8` panics
 /// the debug allocator ("Allocation size 35 bytes does not match free size 34"). Duping into a
 /// fresh, sentinel-free allocation (the same pattern `roots.zig`'s own `realPath` helper uses)
@@ -658,7 +658,7 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
     // `opts.exe`) is what every check below inspects AND what is actually exec'd, so a symlink or a
     // `..`-laundered path is checked -- and matched against the allowlist -- by its REAL target,
     // never the literal path given.
-    if (!std.fs.path.isAbsolute(opts.exe)) return error.ExeNotAbsolute;
+    if (!Io.Dir.path.isAbsolute(opts.exe)) return error.ExeNotAbsolute;
     const real_exe = try realPathAlloc(gpa, io, opts.exe);
     defer gpa.free(real_exe);
 
@@ -866,14 +866,14 @@ const testing = std.testing;
 fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
     const bytes = (try readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20)) orelse return error.SleepBinaryNotFound;
     defer gpa.free(bytes);
-    const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}", .{ selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    const name = try gpa.print("wbtest-sleep-{d}-{d}", .{ selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
     defer gpa.free(name);
     var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
     defer f.close(io);
     try f.writeStreamingAll(io, bytes);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    return std.fs.path.join(gpa, &.{ dir_path, name });
+    return Io.Dir.path.join(gpa, &.{ dir_path, name });
 }
 
 test "isPatternShaped refuses glob/path/regex-shaped names and accepts a plain basename" {
@@ -923,7 +923,7 @@ test "killByName: an exact count signals through pidfd_send_signal and reports e
     // simultaneous /proc scans on this shared dev host).
     const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
     defer gpa.free(unique_path);
-    const unique_name = std.fs.path.basename(unique_path);
+    const unique_name = Io.Dir.path.basename(unique_path);
 
     var child = try spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
     const pid = child.id.?;
@@ -1345,14 +1345,14 @@ test "readWholeFileBounded: content beyond the bound is reported truncated; cont
     try tmp.dir.writeFile(io, .{ .sub_path = "big", .data = big });
     try tmp.dir.writeFile(io, .{ .sub_path = "exact", .data = big[0..4096] });
 
-    const big_path = try std.fs.path.join(gpa, &.{ dir, "big" });
+    const big_path = try Io.Dir.path.join(gpa, &.{ dir, "big" });
     defer gpa.free(big_path);
     const over = (try readWholeFileBounded(gpa, io, big_path, 4096)).?;
     defer gpa.free(over.bytes);
     try testing.expect(over.truncated);
     try testing.expectEqual(@as(usize, 4096), over.bytes.len);
 
-    const exact_path = try std.fs.path.join(gpa, &.{ dir, "exact" });
+    const exact_path = try Io.Dir.path.join(gpa, &.{ dir, "exact" });
     defer gpa.free(exact_path);
     const at = (try readWholeFileBounded(gpa, io, exact_path, 4096)).?;
     defer gpa.free(at.bytes);
@@ -1419,8 +1419,8 @@ test "listProcesses finds our own spawned child by exact exe basename" {
     try testing.expect(found != null);
     const f = found.?;
     try testing.expect(f.argv.len >= 1);
-    try testing.expectEqualStrings("sleep", std.fs.path.basename(f.argv[0]));
-    if (f.exe) |e| try testing.expectEqualStrings("sleep", std.fs.path.basename(e));
+    try testing.expectEqualStrings("sleep", Io.Dir.path.basename(f.argv[0]));
+    if (f.exe) |e| try testing.expectEqualStrings("sleep", Io.Dir.path.basename(e));
 }
 
 test "readProcFileBounded: a pid that vanishes mid-READ is ProcessGone, never std's unexpected-errno diagnostic" {
@@ -1481,9 +1481,9 @@ test "listProcesses: a pid that vanishes mid-walk is omitted, at either read, an
     // later one (`comm`, reached only after `status` already succeeded) are driven. The trailing
     // '/' keeps the needle from also matching a pid this one is a prefix of.
     var needle_buf: [64]u8 = undefined;
-    const at_first_read = try std.fmt.bufPrint(&needle_buf, "/proc/{d}/", .{pid});
+    const at_first_read = try std.mem.print(&needle_buf, "/proc/{d}/", .{pid});
     var comm_buf: [64]u8 = undefined;
-    const at_later_read = try std.fmt.bufPrint(&comm_buf, "/proc/{d}/comm", .{pid});
+    const at_later_read = try std.mem.print(&comm_buf, "/proc/{d}/comm", .{pid});
 
     for ([_][]const u8{ at_first_read, at_later_read }) |needle| {
         setReadFaultForTest(.{ .path_needle = needle, .errno = .SRCH });
@@ -1526,7 +1526,7 @@ test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid i
         const live = try readProcFileBounded(gpa, io, pid, "status", 64 * 1024);
         defer gpa.free(live.bytes);
         try testing.expect(live.bytes.len > 0);
-        try testing.expect(std.mem.indexOf(u8, live.bytes, "PPid:") != null);
+        try testing.expect(std.mem.find(u8, live.bytes, "PPid:") != null);
     }
 
     // The allocator fails on its first allocation, which is the growth of the read buffer INSIDE
@@ -1544,7 +1544,7 @@ test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid i
     // `ProcessGone`, so the fix above did not collapse the two classes in the other direction.
     {
         var needle: [64]u8 = undefined;
-        const path = try std.fmt.bufPrint(&needle, "/proc/{d}/status", .{pid});
+        const path = try std.mem.print(&needle, "/proc/{d}/status", .{pid});
         setReadFaultForTest(.{ .path_needle = path, .errno = .SRCH });
         defer setReadFaultForTest(null);
         try testing.expectError(error.ProcessGone, readProcFileBounded(gpa, io, pid, "status", 64 * 1024));
@@ -1599,7 +1599,7 @@ test "listProcesses: an allocation failure inside a per-pid read propagates, whe
     // directions, or the fix has only moved which one is wrong.
     {
         var needle: [64]u8 = undefined;
-        const path = try std.fmt.bufPrint(&needle, "/proc/{d}/status", .{pid});
+        const path = try std.mem.print(&needle, "/proc/{d}/status", .{pid});
         setReadFaultForTest(.{ .path_needle = path, .errno = .SRCH });
         defer setReadFaultForTest(null);
 
@@ -1790,8 +1790,8 @@ test "spawn: explicit env replaces rather than layers, and cwd is honored" {
 
     const text = try tmp.dir.readFileAlloc(io, "out.txt", gpa, .limited(4096));
     defer gpa.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "hello") != null);
-    try testing.expect(std.mem.indexOf(u8, text, dir_path) != null);
+    try testing.expect(std.mem.find(u8, text, "hello") != null);
+    try testing.expect(std.mem.find(u8, text, dir_path) != null);
 }
 
 test "hasMzHeader distinguishes a PE from an ordinary file" {
@@ -1803,9 +1803,9 @@ test "hasMzHeader distinguishes a PE from an ordinary file" {
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
-    const exe_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "fake.exe" });
+    const exe_path = try Io.Dir.path.join(testing.allocator, &.{ dir_path, "fake.exe" });
     defer testing.allocator.free(exe_path);
-    const txt_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "plain.txt" });
+    const txt_path = try Io.Dir.path.join(testing.allocator, &.{ dir_path, "plain.txt" });
     defer testing.allocator.free(txt_path);
 
     try testing.expect(try hasMzHeader(io, exe_path));
@@ -1865,7 +1865,7 @@ test "runWindowsExe refuses a non-PE before ever consulting the allowlist, and r
     try tmp.dir.writeFile(io, .{ .sub_path = "notreally.exe", .data = "not a PE" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const not_pe = try std.fs.path.join(gpa, &.{ dir_path, "notreally.exe" });
+    const not_pe = try Io.Dir.path.join(gpa, &.{ dir_path, "notreally.exe" });
     defer gpa.free(not_pe);
 
     try testing.expectError(error.NotAWindowsExecutable, runWindowsExe(gpa, io, .{ .exe = not_pe }));
@@ -1875,7 +1875,7 @@ test "runWindowsExe refuses a non-PE before ever consulting the allowlist, and r
     // called (the old deny-list only ever refused a program because its NAME matched; this refuses
     // one because it has no name on the list at all, an unnamed default-deny).
     try tmp.dir.writeFile(io, .{ .sub_path = "totally_ordinary_tool.exe", .data = "MZ fake header" });
-    const ordinary = try std.fs.path.join(gpa, &.{ dir_path, "totally_ordinary_tool.exe" });
+    const ordinary = try Io.Dir.path.join(gpa, &.{ dir_path, "totally_ordinary_tool.exe" });
     defer gpa.free(ordinary);
     try testing.expectError(error.ExeNotAllowlisted, runWindowsExe(gpa, io, .{ .exe = ordinary }));
 }
@@ -1947,9 +1947,9 @@ test "runWindowsExe checks the allowlist against a symlink's REAL target, never 
     defer gpa.free(dir_path);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "cmd.exe", .data = "MZ fake header" });
-    const real_cmd = try std.fs.path.join(gpa, &.{ dir_path, "cmd.exe" });
+    const real_cmd = try Io.Dir.path.join(gpa, &.{ dir_path, "cmd.exe" });
     defer gpa.free(real_cmd);
-    const link_path = try std.fs.path.join(gpa, &.{ dir_path, "tool.exe" });
+    const link_path = try Io.Dir.path.join(gpa, &.{ dir_path, "tool.exe" });
     defer gpa.free(link_path);
     try Io.Dir.symLinkAbsolute(io, real_cmd, link_path, .{});
 
@@ -1959,7 +1959,7 @@ test "runWindowsExe checks the allowlist against a symlink's REAL target, never 
     try testing.expectError(error.ExeNotAllowlisted, runWindowsExe(gpa, io, .{ .exe = link_path, .allowlist = &.{link_path} }));
     // Positive: the symlink's REAL target, allowlisted, admits it through the symlink.
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
-    const link2 = try std.fs.path.join(gpa, &.{ dir_path, "whoami-link.exe" });
+    const link2 = try Io.Dir.path.join(gpa, &.{ dir_path, "whoami-link.exe" });
     defer gpa.free(link2);
     try Io.Dir.symLinkAbsolute(io, exe, link2, .{});
     const real_exe = try realPathAlloc(gpa, io, exe);
@@ -2053,9 +2053,9 @@ test "runWindowsExe refuses a straight byte-copy of real cmd.exe/powershell.exe 
     defer tmp.cleanup();
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
-    const cmd_copy = try std.fs.path.join(gpa, &.{ dir_path, "neutral_one.exe" });
+    const cmd_copy = try Io.Dir.path.join(gpa, &.{ dir_path, "neutral_one.exe" });
     defer gpa.free(cmd_copy);
-    const ps_copy = try std.fs.path.join(gpa, &.{ dir_path, "neutral_two.exe" });
+    const ps_copy = try Io.Dir.path.join(gpa, &.{ dir_path, "neutral_two.exe" });
     defer gpa.free(ps_copy);
 
     try Io.Dir.copyFileAbsolute(cmd_src, cmd_copy, io, .{ .replace = true });
@@ -2164,7 +2164,7 @@ test "readWholeFile reads a non-pid-shaped absolute path, growing past its stat-
     const text = (try readWholeFile(gpa, io, "/proc/loadavg", 4096)) orelse return error.SkipZigTest;
     defer gpa.free(text);
     try testing.expect(text.len > 0);
-    try testing.expect(std.mem.indexOfScalar(u8, text, ' ') != null);
+    try testing.expect(std.mem.findScalar(u8, text, ' ') != null);
 }
 
 test "readWholeFile: an allocation failure partway through frees everything accumulated so far (review finding 23, the leak half)" {

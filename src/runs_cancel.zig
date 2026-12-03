@@ -77,7 +77,7 @@ pub const CancelOutcome = union(enum) {
 };
 
 pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8, run_id: []const u8, opts: CancelOptions) !CancelOutcome {
-    const dir_path = try std.fs.path.join(allocator, &.{ root, repo_key, run_id });
+    const dir_path = try Io.Dir.path.join(allocator, &.{ root, repo_key, run_id });
     defer allocator.free(dir_path);
     var dir = try Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
