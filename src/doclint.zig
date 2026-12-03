@@ -361,3 +361,15 @@ test "touchesPrefix: exact directory prefix, not a substring of a sibling name" 
     const paths = [_][]const u8{"srcfoo/x.zig"};
     try testing.expect(!touchesPrefix(&paths, "src/"));
 }
+
+test "CRLF input (a Windows checkout with core.autocrlf) is read the same as LF: trailers, test lines and linux reach" {
+    try std.testing.expect(isEscaped("subject\r\n\r\nDoc-Exempt: mechanical\r\n"));
+    try std.testing.expect(!isEscaped("subject\r\n\r\nDoc-Exempt:\r\n"));
+    const src = "const a = 1;\r\n\\\\ std.os.linux in a string\r\ntest \"x\" {}\r\n_ = std.os.linux.getpid();\r\n";
+    try std.testing.expectEqual(@as(?usize, 3), firstTestLine(src));
+    const reach = try findLinuxReach(std.testing.allocator, src);
+    defer std.testing.allocator.free(reach);
+    try std.testing.expectEqual(@as(usize, 1), reach.len);
+    try std.testing.expectEqual(@as(usize, 4), reach[0].line);
+    try std.testing.expectEqualStrings("_ = std.os.linux.getpid();", reach[0].text);
+}

@@ -318,6 +318,10 @@ a directory under `%TEMP%` on Windows, because the watcher refuses a `\\wsl.loca
 drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file locks, hard-link or delete open files,
 so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
 copied to a drive letter.
+**Line endings.** A root `.gitattributes` (`* text=auto eol=lf`) keeps every checkout LF, because Git for Windows'
+default `core.autocrlf=true` would otherwise hand CRLF to the parsers that read this file (the `edt` doc-parity
+test) and to `doclint`'s source scan; both parsers also accept CRLF input themselves, so a clone that predates the
+attribute still passes.
 
 **Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** The cross-built
 `workbench.exe serve` answered `initialize`, `tools/list`, `server_info`, `system_status` (`load` null, `C:\` sizes

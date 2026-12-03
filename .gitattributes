@@ -1,0 +1,4 @@
+# LF in the work tree on every OS: docs are parsed by tests and src is scanned by doclint, and a
+# Windows checkout with core.autocrlf=true would otherwise hand them CRLF. text=auto leaves
+# binaries alone (none is tracked); .tracker/.gitattributes is nearer its files and still wins there.
+* text=auto eol=lf
