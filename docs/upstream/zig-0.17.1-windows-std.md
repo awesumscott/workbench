@@ -1,6 +1,6 @@
 Zig 0.17.1 `std` bugs on Windows: upstream status and ready-to-file reports
 
-Four defects found while porting a program to Windows on Zig 0.17.1. Upstream search was read-only (Codeberg API plus the archived GitHub issue search) on 2026-12-03, and master was `a4d7425e56` (`0.18.0-dev`) at that time.
+Five defects found while porting a program to Windows on Zig 0.17.1 (the fifth was found later by a separate lane). Upstream search was read-only (Codeberg API plus the archived GitHub issue search) on 2026-12-03, and master was `a4d7425e56` (`0.18.0-dev`) at that time.
 
 | # | Bug | Upstream |
 |---|-----|----------|
@@ -8,6 +8,7 @@ Four defects found while porting a program to Windows on Zig 0.17.1. Upstream se
 | 2 | `Dir.hardLink` returns `error.OperationUnsupported` on Windows | not found, file it |
 | 3 | `Socket.receiveTimeout` returns `error.ConcurrencyUnavailable` on Windows | already reported: [#36047](https://codeberg.org/ziglang/zig/issues/36047) (open) |
 | 4 | `process.spawn` passes `bInheritHandles = TRUE` with no handle list | partially: [#30727](https://codeberg.org/ziglang/zig/issues/30727) (open); comment or new issue |
+| 5 | `Io.Batch.cancel` blocks until the peer writes or exits when a pipe read is pending | not found, file it (related: [#36897](https://codeberg.org/ziglang/zig/issues/36897), PR [#36196](https://codeberg.org/ziglang/zig/pulls/36196)) |
 
 ## How to report
 
@@ -304,3 +305,77 @@ control: pipe EOF after 9 ms (sleeper runs 6000 ms)
 Expected: EOF arrives within tens of milliseconds in the default mode, as in `control`, since the sleeper was given `.ignore` for every standard stream and nothing else was asked to be inherited.
 
 Suggested fix: use `STARTUPINFOEXW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`InitializeProcThreadAttributeList` / `UpdateProcThreadAttribute`, `EXTENDED_STARTUPINFO_PRESENT` in the creation flags) listing exactly the child's three standard handles plus `inherit_dirs` / `inherit_files` / progress pipe. Note that every handle in the list must be inheritable, which the existing code already arranges. That makes the per-handle flag toggling for `inherit_dirs` / `inherit_files` and the `process_spawn_mutex` unnecessary for correctness and matches the explicit-list design already proposed in #30727. (Windows Vista and later; on failure with the list, `ERROR_INVALID_PARAMETER` can occur if a listed handle is not inheritable.)
+
+## 5. `Batch.cancel` blocks until the peer writes or exits (pending pipe reads, Windows)
+
+Upstream: not found. Searched Codeberg (all states): `batchCancel`, `waitForApcOrAlert`, `Batch.cancel`, `cancel hangs`, `MultiReader`, `cancel pipe windows`, `NtCancelIoFileEx`, `cancelDiscard`, `Batch cancel blocks`; GitHub archive: `MultiReader`, `batch cancel windows`. Related but not the same:
+
+- [#36897](https://codeberg.org/ziglang/zig/issues/36897) open and PR [#36196](https://codeberg.org/ziglang/zig/pulls/36196) open: `operateTimeout` should always `cancel` its `Batch`. If that lands, every timed operation on Windows ends in `Batch.cancel`, so this bug would then affect them too.
+- [#31476](https://codeberg.org/ziglang/zig/issues/31476) closed: `cancelDiscard` hangs on Windows with TCP (a different path, sockets; fixed).
+
+Suggested title: `std.Io.Threaded: Batch.cancel on Windows blocks until a pending pipe read completes (MultiReader.deinit stalls)`
+
+Description. `batchCancel` (`lib/std/Io/Threaded.zig`:3031-3048) starts with `if (b.pending.head == .none) return; waitForApcOrAlert();` before any `NtCancelIoFileEx`. `waitForApcOrAlert` (`:1601`) is an alertable, infinite `NtDelayExecution`. Pending pipe reads are issued by `batchDrainSubmittedWindows` as `NtReadFile` with an APC routine (`batchApc`). A read on an anonymous pipe completes (and so queues its APC) only when data arrives or every writer closes, so with a live, silent writer the first wait never returns. The cancel calls after it are never reached. `File/MultiReader.zig` `deinit` (`:99-107`) calls `batch.cancel`, so any early return from a `MultiReader` read loop stalls the same way. Master has the same code (`Threaded.zig:3063-3067`).
+
+`NtCancelIoFileEx` itself is prompt (direct test on a pending pipe read: `SUCCESS` in 0 ms, APC fired with `CANCELLED`, wait 0 ms).
+
+Repro `repro5_batch_cancel_stall.zig` (a watchdog thread terminates the hang; it spawns `cmd /c ping`, which holds the pipes silently for 20 s):
+
+```zig
+const std = @import("std");
+const Io = std.Io;
+
+fn watchdog(io: Io, start: Io.Timestamp) void {
+    io.sleep(.fromSeconds(8), .awake) catch {};
+    std.debug.print("BUG: Batch.cancel still blocked after {d} ms\n", .{start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds()});
+    std.process.exit(2);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+
+    // A child that holds stdout/stderr open but stays silent for ~20 s.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "C:\\Windows\\System32\\cmd.exe", "/c", "ping -n 21 127.0.0.1 >nul" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: Io.File.MultiReader = undefined;
+    mr.init(gpa, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+
+    // Poll once with a short timeout; this leaves two reads pending in the batch.
+    mr.fill(64, .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } }) catch |err|
+        std.debug.print("fill: error.{t} (expected)\n", .{err});
+
+    const start = Io.Timestamp.now(io, .awake);
+    _ = try std.Thread.spawn(.{}, watchdog, .{ io, start });
+    mr.batch.cancel(io); // what MultiReader.deinit does
+    std.debug.print("Batch.cancel took {d} ms\n", .{start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds()});
+}
+```
+
+Build and run:
+
+```
+zig build-exe -target x86_64-windows-gnu repro5_batch_cancel_stall.zig
+.\repro5_batch_cancel_stall.exe
+```
+
+Observed (exit code 2 from the watchdog):
+
+```
+fill: error.Timeout (expected)
+BUG: Batch.cancel still blocked after 8014 ms
+exit code: 2
+```
+
+Further measurements (same child, `Batch.cancel` after a 300 ms `fill`; measured by the lane that found the bug, with a longer variant of this repro): silent child, cancel returns after 20224 ms and 20156 ms (when the child exits); child writes once at about 3 s, 3040 ms; another thread kills the child 3 s into the cancel, 3005 ms; child killed before cancel, 0 ms; child writing every second, 0 ms; a no-op APC queued to the current thread right before cancel (`NtQueueApcThread(GetCurrentThread(), ...)`), 0 ms. The last shows the leading wait is what blocks.
+
+Expected: `Batch.cancel` returns promptly (cancelled reads report `error.Canceled` or equivalent), independent of the peer's behaviour.
+
+Suggested fix: issue `NtCancelIoFileEx` for every pending operation first, then wait for the resulting `CANCELLED` APCs. Drop the leading `waitForApcOrAlert()` (or only wait when something is already known to have completed). The final `while (b.pending.head != .none) waitForApcOrAlert();` then terminates because each cancelled read posts its APC.
