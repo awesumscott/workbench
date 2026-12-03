@@ -1,0 +1,34 @@
+# Written by `trk init`. Kept INSIDE .tracker/ deliberately: git resolves
+# attributes per directory and the file nearest the path wins, so these
+# cannot be overridden by a broader pattern in a parent .gitattributes.
+#
+# The append-only event log: every line is an independent, idempotent event.
+# Union-merge so parallel-worktree appends combine instead of conflicting —
+# that is what lets a lane close its OWN tasks in its worktree and have the
+# events merge on integration. Merge-SAFE, not a general CRDT: it rests on
+# the fan-out invariant that each writer mutates only its own disjoint tasks.
+log.jsonl merge=union
+#
+# Whole-file baselines, written ONLY by a serialized, orchestrator-only
+# `compact` (read-modify-rename, not append). Two sides diverging here means
+# two compactions raced — a rule violation that must SURFACE as a conflict,
+# never be silently combined. snapshot.jsonl is replayed on every load, so a
+# union merge would interleave two baselines and duplicate/revert state;
+# quarantine.jsonl (the ghost-retirement spool) is never read back by trk, so
+# unioning it is merely wrong rather than corrupting — pinned for the same
+# reason and to keep the pair symmetric.
+snapshot.jsonl merge=text
+quarantine.jsonl merge=text
+#
+# The tombstone index: one append-only line per task `compact` physically
+# GC'd, so a citation of a compacted id still RESOLVES (`trk show`) instead
+# of reading as never-existed. Per-line independent and append-only exactly
+# like log.jsonl, so union — two branches that each carry a compact combine
+# their tombstones instead of one erasing the other's. A duplicate line is
+# harmless: the reader keys by id, last line wins.
+tombstones.jsonl merge=union
+#
+# The tombstone BODIES: one line per compacted id carrying its final body,
+# kept apart from the index so no ordinary command ever parses it. Same
+# per-line, append-only, last-line-wins shape as the index, so union.
+tombstone-bodies.jsonl merge=union
