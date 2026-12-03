@@ -146,7 +146,8 @@ pub const WaitOutcome = union(enum) {
 /// **Rebuilt on a pidfd, never on a cancelled `child.wait` (Opus review finding 2, BUG).** The
 /// original shape raced a real `child.wait(io)` against a timer via `Io.Select`, on the theory
 /// that `child.wait`'s `Io.Cancelable` error existed so cancelling the loser was safe. Measured
-/// against Zig 0.16's `Threaded` `Io` implementation: `childWaitPosix` runs
+/// against Zig 0.16's `Threaded` `Io` implementation, and unchanged in 0.17.1 (`lib/std/Io/
+/// Threaded.zig` `childWaitPosix` still opens with the same defer, re-read 2026-12-02): it runs
 /// `defer childCleanupPosix(child)` even when the wait is cancelled, which sets `child.id = null`
 /// and closes the child's stdio WITHOUT reaping it -- so every timeout left the child a zombie,
 /// unwaitable (`child.wait` again asserts `child.id != null`, a ReleaseSafe panic) and unkillable
@@ -1030,9 +1031,10 @@ test "waitDeadline: a bound shorter than the child's lifetime times out without 
 
 test "waitDeadline: TWO timeouts on the same child leave it waitable and killable (Opus review finding 2)" {
     // Regression for: the original Io.Select-raced waitDeadline cancelled a blocking `child.wait`
-    // on every timeout, and Zig 0.16's Threaded childWaitPosix nulls child.id on that cancellation
-    // path WITHOUT reaping -- so a second waitDeadline call hit `assert(child.id != null)` (a
-    // ReleaseSafe panic) and `child.kill` silently did nothing (early-return on a null id),
+    // on every timeout, and Zig's Threaded childWaitPosix (0.16, unchanged in 0.17.1) nulls child.id
+    // on that cancellation path WITHOUT reaping -- so a second waitDeadline call hit
+    // `assert(child.id != null)` (a ReleaseSafe panic) and `child.kill` silently did nothing
+    // (early-return on a null id),
     // orphaning the `sleep` as an unwaitable, unkillable zombie. This must FAIL before the pidfd
     // rebuild above: two back-to-back short timeouts, then a real kill-and-reap.
     const gpa = testing.allocator;
