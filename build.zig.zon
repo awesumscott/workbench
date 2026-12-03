@@ -5,7 +5,7 @@
     // Globally unique package identifier. Generated once and never changed thereafter (see
     // build.zig.zon's own template comment on this field).
     .fingerprint = 0xc23e2206df37a1e4, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     // Tracked sources only: zig-out/ and .zig-cache/ never enter a dependent's content hash, and
     // Enix's `enixdev` server (01M2HJBXC) pins this repository by that hash, not by path.

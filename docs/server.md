@@ -47,7 +47,8 @@ Forces:
   (01M29TM00), so `edt`'s schema cannot drift from `edt`'s verb table.
 - **Enix's server depends on this repository's primitives by package** (01M2HJBXC). A relative `.path`
   dependency resolves wrongly from every `.claude/worktrees` lane, so the dependency is a URL and a hash.
-  Zig 0.16 accepts an absolute local directory as that URL (measured, 01M2HJBXC), and this repository's
+  Zig accepts an absolute local directory as that URL (measured on 0.16, 01M2HJBXC, and again on 0.17.1:
+  `zig fetch <abs dir>` hashes it), and this repository's
   remote is `https://git.bigdumpers.com/the.doc/workbench` (01M2HPM6T); either is a valid `.url`.
 
 ## The chosen shape
@@ -86,7 +87,7 @@ new ones.
   that wrote this doc: the user-scope `session-rag` server's tool was listed by name and its schema
   fetched only on use), so an unused server costs a project a list of names, not their schemas.
 - **Updates never touch a running server.** `server_install(source)` (orchestrator-only) builds workbench
-  from the named source checkout as `zig build -Doptimize=ReleaseSafe --prefix <prefix>/stage`, moves
+  from the named source checkout as `zig build -Doptimize=safe --prefix <prefix>/stage`, moves
   that build's own output to a staging name beside the installed binary (so a concurrent build writing
   the checkout's `zig-out` can never be copied in its place), runs `selftest` against it, keeps the
   current binary as `workbench.prev`, and renames the new one into place. A rename leaves every running server on its old
@@ -113,6 +114,11 @@ new ones.
   `initialize`'s `serverInfo.version` is the package's `build.zig.zon` `.version` (below), which names a
   release rather than a build. A configure-time id also changed the options module on every `zig build`
   configure and recompiled everything importing it; the version is a function of the source.
+  `server_info`'s `source_commit` (HEAD of the checkout built from, "unknown" outside a checkout) is
+  produced at make time by a host helper (`src/source_commit_main.zig`) that `zig build` reruns every
+  build, never by a configure-time `git` call: Zig 0.17 caches the configure phase, and a commit read
+  there stays at the HEAD of the last reconfigure. An unchanged commit regenerates identical bytes, so
+  nothing importing it recompiles.
 - **The install build is bounded, and one install runs at a time.** `zig build` gets 600 s (leaving the
   self-test inside the 900 s survivable call), runs in its own process group and is killed as a group at
   the bound, so the compiler processes it spawned die with it, and has its stderr drained continuously
@@ -797,8 +803,9 @@ repository key are parameters on every call.
   `seq > after_seq`, or `timed_out: true` with none.
 - **`runs_feed.zig`** -- `FeedServer.start(allocator, io, root, repo_key)` binds an ephemeral loopback
   port and serves `GET /runs/<run_id>/feed?after=<seq>` as a WebSocket
-  (`std.http.Server.Request.upgradeRequested` / `respondWebSocket` / `WebSocket.writeMessage`, Zig
-  0.16's own `std/http/Server.zig`, the same API `std.Build.WebServer` uses for `zig build --webui`,
+  (`std.http.Server.Request.upgradeRequested` / `respondWebSocket` / `WebSocket.writeMessage`, Zig's
+  own `std/http/Server.zig`, the same API `zig build --webui`'s server uses -- `std.Build.WebServer` in
+  0.16, `lib/compiler/Maker/WebServer.zig` in 0.17.1 --
   so nothing here hand-rolls WebSocket framing). On connect it replays every event with `seq > after`
   from `events.jsonl`, then polls for new ones the same way `wait` does. **Only a terminal frame means
   the run is finished**; the server then closes the socket with code 1000. A reconnect whose cursor is

@@ -105,7 +105,7 @@ pub fn check(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, out: *Io.Writer, er
     var outcome: Outcome = .{};
     errdefer outcome.deinit(gpa);
 
-    const range = try std.fmt.allocPrint(gpa, "{s}..{s}", .{ base, head });
+    const range = try gpa.print("{s}..{s}", .{ base, head });
     defer gpa.free(range);
 
     const rev_list_out = try gitCapture(gpa, io, cwd, &.{ "rev-list", "--no-merges", "--reverse", range }, err_out);
@@ -154,7 +154,9 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
 
     var argl: std.ArrayList([]const u8) = .empty;
-    var args_it = init.minimal.args.iterate();
+    // `iterateAllocator`, not `iterate`: the Windows command line must be decoded into a buffer.
+    var args_it = try init.minimal.args.iterateAllocator(arena);
+    defer args_it.deinit();
     while (args_it.next()) |a| try argl.append(arena, a);
     const argv = argl.items;
 
@@ -246,7 +248,7 @@ const TestRepo = struct {
 
     fn commitFiles(self: *TestRepo, io: Io, files: []const struct { path: []const u8, data: []const u8 }, message: []const u8) !void {
         for (files) |f| {
-            if (std.fs.path.dirname(f.path)) |dir| {
+            if (Io.Dir.path.dirname(f.path)) |dir| {
                 self.tmp.dir.createDir(io, dir, .default_dir) catch |err| switch (err) {
                     error.PathAlreadyExists => {},
                     else => return err,
@@ -278,7 +280,7 @@ test "check: a src-only commit with no docs/ hunk is a VIOLATION (the RED case)"
     try testing.expectEqual(@as(usize, 1), outcome.checked);
     try testing.expectEqual(@as(usize, 1), outcome.violations.items.len);
     try testing.expectEqual(@as(usize, 0), outcome.escaped);
-    try testing.expect(std.mem.indexOf(u8, out_w.buffered(), "VIOLATION") != null);
+    try testing.expect(std.mem.find(u8, out_w.buffered(), "VIOLATION") != null);
 }
 
 test "check: the SAME src change with a same-commit docs/CHANGELOG.md hunk PASSES (the paired GREEN)" {
@@ -302,7 +304,7 @@ test "check: the SAME src change with a same-commit docs/CHANGELOG.md hunk PASSE
 
     try testing.expectEqual(@as(usize, 0), outcome.violations.items.len);
     try testing.expectEqual(@as(usize, 1), outcome.documented);
-    try testing.expect(std.mem.indexOf(u8, out_w.buffered(), "VIOLATION") == null);
+    try testing.expect(std.mem.find(u8, out_w.buffered(), "VIOLATION") == null);
 }
 
 test "check: a Doc-Exempt escape line PASSES a doc-free src-only commit AND is visible in the output" {
@@ -330,8 +332,8 @@ test "check: a Doc-Exempt escape line PASSES a doc-free src-only commit AND is v
     // "visible in the output" (the task's own requirement on the escape hatch): the report line
     // itself names both the fact that it escaped and the marker that did it.
     const printed = out_w.buffered();
-    try testing.expect(std.mem.indexOf(u8, printed, "escaped") != null);
-    try testing.expect(std.mem.indexOf(u8, printed, "Doc-Exempt") != null);
+    try testing.expect(std.mem.find(u8, printed, "escaped") != null);
+    try testing.expect(std.mem.find(u8, printed, "Doc-Exempt") != null);
 }
 
 test "check: a multi-commit range only PASSES if EVERY src-touching commit is paired or escaped" {

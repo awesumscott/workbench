@@ -55,7 +55,7 @@ pub const Resolver = struct {
         errdefer self.deinit();
 
         // A ceiling with a trailing slash would never byte-compare equal to `dir` (which
-        // `std.fs.path.dirname` never returns with one), silently making the upward search
+        // `Io.Dir.path.dirname` never returns with one), silently making the upward search
         // UNBOUNDED past the caller's intended stop (Opus review finding 12, 2026-09-15; the same
         // fix as tools/enixdev/tree.zig's `Resolver.initCeiling`, cited rather than restated) --
         // normalize once, up front. `assert`, not a refusal: `ceiling` is a TEST-ONLY fixturing
@@ -69,7 +69,7 @@ pub const Resolver = struct {
 
         var dir: []const u8 = start;
         while (true) {
-            const dotgit = try std.fs.path.join(gpa, &.{ dir, ".git" });
+            const dotgit = try Io.Dir.path.join(gpa, &.{ dir, ".git" });
             defer gpa.free(dotgit);
             if (Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false })) |st| {
                 if (st.kind == .directory) {
@@ -79,7 +79,7 @@ pub const Resolver = struct {
                 }
                 const gitdir = try readGitdirFile(gpa, io, dotgit, dir);
                 defer gpa.free(gitdir);
-                const commondir_file = try std.fs.path.join(gpa, &.{ gitdir, "commondir" });
+                const commondir_file = try Io.Dir.path.join(gpa, &.{ gitdir, "commondir" });
                 defer gpa.free(commondir_file);
                 const rel = readTrimmed(gpa, io, commondir_file) catch |e| switch (e) {
                     // No `commondir`: not a linked worktree (a submodule's `.git` file) -- this
@@ -92,15 +92,15 @@ pub const Resolver = struct {
                     else => return e,
                 };
                 defer gpa.free(rel);
-                const common = try std.fs.path.resolve(gpa, &.{ gitdir, rel });
+                const common = try Io.Dir.path.resolveAlloc(gpa, &.{ gitdir, rel });
                 defer gpa.free(common);
                 self.common_dir = try realPath(gpa, io, common);
-                if (std.mem.eql(u8, std.fs.path.basename(self.common_dir.?), ".git"))
-                    self.main_root = try gpa.dupe(u8, std.fs.path.dirname(self.common_dir.?).?);
+                if (std.mem.eql(u8, Io.Dir.path.basename(self.common_dir.?), ".git"))
+                    self.main_root = try gpa.dupe(u8, Io.Dir.path.dirname(self.common_dir.?).?);
                 return self;
             } else |_| {}
             if (norm_ceiling) |c| if (std.mem.eql(u8, dir, c)) break;
-            dir = std.fs.path.dirname(dir) orelse break;
+            dir = Io.Dir.path.dirname(dir) orelse break;
         }
         // Not in a git repository: the start dir is "main", and no other tree exists.
         self.main_root = try gpa.dupe(u8, start);
@@ -125,13 +125,13 @@ pub const Resolver = struct {
             return refuse(arena, msg, "tree '{s}' refused: not in a git repository, so \"main\" is the only tree", .{tree});
 
         const base = self.main_root orelse common;
-        const joined = try std.fs.path.resolve(arena, &.{ base, tree });
+        const joined = try Io.Dir.path.resolveAlloc(arena, &.{ base, tree });
         const p = realPath(arena, io, joined) catch
             return refuse(arena, msg, "tree '{s}' refused: no such directory", .{tree});
         if (self.main_root) |m| if (std.mem.eql(u8, p, m)) return m;
 
         const not_worktree = "tree '{s}' refused: not \"main\" and not a linked worktree of this repository ({s})";
-        const dotgit = try std.fs.path.join(arena, &.{ p, ".git" });
+        const dotgit = try Io.Dir.path.join(arena, &.{ p, ".git" });
         const st = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch
             return refuse(arena, msg, not_worktree, .{ tree, "it has no .git" });
         if (st.kind != .file)
@@ -140,15 +140,15 @@ pub const Resolver = struct {
             return refuse(arena, msg, not_worktree, .{ tree, "its .git file names no gitdir" });
         const gitdir_real = realPath(arena, io, gitdir) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its gitdir does not exist" });
-        const worktrees = try std.fs.path.join(arena, &.{ common, "worktrees" });
-        if (!std.mem.eql(u8, std.fs.path.dirname(gitdir_real) orelse "", worktrees))
+        const worktrees = try Io.Dir.path.join(arena, &.{ common, "worktrees" });
+        if (!std.mem.eql(u8, Io.Dir.path.dirname(gitdir_real) orelse "", worktrees))
             return refuse(arena, msg, not_worktree, .{ tree, "its gitdir belongs to a different repository" });
 
         // The registration must point back at this very tree.
-        const back_file = try std.fs.path.join(arena, &.{ gitdir_real, "gitdir" });
+        const back_file = try Io.Dir.path.join(arena, &.{ gitdir_real, "gitdir" });
         const back = readTrimmed(arena, io, back_file) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository has no registration for it" });
-        const back_abs = try std.fs.path.resolve(arena, &.{ gitdir_real, back });
+        const back_abs = try Io.Dir.path.resolveAlloc(arena, &.{ gitdir_real, back });
         const back_real = realPath(arena, io, back_abs) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository's registration points at a missing path" });
         const dotgit_real = realPath(arena, io, dotgit) catch
@@ -170,7 +170,7 @@ fn readGitdirFile(gpa: Allocator, io: Io, path: []const u8, base: []const u8) ![
     const prefix = "gitdir:";
     if (!std.mem.startsWith(u8, content, prefix)) return error.NotAGitdirFile;
     const rel = std.mem.trim(u8, content[prefix.len..], " \t");
-    return std.fs.path.resolve(gpa, &.{ base, rel });
+    return Io.Dir.path.resolveAlloc(gpa, &.{ base, rel });
 }
 
 fn readTrimmed(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
@@ -210,7 +210,7 @@ fn realPath(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
 /// PARENT directory (following any symlinks along the way), and join the literal basename back on
 /// unresolved. Caller owns the returned slice (`gpa.free`).
 pub fn resolveForContainment(io: Io, gpa: Allocator, abs_path: []const u8) ![]const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(abs_path));
+    std.debug.assert(Io.Dir.path.isAbsolute(abs_path));
     // Refused OUTRIGHT, never lexically collapsed (review finding 1, 01M2JCA4H): a literal `..`
     // segment in the CALLER'S raw string is exactly what makes a later lexical-only normalization
     // disagree with the kernel's own PHYSICAL resolution of that same raw string whenever an
@@ -224,14 +224,14 @@ pub fn resolveForContainment(io: Io, gpa: Allocator, abs_path: []const u8) ![]co
     while (segs.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return error.DotDotSegment;
     }
-    const normalized = try std.fs.path.resolve(gpa, &.{abs_path});
+    const normalized = try Io.Dir.path.resolveAlloc(gpa, &.{abs_path});
     defer gpa.free(normalized);
-    const parent = std.fs.path.dirname(normalized) orelse "/";
-    const base = std.fs.path.basename(normalized);
+    const parent = Io.Dir.path.dirname(normalized) orelse "/";
+    const base = Io.Dir.path.basename(normalized);
     const real_parent = try resolveExistingAncestorReal(io, gpa, parent);
     defer gpa.free(real_parent);
     if (base.len == 0) return gpa.dupe(u8, real_parent); // abs_path normalized to "/" itself
-    return std.fs.path.join(gpa, &.{ real_parent, base });
+    return Io.Dir.path.join(gpa, &.{ real_parent, base });
 }
 
 /// `resolveForContainment` for a target the caller will open and write THROUGH rather than act on
@@ -257,7 +257,7 @@ pub fn resolveForWriteThrough(io: Io, gpa: Allocator, abs_path: []const u8) ![]c
     };
     if (st.kind != .sym_link) return entry;
     defer gpa.free(entry);
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = Io.Dir.realPathFileAbsolute(io, entry, &buf) catch |err| switch (err) {
         error.FileNotFound => return error.DanglingSymlink,
         else => return err,
@@ -272,8 +272,8 @@ pub fn resolveForWriteThrough(io: Io, gpa: Allocator, abs_path: []const u8) ![]c
 /// a project's `zig-out` before the first build) still resolves to something usable. Caller owns the
 /// returned slice.
 pub fn resolveRoot(io: Io, gpa: Allocator, abs_path: []const u8) ![]const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(abs_path));
-    const normalized = try std.fs.path.resolve(gpa, &.{abs_path});
+    std.debug.assert(Io.Dir.path.isAbsolute(abs_path));
+    const normalized = try Io.Dir.path.resolveAlloc(gpa, &.{abs_path});
     defer gpa.free(normalized);
     return resolveExistingAncestorReal(io, gpa, normalized);
 }
@@ -285,22 +285,22 @@ fn resolveExistingAncestorReal(io: Io, gpa: Allocator, dir_abs: []const u8) ![]c
     var missing: std.ArrayList([]const u8) = .empty;
     defer missing.deinit(gpa);
     var cur: []const u8 = dir_abs;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     while (true) {
         if (Io.Dir.realPathFileAbsolute(io, cur, &buf)) |n| {
             var result = try gpa.dupe(u8, buf[0..n]);
             var i = missing.items.len;
             while (i > 0) {
                 i -= 1;
-                const joined = try std.fs.path.join(gpa, &.{ result, missing.items[i] });
+                const joined = try Io.Dir.path.join(gpa, &.{ result, missing.items[i] });
                 gpa.free(result);
                 result = joined;
             }
             return result;
         } else |err| switch (err) {
             error.FileNotFound, error.NotDir => {
-                const next_parent = std.fs.path.dirname(cur) orelse return err;
-                const base = std.fs.path.basename(cur);
+                const next_parent = Io.Dir.path.dirname(cur) orelse return err;
+                const base = Io.Dir.path.basename(cur);
                 try missing.append(gpa, base);
                 cur = next_parent;
             },
@@ -338,7 +338,7 @@ pub const Containment = struct {
 /// Returns the matching root's `Containment` (see its doc comment for `is_root_itself`), or null.
 pub fn containingRoot(gpa: Allocator, resolved_abs: []const u8, roots: []const []const u8) !?Containment {
     for (roots) |root| {
-        if (std.mem.indexOfScalar(u8, root, '*') == null) {
+        if (std.mem.findScalar(u8, root, '*') == null) {
             if (std.mem.eql(u8, resolved_abs, root)) return .{ .root = root, .is_root_itself = true };
             if (resolved_abs.len > root.len and
                 std.mem.startsWith(u8, resolved_abs, root) and
@@ -401,7 +401,7 @@ fn runGit(dir: Io.Dir, argv: []const []const u8) !void {
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, hay, needle) != null;
+    return std.mem.find(u8, hay, needle) != null;
 }
 
 test "tree: \"main\" resolves to the main checkout from either vantage point, worktrees resolve to themselves, and everything else is refused" {
@@ -420,7 +420,7 @@ test "tree: \"main\" resolves to the main checkout from either vantage point, wo
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const wt_abs = try std.fs.path.join(gpa, &.{ root, "wt", "lane-1" });
+    const wt_abs = try Io.Dir.path.join(gpa, &.{ root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
 
     var r = try Resolver.init(gpa, io, root);
@@ -452,7 +452,7 @@ test "tree: \"main\" resolves to the main checkout from either vantage point, wo
 
     try tmp.dir.createDirPath(io, "wt/not-a-worktree");
     try tmp.dir.createDirPath(io, "wt/forged");
-    const forged_gitdir = try std.fmt.allocPrint(gpa, "gitdir: {s}/.git/worktrees/lane-1\n", .{root});
+    const forged_gitdir = try gpa.print("gitdir: {s}/.git/worktrees/lane-1\n", .{root});
     defer gpa.free(forged_gitdir);
     try tmp.dir.writeFile(io, .{ .sub_path = "wt/forged/.git", .data = forged_gitdir });
 
@@ -489,7 +489,7 @@ test "tree: a resolver started INSIDE a linked worktree still resolves \"main\" 
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const wt_abs = try std.fs.path.join(gpa, &.{ root, "wt", "lane-1" });
+    const wt_abs = try Io.Dir.path.join(gpa, &.{ root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
 
     var r = try Resolver.init(gpa, io, wt_abs);
@@ -506,7 +506,7 @@ test "tree: a start dir with no repository up to the ceiling makes \"main\" the 
     try tmp.dir.createDirPath(io, "inner");
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const inner = try std.fs.path.join(gpa, &.{ root, "inner" });
+    const inner = try Io.Dir.path.join(gpa, &.{ root, "inner" });
     defer gpa.free(inner);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -550,9 +550,9 @@ test "tree: initCeiling normalizes a trailing slash on the ceiling instead of si
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const inner = try std.fs.path.join(gpa, &.{ root, "inner" });
+    const inner = try Io.Dir.path.join(gpa, &.{ root, "inner" });
     defer gpa.free(inner);
-    const ceiling_with_slash = try std.fmt.allocPrint(gpa, "{s}/", .{inner});
+    const ceiling_with_slash = try gpa.print("{s}/", .{inner});
     defer gpa.free(ceiling_with_slash);
 
     var r = try Resolver.initCeiling(gpa, io, inner, ceiling_with_slash);
@@ -578,22 +578,22 @@ test "resolveForContainment: a `..` segment is refused outright, never lexically
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
 
-    const escape = try std.fs.path.join(gpa, &.{ root_real, "nonexistent", "..", "..", "outside-target" });
+    const escape = try Io.Dir.path.join(gpa, &.{ root_real, "nonexistent", "..", "..", "outside-target" });
     defer gpa.free(escape);
     try testing.expectError(error.DotDotSegment, resolveForContainment(io, gpa, escape));
 
     // Even a `..` that would stay INSIDE the same directory after a lexical collapse is refused --
     // the ban is on the segment appearing at all, not on where it would lexically land.
-    const benign = try std.fs.path.join(gpa, &.{ root_real, "sub", "..", "newdir" });
+    const benign = try Io.Dir.path.join(gpa, &.{ root_real, "sub", "..", "newdir" });
     defer gpa.free(benign);
     try testing.expectError(error.DotDotSegment, resolveForContainment(io, gpa, benign));
 
     // A path with no `..` segment at all still resolves normally.
-    const clean = try std.fs.path.join(gpa, &.{ root_real, "newdir" });
+    const clean = try Io.Dir.path.join(gpa, &.{ root_real, "newdir" });
     defer gpa.free(clean);
     const resolved = try resolveForContainment(io, gpa, clean);
     defer gpa.free(resolved);
@@ -605,24 +605,24 @@ test "resolveForContainment: a symlinked ancestor resolves through to its real t
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
 
     try tmp.dir.createDir(io, "outside", .default_dir);
     try tmp.dir.createDir(io, "root", .default_dir);
-    const outside_dir = try std.fs.path.join(gpa, &.{ root_real, "outside" });
+    const outside_dir = try Io.Dir.path.join(gpa, &.{ root_real, "outside" });
     defer gpa.free(outside_dir);
-    const link_path = try std.fs.path.join(gpa, &.{ root_real, "root", "escape-link" });
+    const link_path = try Io.Dir.path.join(gpa, &.{ root_real, "root", "escape-link" });
     defer gpa.free(link_path);
     try Io.Dir.symLinkAbsolute(io, outside_dir, link_path, .{ .is_directory = true });
 
-    const target = try std.fs.path.join(gpa, &.{ root_real, "root", "escape-link", "newdir" });
+    const target = try Io.Dir.path.join(gpa, &.{ root_real, "root", "escape-link", "newdir" });
     defer gpa.free(target);
     const resolved = try resolveForContainment(io, gpa, target);
     defer gpa.free(resolved);
 
-    const expected = try std.fs.path.join(gpa, &.{ root_real, "outside", "newdir" });
+    const expected = try Io.Dir.path.join(gpa, &.{ root_real, "outside", "newdir" });
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, resolved);
 }
@@ -634,12 +634,12 @@ test "resolveForContainment: never dereferences the target's OWN final symlink c
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
 
     try tmp.dir.createDir(io, "root", .default_dir);
-    const link_path = try std.fs.path.join(gpa, &.{ root_real, "root", "outward-link" });
+    const link_path = try Io.Dir.path.join(gpa, &.{ root_real, "root", "outward-link" });
     defer gpa.free(link_path);
     try Io.Dir.symLinkAbsolute(io, "/etc", link_path, .{ .is_directory = true });
 
@@ -653,7 +653,7 @@ test "resolveForWriteThrough: follows a final-component symlink to its real targ
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const base = buf[0..n];
 
@@ -663,20 +663,20 @@ test "resolveForWriteThrough: follows a final-component symlink to its real targ
     try tmp.dir.writeFile(io, .{ .sub_path = "root/docs/plain.md", .data = "p" });
     try tmp.dir.writeFile(io, .{ .sub_path = "root/real.md", .data = "r" });
 
-    const victim = try std.fs.path.join(gpa, &.{ base, "outside", "victim.md" });
+    const victim = try Io.Dir.path.join(gpa, &.{ base, "outside", "victim.md" });
     defer gpa.free(victim);
-    const out_link = try std.fs.path.join(gpa, &.{ base, "root", "docs", "x.md" });
+    const out_link = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "x.md" });
     defer gpa.free(out_link);
     try Io.Dir.symLinkAbsolute(io, victim, out_link, .{});
     // A chain: docs/chain.md -> docs/x.md -> outside/victim.md.
-    const chain = try std.fs.path.join(gpa, &.{ base, "root", "docs", "chain.md" });
+    const chain = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "chain.md" });
     defer gpa.free(chain);
     try Io.Dir.cwd().symLink(io, "x.md", chain, .{});
     // An in-root relative link: docs/in.md -> ../real.md.
-    const in_link = try std.fs.path.join(gpa, &.{ base, "root", "docs", "in.md" });
+    const in_link = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "in.md" });
     defer gpa.free(in_link);
     try Io.Dir.cwd().symLink(io, "../real.md", in_link, .{});
-    const dangling = try std.fs.path.join(gpa, &.{ base, "root", "docs", "dangling.md" });
+    const dangling = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "dangling.md" });
     defer gpa.free(dangling);
     try Io.Dir.cwd().symLink(io, "../../outside/not-yet.md", dangling, .{});
 
@@ -696,14 +696,14 @@ test "resolveForWriteThrough: follows a final-component symlink to its real targ
     {
         const r = try resolveForWriteThrough(io, gpa, in_link);
         defer gpa.free(r);
-        const want = try std.fs.path.join(gpa, &.{ base, "root", "real.md" });
+        const want = try Io.Dir.path.join(gpa, &.{ base, "root", "real.md" });
         defer gpa.free(want);
         try testing.expectEqualStrings(want, r);
     }
     // A plain file and a missing file resolve exactly as resolveForContainment does.
-    const plain = try std.fs.path.join(gpa, &.{ base, "root", "docs", "plain.md" });
+    const plain = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "plain.md" });
     defer gpa.free(plain);
-    const missing = try std.fs.path.join(gpa, &.{ base, "root", "docs", "missing.md" });
+    const missing = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "missing.md" });
     defer gpa.free(missing);
     for ([_][]const u8{ plain, missing }) |p| {
         const r = try resolveForWriteThrough(io, gpa, p);
@@ -713,7 +713,7 @@ test "resolveForWriteThrough: follows a final-component symlink to its real targ
     // A dangling link has no real path to check.
     try testing.expectError(error.DanglingSymlink, resolveForWriteThrough(io, gpa, dangling));
     // `..` is refused exactly as resolveForContainment refuses it.
-    const dotdot = try std.fs.path.join(gpa, &.{ base, "root", "docs", "..", "real.md" });
+    const dotdot = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "..", "real.md" });
     defer gpa.free(dotdot);
     try testing.expectError(error.DotDotSegment, resolveForWriteThrough(io, gpa, dotdot));
 }

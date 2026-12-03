@@ -67,10 +67,10 @@ const LegacyHostScratch = struct { scratch: []const []const u8 = &.{} };
 /// file counts exactly as a main checkout's `.git` directory does. Never walks above `/`. Returns
 /// a slice borrowed from `start_abs`.
 pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(start_abs));
+    std.debug.assert(Io.Dir.path.isAbsolute(start_abs));
     var cur: []const u8 = start_abs;
     while (true) {
-        const dot_git = try std.fs.path.join(gpa, &.{ cur, ".git" });
+        const dot_git = try Io.Dir.path.join(gpa, &.{ cur, ".git" });
         defer gpa.free(dot_git);
         const found = blk: {
             _ = Io.Dir.cwd().statFile(io, dot_git, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -81,7 +81,7 @@ pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const 
         };
         if (found) return cur;
         if (std.mem.eql(u8, cur, "/")) return null;
-        cur = std.fs.path.dirname(cur) orelse return null;
+        cur = Io.Dir.path.dirname(cur) orelse return null;
     }
 }
 
@@ -97,7 +97,7 @@ pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const 
 /// absolute entry or one containing `..` escapes the tree this config file lives in and is tracked
 /// by (review finding 5, 01M2JCA4H).
 fn validProjectScratchEntry(entry: []const u8) bool {
-    if (std.fs.path.isAbsolute(entry)) return false;
+    if (Io.Dir.path.isAbsolute(entry)) return false;
     var named_segments: usize = 0;
     var it = std.mem.splitScalar(u8, entry, '/');
     while (it.next()) |seg| {
@@ -109,8 +109,8 @@ fn validProjectScratchEntry(entry: []const u8) bool {
 }
 
 pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(tree_top_abs));
-    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top_abs, project_config_filename });
+    std.debug.assert(Io.Dir.path.isAbsolute(tree_top_abs));
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ tree_top_abs, project_config_filename });
     defer gpa.free(cfg_path);
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return &.{},
@@ -132,7 +132,7 @@ pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8)
         gpa.free(out);
     }
     for (parsed.value.scratch) |entry| {
-        out[filled] = try std.fs.path.join(gpa, &.{ tree_top_abs, entry });
+        out[filled] = try Io.Dir.path.join(gpa, &.{ tree_top_abs, entry });
         filled += 1;
     }
     return out;
@@ -142,8 +142,8 @@ pub fn loadProjectScratchRoots(io: Io, gpa: Allocator, tree_top_abs: []const u8)
 /// `docs/server.md`), gpa-duped. An absent file means no host scratch roots -- not an error. A
 /// malformed file IS an error. Caller owns the returned slice and every string in it.
 pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(home_abs));
-    const cfg_path = try std.fs.path.join(gpa, &.{ home_abs, host_config_relpath });
+    std.debug.assert(Io.Dir.path.isAbsolute(home_abs));
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ home_abs, host_config_relpath });
     defer gpa.free(cfg_path);
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return &.{},
@@ -157,7 +157,7 @@ pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]con
     // in `roots.resolveRoot` -- unrecoverable, and on a user-scope server, universal (review
     // finding 5, 01M2JCA4H).
     for (parsed.value.scratch) |entry| {
-        if (!std.fs.path.isAbsolute(entry)) return error.HostScratchRootNotAbsolute;
+        if (!Io.Dir.path.isAbsolute(entry)) return error.HostScratchRootNotAbsolute;
     }
     const out = try gpa.alloc([]const u8, parsed.value.scratch.len);
     var filled: usize = 0;
@@ -181,14 +181,14 @@ pub fn loadHostScratchRoots(io: Io, gpa: Allocator, home_abs: []const u8) ![]con
 /// comment). Re-reads both config files on every call, per `docs/server.md`'s "no restart needed
 /// after an edit" rule. Caller owns the returned slice and every string in it (`freeScratchRoots`).
 pub fn scratchRootsFor(io: Io, gpa: Allocator, target_abs_path: []const u8, home_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(target_abs_path));
+    std.debug.assert(Io.Dir.path.isAbsolute(target_abs_path));
 
     const host_roots = try loadHostScratchRoots(io, gpa, home_abs);
     defer freeScratchRoots(gpa, host_roots);
 
-    const normalized = try std.fs.path.resolve(gpa, &.{target_abs_path});
+    const normalized = try Io.Dir.path.resolveAlloc(gpa, &.{target_abs_path});
     defer gpa.free(normalized);
-    const parent = std.fs.path.dirname(normalized) orelse "/";
+    const parent = Io.Dir.path.dirname(normalized) orelse "/";
     const real_parent = try paths.resolveRoot(io, gpa, parent);
     defer gpa.free(real_parent);
 
@@ -234,8 +234,8 @@ const LegacyHostExe = struct { exe: []const []const u8 = &.{} };
 /// An absent file means no project exe-allowlist entries -- not an error. Caller owns the returned
 /// slice and every string in it.
 pub fn loadProjectExeAllowlist(io: Io, gpa: Allocator, tree_top_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(tree_top_abs));
-    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top_abs, project_config_filename });
+    std.debug.assert(Io.Dir.path.isAbsolute(tree_top_abs));
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ tree_top_abs, project_config_filename });
     defer gpa.free(cfg_path);
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return &.{},
@@ -254,7 +254,7 @@ pub fn loadProjectExeAllowlist(io: Io, gpa: Allocator, tree_top_abs: []const u8)
         gpa.free(out);
     }
     for (parsed.value.exe) |entry| {
-        out[filled] = try std.fs.path.join(gpa, &.{ tree_top_abs, entry });
+        out[filled] = try Io.Dir.path.join(gpa, &.{ tree_top_abs, entry });
         filled += 1;
     }
     return out;
@@ -264,8 +264,8 @@ pub fn loadProjectExeAllowlist(io: Io, gpa: Allocator, tree_top_abs: []const u8)
 /// `docs/server.md`), gpa-duped. An absent file means no host exe-allowlist entries -- not an error.
 /// Caller owns the returned slice and every string in it.
 pub fn loadHostExeAllowlist(io: Io, gpa: Allocator, home_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(home_abs));
-    const cfg_path = try std.fs.path.join(gpa, &.{ home_abs, host_config_relpath });
+    std.debug.assert(Io.Dir.path.isAbsolute(home_abs));
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ home_abs, host_config_relpath });
     defer gpa.free(cfg_path);
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return &.{},
@@ -275,7 +275,7 @@ pub fn loadHostExeAllowlist(io: Io, gpa: Allocator, home_abs: []const u8) ![]con
     const parsed = try std.json.parseFromSlice(LegacyHostExe, gpa, text, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     for (parsed.value.exe) |entry| {
-        if (!std.fs.path.isAbsolute(entry)) return error.HostExeAllowlistNotAbsolute;
+        if (!Io.Dir.path.isAbsolute(entry)) return error.HostExeAllowlistNotAbsolute;
     }
     const out = try gpa.alloc([]const u8, parsed.value.exe.len);
     var filled: usize = 0;
@@ -299,14 +299,14 @@ pub fn loadHostExeAllowlist(io: Io, gpa: Allocator, home_abs: []const u8) ![]con
 /// every call, per `docs/server.md`'s "no restart needed after an edit" rule. Caller owns the
 /// returned slice and every string in it (`freeExeAllowlist`).
 pub fn exeAllowlistFor(io: Io, gpa: Allocator, target_exe_abs_path: []const u8, home_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(target_exe_abs_path));
+    std.debug.assert(Io.Dir.path.isAbsolute(target_exe_abs_path));
 
     const host_entries = try loadHostExeAllowlist(io, gpa, home_abs);
     defer freeScratchRoots(gpa, host_entries);
 
-    const normalized = try std.fs.path.resolve(gpa, &.{target_exe_abs_path});
+    const normalized = try Io.Dir.path.resolveAlloc(gpa, &.{target_exe_abs_path});
     defer gpa.free(normalized);
-    const parent = std.fs.path.dirname(normalized) orelse "/";
+    const parent = Io.Dir.path.dirname(normalized) orelse "/";
     const real_parent = try paths.resolveRoot(io, gpa, parent);
     defer gpa.free(real_parent);
 
@@ -454,7 +454,7 @@ fn problem(gpa: Allocator, file: []const u8, key: []const u8, comptime fmt: []co
     errdefer gpa.free(file_dup);
     const key_dup = try gpa.dupe(u8, key);
     errdefer gpa.free(key_dup);
-    return .{ .file = file_dup, .key = key_dup, .detail = try std.fmt.allocPrint(gpa, fmt, args) };
+    return .{ .file = file_dup, .key = key_dup, .detail = try gpa.print(fmt, args) };
 }
 
 /// One object-valued JSON field, checked against `allowed` keys before anything else is read from
@@ -472,7 +472,7 @@ fn checkKnownKeys(gpa: Allocator, file: []const u8, path: []const u8, obj: std.j
             }
         }
         if (!known) {
-            const full_key = if (path.len == 0) kv.key_ptr.* else try std.fmt.allocPrint(gpa, "{s}.{s}", .{ path, kv.key_ptr.* });
+            const full_key = if (path.len == 0) kv.key_ptr.* else try gpa.print("{s}.{s}", .{ path, kv.key_ptr.* });
             defer if (path.len != 0) gpa.free(full_key);
             return try problem(gpa, file, full_key, "unknown key", .{});
         }
@@ -481,7 +481,7 @@ fn checkKnownKeys(gpa: Allocator, file: []const u8, path: []const u8, obj: std.j
 }
 
 fn dottedKey(gpa: Allocator, path: []const u8, leaf: []const u8) ![]const u8 {
-    return if (path.len == 0) gpa.dupe(u8, leaf) else std.fmt.allocPrint(gpa, "{s}.{s}", .{ path, leaf });
+    return if (path.len == 0) gpa.dupe(u8, leaf) else gpa.print("{s}.{s}", .{ path, leaf });
 }
 
 /// `problem`, but building the dotted key from `path`+`leaf` and freeing that intermediate itself --
@@ -540,8 +540,8 @@ fn parseDocument(gpa: Allocator, file: []const u8, text: []const u8) !union(enum
 /// `scratch` reuses `loadProjectScratchRoots`'s own validated result rather than re-deriving finding
 /// 5's rule a second time.
 pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !ConfigResult(ProjectConfig) {
-    std.debug.assert(std.fs.path.isAbsolute(tree_top_abs));
-    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top_abs, project_config_filename });
+    std.debug.assert(Io.Dir.path.isAbsolute(tree_top_abs));
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ tree_top_abs, project_config_filename });
     defer gpa.free(cfg_path);
 
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
@@ -627,7 +627,7 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                 var rit = retry_obj.iterator();
                 while (rit.next()) |kv| {
                     const remote_name = kv.key_ptr.*;
-                    const remote_path = try std.fmt.allocPrint(gpa, "git.push.retry.{s}", .{remote_name});
+                    const remote_path = try gpa.print("git.push.retry.{s}", .{remote_name});
                     defer gpa.free(remote_path);
                     const remote_obj = switch (try getObject(gpa, cfg_path, remote_path, kv.value_ptr.*)) {
                         .invalid => |p| return .{ .invalid = p },
@@ -743,8 +743,8 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
 /// Read `<home_abs>/.config/workbench/config.json` as the full host schema, strictly: `scratch` and
 /// `exe` are the host facts (docs/server.md "Config"), so any other top-level key is unknown.
 pub fn loadHostConfig(io: Io, gpa: Allocator, home_abs: []const u8) !ConfigResult(HostConfig) {
-    std.debug.assert(std.fs.path.isAbsolute(home_abs));
-    const cfg_path = try std.fs.path.join(gpa, &.{ home_abs, host_config_relpath });
+    std.debug.assert(Io.Dir.path.isAbsolute(home_abs));
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ home_abs, host_config_relpath });
     defer gpa.free(cfg_path);
 
     const text = Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
@@ -792,12 +792,12 @@ pub fn loadHostConfig(io: Io, gpa: Allocator, home_abs: []const u8) !ConfigResul
 /// could ever reach anyway). A bare (unanchored) entry is untouched -- it matches at any depth
 /// regardless of root, per `edit.zig`'s own `isExcludedDir` rule.
 pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config_dir_abs: []const u8, call_root_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(std.fs.path.isAbsolute(config_dir_abs));
-    std.debug.assert(std.fs.path.isAbsolute(call_root_abs));
+    std.debug.assert(Io.Dir.path.isAbsolute(config_dir_abs));
+    std.debug.assert(Io.Dir.path.isAbsolute(call_root_abs));
 
     const rel_root = blk: {
         if (std.mem.eql(u8, config_dir_abs, call_root_abs)) break :blk ""; // same directory: no rebase needed
-        const prefix = try std.fmt.allocPrint(gpa, "{s}/", .{config_dir_abs});
+        const prefix = try gpa.print("{s}/", .{config_dir_abs});
         defer gpa.free(prefix);
         if (std.mem.startsWith(u8, call_root_abs, prefix)) break :blk call_root_abs[prefix.len..];
         break :blk null; // call_root_abs is not config_dir_abs or a subdirectory of it: never rebase
@@ -812,7 +812,7 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
     // holding a duped entry it has not stored.
     try out.ensureTotalCapacity(gpa, entries.len);
     for (entries) |e| {
-        if (std.mem.indexOfScalar(u8, e, '/') == null) {
+        if (std.mem.findScalar(u8, e, '/') == null) {
             // Bare (unanchored) entry: unaffected by root.
             out.appendAssumeCapacity(try gpa.dupe(u8, e));
             continue;
@@ -826,7 +826,7 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
             out.appendAssumeCapacity(try gpa.dupe(u8, e));
             continue;
         }
-        const prefix = try std.fmt.allocPrint(gpa, "{s}/", .{rel});
+        const prefix = try gpa.print("{s}/", .{rel});
         defer gpa.free(prefix);
         if (std.mem.startsWith(u8, e, prefix)) {
             out.appendAssumeCapacity(try gpa.dupe(u8, e[prefix.len..]));
@@ -854,13 +854,16 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
 // behaving exactly as before.
 //
 // A small, server-wide, mutex-guarded record: LAST-WRITER-WINS per resolved root, never a history.
-// **Always backed by `std.heap.page_allocator`, never a caller's `gpa`.** This record outlives any
-// one call (by design -- it is the server's own state, not a call's), and a plain server process
-// never asks it to account for leaks. Fixing the allocator here (rather than accepting whichever
+// **Always backed by `record_gpa` (`std.heap.smp_allocator`), never a caller's `gpa`.** This record
+// outlives any one call (by design -- it is the server's own state, not a call's), and a plain server
+// process never asks it to account for leaks. `smp_allocator` rather than `page_allocator`: the
+// record is many small strings, and `page_allocator` spent a whole mmap'd page on each (decision
+// 01M8X1VZCM). Fixing the allocator here (rather than accepting whichever
 // `gpa` a given call happens to carry) also means it is not `testing.allocator`'s business: dozens of
 // unrelated tests exercise a config-reading handler and would otherwise have to remember to reset
 // this record before their own leak check, for state they never asked about.
 
+const record_gpa = std.heap.smp_allocator;
 var config_files_mutex: Io.Mutex = .init;
 var config_files_by_root: std.StringHashMapUnmanaged([]const []const u8) = .empty;
 
@@ -869,7 +872,7 @@ var config_files_by_root: std.StringHashMapUnmanaged([]const []const u8) = .empt
 /// record silently rather than failing the caller's actual tool call -- this is observability, not
 /// correctness, and `server_info`'s own doc never promises a complete history, only the last call.
 pub fn recordConfigFilesRead(io: Io, root_real: []const u8, files: []const []const u8) void {
-    const gpa = std.heap.page_allocator;
+    const gpa = record_gpa;
     const owned_files = gpa.alloc([]const u8, files.len) catch return;
     var filled: usize = 0;
     for (files) |f| {
@@ -916,7 +919,7 @@ pub fn configFilesFor(io: Io, arena: Allocator, root_real: []const u8) Allocator
 /// Test-only: clears the record so one test's writes cannot leak into another's assertions. Never
 /// called outside a test.
 pub fn resetConfigFilesRecordForTest(io: Io) void {
-    const gpa = std.heap.page_allocator;
+    const gpa = record_gpa;
     config_files_mutex.lockUncancelable(io);
     defer config_files_mutex.unlock(io);
     var it = config_files_by_root.iterator();
@@ -948,10 +951,10 @@ pub fn resetConfigFilesRecordForTest(io: Io) void {
 /// no observer, which is worse than no accounting, since an empty `server_info` result would then
 /// read as "nothing was read" when scope-check's own process, invisible to the query, did read it.
 pub fn loadProjectConfigForRoot(io: Io, gpa: Allocator, root_real: []const u8) !ConfigResult(ProjectConfig) {
-    std.debug.assert(std.fs.path.isAbsolute(root_real));
+    std.debug.assert(Io.Dir.path.isAbsolute(root_real));
     const tree_top = (try findWorkTreeTop(io, gpa, root_real)) orelse root_real;
 
-    const cfg_path = try std.fs.path.join(gpa, &.{ tree_top, project_config_filename });
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ tree_top, project_config_filename });
     defer gpa.free(cfg_path);
     const present = blk: {
         _ = Io.Dir.cwd().statFile(io, cfg_path, .{ .follow_symlinks = false }) catch break :blk false;
@@ -991,7 +994,7 @@ test "findWorkTreeTop: absent .git at every level up to / returns null" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
     // A zig-cache tmp dir is never inside a git work tree in this environment's test sandbox... but
@@ -1005,7 +1008,7 @@ test "findWorkTreeTop: a .git directory at the start itself is found immediately
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
     try tmp.dir.createDir(io, ".git", .default_dir);
@@ -1020,7 +1023,7 @@ test "findWorkTreeTop: a .git FILE (linked worktree / submodule pointer) counts 
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
     try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: ../elsewhere\n" });
@@ -1035,13 +1038,13 @@ test "findWorkTreeTop: stops at the FIRST .git found walking up (nested repo nev
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
     try tmp.dir.createDir(io, ".git", .default_dir);
     try tmp.dir.createDirPath(io, "nested/.git");
 
-    const nested_abs = try std.fs.path.join(gpa, &.{ root_real, "nested" });
+    const nested_abs = try Io.Dir.path.join(gpa, &.{ root_real, "nested" });
     defer gpa.free(nested_abs);
     const top = try findWorkTreeTop(io, gpa, nested_abs);
     try testing.expect(top != null);
@@ -1053,7 +1056,7 @@ test "loadProjectScratchRoots: absent .workbench.json -> empty, not an error" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
 
@@ -1067,7 +1070,7 @@ test "loadProjectScratchRoots: present file resolves entries relative to the tre
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
     try tmp.dir.writeFile(io, .{
@@ -1078,7 +1081,7 @@ test "loadProjectScratchRoots: present file resolves entries relative to the tre
     const roots = try loadProjectScratchRoots(io, gpa, root_real);
     defer freeScratchRoots(gpa, roots);
     try testing.expectEqual(@as(usize, 2), roots.len);
-    const expected0 = try std.fs.path.join(gpa, &.{ root_real, ".claude/tmp-agent" });
+    const expected0 = try Io.Dir.path.join(gpa, &.{ root_real, ".claude/tmp-agent" });
     defer gpa.free(expected0);
     try testing.expectEqualStrings(expected0, roots[0]);
 }
@@ -1088,7 +1091,7 @@ test "loadProjectScratchRoots: malformed JSON is a hard error, never an empty li
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
     try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{ not json" });
@@ -1101,7 +1104,7 @@ test "loadProjectScratchRoots: an unrelated key (edt/git/scope) does not refuse 
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
     try tmp.dir.writeFile(io, .{
@@ -1123,10 +1126,10 @@ test "loadProjectScratchRoots: an empty, `.`, `..`, or absolute entry is a hard 
     for (bad_entries) |entry| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
         const root_real = buf[0..n];
-        const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{entry});
+        const cfg = try gpa.print("{{\"scratch\": [\"{s}\"]}}", .{entry});
         defer gpa.free(cfg);
         try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
 
@@ -1141,10 +1144,10 @@ test "loadProjectScratchRoots: a `./`-prefixed or doubled-slash entry that still
     for (good_entries) |entry| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
         const root_real = buf[0..n];
-        const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{entry});
+        const cfg = try gpa.print("{{\"scratch\": [\"{s}\"]}}", .{entry});
         defer gpa.free(cfg);
         try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = cfg });
 
@@ -1163,7 +1166,7 @@ test "loadHostScratchRoots: absent config -> empty, not an error" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home_real = buf[0..n];
 
@@ -1177,7 +1180,7 @@ test "loadHostScratchRoots: present config is read as literal absolute entries" 
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home_real = buf[0..n];
     try tmp.dir.createDirPath(io, ".config/workbench");
@@ -1202,7 +1205,7 @@ test "loadHostScratchRoots: a non-absolute entry is a hard error naming the file
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home_real = buf[0..n];
     try tmp.dir.createDirPath(io, ".config/workbench");
@@ -1226,7 +1229,7 @@ fn makeDirOutsideEveryWorkTree(io: Io, gpa: Allocator) ![]const u8 {
     io.random(&random_bytes);
     var name: [12]u8 = undefined;
     _ = std.base64.url_safe.Encoder.encode(&name, &random_bytes);
-    const dir = try std.fmt.allocPrint(gpa, "/var/tmp/workbench-test-{s}", .{&name});
+    const dir = try gpa.print("/var/tmp/workbench-test-{s}", .{&name});
     defer gpa.free(dir);
     try Io.Dir.createDirAbsolute(io, dir, .default_dir);
     const real = paths.resolveRoot(io, gpa, dir) catch |e| {
@@ -1249,7 +1252,7 @@ test "scratchRootsFor: a target outside every work tree gets host roots only" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home_real = buf[0..n];
     try tmp.dir.createDirPath(io, ".config/workbench");
@@ -1260,14 +1263,14 @@ test "scratchRootsFor: a target outside every work tree gets host roots only" {
         Io.Dir.cwd().deleteTree(io, outside) catch {};
         gpa.free(outside);
     }
-    const host_root = try std.fs.path.join(gpa, &.{ outside, "hostcache" });
+    const host_root = try Io.Dir.path.join(gpa, &.{ outside, "hostcache" });
     defer gpa.free(host_root);
     try Io.Dir.createDirAbsolute(io, host_root, .default_dir);
-    const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\"]}}", .{host_root});
+    const cfg = try gpa.print("{{\"scratch\": [\"{s}\"]}}", .{host_root});
     defer gpa.free(cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
 
-    const target = try std.fs.path.join(gpa, &.{ host_root, "some-file" });
+    const target = try Io.Dir.path.join(gpa, &.{ host_root, "some-file" });
     defer gpa.free(target);
     const roots = try scratchRootsFor(io, gpa, target, home_real);
     defer freeScratchRoots(gpa, roots);
@@ -1280,7 +1283,7 @@ test "scratchRootsFor: a target inside a work tree gets host roots UNION that tr
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home_real = buf[0..n];
     try tmp.dir.createDirPath(io, ".config/workbench");
@@ -1293,12 +1296,12 @@ test "scratchRootsFor: a target inside a work tree gets host roots UNION that tr
         .data = "{\"scratch\": [\".claude/tmp-agent\"]}",
     });
 
-    const target = try std.fs.path.join(gpa, &.{ home_real, ".claude/tmp-agent/x" });
+    const target = try Io.Dir.path.join(gpa, &.{ home_real, ".claude/tmp-agent/x" });
     defer gpa.free(target);
     const roots = try scratchRootsFor(io, gpa, target, home_real);
     defer freeScratchRoots(gpa, roots);
     try testing.expectEqual(@as(usize, 1), roots.len);
-    const expected = try std.fs.path.join(gpa, &.{ home_real, ".claude/tmp-agent" });
+    const expected = try Io.Dir.path.join(gpa, &.{ home_real, ".claude/tmp-agent" });
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, roots[0]);
 }
@@ -1306,7 +1309,7 @@ test "scratchRootsFor: a target inside a work tree gets host roots UNION that tr
 // ── loadProjectConfig / loadHostConfig: the full strict schema ────────────────────────────────────
 
 fn realTmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     return gpa.dupe(u8, buf[0..n]);
 }
@@ -1376,7 +1379,7 @@ test "loadProjectConfig: every key parses -- edt.exclude, git.push.remotes/retry
     try testing.expectEqualStrings("Co-Authored-By", result.ok.git.commit.refuse_trailers[0]);
 
     try testing.expectEqual(@as(usize, 1), result.ok.scratch.len);
-    const expected_scratch = try std.fs.path.join(gpa, &.{ root, "zig-out" });
+    const expected_scratch = try Io.Dir.path.join(gpa, &.{ root, "zig-out" });
     defer gpa.free(expected_scratch);
     try testing.expectEqualStrings(expected_scratch, result.ok.scratch[0]);
 
@@ -1457,7 +1460,7 @@ test "loadProjectConfig: git.push.retry attempts and delay_s are range-checked, 
         .{ .body = "{\"attempts\": 10, \"delay_s\": 60}", .bad_key = null },
     };
     for (cases) |c| {
-        const data = try std.fmt.allocPrint(gpa, "{{\"git\": {{\"push\": {{\"retry\": {{\"origin\": {s}}}}}}}}}", .{c.body});
+        const data = try gpa.print("{{\"git\": {{\"push\": {{\"retry\": {{\"origin\": {s}}}}}}}}}", .{c.body});
         defer gpa.free(data);
         try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = data });
         const result = try loadProjectConfig(io, gpa, root);
@@ -1598,8 +1601,8 @@ test "loadProjectConfig: EVERY refusal frees what was parsed before it -- each k
         try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = c.json });
         // One leak-checking allocator per case (the one `testing.allocator` is), so a leak fails
         // naming the case that leaked rather than the whole loop.
-        var da: std.heap.DebugAllocator(.{}) = .init;
-        const gpa = da.allocator();
+        var sa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+        const gpa = sa.allocator();
         const result = try loadProjectConfig(io, gpa, root);
         const key_ok = switch (result) {
             .ok => |cfg| blk: {
@@ -1611,7 +1614,7 @@ test "loadProjectConfig: EVERY refusal frees what was parsed before it -- each k
                 break :blk std.mem.eql(u8, p.key, c.key);
             },
         };
-        const leaked = da.deinit() == .leak;
+        const leaked = sa.deinit() != 0;
         if (!key_ok or leaked) {
             std.debug.print("refusal case {s}: key_ok={} leaked={}\n", .{ c.json, key_ok, leaked });
             return error.TestUnexpectedResult;
@@ -1701,11 +1704,11 @@ test "scratchRootsFor: an allocation failure at ANY point frees everything and s
     try tmp.dir.createDirPath(io, "p2");
 
     // Host roots (real directories, so they resolve) UNION two project roots.
-    const host_cfg = try std.fmt.allocPrint(testing.allocator, "{{\"scratch\": [\"{s}/p1\", \"{s}/p2\"]}}", .{ home, home });
+    const host_cfg = try testing.allocator.print("{{\"scratch\": [\"{s}/p1\", \"{s}/p2\"]}}", .{ home, home });
     defer testing.allocator.free(host_cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = host_cfg });
     try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{\"scratch\": [\"p1\", \"p2\"]}" });
-    const target = try std.fs.path.join(testing.allocator, &.{ home, "p1", "x" });
+    const target = try Io.Dir.path.join(testing.allocator, &.{ home, "p1", "x" });
     defer testing.allocator.free(target);
     try testing.checkAllAllocationFailures(testing.allocator, scratchRootsForAndFree, .{ io, target, home });
 }

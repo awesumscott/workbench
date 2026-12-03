@@ -15,7 +15,9 @@ pub fn main(init: std.process.Init) !void {
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
 
-    var args_it = init.minimal.args.iterate();
+    // `iterateAllocator`, not `iterate`: the Windows command line must be decoded into a buffer.
+    var args_it = try init.minimal.args.iterateAllocator(gpa);
+    defer args_it.deinit();
     _ = args_it.next(); // argv[0]
     const mode = args_it.next() orelse return error.MissingMode;
     if (!std.mem.eql(u8, mode, "run")) return error.UnknownMode;

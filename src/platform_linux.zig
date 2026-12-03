@@ -29,8 +29,8 @@ pub const E = std.posix.E;
 pub const own_group: ?std.posix.pid_t = 0;
 
 /// `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9, `include/uapi/linux/pidfd.h`): deliver to the process
-/// group of the process the pidfd pins, not only to that process. Zig 0.16's `std.os.linux` does
-/// not name it.
+/// group of the process the pidfd pins, not only to that process. `std.os.linux` does not name it
+/// (0.16, and still not in 0.17.1).
 pub const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
 
 // ── procfs read fault injection and the raw chunk read ───────────────────────────────────────────
@@ -92,14 +92,14 @@ pub fn readChunkRaw(path: []const u8, file: Io.File, buf: []u8) ChunkError!usize
 
 fn injectedErrno(path: []const u8) ?std.posix.E {
     const f = read_fault orelse return null;
-    if (std.mem.indexOf(u8, path, f.path_needle) == null) return null;
+    if (std.mem.find(u8, path, f.path_needle) == null) return null;
     return f.errno;
 }
 
 // ── per-pid procfs reads ─────────────────────────────────────────────────────────────────────
 
 fn procPath(buf: []u8, pid: Pid, comptime leaf: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "/proc/{d}/" ++ leaf, .{pid}) catch null;
+    return std.mem.print(buf, "/proc/{d}/" ++ leaf, .{pid}) catch null;
 }
 
 /// `readWholeFileBounded` for one pid's pseudo-file, with the vanished-pid case NAMED
@@ -156,7 +156,7 @@ pub fn identity(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?Identity {
 /// 24, pages). Splits after the LAST `)` because the `comm` field (2nd, in parens) can itself
 /// contain a space or a closing paren, which a naive space-split would misalign every field after.
 pub fn parseStatFields(raw: []const u8) ?StatFields {
-    const paren = std.mem.lastIndexOfScalar(u8, raw, ')') orelse return null;
+    const paren = std.mem.findScalarLast(u8, raw, ')') orelse return null;
     if (paren + 2 > raw.len) return null;
     var rest = std.mem.tokenizeScalar(u8, raw[paren + 2 ..], ' ');
     var idx: usize = 0;
@@ -315,7 +315,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
 
         var exe_buf: [4096]u8 = undefined;
         var exe_path_buf: [64]u8 = undefined;
-        const exe_path = std.fmt.bufPrint(&exe_path_buf, "/proc/{d}/exe", .{pid}) catch "";
+        const exe_path = std.mem.print(&exe_path_buf, "/proc/{d}/exe", .{pid}) catch "";
         const exe: ?[]const u8 = if (Io.Dir.readLinkAbsolute(io, exe_path, &exe_buf)) |n|
             try gpa.dupe(u8, exe_buf[0..n])
         else |_|
@@ -324,7 +324,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
 
         var cwd_buf: [4096]u8 = undefined;
         var cwd_path_buf: [64]u8 = undefined;
-        const cwd_path = std.fmt.bufPrint(&cwd_path_buf, "/proc/{d}/cwd", .{pid}) catch "";
+        const cwd_path = std.mem.print(&cwd_path_buf, "/proc/{d}/cwd", .{pid}) catch "";
         const cwd: ?[]const u8 = if (Io.Dir.readLinkAbsolute(io, cwd_path, &cwd_buf)) |n|
             try gpa.dupe(u8, cwd_buf[0..n])
         else |_|
@@ -507,7 +507,7 @@ pub fn terminateGroup(pgid: Pid) void {
 
 /// Whether any process is left in group `pgid` (signal 0 checks without delivering).
 pub fn groupAlive(pgid: Pid) bool {
-    return std.posix.errno(linux.kill(-pgid, @enumFromInt(0))) != .SRCH;
+    return std.posix.errno(linux.kill(-pgid, @fromBackingInt(0))) != .SRCH;
 }
 
 pub fn killGroupOfChild(pid: Pid) void {
@@ -566,9 +566,9 @@ pub fn syncDir(io: Io, dir_path: []const u8) void {
 /// `renameat2(RENAME_EXCHANGE)`: atomically swaps two paths. `ExchangeUnsupported` when the
 /// filesystem lacks it; nothing was changed.
 pub fn renameExchange(gpa: Allocator, a: []const u8, b: []const u8) P.ExchangeError!void {
-    const az = try gpa.dupeZ(u8, a);
+    const az = try gpa.dupeSentinel(u8, a, 0);
     defer gpa.free(az);
-    const bz = try gpa.dupeZ(u8, b);
+    const bz = try gpa.dupeSentinel(u8, b, 0);
     defer gpa.free(bz);
     const rc = linux.renameat2(linux.AT.FDCWD, az.ptr, linux.AT.FDCWD, bz.ptr, .{ .EXCHANGE = true });
     return switch (std.posix.errno(rc)) {
@@ -622,7 +622,7 @@ const StatFs = extern struct {
 };
 
 pub fn fsStats(gpa: Allocator, path: []const u8) !P.FsStats {
-    const cpath = try gpa.dupeZ(u8, path);
+    const cpath = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(cpath);
     var out: StatFs = undefined;
     const rc = linux.syscall2(.statfs, @intFromPtr(cpath.ptr), @intFromPtr(&out));
@@ -733,7 +733,7 @@ pub fn crossingEnv(gpa: Allocator, keys: []const []const u8) !?[]u8 {
 
 // ── file watching (inotify) ──────────────────────────────────────────────────────────────────────
 
-const native_endian = builtin.cpu.arch.endian();
+const native_endian = builtin.target.cpu.arch.endian();
 
 /// The ONE inotify instance a `wait` call uses for all of its file conditions (A26).
 pub const Watcher = struct {
@@ -759,7 +759,7 @@ pub const Watcher = struct {
     /// first watch, so a wait with no file condition opens none.
     pub fn add(self: *Watcher, gpa: Allocator, path: []const u8, kind: P.WatchKind) i32 {
         if (std.mem.startsWith(u8, path, "/mnt/")) return -1;
-        const dir = std.fs.path.dirname(path) orelse return -1;
+        const dir = Io.Dir.path.dirname(path) orelse return -1;
         const mask: u32 = switch (kind) {
             .appears => linux.IN.CREATE | linux.IN.MOVED_TO,
             .content => linux.IN.CREATE | linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE,
@@ -773,7 +773,7 @@ pub const Watcher = struct {
             }
             self.fd = @intCast(rc_init);
         }
-        const dir_z = gpa.dupeZ(u8, dir) catch return -1;
+        const dir_z = gpa.dupeSentinel(u8, dir, 0) catch return -1;
         defer gpa.free(dir_z);
         const rc_watch = linux.inotify_add_watch(self.fd, dir_z.ptr, mask | linux.IN.MASK_ADD);
         if (std.posix.errno(rc_watch) != .SUCCESS) return -1;

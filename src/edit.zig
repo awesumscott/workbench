@@ -86,7 +86,7 @@ pub fn countOccurrences(hay: []const u8, needle: []const u8) usize {
     if (needle.len == 0) return 0;
     var n: usize = 0;
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, hay, i, needle)) |at| {
+    while (std.mem.findPos(u8, hay, i, needle)) |at| {
         n += 1;
         i = at + needle.len;
     }
@@ -137,9 +137,9 @@ pub fn regionsOf(gpa: Allocator, src: []const u8, find: []const u8, until: []con
     errdefer out.deinit(gpa);
     if (find.len == 0 or until.len == 0) return out;
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, src, i, find)) |s| {
+    while (std.mem.findPos(u8, src, i, find)) |s| {
         const s_end = s + find.len;
-        const e_start = std.mem.indexOfPos(u8, src, s_end, until) orelse break;
+        const e_start = std.mem.findPos(u8, src, s_end, until) orelse break;
         const e_end = e_start + until.len;
         try out.append(gpa, .{ .start = s, .s_end = s_end, .e_start = e_start, .e_end = e_end });
         i = e_end;
@@ -196,7 +196,7 @@ pub fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit) ![]u8 {
     }
 
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, src, i, e.find)) |at| {
+    while (std.mem.findPos(u8, src, i, e.find)) |at| {
         try out.appendSlice(gpa, src[i..at]);
         switch (e.op) {
             .replace => try out.appendSlice(gpa, e.replace),
@@ -250,7 +250,7 @@ pub const ValidateResult = struct {
 /// clean whole-plan refusal instead of a half-apply.
 pub fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !ValidateResult {
     std.debug.assert(out.len >= plan.edits.len);
-    var bufs: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    var bufs: std.array_hash_map.String([]u8) = .empty;
     defer bufs.deinit(gpa);
     var all_ok = true;
 
@@ -515,7 +515,7 @@ pub const Hunk = struct {
 pub const ConflictError = error{ Unbalanced, Nested };
 
 fn lineEnd(s: []const u8, from: usize) usize {
-    const nl = std.mem.indexOfScalarPos(u8, s, from, '\n') orelse return s.len;
+    const nl = std.mem.findScalarPos(u8, s, from, '\n') orelse return s.len;
     return nl + 1;
 }
 
@@ -896,7 +896,7 @@ fn matchesSegsAt(path: []const u8, pat: []const u8) bool {
 /// one once loaded.
 fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
     for (default_excluded_dirs) |p| {
-        if (std.mem.indexOfScalar(u8, p, '/') != null) {
+        if (std.mem.findScalar(u8, p, '/') != null) {
             if (matchesSegsAt(path, p)) return true;
             continue;
         }
@@ -904,7 +904,7 @@ fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
         while (it.next()) |seg| if (std.mem.eql(u8, seg, p)) return true;
     }
     for (extra) |p| {
-        if (std.mem.indexOfScalar(u8, p, '/') != null) {
+        if (std.mem.findScalar(u8, p, '/') != null) {
             if (matchesSegsAt(path, p)) return true;
             continue;
         }
@@ -1227,7 +1227,7 @@ test "every verb has a --help entry (structural, not aspirational)" {
     // table is now the ONLY place a verb is declared, so there is nothing left to fall out of sync.
     for (verb_table) |v| {
         try testing.expect(v.help.len > 80); // a stub is not help
-        try testing.expect(std.mem.indexOf(u8, v.help, "edt ") != null); // carries a synopsis
+        try testing.expect(std.mem.find(u8, v.help, "edt ") != null); // carries a synopsis
         try testing.expect(v.summary.len > 0);
         try testing.expect(helpFor(v.name) != null);
     }
@@ -1295,7 +1295,7 @@ test "validate: an unsupported regex is a FAILED edit with a reason, never a gue
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "abab" });
     var out: [1]Outcome = undefined;
     try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .regex, .find = "(ab)+", .count = 1 }} }, &out));
-    try testing.expect(std.mem.indexOf(u8, out[0].note, "unsupported") != null);
+    try testing.expect(std.mem.find(u8, out[0].note, "unsupported") != null);
 }
 
 test "validate is WHOLE-PLAN: one bad edit condemns the run so nothing half-applies" {
@@ -1681,9 +1681,9 @@ test "globFiles: 01M16AP06 -- a leading ** never reaches a NESTED zig-out/.zig-c
 
     const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &.{});
     for (files) |f| {
-        try testing.expect(std.mem.indexOf(u8, f, "/zig-out/") == null);
-        try testing.expect(std.mem.indexOf(u8, f, "/.zig-cache/") == null);
-        try testing.expect(std.mem.indexOf(u8, f, "/.git/") == null);
+        try testing.expect(std.mem.find(u8, f, "/zig-out/") == null);
+        try testing.expect(std.mem.find(u8, f, "/.zig-cache/") == null);
+        try testing.expect(std.mem.find(u8, f, "/.git/") == null);
     }
     try testing.expectEqual(@as(usize, 3), files.len);
     try testing.expectEqualStrings("annex/prism/.zig-cache-notes/keep.zig", files[0]);

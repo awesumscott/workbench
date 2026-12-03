@@ -95,7 +95,7 @@ pub const Selftest = struct {
 
 pub const Build = struct {
     /// The build command. The stage prefix is appended as its last argument, so it ends with
-    /// `--prefix` (e.g. `zig build -Doptimize=ReleaseSafe --prefix`).
+    /// `--prefix` (e.g. `zig build -Doptimize=safe --prefix`).
     argv: []const []const u8,
     /// The source checkout the build runs in; its git state is the sidecar's `source`.
     cwd: []const u8,
@@ -125,24 +125,24 @@ pub const Paths = struct {
 
     /// `gpa` is an arena: the paths are never individually freed.
     pub fn init(gpa: Allocator, target: Target) !Paths {
-        const bin_dir = try std.fs.path.join(gpa, &.{ target.prefix, "bin" });
+        const bin_dir = try Io.Dir.path.join(gpa, &.{ target.prefix, "bin" });
         const name = target.binary_name;
         return .{
             .bin_dir = bin_dir,
-            .current = try std.fs.path.join(gpa, &.{ bin_dir, name }),
+            .current = try Io.Dir.path.join(gpa, &.{ bin_dir, name }),
             .prev = try binPath(gpa, bin_dir, name, ".prev"),
             .staging = try binPath(gpa, bin_dir, name, ".staging"),
             .prev_new = try binPath(gpa, bin_dir, name, ".prev.new"),
             .cur_meta = try binPath(gpa, bin_dir, name, ".build.json"),
             .prev_meta = try binPath(gpa, bin_dir, name, ".prev.build.json"),
-            .stage_prefix = try std.fs.path.join(gpa, &.{ target.prefix, "stage" }),
-            .lock = try std.fs.path.join(gpa, &.{ target.prefix, "install.lock" }),
+            .stage_prefix = try Io.Dir.path.join(gpa, &.{ target.prefix, "stage" }),
+            .lock = try Io.Dir.path.join(gpa, &.{ target.prefix, "install.lock" }),
         };
     }
 
     fn binPath(gpa: Allocator, bin_dir: []const u8, name: []const u8, suffix: []const u8) ![]const u8 {
         const file = try std.mem.concat(gpa, u8, &.{ name, suffix });
-        return std.fs.path.join(gpa, &.{ bin_dir, file });
+        return Io.Dir.path.join(gpa, &.{ bin_dir, file });
     }
 };
 
@@ -197,7 +197,7 @@ fn syncDir(io: Io, dir_path: []const u8) void {
 /// Writes `data` to `<path>.tmp`, fsyncs it, and renames it over `path`: a reader (or a crash) sees
 /// the old content or the new, never a truncated sidecar.
 fn writeTextAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !void {
-    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
+    const tmp = try gpa.print("{s}.tmp", .{path});
     {
         var f = try Io.Dir.createFileAbsolute(io, tmp, .{});
         defer f.close(io);
@@ -481,7 +481,7 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
 
     const argv = try std.mem.concat(gpa, []const u8, &.{ build.argv, &.{p.stage_prefix} });
     const run = runBounded(gpa, io, argv, build.cwd, build.environ_map, .{ .duration = .{ .raw = .fromSeconds(build.timeout_s), .clock = .awake } }, build_stderr_tail_bytes) catch |e|
-        return .{ .build_failed = .{ .timed_out = false, .exit_code = null, .stderr_tail = try std.fmt.allocPrint(gpa, "could not run the build ({s}): {t}", .{ build.argv[0], e }), .stderr_dropped = 0 } };
+        return .{ .build_failed = .{ .timed_out = false, .exit_code = null, .stderr_tail = try gpa.print("could not run the build ({s}): {t}", .{ build.argv[0], e }), .stderr_dropped = 0 } };
     const exit_code: ?u8 = if (run.term) |t| switch (t) {
         .exited => |c| c,
         else => null,
@@ -490,9 +490,9 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
         return .{ .build_failed = .{ .timed_out = run.timed_out, .exit_code = exit_code, .stderr_tail = run.stderr_tail, .stderr_dropped = run.stderr_dropped } };
     }
 
-    const built = try std.fs.path.join(gpa, &.{ p.stage_prefix, "bin", target.binary_name });
+    const built = try Io.Dir.path.join(gpa, &.{ p.stage_prefix, "bin", target.binary_name });
     Io.Dir.renameAbsolute(built, p.staging, io) catch |e|
-        return .{ .stage_failed = try std.fmt.allocPrint(gpa, "the build exited 0 but {s} could not be staged: {t}", .{ built, e }) };
+        return .{ .stage_failed = try gpa.print("the build exited 0 but {s} could not be staged: {t}", .{ built, e }) };
 
     const st = try selftest.run(selftest.context, gpa, io, p.staging);
     if (!st.ok) {
@@ -646,7 +646,7 @@ test "promote: a crash after ANY step leaves a binary, and re-running completes 
 
     var step: u8 = 1;
     while (step <= 4) : (step += 1) {
-        const p = try fixturePaths(gpa, io, &tmp, try std.fmt.allocPrint(gpa, "crash{d}", .{step}));
+        const p = try fixturePaths(gpa, io, &tmp, try gpa.print("crash{d}", .{step}));
         const new_meta = try sidecarFor(gpa, io, p.staging, "new");
 
         try testing.expectError(error.InjectedCrash, promote(gpa, io, p, new_meta, .{ .crash_after = step }));
@@ -688,7 +688,7 @@ test "promote: an uninterrupted install makes staging current and the old curren
     try expectContent(gpa, io, p.prev, "OLD");
     try expectPair(gpa, io, p.current, p.cur_meta, "new");
     try expectPair(gpa, io, p.prev, p.prev_meta, "old");
-    for ([_][]const u8{ p.staging, p.prev_new, try std.fmt.allocPrint(gpa, "{s}.tmp", .{p.cur_meta}) }) |gone| try testing.expect(!fileExists(io, gone));
+    for ([_][]const u8{ p.staging, p.prev_new, try gpa.print("{s}.tmp", .{p.cur_meta}) }) |gone| try testing.expect(!fileExists(io, gone));
 
     const first = try fixturePaths(gpa, io, &tmp, "first");
     for ([_][]const u8{ first.current, first.cur_meta, first.prev, first.prev_meta }) |f| try Io.Dir.deleteFileAbsolute(io, f);
@@ -708,7 +708,7 @@ test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an
 
     var step: u8 = 1;
     while (step <= 2) : (step += 1) {
-        const p = try fixturePaths(gpa, io, &tmp, try std.fmt.allocPrint(gpa, "swapcrash{d}", .{step}));
+        const p = try fixturePaths(gpa, io, &tmp, try gpa.print("swapcrash{d}", .{step}));
         try testing.expectError(error.InjectedCrash, swapPrev(gpa, io, p, .{ .crash_after = step }));
         try expectContent(gpa, io, p.current, "OLDER");
         try expectContent(gpa, io, p.prev, "OLD");
@@ -824,7 +824,7 @@ test "runBounded: a child outliving the bound is reported timed_out promptly, an
         // A killed grandchild is reparented and reaped by whoever inherits it, so the first poll
         // often finds it as a zombie (Z, or X while being reaped): dead, nothing of it runs. A stat
         // naming no state is a broken probe, never evidence either way.
-        const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse {
+        const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse {
             std.debug.print("/proc/{d}/stat names no state: \"{s}\"\n", .{ pid, stat });
             return error.UnparsableProcStat;
         };
@@ -847,7 +847,7 @@ test "runBounded: a child outliving the bound is reported timed_out promptly, an
 /// intermittent "still running" failure: the group kill had worked, the first poll found the
 /// not-yet-reaped zombie, and the empty read was taken for a live process.
 fn procStat(gpa: Allocator, io: Io, pid: std.posix.pid_t) ![]const u8 {
-    var f = try Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(gpa, "/proc/{d}/stat", .{pid}), .{});
+    var f = try Io.Dir.cwd().openFile(io, try gpa.print("/proc/{d}/stat", .{pid}), .{});
     defer f.close(io);
     var buf: [4096]u8 = undefined;
     var r = f.readerStreaming(io, &buf);
@@ -858,16 +858,16 @@ test "procStat: a live process's stat names its state (the grandchild check depe
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const stat = try procStat(arena_state.allocator(), testing.io, std.os.linux.getpid());
-    const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return error.TestUnexpectedResult;
+    const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse return error.TestUnexpectedResult;
     try testing.expect(close_paren + 2 < stat.len);
-    try testing.expect(std.mem.indexOfScalar(u8, "RS", stat[close_paren + 2]) != null);
+    try testing.expect(std.mem.findScalar(u8, "RS", stat[close_paren + 2]) != null);
 }
 
 /// A throwaway source checkout with one commit.
 fn fixtureCheckout(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
     try tmp.dir.createDirPath(io, "src");
     const root = try tmp.dir.realPathFileAlloc(io, "src", gpa);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(gpa, &.{ root, "README" }), .data = "fixture\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try Io.Dir.path.join(gpa, &.{ root, "README" }), .data = "fixture\n" });
     const git_id = [_][]const u8{ "-c", "user.email=install-test@example.com", "-c", "user.name=install test", "-c", "commit.gpgsign=false" };
     for ([_][]const []const u8{
         &.{ "init", "-q" },
@@ -883,8 +883,8 @@ fn fixtureCheckout(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
 /// `BUILD_MARK` it was given, then installs a stand-in binary whose content is `content` at
 /// `<stage>/bin/srv`. `exit_code` nonzero fails the "build" after printing to stderr instead.
 fn fakeBuilder(gpa: Allocator, io: Io, dir: []const u8, content: []const u8, exit_code: u8) ![]const []const u8 {
-    const script = try std.fs.path.join(gpa, &.{ dir, try std.fmt.allocPrint(gpa, "fake-build-{s}-{d}.sh", .{ content, exit_code }) });
-    const body = try std.fmt.allocPrint(gpa,
+    const script = try Io.Dir.path.join(gpa, &.{ dir, try gpa.print("fake-build-{s}-{d}.sh", .{ content, exit_code }) });
+    const body = try gpa.print(
         \\#!/bin/sh
         \\printf '%s\n' "$BUILD_MARK" > "{s}/build-env"
         \\if [ {d} -ne 0 ]; then echo "error: fake compile failure" >&2; exit {d}; fi
@@ -910,7 +910,7 @@ const Probe = struct {
         try self.seen.append(self.gpa, try self.gpa.dupe(u8, binary_path));
         const bytes = try Io.Dir.cwd().readFileAlloc(io, binary_path, gpa, .limited(64));
         if (std.mem.startsWith(u8, bytes, "GOOD")) return .{ .ok = true, .detail = "good" };
-        return .{ .ok = false, .detail = try std.fmt.allocPrint(gpa, "not a good binary: {s}", .{bytes}) };
+        return .{ .ok = false, .detail = try gpa.print("not a good binary: {s}", .{bytes}) };
     }
 };
 
@@ -927,7 +927,7 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
     var env: std.process.Environ.Map = .init(gpa);
     try env.put("PATH", "/usr/bin:/bin:/usr/local/bin");
     try env.put("BUILD_MARK", "caller-env");
-    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const target: Target = .{ .prefix = try Io.Dir.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
     const p = try Paths.init(gpa, target);
     var probe: Probe = .{ .gpa = gpa };
 
@@ -942,7 +942,7 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
     try testing.expect(first.installed.prev_build_id == null);
     try testing.expectEqual(@as(?bool, false), first.installed.source.dirty);
     try testing.expectEqualStrings(gitLine(gpa, io, src, &.{ "rev-parse", "HEAD" }).?, first.installed.source.commit.?);
-    try expectContent(gpa, io, try std.fs.path.join(gpa, &.{ home, "build-env" }), "caller-env\n");
+    try expectContent(gpa, io, try Io.Dir.path.join(gpa, &.{ home, "build-env" }), "caller-env\n");
     try expectPair(gpa, io, p.current, p.cur_meta, first.installed.source.commit.?);
     // The stage is gone; nothing but the promoted names remain.
     try testing.expect(!fileExists(io, p.stage_prefix));
@@ -966,7 +966,7 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
 
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     const src = try fixtureCheckout(gpa, io, &tmp);
-    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const target: Target = .{ .prefix = try Io.Dir.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
     const p = try Paths.init(gpa, target);
     try Io.Dir.cwd().createDirPath(io, p.bin_dir);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "INSTALLED" });
@@ -976,19 +976,19 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
     try testing.expect(failed == .build_failed);
     try testing.expect(!failed.succeeded());
     try testing.expectEqual(@as(?u8, 3), failed.build_failed.exit_code);
-    try testing.expect(std.mem.indexOf(u8, failed.build_failed.stderr_tail, "fake compile failure") != null);
+    try testing.expect(std.mem.find(u8, failed.build_failed.stderr_tail, "fake compile failure") != null);
     try expectContent(gpa, io, p.current, "INSTALLED");
 
     const unstartable = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = &.{"/nonexistent/zig"}, .cwd = src } }, probe.selftest());
     try testing.expect(unstartable == .build_failed);
-    try testing.expect(std.mem.indexOf(u8, unstartable.build_failed.stderr_tail, "could not run the build") != null);
+    try testing.expect(std.mem.find(u8, unstartable.build_failed.stderr_tail, "could not run the build") != null);
 
     const nothing = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = &.{ "sh", "-c", "exit 0", "sh" }, .cwd = src } }, probe.selftest());
     try testing.expect(nothing == .stage_failed);
 
     const refused = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "BAD", 0), .cwd = src } }, probe.selftest());
     try testing.expect(refused == .selftest_failed);
-    try testing.expect(std.mem.indexOf(u8, refused.selftest_failed, "BAD") != null);
+    try testing.expect(std.mem.find(u8, refused.selftest_failed, "BAD") != null);
     try expectContent(gpa, io, p.current, "INSTALLED");
     try testing.expect(!fileExists(io, p.staging));
     try testing.expect(!fileExists(io, p.prev));
@@ -1005,7 +1005,7 @@ test "installOrSwap prev: no prev refuses; a held install lock refuses a concurr
     defer tmp.cleanup();
 
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const target: Target = .{ .prefix = try Io.Dir.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
     const p = try Paths.init(gpa, target);
     var probe: Probe = .{ .gpa = gpa };
 
@@ -1046,11 +1046,11 @@ test "binaries: the running binary's hash, the installed and prev builds with ve
     defer tmp.cleanup();
 
     const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    const target: Target = .{ .prefix = try std.fs.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const target: Target = .{ .prefix = try Io.Dir.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
     const p = try Paths.init(gpa, target);
 
     // Nothing installed: every field says so, nothing fabricated.
-    const running = try std.fs.path.join(gpa, &.{ home, "running" });
+    const running = try Io.Dir.path.join(gpa, &.{ home, "running" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = running, .data = "RUNNING" });
     const empty = try binaries(gpa, io, target, running, running);
     try testing.expect(!empty.installed.present);
@@ -1081,7 +1081,7 @@ test "binaries: the running binary's hash, the installed and prev builds with ve
     try testing.expect(mismatched.prev.sidecar_mismatch and mismatched.prev.source == null);
 
     // A different binary is running (a session started before the install): neither.
-    const other = try std.fs.path.join(gpa, &.{ home, "other" });
+    const other = try Io.Dir.path.join(gpa, &.{ home, "other" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = other, .data = "OTHER" });
     const skew = try binaries(gpa, io, target, other, other);
     try testing.expect(!skew.running_is_installed and !skew.running_is_prev);

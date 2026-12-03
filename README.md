@@ -17,26 +17,26 @@ than shelling out to it.
 
 ## Install
 
-`edt` needs only a [Zig](https://ziglang.org) toolchain and builds native for Linux, macOS, and
-Windows (`edt.exe`, chosen automatically from the build target).
+`edt` needs only a [Zig](https://ziglang.org) 0.17.1 toolchain (`build.zig.zon`'s `minimum_zig_version`)
+and builds native for Linux, macOS, and Windows (`edt.exe`, chosen automatically from the build target).
 
 ```
 git clone <this-repo> workbench && cd workbench
-zig build -Doptimize=ReleaseSafe            # -> zig-out/bin/edt
+zig build -Doptimize=safe     # -> zig-out/bin/edt
 ```
 
 Install onto your PATH with Zig's built-in `--prefix` (installs to `<prefix>/bin`):
 
 ```
-zig build --prefix ~/.local -Doptimize=ReleaseSafe        # Linux/macOS -> ~/.local/bin/edt
-zig build --prefix C:\Tools -Doptimize=ReleaseSafe        # Windows     -> C:\Tools\bin\edt.exe
+zig build --prefix ~/.local -Doptimize=safe   # Linux/macOS -> ~/.local/bin/edt
+zig build --prefix C:\Tools -Doptimize=safe   # Windows     -> C:\Tools\bin\edt.exe
 ```
 
 If your PATH directory is *flat* (no trailing `bin`), drop the binary straight in with
 `--prefix-exe-dir .`:
 
 ```
-zig build --prefix <dir> --prefix-exe-dir . -Doptimize=ReleaseSafe   # -> <dir>/edt
+zig build --prefix <dir> --prefix-exe-dir . -Doptimize=safe   # -> <dir>/edt
 ```
 
 Re-run the same command to redeploy after pulling changes. Run `zig build test` to run the host test

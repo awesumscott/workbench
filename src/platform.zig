@@ -23,7 +23,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
-pub const impl = switch (builtin.os.tag) {
+pub const impl = switch (builtin.target.os.tag) {
     .linux => @import("platform_linux.zig"),
     .windows => @import("platform_windows.zig"),
     else => @compileError("workbench supports linux and windows only (docs/server.md \"Platforms\")"),
@@ -145,7 +145,7 @@ pub const ProcessInfo = struct {
 /// The last path component, split on `/` always and on `\` too on Windows: a process path read on
 /// one platform is named in that platform's own separator.
 fn baseName(p: []const u8) []const u8 {
-    return if (builtin.os.tag == .windows) std.fs.path.basenameWindows(p) else std.fs.path.basename(p);
+    return if (builtin.target.os.tag == .windows) Io.Dir.path.basenameWindows(p) else Io.Dir.path.basename(p);
 }
 
 fn stripDeleted(s: []const u8) []const u8 {
@@ -367,13 +367,13 @@ pub const WatchKind = enum { appears, content };
 const testing = std.testing;
 
 fn sleepArgv() []const []const u8 {
-    return if (builtin.os.tag == .windows) &.{ "ping", "-n", "30", "127.0.0.1" } else &.{ "sleep", "30" };
+    return if (builtin.target.os.tag == .windows) &.{ "ping", "-n", "30", "127.0.0.1" } else &.{ "sleep", "30" };
 }
 
 fn tmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) ![]u8 {
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    return std.fs.path.join(gpa, &.{ root, name });
+    return Io.Dir.path.join(gpa, &.{ root, name });
 }
 
 test "rename: noreplace refuses an existing target and changes nothing; without it the target is replaced" {
@@ -422,7 +422,7 @@ test "renameExchange: swaps two files where supported, and is refused by name --
         else => return e,
     };
     // Windows has no atomic exchange, so the refusal arm is the expected one there.
-    if (builtin.os.tag == .windows) try testing.expect(!swapped);
+    if (builtin.target.os.tag == .windows) try testing.expect(!swapped);
     const a_now = try tmp.dir.readFileAlloc(io, "a", gpa, .limited(16));
     defer gpa.free(a_now);
     const b_now = try tmp.dir.readFileAlloc(io, "b", gpa, .limited(16));
@@ -453,7 +453,7 @@ test "fsStats / memInfo / uptimeSeconds / loadAverage: real values that agree wi
 
     // Windows has no load average: its absence is the contract, not a failure.
     const load = try loadAverage(gpa, io);
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         try testing.expect(load == null);
     } else {
         try testing.expect(load != null);
@@ -471,7 +471,7 @@ test "environBlock: carries PATH as a NUL-separated KEY=VALUE entry and no entry
     while (it.next()) |entry| {
         if (entry.len == 0) continue;
         try testing.expect(entry[0] != '=');
-        try testing.expect(std.mem.indexOfScalar(u8, entry, '=') != null);
+        try testing.expect(std.mem.findScalar(u8, entry, '=') != null);
         if (entry.len >= 5 and std.ascii.eqlIgnoreCase(entry[0..5], "PATH=")) found_path = true;
     }
     try testing.expect(found_path);
@@ -559,7 +559,7 @@ test "Watcher: a watch on a real directory reports a created entry; where there 
     var w: Watcher = .{};
     defer w.deinit();
     const wd = w.add(gpa, target, .appears);
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         try testing.expectEqual(@as(i32, -1), wd);
         try testing.expect(w.handle() == null);
         return;

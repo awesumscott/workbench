@@ -57,7 +57,7 @@ pub const FeedServer = struct {
 
     /// Builds `ws://127.0.0.1:<port>/runs/<run_id>/feed?after=<seq>`, caller-owned.
     pub fn feedUrl(self: *FeedServer, allocator: Allocator, run_id: []const u8, after: u64) ![]u8 {
-        return std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/runs/{s}/feed?after={d}", .{ self.port(), run_id, after });
+        return allocator.print("ws://127.0.0.1:{d}/runs/{s}/feed?after={d}", .{ self.port(), run_id, after });
     }
 
     /// Stops accepting new connections, cancels every open one, and closes the listening socket.
@@ -93,7 +93,7 @@ const Target = struct {
 fn parseTarget(target: []const u8) ?Target {
     var path = target;
     var after: u64 = 0;
-    if (std.mem.indexOfScalar(u8, target, '?')) |q| {
+    if (std.mem.findScalar(u8, target, '?')) |q| {
         path = target[0..q];
         const query = target[q + 1 ..];
         var it = std.mem.splitScalar(u8, query, '&');
@@ -144,7 +144,7 @@ fn sendClose(ws: *http.Server.WebSocket) void {
 
 fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, target: Target) !void {
     var cursor = target.after;
-    const dir_path = try std.fs.path.join(fs.allocator, &.{ fs.root, fs.repo_key, target.run_id });
+    const dir_path = try Io.Dir.path.join(fs.allocator, &.{ fs.root, fs.repo_key, target.run_id });
     defer fs.allocator.free(dir_path);
 
     while (true) {

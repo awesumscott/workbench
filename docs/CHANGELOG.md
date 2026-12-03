@@ -1,5 +1,52 @@
 # Changelog
 
+## 2026-12-02
+
+- **workbench builds with Zig 0.17.1** (trk arc `01M8X1S4V`; never 0.17.0, whose compiler-rt cannot build
+  soft-float x86). `build.zig.zon`'s `minimum_zig_version` is `0.17.1`, which the `zig` wrapper resolves as
+  an exact install. Dealbreaker gate clear: no dependencies, no `@cImport`, no exports, no soft-float or
+  freestanding target; the upstream issues still open after 0.17.1 (#31277, #31421, #36269, #36375,
+  #36986) touch nothing workbench builds, with #36269 (`SafeAllocator`/`SmpAllocator` lock spin) the one to
+  suspect first if a threaded test ever hangs.
+  - *Build system.* `b.args` → `run.addPassthruArgs()`; `std.builtin.OptimizeMode` → `std.lang.Optimize`;
+    the procfs guard's `src_dir` is an `addOptionPathDirectory`, so any edit under `src/` reruns it; every
+    `-Doptimize=ReleaseSafe` (README, `server_install`'s build argv) is now `-Doptimize=safe`.
+  - *`source_commit` moved to the make phase* (docs/server.md "Versioning and pinning"). 0.17 caches the
+    configure phase, so the old configure-time `git rev-parse` would have kept the commit of the last
+    reconfigure; a host helper (`src/source_commit_main.zig`) now runs every build, and reports "unknown"
+    unless the build root is itself a git checkout, so a package unpacked inside another repository no
+    longer reports that repository's HEAD.
+  - *Language and std.* `a ** b` → `@splat`; `@typeInfo` walks use the struct-of-arrays fields;
+    `@intFromEnum`/`@enumFromInt` → `@backingInt`/`@fromBackingInt`; `std.mem.indexOf*` → `find*`;
+    `std.fmt.allocPrint`/`bufPrint` → `Allocator.print`/`std.mem.print`; `std.fs.path`/`max_path_bytes`
+    → `std.Io.Dir.*`; `dupeZ` → `dupeSentinel`; the zon manifest test uses the arena `fromSlice`;
+    `DebugAllocator` → `SafeAllocator`; `builtin.os`/`cpu` → `builtin.target.*`. No 0.17-deprecated name
+    is left (checked against every `/// Deprecated` decl in 0.17.1's std).
+  - *Workarounds.* Retired: the bin_inspect tests' hand readlink of `/proc/self/exe`, for
+    `std.process.executablePathAlloc` (present in 0.16 too). Kept, each re-measured on 0.17.1 and cited at
+    its site: the pidfd-based `waitDeadline` (a cancelled `child.wait` still nulls `child.id` unreaped),
+    the procfs read guard (`readFileAlloc` still reads 0 bytes of `/proc/self/stat`),
+    `PIDFD_SIGNAL_PROCESS_GROUP` (still absent from `std.os.linux`) and the `kernel32` externs.
+  - *Adopted* (owner rulings): `config.zig`'s server-wide config-file record allocates from
+    `std.heap.smp_allocator`, not `page_allocator`, which spent an mmap'd page per small string
+    (`01M8X1VZCM`). Not adopted: `zig build -fincremental --watch` as the documented dev loop, since a
+    resident watch build breaks the shared host's one-build-at-a-time rule (`01M8X1VZD`).
+  - *Verified on 0.17.1:* `zig build` and `zig build test` (503/503) in debug and `-Doptimize=safe`;
+    `zig build check`; `zig build test-platform -Dtarget=x86_64-windows-gnu` (9/9, run through WSL
+    interop); the cross-built `.exe`s import every declared `kernel32` function from `KERNEL32.dll`.
+  - *For packages that follow* (prism, then Enix): a consumer still on 0.16 cannot configure this package,
+    so Enix's workbench pin moves only with Enix's own upgrade; `-Doptimize=ReleaseSafe` still parses on
+    0.17 but is spelled `safe` here.
+
+- **`zig build windows-check` builds** (trk `01M8X2A4Y`). The 2026-11-16 Windows port landed unbuilt and
+  its cross-build had never passed: measured on Zig 0.16.0 at `c66153e`, every executable's `main` called
+  `std.process.Args.iterate`, a compile error on Windows (the command line must be decoded into an
+  allocated buffer, so `iterateAllocator`), and `exe_run`'s refusal switch named
+  `error.PathTranslationFailed`, which the Windows `translateWindowsPath` never declared. The four `main`s
+  now use `iterateAllocator` on their arena, and the Windows `translateWindowsPath` declares the same error
+  set as the Linux one (docs/server.md "Platforms": one interface). Cross-built only: no Windows host or Wine
+  has run the result.
+
 ## 2026-11-16
 
 - **workbench is a supported `x86_64-windows-gnu` target** (Scott, Enix decision `01M7BCVCC`; carrier

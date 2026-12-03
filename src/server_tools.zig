@@ -8,8 +8,9 @@
 //! builds from the one answering the call (skew is expected: "the hook runs the installed binary on
 //! every call", `docs/server.md` "Registration, install and updates"). Each binary's source comes
 //! from the `.build.json` sidecar `install` writes beside it, reported only when the sidecar names
-//! that binary's hash. `source_commit` is compiled in (`build.zig`: `git rev-parse HEAD` in the
-//! checkout being built, "unknown" outside one) and describes THIS running binary.
+//! that binary's hash. `source_commit` is compiled in (the make-phase `source_commit` module
+//! `build.zig` generates: `git rev-parse HEAD` in the checkout being built, "unknown" outside one)
+//! and describes THIS running binary.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -17,6 +18,7 @@ const Io = std.Io;
 const mcp = @import("mcp");
 const roots = @import("roots");
 const build_options = @import("build_options");
+const source_commit = @import("source_commit").value;
 const install = @import("install");
 const platform = @import("platform");
 const selftest = @import("selftest.zig");
@@ -50,7 +52,7 @@ fn configFilesFor(io: Io, arena: Allocator, root_real: []const u8) Allocator.Err
 /// a relative root names "the enclosing work tree of the server's cwd"). Null when the cwd cannot be
 /// resolved or lies in no work tree -- the refusal then carries no suggestion.
 pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     // `realPathFile(".")`, not `cwd().realPath`: the latter reads /proc/self/fd/AT_FDCWD, which
     // never exists (eceac4c).
     const n = Io.Dir.cwd().realPathFile(io, ".", &buf) catch return null;
@@ -75,7 +77,7 @@ pub var install_prefix: []const u8 = "";
 pub const binary_name = "workbench";
 
 /// The install build, run in the source checkout; `install` appends the stage prefix.
-pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=ReleaseSafe", "--prefix" };
+pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=safe", "--prefix" };
 
 fn installTarget() install.Target {
     return .{ .prefix = install_prefix, .binary_name = binary_name };
@@ -100,7 +102,7 @@ pub const bad_source_detail = "server_install: source must be an absolute checko
 pub fn installFromSource(arena: Allocator, io: Io, source: []const u8) !InstallCall {
     const request: install.Request = if (std.mem.eql(u8, source, "prev"))
         .prev
-    else if (std.fs.path.isAbsolute(source))
+    else if (Io.Dir.path.isAbsolute(source))
         .{ .build = .{ .argv = &build_argv, .cwd = source } }
     else
         return .bad_source;
@@ -138,7 +140,7 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
         // `roots.resolveRoot` asserts an absolute path. The protocol loop already refuses a
         // relative root for every tool; this handler refuses one itself too, since it is also
         // called directly.
-        if (!std.fs.path.isAbsolute(r)) return mcp.Outcome.err("server_info: root must be an absolute path");
+        if (!Io.Dir.path.isAbsolute(r)) return mcp.Outcome.err("server_info: root must be an absolute path");
         const resolved = roots.resolveRoot(io, arena, r) catch break :blk &[_][]const u8{};
         break :blk configFilesFor(io, arena, resolved) catch return mcp.Outcome.err("oom");
     } else &.{};
@@ -150,7 +152,7 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
     const bins = install.binaries(arena, io, installTarget(), self_exe, running_path) catch return mcp.Outcome.err("oom");
     return jsonOk(arena, ServerInfoResult{
         .running = bins.running,
-        .source_commit = build_options.source_commit,
+        .source_commit = source_commit,
         .installed = bins.installed,
         .prev = bins.prev,
         .running_is_installed = bins.running_is_installed,
@@ -170,7 +172,7 @@ fn serverInstallHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args:
     // text; `gpa` (the server's persistent allocator) would otherwise leak per call.
     _ = gpa;
     const call = installFromSource(arena, io, args.source) catch |err|
-        return mcp.Outcome.err(std.fmt.allocPrint(arena, "server_install: {s}", .{@errorName(err)}) catch "server_install: error");
+        return mcp.Outcome.err(arena.print("server_install: {s}", .{@errorName(err)}) catch "server_install: error");
     const outcome = switch (call) {
         .bad_source => return mcp.Outcome.err(bad_source_detail),
         .done => |o| o,
@@ -253,7 +255,7 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
 
     const saved = install_prefix;
@@ -269,14 +271,14 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     try testing.expect(!out.is_error);
     const empty = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, out.text, .{});
     try testing.expectEqualStrings(&self_id, empty.running.build_id.?);
-    try testing.expectEqualStrings(build_options.source_commit, empty.source_commit);
+    try testing.expectEqualStrings(source_commit, empty.source_commit);
     try testing.expect(!empty.installed.present and empty.installed.build_id == null);
     try testing.expect(!empty.running_is_installed);
 
     // This very test binary, installed: server_info says the running server IS the installed build.
-    const bin_dir = try std.fs.path.join(arena, &.{ install_prefix, "bin" });
+    const bin_dir = try Io.Dir.path.join(arena, &.{ install_prefix, "bin" });
     try Io.Dir.cwd().createDirPath(io, bin_dir);
-    try Io.Dir.copyFileAbsolute("/proc/self/exe", try std.fs.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
+    try Io.Dir.copyFileAbsolute("/proc/self/exe", try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
     const after = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, serverInfoHandler({}, gpa, io, arena, .{}, undefined).text, .{});
     try testing.expectEqualStrings(&self_id, after.installed.build_id.?);
     try testing.expect(after.running_is_installed);
@@ -288,7 +290,7 @@ test "server_tools: server_install refuses a relative source and a prev with not
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
 
     const saved = install_prefix;
@@ -305,24 +307,24 @@ test "server_tools: server_install refuses a relative source and a prev with not
 
     const none = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
     try testing.expect(none.is_error);
-    try testing.expect(std.mem.indexOf(u8, none.text, "no_prev") != null);
+    try testing.expect(std.mem.find(u8, none.text, "no_prev") != null);
 
     // The freshly built workbench as prev, a stand-in as current: the real selftest passes prev.
     if (build_options.workbench_test_bin_path.len == 0) return error.SkipZigTest;
     // The build hands the path relative to the build root, the test's cwd.
     const real_bin = try Io.Dir.cwd().realPathFileAlloc(io, build_options.workbench_test_bin_path, arena);
-    const bin_dir = try std.fs.path.join(arena, &.{ install_prefix, "bin" });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ bin_dir, binary_name }), .data = "BROKEN" });
-    try Io.Dir.copyFileAbsolute(real_bin, try std.fs.path.join(arena, &.{ bin_dir, binary_name ++ ".prev" }), io, .{});
+    const bin_dir = try Io.Dir.path.join(arena, &.{ install_prefix, "bin" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), .data = "BROKEN" });
+    try Io.Dir.copyFileAbsolute(real_bin, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name ++ ".prev" }), io, .{});
     const swapped = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
     if (swapped.is_error) std.debug.print("server_install prev: {s}\n", .{swapped.text});
     try testing.expect(!swapped.is_error);
-    try testing.expect(std.mem.indexOf(u8, swapped.text, "\"swapped\"") != null);
+    try testing.expect(std.mem.find(u8, swapped.text, "\"swapped\"") != null);
 
     // Now current is the real build and prev the stand-in, which fails its selftest: refused.
     const refused = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
     try testing.expect(refused.is_error);
-    try testing.expect(std.mem.indexOf(u8, refused.text, "selftest_failed") != null);
+    try testing.expect(std.mem.find(u8, refused.text, "selftest_failed") != null);
 }
 
 test "server_tools: server_info(root) lists the config file(s) the last call against that root recorded, and empty for an untouched root" {
@@ -330,7 +332,7 @@ test "server_tools: server_info(root) lists the config file(s) the last call aga
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root = buf[0..n];
 
@@ -343,24 +345,24 @@ test "server_tools: server_info(root) lists the config file(s) the last call aga
     // Untouched root: empty.
     const before = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!before.is_error);
-    try testing.expect(std.mem.indexOf(u8, before.text, "\"config_files_read\":[]") != null);
+    try testing.expect(std.mem.find(u8, before.text, "\"config_files_read\":[]") != null);
 
     // Record a read (as `edt_tools.zig`'s loader would after using a real `.workbench.json`), then
     // confirm server_info reports it for that root -- and ONLY that root.
-    const cfg_path = try std.fs.path.join(gpa, &.{ root, ".workbench.json" });
+    const cfg_path = try Io.Dir.path.join(gpa, &.{ root, ".workbench.json" });
     defer gpa.free(cfg_path);
     recordConfigFilesRead(io, root, &.{cfg_path});
 
     const after = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!after.is_error);
-    try testing.expect(std.mem.indexOf(u8, after.text, ".workbench.json") != null);
+    try testing.expect(std.mem.find(u8, after.text, ".workbench.json") != null);
 
     // A different root, never recorded, still reports empty.
     try tmp.dir.createDir(io, "other", .default_dir);
-    const other = try std.fs.path.join(gpa, &.{ root, "other" });
+    const other = try Io.Dir.path.join(gpa, &.{ root, "other" });
     defer gpa.free(other);
     const other_info = serverInfoHandler({}, gpa, io, arena, .{ .root = other }, undefined);
-    try testing.expect(std.mem.indexOf(u8, other_info.text, "\"config_files_read\":[]") != null);
+    try testing.expect(std.mem.find(u8, other_info.text, "\"config_files_read\":[]") != null);
 }
 
 test "server_tools: server_info refuses a relative or empty root (isError) instead of asserting in the resolver; an absolute root answers (review A2)" {
@@ -372,7 +374,7 @@ test "server_tools: server_info refuses a relative or empty root (isError) inste
     for ([_][]const u8{ "src", "", "main" }) |r| {
         const out = serverInfoHandler({}, gpa, io, arena, .{ .root = r }, undefined);
         try testing.expect(out.is_error);
-        try testing.expect(std.mem.indexOf(u8, out.text, "absolute") != null);
+        try testing.expect(std.mem.find(u8, out.text, "absolute") != null);
     }
     const ok = serverInfoHandler({}, gpa, io, arena, .{ .root = "/" }, undefined);
     try testing.expect(!ok.is_error);
@@ -382,9 +384,9 @@ test "server_tools: cwdWorkTreeTop names the work tree enclosing the process cwd
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const top = cwdWorkTreeTop(arena_state.allocator(), testing.io) orelse return error.TestUnexpectedResult;
-    try testing.expect(std.fs.path.isAbsolute(top));
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const build_zig = try std.fmt.bufPrint(&buf, "{s}/build.zig", .{top});
+    try testing.expect(Io.Dir.path.isAbsolute(top));
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const build_zig = try std.mem.print(&buf, "{s}/build.zig", .{top});
     _ = try Io.Dir.cwd().statFile(testing.io, build_zig, .{});
 }
 
@@ -420,7 +422,7 @@ test "server_tools + git_tools: server_info(root) lists the .workbench.json a gi
     try runGitForTest(tmp.dir, io, &.{ "git", "add", "README" });
     try runGitForTest(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
 
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root = try gpa.dupe(u8, buf[0..n]);
     defer gpa.free(root);
@@ -434,7 +436,7 @@ test "server_tools + git_tools: server_info(root) lists the .workbench.json a gi
     // No `.workbench.json` yet: server_info(root) reports none.
     const before = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!before.is_error);
-    try testing.expect(std.mem.indexOf(u8, before.text, "\"config_files_read\":[]") != null);
+    try testing.expect(std.mem.find(u8, before.text, "\"config_files_read\":[]") != null);
 
     // Add and commit a `.workbench.json` through `git_tools.gitCommit` itself.
     try tmp.dir.writeFile(io, .{ .sub_path = config.project_config_filename, .data = "{}" });
@@ -447,5 +449,5 @@ test "server_tools + git_tools: server_info(root) lists the .workbench.json a gi
 
     const after = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!after.is_error);
-    try testing.expect(std.mem.indexOf(u8, after.text, config.project_config_filename) != null);
+    try testing.expect(std.mem.find(u8, after.text, config.project_config_filename) != null);
 }

@@ -35,7 +35,7 @@ pub const RunStatus = struct {
 };
 
 fn runDir(allocator: Allocator, root: []const u8, repo_key: []const u8, run_id: []const u8) ![]u8 {
-    return std.fs.path.join(allocator, &.{ root, repo_key, run_id });
+    return Io.Dir.path.join(allocator, &.{ root, repo_key, run_id });
 }
 
 fn probeState(io: Io, dir: Io.Dir, exit_kind: ?record.Kind) RunState {
@@ -104,7 +104,7 @@ pub const RunSummary = struct {
 /// Lists every run recorded under `<root>/<repo_key>/`, unordered (run ids already sort by creation
 /// time -- a caller that wants that order sorts the result).
 pub fn list(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8) ![]RunSummary {
-    const repo_dir_path = try std.fs.path.join(allocator, &.{ root, repo_key });
+    const repo_dir_path = try Io.Dir.path.join(allocator, &.{ root, repo_key });
     defer allocator.free(repo_dir_path);
     var repo_dir = Io.Dir.openDirAbsolute(io, repo_dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return &.{},

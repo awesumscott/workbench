@@ -42,19 +42,19 @@ fn renderApply(gpa: std.mem.Allocator, out: *Io.Writer, err_out: *Io.Writer, lin
     var report: std.ArrayList(u8) = .empty;
     var nfail: usize = res.empty_globs.len;
     for (res.empty_globs) |g| {
-        const t = try std.fmt.bufPrint(line, "  FAIL {s}  (glob matched no files)\n", .{g.pattern});
+        const t = try std.mem.print(line, "  FAIL {s}  (glob matched no files)\n", .{g.pattern});
         try report.appendSlice(gpa, t);
     }
     for (res.outcomes) |o| {
         if (!o.ok) nfail += 1;
         const t = if (o.note.len != 0)
-            try std.fmt.bufPrint(line, "{s} {s}  matches={d} required={d}  ({s})\n", .{ if (o.ok) "  ok  " else "  FAIL", o.file, o.matches, o.required, o.note })
+            try std.mem.print(line, "{s} {s}  matches={d} required={d}  ({s})\n", .{ if (o.ok) "  ok  " else "  FAIL", o.file, o.matches, o.required, o.note })
         else
-            try std.fmt.bufPrint(line, "{s} {s}  matches={d} required={d}\n", .{ if (o.ok) "  ok  " else "  FAIL", o.file, o.matches, o.required });
+            try std.mem.print(line, "{s} {s}  matches={d} required={d}\n", .{ if (o.ok) "  ok  " else "  FAIL", o.file, o.matches, o.required });
         try report.appendSlice(gpa, t);
     }
     if (!res.ok) {
-        const t = try std.fmt.bufPrint(line, "edt: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail});
+        const t = try std.mem.print(line, "edt: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail});
         try report.appendSlice(gpa, t);
         try err_out.writeAll(report.items);
         try err_out.flush();
@@ -65,7 +65,7 @@ fn renderApply(gpa: std.mem.Allocator, out: *Io.Writer, err_out: *Io.Writer, lin
         try out.writeAll(report.items);
         return;
     }
-    const done = try std.fmt.bufPrint(line, "edt: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len });
+    const done = try std.mem.print(line, "edt: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len });
     try report.appendSlice(gpa, done);
     try out.writeAll(report.items);
 }
@@ -92,11 +92,11 @@ fn renderApply(gpa: std.mem.Allocator, out: *Io.Writer, err_out: *Io.Writer, lin
 /// freed individually).
 fn resolveCallRoot(gpa: std.mem.Allocator, cwd_abs: []const u8, single_file: ?[]const u8) ![]const u8 {
     const target = single_file orelse return cwd_abs;
-    const abs_file = if (std.fs.path.isAbsolute(target))
+    const abs_file = if (Io.Dir.path.isAbsolute(target))
         try gpa.dupe(u8, target)
     else
-        try std.fs.path.resolve(gpa, &.{ cwd_abs, target });
-    return std.fs.path.dirname(abs_file) orelse cwd_abs;
+        try Io.Dir.path.resolveAlloc(gpa, &.{ cwd_abs, target });
+    return Io.Dir.path.dirname(abs_file) orelse cwd_abs;
 }
 
 /// `loadExtraExcludesOutcome`'s result: `ok` (possibly empty) excludes; `refused` for a malformed
@@ -116,18 +116,18 @@ const ExcludeLoadOutcome = union(enum) {
 /// is not an error -- `ok` with an empty list, meaning "no project excludes beyond the built-in set".
 fn loadExtraExcludesOutcome(io: Io, gpa: std.mem.Allocator, call_root_abs: []const u8) !ExcludeLoadOutcome {
     const tree_top = config.findWorkTreeTop(io, gpa, call_root_abs) catch |e| {
-        return .{ .failed = try std.fmt.allocPrint(gpa, "cannot resolve work tree for '{s}': {s}", .{ call_root_abs, @errorName(e) }) };
+        return .{ .failed = try gpa.print("cannot resolve work tree for '{s}': {s}", .{ call_root_abs, @errorName(e) }) };
     } orelse return .{ .ok = &[_][]const u8{} };
 
     const result = config.loadProjectConfig(io, gpa, tree_top) catch |e| {
-        return .{ .failed = try std.fmt.allocPrint(gpa, "cannot read '{s}{c}{s}': {s}", .{ tree_top, std.fs.path.sep, config.project_config_filename, @errorName(e) }) };
+        return .{ .failed = try gpa.print("cannot read '{s}{c}{s}': {s}", .{ tree_top, Io.Dir.path.sep, config.project_config_filename, @errorName(e) }) };
     };
     const cfg = switch (result) {
         .ok => |c| c,
-        .invalid => |p| return .{ .refused = try std.fmt.allocPrint(gpa, "config {s} (key '{s}'): {s}", .{ p.file, p.key, p.detail }) },
+        .invalid => |p| return .{ .refused = try gpa.print("config {s} (key '{s}'): {s}", .{ p.file, p.key, p.detail }) },
     };
     const rebased = config.rebaseExcludesForRoot(gpa, cfg.edt_exclude, tree_top, call_root_abs) catch |e| {
-        return .{ .failed = try std.fmt.allocPrint(gpa, "cannot rebase excludes: {s}", .{@errorName(e)}) };
+        return .{ .failed = try gpa.print("cannot rebase excludes: {s}", .{@errorName(e)}) };
     };
     return .{ .ok = rebased };
 }
@@ -138,13 +138,13 @@ fn loadExtraExcludes(io: Io, gpa: std.mem.Allocator, err_out: *Io.Writer, call_r
     return switch (try loadExtraExcludesOutcome(io, gpa, call_root_abs)) {
         .ok => |ex| ex,
         .refused => |msg| {
-            const m = try std.fmt.allocPrint(gpa, "edt: REFUSED -- {s}\n", .{msg});
+            const m = try gpa.print("edt: REFUSED -- {s}\n", .{msg});
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(1);
         },
         .failed => |msg| {
-            const m = try std.fmt.allocPrint(gpa, "edt: {s}\n", .{msg});
+            const m = try gpa.print("edt: {s}\n", .{msg});
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
@@ -177,7 +177,9 @@ pub fn main(init: std.process.Init) !void {
     defer err_out.flush() catch {};
 
     var argl: std.ArrayList([]const u8) = .empty;
-    var args_it = init.minimal.args.iterate();
+    // `iterateAllocator`, not `iterate`: the Windows command line must be decoded into a buffer.
+    var args_it = try init.minimal.args.iterateAllocator(init.arena.allocator());
+    defer args_it.deinit();
     while (args_it.next()) |a| try argl.append(gpa, a);
     const argv = argl.items;
 
@@ -275,7 +277,7 @@ pub fn main(init: std.process.Init) !void {
             sub = a;
         } else {
             var buf: [256]u8 = undefined;
-            const m = try std.fmt.bufPrint(&buf, "edt: unknown argument '{s}' (try: edt {s} --help)\n", .{ a, verb });
+            const m = try std.mem.print(&buf, "edt: unknown argument '{s}' (try: edt {s} --help)\n", .{ a, verb });
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
@@ -292,9 +294,9 @@ pub fn main(init: std.process.Init) !void {
     // `cwd.realPath` (not `realPathFile`) reads `/proc/self/fd/<handle>`, and `Io.Dir.cwd()`'s handle
     // is the `AT_FDCWD` sentinel, not a real fd -- `realPathFile(io, ".", ...)` opens a real fd for
     // "." first, which is why every other real-cwd resolution in this codebase uses that form.
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const cwd_abs_n = cwd.realPathFile(io, ".", &cwd_buf) catch |err| {
-        const m = try std.fmt.bufPrint(&line, "edt: cannot resolve the current directory: {s}\n", .{@errorName(err)});
+        const m = try std.mem.print(&line, "edt: cannot resolve the current directory: {s}\n", .{@errorName(err)});
         try err_out.writeAll(m);
         try err_out.flush();
         std.process.exit(2);
@@ -315,25 +317,25 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, sub_v, "list")) {
             const res = edit.conflictList(io, gpa, cwd, file) catch |err| switch (err) {
                 error.CannotRead => {
-                    const m = try std.fmt.bufPrint(&line, "edt: cannot read '{s}'\n", .{file});
+                    const m = try std.mem.print(&line, "edt: cannot read '{s}'\n", .{file});
                     try err_out.writeAll(m);
                     try err_out.flush();
                     std.process.exit(2);
                 },
                 error.Unbalanced, error.Nested => {
-                    const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
+                    const m = try std.mem.print(&line, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
                     try err_out.writeAll(m);
                     try err_out.flush();
                     std.process.exit(1);
                 },
                 else => return err,
             };
-            const m0 = try std.fmt.bufPrint(&line, "{s}: {d} conflict hunk(s)\n", .{ file, res.hunks.len });
+            const m0 = try std.mem.print(&line, "{s}: {d} conflict hunk(s)\n", .{ file, res.hunks.len });
             try out.writeAll(m0);
             for (res.hunks) |h| {
-                const m1 = try std.fmt.bufPrint(&line, "  hunk {d}  bytes {d}..{d}\n    head    : {s}\n", .{ h.index, h.start, h.end, h.head_preview });
+                const m1 = try std.mem.print(&line, "  hunk {d}  bytes {d}..{d}\n    head    : {s}\n", .{ h.index, h.start, h.end, h.head_preview });
                 try out.writeAll(m1);
-                const m2 = try std.fmt.bufPrint(&line, "    incoming: {s}\n", .{h.incoming_preview});
+                const m2 = try std.mem.print(&line, "    incoming: {s}\n", .{h.incoming_preview});
                 try out.writeAll(m2);
             }
             return;
@@ -353,13 +355,13 @@ pub fn main(init: std.process.Init) !void {
             .dry_run = dry_run,
         }) catch |err| switch (err) {
             error.CannotRead => {
-                const m = try std.fmt.bufPrint(&line, "edt: cannot read '{s}'\n", .{file});
+                const m = try std.mem.print(&line, "edt: cannot read '{s}'\n", .{file});
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.Unbalanced, error.Nested => {
-                const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
+                const m = try std.mem.print(&line, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.\n", .{ if (err == error.Nested) "nested" else "unbalanced", file });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(1);
@@ -383,24 +385,24 @@ pub fn main(init: std.process.Init) !void {
         };
         switch (res) {
             .count_mismatch => |cm| {
-                const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- '{s}' has {d} conflict(s), --count asserted {d}; nothing written.\n", .{ cm.file, cm.found, cm.wanted });
+                const m = try std.mem.print(&line, "edt: REFUSED -- '{s}' has {d} conflict(s), --count asserted {d}; nothing written.\n", .{ cm.file, cm.found, cm.wanted });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(1);
             },
             .hunk_out_of_range => |ho| {
-                const m = try std.fmt.bufPrint(&line, "edt: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.\n", .{ ho.file, ho.found, ho.requested });
+                const m = try std.mem.print(&line, "edt: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.\n", .{ ho.file, ho.found, ho.requested });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(1);
             },
             .resolved => |r| {
                 if (r.dry_run) {
-                    const m = try std.fmt.bufPrint(&line, "DRY RUN -- would resolve '{s}' hunk {d} keeping {s}{s}; {d} hunk(s) would remain.\n", .{ r.file, r.hunk, @tagName(r.keep), if (r.flipped) " (flipped)" else "", r.remaining });
+                    const m = try std.mem.print(&line, "DRY RUN -- would resolve '{s}' hunk {d} keeping {s}{s}; {d} hunk(s) would remain.\n", .{ r.file, r.hunk, @tagName(r.keep), if (r.flipped) " (flipped)" else "", r.remaining });
                     try out.writeAll(m);
                     return;
                 }
-                const m = try std.fmt.bufPrint(&line, "resolved '{s}' hunk {d} keeping {s}{s}; {d} hunk(s) remain.\n", .{ r.file, r.hunk, @tagName(r.keep), if (r.flipped) " (flipped)" else "", r.remaining });
+                const m = try std.mem.print(&line, "resolved '{s}' hunk {d} keeping {s}{s}; {d} hunk(s) remain.\n", .{ r.file, r.hunk, @tagName(r.keep), if (r.flipped) " (flipped)" else "", r.remaining });
                 try out.writeAll(m);
                 return;
             },
@@ -420,13 +422,13 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         };
         const text = cwd.readFileAlloc(io, p, gpa, .limited(16 << 20)) catch {
-            const m = try std.fmt.bufPrint(&line, "edt: cannot read plan '{s}'\n", .{p});
+            const m = try std.mem.print(&line, "edt: cannot read plan '{s}'\n", .{p});
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
         };
         const parsed = std.json.parseFromSlice(edit.Plan, gpa, text, .{}) catch |err| {
-            const m = try std.fmt.bufPrint(&line, "edt: plan '{s}' is not valid JSON ({s})\n", .{ p, @errorName(err) });
+            const m = try std.mem.print(&line, "edt: plan '{s}' is not valid JSON ({s})\n", .{ p, @errorName(err) });
             try err_out.writeAll(m);
             try err_out.flush();
             std.process.exit(2);
@@ -474,19 +476,19 @@ pub fn main(init: std.process.Init) !void {
             .extra_excludes = extra_excludes,
         }) catch |err| switch (err) {
             error.BothTargets => {
-                const m = try std.fmt.bufPrint(&line, "edt {s}: --file and --glob are mutually exclusive\n", .{verb});
+                const m = try std.mem.print(&line, "edt {s}: --file and --glob are mutually exclusive\n", .{verb});
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.MissingTarget => {
-                const m = try std.fmt.bufPrint(&line, "edt {s}: --file or --glob is required (try: edt {s} --help)\n", .{ verb, verb });
+                const m = try std.mem.print(&line, "edt {s}: --file or --glob is required (try: edt {s} --help)\n", .{ verb, verb });
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
             },
             error.MissingFind => {
-                const m = try std.fmt.bufPrint(&line, "edt {s}: --find is required\n", .{verb});
+                const m = try std.mem.print(&line, "edt {s}: --find is required\n", .{verb});
                 try err_out.writeAll(m);
                 try err_out.flush();
                 std.process.exit(2);
@@ -520,7 +522,7 @@ test "wantsHelp finds the flag anywhere in the args" {
 const testing = std.testing;
 
 fn realTmpPath(gpa: std.mem.Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     return gpa.dupe(u8, buf[0..n]);
 }
@@ -575,8 +577,8 @@ test "loadExtraExcludesOutcome: a malformed .workbench.json is refused, naming t
     defer arena_state.deinit();
     const outcome = try loadExtraExcludesOutcome(io, arena_state.allocator(), root);
     try testing.expect(outcome == .refused);
-    try testing.expect(std.mem.indexOf(u8, outcome.refused, ".workbench.json") != null);
-    try testing.expect(std.mem.indexOf(u8, outcome.refused, "edt.exclude") != null);
+    try testing.expect(std.mem.find(u8, outcome.refused, ".workbench.json") != null);
+    try testing.expect(std.mem.find(u8, outcome.refused, "edt.exclude") != null);
 }
 
 test "resolveCallRoot + loadExtraExcludesOutcome: anchoring is rebased for a subdirectory call" {
@@ -596,7 +598,7 @@ test "resolveCallRoot + loadExtraExcludesOutcome: anchoring is rebased for a sub
 
     // A --glob call rooted at `.claude` (single_file = null: the call root falls back to cwd, which
     // this test sets to the subdirectory directly, mirroring a caller invoking `edt` from there).
-    const sub_root = try std.fs.path.join(gp, &.{ root, ".claude" });
+    const sub_root = try Io.Dir.path.join(gp, &.{ root, ".claude" });
     const outcome = try loadExtraExcludesOutcome(io, gp, sub_root);
     try testing.expect(outcome == .ok);
     try testing.expectEqual(@as(usize, 1), outcome.ok.len);

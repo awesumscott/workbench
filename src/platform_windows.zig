@@ -6,8 +6,10 @@
 //! stated once, in `platform.zig` and docs/server.md "Platforms"; the comments here carry only what
 //! is specific to Windows.
 //!
-//! Zig 0.16's `std.os.windows.kernel32` no longer carries the process and snapshot calls, so each
-//! one this file needs is declared here against `kernel32` directly.
+//! `std.os.windows.kernel32` does not carry the process and snapshot calls (0.16, and still none of
+//! them in 0.17.1), so each one this file needs is declared here against `kernel32` directly. These
+//! externs are this layer's chosen boundary, not a stopgap: the cross-built executables import each
+//! one from KERNEL32.dll (`zig objdump --imports`, 0.17.1).
 
 const std = @import("std");
 const Io = std.Io;
@@ -252,7 +254,7 @@ pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
     while (out.items.len < 256) {
         const id = (try identity(gpa, io, pid)) orelse break;
         if (id.ppid == 0 or id.ppid == pid) break;
-        if (std.mem.indexOfScalar(Pid, out.items, id.ppid) != null) break;
+        if (std.mem.findScalar(Pid, out.items, id.ppid) != null) break;
         pid = id.ppid;
         try out.append(gpa, pid);
     }
@@ -300,7 +302,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
 
 fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const ProcessEntry) !void {
     const pid: Pid = @intCast(e.th32ProcessID);
-    const name_len = std.mem.indexOfScalar(u16, &e.szExeFile, 0) orelse e.szExeFile.len;
+    const name_len = std.mem.findScalar(u16, &e.szExeFile, 0) orelse e.szExeFile.len;
     const comm = std.unicode.utf16LeToUtf8Alloc(gpa, e.szExeFile[0..name_len]) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return, // an unconvertible name: skipped, never listed nameless
@@ -555,8 +557,10 @@ pub fn memInfo(gpa: Allocator, io: Io) !P.Meminfo {
 
 // ── Windows-exe interop ──────────────────────────────────────────────────────────────────────────
 
-/// A native Windows host's paths are already Windows paths.
-pub fn translateWindowsPath(gpa: Allocator, io: Io, abs_path: []const u8) ![]u8 {
+/// A native Windows host's paths are already Windows paths. Never fails with
+/// `error.PathTranslationFailed`, but names it: the error set is part of the one interface
+/// (`platform.zig`), and `exe_run` handles that error by name on every platform.
+pub fn translateWindowsPath(gpa: Allocator, io: Io, abs_path: []const u8) (Allocator.Error || error{PathTranslationFailed})![]u8 {
     _ = io;
     return gpa.dupe(u8, abs_path);
 }
