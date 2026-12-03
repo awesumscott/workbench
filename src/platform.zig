@@ -189,6 +189,12 @@ pub fn msTimeout(ms: i64) Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
 }
 
+/// Whether two process names are the same name. Linux compares bytes (names are case-sensitive);
+/// Windows compares ASCII-case-insensitively, as the OS does for image names (`PING.EXE` is `ping.exe`).
+pub fn processNameEql(a: []const u8, b: []const u8) bool {
+    return if (builtin.target.os.tag == .windows) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+}
+
 // ── bounded reads of pseudo-files ─────────────────────────────────────────────────────────────
 
 /// Which read path `readBounded` uses. `.io` keeps `Io.File.readStreaming` (cancelable, correct for

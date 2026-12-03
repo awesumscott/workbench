@@ -519,7 +519,7 @@ push, history rewriting) is not refused per call; it has no tool.
 
 - **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
   to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
-  bytes (the `pkill -x` bite), and never a substring or pattern. `argv_contains` exists on the list verb
+  bytes (the `pkill -x` bite), and never a substring or pattern. "Exactly" is byte for byte on Linux and ASCII-case-insensitive on Windows, where image names are (`platform.processNameEql`). `argv_contains` exists on the list verb
   only, where a match cannot kill anything. **A WSL interop (Windows) process's `exe` resolves to `/init`**
   (the binfmt_misc interpreter registered for an `MZ` header), and its `argv` is `[/init,
   <full-path>.exe, <full-path>.exe, ...]`, so both `exe` and `argv[0]` read "init" -- corrected

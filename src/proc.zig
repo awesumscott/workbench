@@ -371,7 +371,8 @@ pub const KillByNameResult = struct {
     outcome: KillByNameOutcome,
 };
 
-/// Finds every live process whose name (`ProcessInfo.name()`) equals `name` EXACTLY, checks that
+/// Finds every live process whose name (`ProcessInfo.name()`) equals `name` (`platform.processNameEql`:
+/// byte-for-byte on Linux, ASCII-case-insensitive on Windows, where image names are), checks that
 /// there are exactly `count` of them (a mismatch signals none and returns what it found), then --
 /// per finding 11/12 and A19 -- opens and checks a pidfd for EVERY match (`openCheckedPidfd`)
 /// before signalling any of them (atomic all-or-nothing), and signals through `pidfd_send_signal`
@@ -386,7 +387,7 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
     const procs = try listProcesses(gpa, io);
     defer freeProcesses(gpa, procs);
     for (procs) |p| {
-        if (std.mem.eql(u8, p.name(), name)) try matched.append(gpa, p.pid);
+        if (platform.processNameEql(p.name(), name)) try matched.append(gpa, p.pid);
     }
 
     if (matched.items.len != count) {
@@ -913,6 +914,24 @@ test "killByName: a name matching a different count than asserted signals nothin
     // The child is still alive: a short non-blocking-shaped wait times out rather than reporting exit.
     const w = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
     try testing.expect(w == .timed_out);
+}
+
+test "killByName: a name in another case matches on Windows (image names are case-insensitive) and not on Linux" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
+    defer _ = child.kill(io);
+    const pid = platform.childPid(child.id.?);
+
+    // An asserted count no host has signals nothing and reports what matched, so the match rule is observable alone.
+    const other_case = try gpa.dupe(u8, ts.sleep_name);
+    defer gpa.free(other_case);
+    for (other_case) |*c| c.* = if (ts.is_windows) std.ascii.toLower(c.*) else std.ascii.toUpper(c.*);
+    const res = try killByName(gpa, io, other_case, 1 << 20, .term, .none, null);
+    defer gpa.free(res.matched);
+    try testing.expect(res.outcome == .count_mismatch);
+    const found = std.mem.indexOfScalar(Pid, res.matched, pid) != null;
+    try testing.expectEqual(ts.is_windows, found);
 }
 
 test "killByName: an exact count signals through pidfd_send_signal and reports exited/still_running" {
