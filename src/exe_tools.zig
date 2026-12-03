@@ -47,7 +47,12 @@
 //! cover (a Windows process that has already spawned a detached child of ITS OWN by the time it is
 //! killed).
 //!
-//! **Those pids are matched by image name, so they are candidates, not an identity** (wave-2 review
+//! **On native Windows the list is exact**: the child leads a Job Object (`platform_windows.zig`), so
+//! `platform.groupMembers` lists the job's own live processes and an unrelated process of the same
+//! image is never reported, nor does a settle check wait on one. The rest of this comment is the WSL
+//! host, which cannot see a Windows job.
+//!
+//! **On a WSL host those pids are matched by image name, so they are candidates, not an identity** (wave-2 review
 //! A28). WSL interop exposes no Windows pid for the process it launched, and `tasklist.exe` filters
 //! by image name only, so any same-named Windows process -- a sibling lane's `enixnet.exe`, another
 //! agent's `PING.EXE` -- matches too. The field is therefore a LIST of every same-named process still
@@ -220,7 +225,7 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
     return .{ .ok = .{ .exe = a.exe, .args = args, .cwd = a.cwd, .env = env, .timeout_s = a.timeout_s, .stdout_max_bytes = a.stdout_max_bytes } };
 }
 
-// ---- still_running_windows_pids (tasklist.exe, argv, never a shell) ------------------------------
+// ---- still_running_windows_pids (the run's own job natively; tasklist.exe on a WSL host) ----------
 
 /// The whole settle window's budget: every `tasklist.exe` run and every pause between them fits
 /// inside it, so a timed-out or cancelled call returns at most this long after its own bound
@@ -228,6 +233,22 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
 const settle_budget_ms: i64 = 5000;
 const settle_attempts: usize = 5;
 const settle_pause_ms: i64 = 200;
+
+/// The query's context for a run: the group its child led.
+const GroupQuery = struct { leader: platform.Pid };
+
+/// The run's own group when the platform can list one (native Windows: the child's Job Object, so an
+/// unrelated process of the same image is never reported); else `tasklistQuery` by image name, the
+/// only view a WSL host has of a Windows process (`ctx` is a `*const GroupQuery`).
+fn groupOrImageQuery(ctx: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8, timeout_ms: i64) ?[]i64 {
+    const g: *const GroupQuery = @ptrCast(@alignCast(ctx.?));
+    const members = (platform.groupMembers(gpa, g.leader) catch return null) orelse
+        return tasklistQuery(null, gpa, io, image_name, timeout_ms);
+    defer gpa.free(members);
+    const out = gpa.alloc(i64, members.len) catch return null;
+    for (out, members) |*o, m| o.* = m;
+    return out;
+}
 
 /// One `tasklist.exe` image-name query: the pids it found, or null when it could not be run or
 /// read within `timeout_ms` (caller-owned slice).
@@ -352,7 +373,8 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     var still_running: []i64 = &.{};
     defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
-        still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), tasklistQuery, null, settle_budget_ms);
+        var group: GroupQuery = .{ .leader = result.group_leader };
+        still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), groupOrImageQuery, &group, settle_budget_ms);
     }
 
     const text = resultText(arena, result, pa.stdout_max_bytes, elapsedMs(start, io), still_running) catch return mcp.Outcome.err("oom");
@@ -711,6 +733,46 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     // The measured mechanism (this file's module doc comment): killing the interop child ends the
     // real Windows process, so no process of this unique name is still running.
     try testing.expectEqual(@as(usize, 0), parsed.value.still_running_windows_pids.len);
+}
+
+test "exe_run natively: an unrelated process of the same image is never listed as still running, and the call returns promptly" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest; // a WSL host can only match by image name
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const ping = ts.system32("PING.EXE");
+    Io.Dir.accessAbsolute(io, ping, .{}) catch return error.SkipZigTest;
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, ping, gpa);
+    defer gpa.free(real);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fx = try allowlistHome(gpa, io, &.{real});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    const saved_home = home_dir;
+    home_dir = fx.home;
+    defer home_dir = saved_home;
+
+    // The stranger: the very same image, alive for the whole call, in no job of ours.
+    var stranger = try std.process.spawn(io, .{ .argv = &.{ ping, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer stranger.kill(io);
+
+    const json_text = try arena.print("{{\"exe\": {f}, \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 1}}", .{std.json.fmt(ping, .{})});
+    const args_json = try parseObj(arena, json_text);
+    var cancel: mcp.Cancel = .{};
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const start = Io.Timestamp.now(io, .awake);
+    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const wall_ms = elapsedMs(start, io);
+    try testing.expect(!is_error);
+    const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
+    try testing.expect(parsed.value.timed_out);
+    try testing.expectEqual(@as(usize, 0), parsed.value.still_running_windows_pids.len);
+    // The 1 s bound plus the process teardown; the old image-name settle loop added ~2 s here.
+    try testing.expect(wall_ms < 2500);
 }
 
 test "exe_run args: an unknown top-level, env-entry or path-object key is refused, naming its path; every known key still parses (A27)" {

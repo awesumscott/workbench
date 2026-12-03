@@ -62,6 +62,7 @@ const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 const ERROR_FILE_NOT_FOUND: DWORD = 2;
 const ERROR_PATH_NOT_FOUND: DWORD = 3;
 const ERROR_ACCESS_DENIED: DWORD = 5;
+const ERROR_MORE_DATA: DWORD = 234;
 const ERROR_NOT_SAME_DEVICE: DWORD = 17;
 const ERROR_WRITE_PROTECT: DWORD = 19;
 const ERROR_INVALID_FUNCTION: DWORD = 1;
@@ -640,6 +641,32 @@ fn activeProcesses(job: Handle) ?DWORD {
     return info.ActiveProcesses;
 }
 
+const JobObjectBasicProcessIdList: c_int = 3;
+
+/// The pids in `job` right now (`JobObjectBasicProcessIdList`), caller-owned. The list is a header of
+/// two counts and then one pointer-sized id each; a buffer too small fails with `ERROR_MORE_DATA`
+/// and the call is repeated larger.
+fn jobProcessIds(gpa: Allocator, job: Handle) error{OutOfMemory}![]Pid {
+    var cap: usize = 64;
+    while (true) : (cap *= 2) {
+        const words = try gpa.alloc(usize, 1 + cap); // [assigned: DWORD, in_list: DWORD] is one word, then ids
+        defer gpa.free(words);
+        if (QueryInformationJobObject(job, JobObjectBasicProcessIdList, words.ptr, @intCast(words.len * @sizeOf(usize)), null) == 0) {
+            if (GetLastError() == ERROR_MORE_DATA and cap < (1 << 20)) continue;
+            return gpa.alloc(Pid, 0);
+        }
+        const header: *const [2]DWORD = @ptrCast(words.ptr);
+        const n = @min(header[1], cap);
+        const out = try gpa.alloc(Pid, n);
+        for (out, words[1..][0..n]) |*o, w| o.* = @intCast(w);
+        return out;
+    }
+}
+
+fn collectJobPids(gpa: Allocator, job: Handle) ?[]Pid {
+    return jobProcessIds(gpa, job) catch null;
+}
+
 fn processInJob(process: Handle, job: Handle) bool {
     var inside: BOOL = 0;
     return IsProcessInJob(process, job, &inside) != 0 and inside != 0;
@@ -776,6 +803,20 @@ fn jobHasProcesses(_: void, job: Handle) bool {
 
 fn selfInJob(_: void, job: Handle) bool {
     return processInJob(windows.GetCurrentProcess(), job);
+}
+
+/// The processes still alive in the group the leader `pgid` leads, and no others: a same-named process
+/// that was never in the job is not listed. Empty when the group is gone, or the leader led none.
+/// Askable after the leader is reaped, like `groupAlive`.
+pub fn groupMembers(gpa: Allocator, pgid: Pid) error{OutOfMemory}!?[]Pid {
+    const Ctx = struct {
+        gpa: Allocator,
+        fn f(self: @This(), job: Handle) ?[]Pid {
+            return collectJobPids(self.gpa, job);
+        }
+    };
+    const found = withJob(pgid, null, ?[]Pid, Ctx{ .gpa = gpa }, Ctx.f) orelse return try gpa.alloc(Pid, 0);
+    return found orelse error.OutOfMemory;
 }
 
 /// Terminates every process in the group the leader `pgid` leads. The leader may already be reaped

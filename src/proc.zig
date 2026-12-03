@@ -586,6 +586,9 @@ pub const WindowsRunResult = struct {
     /// The env var NAMES that crossed into the child (never values) -- `run.json`'s own choice,
     /// mirrored here for the same reason (`runs_record.RunRecord.env_names`'s doc comment).
     env_passed: [][]const u8,
+    /// The group the child led (`platform.childPid`), for `platform.groupMembers` after a timeout or
+    /// cancel.
+    group_leader: platform.Pid = 0,
 };
 
 /// The refusals `runWindowsExe` itself names (its full return type also carries whatever
@@ -892,6 +895,7 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .cancelled = cancelled,
         .truncated = truncated,
         .env_passed = try env_names.toOwnedSlice(gpa),
+        .group_leader = pgid,
     };
 }
 
