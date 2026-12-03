@@ -60,6 +60,7 @@ fn startTest(root: []const u8, argv: []const []const u8) !runs.StartResult {
         .shim_exe = build_options.test_shim_path,
         .shim_prefix_args = &.{"run"},
     });
+    if (started_len >= started.len) return error.TooManyShimsStarted; // raise `started` with the test count
     started[started_len] = .{ .pid = r.pid, .start_time = r.shim_start_time };
     started_len += 1;
     return r;
