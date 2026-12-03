@@ -47,7 +47,8 @@ Forces:
   (01M29TM00), so `edt`'s schema cannot drift from `edt`'s verb table.
 - **Enix's server depends on this repository's primitives by package** (01M2HJBXC). A relative `.path`
   dependency resolves wrongly from every `.claude/worktrees` lane, so the dependency is a URL and a hash.
-  Zig 0.16 accepts an absolute local directory as that URL (measured, 01M2HJBXC), and this repository's
+  Zig accepts an absolute local directory as that URL (measured on 0.16, 01M2HJBXC, and again on 0.17.1:
+  `zig fetch <abs dir>` hashes it), and this repository's
   remote is `https://git.bigdumpers.com/the.doc/workbench` (01M2HPM6T); either is a valid `.url`.
 
 ## The chosen shape
@@ -802,8 +803,9 @@ repository key are parameters on every call.
   `seq > after_seq`, or `timed_out: true` with none.
 - **`runs_feed.zig`** -- `FeedServer.start(allocator, io, root, repo_key)` binds an ephemeral loopback
   port and serves `GET /runs/<run_id>/feed?after=<seq>` as a WebSocket
-  (`std.http.Server.Request.upgradeRequested` / `respondWebSocket` / `WebSocket.writeMessage`, Zig
-  0.16's own `std/http/Server.zig`, the same API `std.Build.WebServer` uses for `zig build --webui`,
+  (`std.http.Server.Request.upgradeRequested` / `respondWebSocket` / `WebSocket.writeMessage`, Zig's
+  own `std/http/Server.zig`, the same API `zig build --webui`'s server uses -- `std.Build.WebServer` in
+  0.16, `lib/compiler/Maker/WebServer.zig` in 0.17.1 --
   so nothing here hand-rolls WebSocket framing). On connect it replays every event with `seq > after`
   from `events.jsonl`, then polls for new ones the same way `wait` does. **Only a terminal frame means
   the run is finished**; the server then closes the socket with code 1000. A reconnect whose cursor is
