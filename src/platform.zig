@@ -102,8 +102,9 @@ pub const ProcessInfo = struct {
     /// The resolved real path of the executable, or null when it could not be read (the process
     /// exited between listing and reading, or belongs to another user).
     exe: ?[]const u8,
-    /// Empty where the platform exposes no command line (Windows: reading another process's
-    /// command line means reading its memory, which workbench does not do).
+    /// Empty where the command line cannot be read: Linux, a process of another user; Windows, a
+    /// process this one may not open for memory reads, and a 32-bit (WOW64) process (docs/server.md
+    /// "Platforms").
     argv: []const []const u8,
     /// The command line held more than `max_cmdline_bytes`: `argv` is the prefix that fit.
     argv_truncated: bool = false,
@@ -610,6 +611,48 @@ test "process group: killing the leader's group reaches its grandchild and not a
     try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
 }
 
+test "process table: a child's argv and cwd are read from its own memory; a process that cannot be opened reads as empty and null" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var wdir = try WatchDir.init(gpa, io);
+    defer wdir.deinit(gpa, io);
+    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .cwd = .{ .path = wdir.root }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const pid = childPid(child.id.?);
+
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        for (procs) |p| if (p.pid == pid) {
+            // A child still starting up has not published its parameters yet: look again.
+            if (p.argv.len == 0) break;
+            try testing.expectEqual(sleepArgv().len, p.argv.len);
+            for (sleepArgv()[1..], p.argv[1..]) |want, got| try testing.expectEqualStrings(want, got);
+            try testing.expectEqualStrings(sleepArgv()[0], baseName(p.argv[0]));
+            try testing.expect(p.cwd != null);
+            try testing.expect(std.ascii.eqlIgnoreCase(wdir.root, p.cwd.?));
+            return checkUnreadable(gpa, io);
+        };
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// The refusal arm: Windows' System process (pid 4) cannot be opened for memory reads, so it is
+/// listed with no command line and no directory rather than dropped or given invented ones.
+fn checkUnreadable(gpa: Allocator, io: Io) !void {
+    if (builtin.target.os.tag != .windows) return;
+    const procs = try listProcesses(gpa, io);
+    defer freeProcesses(gpa, procs);
+    for (procs) |p| if (p.pid == 4) {
+        try testing.expectEqual(@as(usize, 0), p.argv.len);
+        try testing.expect(p.cwd == null);
+        return;
+    };
+    return error.TestUnexpectedResult;
+}
+
 test "openHandle: a pid that names nothing is NoSuchProcess; pid 0 is InvalidPid or NoSuchProcess, never a handle" {
     try testing.expectError(error.NoSuchProcess, openHandle(0x7ffffff0));
     if (openHandle(0)) |h| {
@@ -624,9 +667,9 @@ fn dupeRealPath(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
     return gpa.dupe(u8, z);
 }
 
-/// A scratch directory a `Watcher` can watch. Windows: under `%TEMP%` (a local disk), because the
-/// test tree may sit on a `\\wsl.localhost` share, which carries no change notification and is refused
-/// by design. Elsewhere: `testing.tmpDir`.
+/// A scratch directory on a local disk. Windows: under `%TEMP%`, because the test tree may sit on a
+/// `\\wsl.localhost` share, which carries no change notification (a `Watcher` refuses it by design)
+/// and cannot be a process's working directory. Elsewhere: `testing.tmpDir`.
 const WatchDir = struct {
     dir: Io.Dir,
     root: []u8,

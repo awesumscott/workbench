@@ -43,6 +43,7 @@ const BOOL = i32;
 
 const PROCESS_TERMINATE: DWORD = 0x0001;
 const PROCESS_VM_READ: DWORD = 0x0010;
+const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const SYNCHRONIZE: DWORD = 0x00100000;
 const JOB_OBJECT_TERMINATE: DWORD = 0x0008;
@@ -139,6 +140,7 @@ extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn GlobalMemoryStatusEx(status: *MemoryStatusEx) callconv(.winapi) BOOL;
 extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]u16;
 extern "kernel32" fn FreeEnvironmentStringsW(block: [*]u16) callconv(.winapi) BOOL;
+extern "kernel32" fn ReadProcessMemory(h: Handle, base: ?*const anyopaque, buf: *anyopaque, size: usize, read: ?*usize) callconv(.winapi) BOOL;
 extern "kernel32" fn CreateJobObjectW(attrs: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
 extern "kernel32" fn OpenJobObjectW(access: DWORD, inherit: BOOL, name: [*:0]const u16) callconv(.winapi) ?Handle;
 extern "kernel32" fn AssignProcessToJobObject(job: Handle, process: Handle) callconv(.winapi) BOOL;
@@ -295,8 +297,9 @@ fn imagePath(gpa: Allocator, h: Handle) !?[]u8 {
 }
 
 /// One Toolhelp snapshot. A process the caller may not open still appears, with `exe`, `start_time`,
-/// `rss_kb` and `state` null; `argv` is always empty (a command line lives in the target's own
-/// memory) and `cwd` always null. `comm` and `name()` are the snapshot's image basename.
+/// `rss_kb` and `state` null. `argv` and `cwd` are read from the target's own memory (`readPebStrings`);
+/// where that is refused they are empty and null -- the platform saying "unreadable", the same reading
+/// a Linux process of another user gives. `comm` and `name()` are the snapshot's image basename.
 pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
     _ = io;
     var out: std.ArrayList(ProcessInfo) = .empty;
@@ -304,6 +307,9 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         for (out.items) |p| {
             gpa.free(p.comm);
             if (p.exe) |e| gpa.free(e);
+            for (p.argv) |a| gpa.free(a);
+            gpa.free(p.argv);
+            if (p.cwd) |c| gpa.free(c);
         }
         out.deinit(gpa);
     }
@@ -320,6 +326,83 @@ pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
         if (Process32NextW(snap, &e) == 0) break;
     }
     return out.toOwnedSlice(gpa);
+}
+
+const PebStrings = struct { argv: [][]u8, cwd: ?[]u8 };
+
+fn readRemote(h: Handle, addr: usize, comptime T: type, out: *T) bool {
+    return ReadProcessMemory(h, @ptrFromInt(addr), out, @sizeOf(T), null) != 0;
+}
+
+/// The wide text a remote `UNICODE_STRING` names, or null when it cannot be read whole.
+fn readRemoteString(gpa: Allocator, h: Handle, us: windows.UNICODE_STRING) error{OutOfMemory}!?[]u16 {
+    if (us.Length == 0) return try gpa.alloc(u16, 0);
+    const buf_addr = @intFromPtr(us.Buffer orelse return null);
+    const wide = try gpa.alloc(u16, us.Length / 2);
+    errdefer gpa.free(wide);
+    var got: usize = 0;
+    if (ReadProcessMemory(h, @ptrFromInt(buf_addr), wide.ptr, wide.len * 2, &got) == 0 or got != wide.len * 2) {
+        gpa.free(wide);
+        return null;
+    }
+    return wide;
+}
+
+/// A process's command line (split into `argv`) and current directory, read from its own memory:
+/// `NtQueryInformationProcess(ProcessBasicInformation)` gives the PEB, whose `ProcessParameters`
+/// carry both strings, and `ReadProcessMemory` fetches them. It opens the process with
+/// `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, which a process of another user, a protected or
+/// system process, and an elevated process (from a non-elevated caller) refuse: that, a process that
+/// exits mid-read, and a 32-bit (WOW64) process -- whose parameters sit behind a 32-bit PEB this
+/// reader does not walk -- give empty `argv` and null `cwd`. An allocator failure is the one error.
+///
+/// `argv` is the command line split by `std.process.Args.Iterator.Windows` (the post-2008 C runtime
+/// rules; `CommandLineToArgvW` keeps the pre-2008 ones). `argv[0]` is the text the parent put there,
+/// not necessarily a path. `cwd` has its trailing separator trimmed, except for a drive root (`C:\`).
+fn readPebStrings(gpa: Allocator, pid: Pid) error{OutOfMemory}!PebStrings {
+    const none: PebStrings = .{ .argv = &.{}, .cwd = null };
+    if (pid <= 4) return none; // Idle and System have no user-mode PEB
+    const h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, @intCast(pid)) orelse return none;
+    defer _ = CloseHandle(h);
+
+    var wow: usize = 0;
+    if (windows.ntdll.NtQueryInformationProcess(h, .Wow64Information, &wow, @sizeOf(usize), null) != .SUCCESS or wow != 0) return none;
+    var pbi: windows.PROCESS.BASIC_INFORMATION = undefined;
+    if (windows.ntdll.NtQueryInformationProcess(h, .BasicInformation, &pbi, @sizeOf(@TypeOf(pbi)), null) != .SUCCESS) return none;
+
+    var params_ptr: usize = 0;
+    if (!readRemote(h, @intFromPtr(pbi.PebBaseAddress) + @offsetOf(windows.PEB, "ProcessParameters"), usize, &params_ptr) or params_ptr == 0) return none;
+    var cur: windows.CURDIR = undefined;
+    var cmd: windows.UNICODE_STRING = undefined;
+    if (!readRemote(h, params_ptr + @offsetOf(windows.RTL_USER_PROCESS_PARAMETERS, "CurrentDirectory"), windows.CURDIR, &cur)) return none;
+    if (!readRemote(h, params_ptr + @offsetOf(windows.RTL_USER_PROCESS_PARAMETERS, "CommandLine"), windows.UNICODE_STRING, &cmd)) return none;
+
+    const cwd_w = (try readRemoteString(gpa, h, cur.DosPath)) orelse return none;
+    defer gpa.free(cwd_w);
+    const cmd_w = (try readRemoteString(gpa, h, cmd)) orelse return none;
+    defer gpa.free(cmd_w);
+
+    var trimmed: []const u16 = cwd_w;
+    if (trimmed.len > 3 and trimmed[trimmed.len - 1] == '\\') trimmed = trimmed[0 .. trimmed.len - 1];
+    const cwd = std.unicode.utf16LeToUtf8Alloc(gpa, trimmed) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    errdefer if (cwd) |c| gpa.free(c);
+
+    var argv: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (argv.items) |a| gpa.free(a);
+        argv.deinit(gpa);
+    }
+    var it = try std.process.Args.Iterator.Windows.init(gpa, cmd_w);
+    defer it.deinit();
+    while (it.next()) |arg| {
+        const copy = try gpa.dupe(u8, arg);
+        errdefer gpa.free(copy);
+        try argv.append(gpa, copy);
+    }
+    return .{ .argv = try argv.toOwnedSlice(gpa), .cwd = cwd };
 }
 
 fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const ProcessEntry) !void {
@@ -348,14 +431,21 @@ fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const Proce
         }
     }
 
+    const peb = try readPebStrings(gpa, pid);
+    errdefer {
+        for (peb.argv) |a| gpa.free(a);
+        gpa.free(peb.argv);
+        if (peb.cwd) |c| gpa.free(c);
+    }
+
     try out.append(gpa, .{
         .pid = pid,
         .ppid = @intCast(e.th32ParentProcessID),
         .uid = 0,
         .comm = comm,
         .exe = exe,
-        .argv = &.{},
-        .cwd = null,
+        .argv = peb.argv,
+        .cwd = peb.cwd,
         .start_time = start_time,
         .rss_kb = rss_kb,
         .state = state,
