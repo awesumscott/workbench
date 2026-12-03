@@ -4,11 +4,12 @@
 //! through a STAT-SIZED whole-file read. A port of Enix's `scripts/procfs-read-guard.py` (01M2K49AR)
 //! into `zig build test`, since workbench has no scripts tree; the scan rules are that script's.
 //!
-//! procfs reports st_size 0 for every pseudo-file whatever its content. Zig 0.16's
+//! procfs reports st_size 0 for every pseudo-file whatever its content. Zig's
 //! `Io.Dir.readFileAlloc` / `readFileAllocOptions` read through a positional `File.Reader`, whose
-//! `allocRemaining` trusts that size, so the read SUCCEEDS and returns an EMPTY slice. Measured
-//! (Enix finding-20260915110938): `readFileAlloc`, `readFileAllocOptions` and `openFile` + `.reader`
-//! + `allocRemaining` all read 0 bytes of `/proc/self/stat`; `readFile` into a caller buffer read 298.
+//! `allocRemaining` trusts that size, so the read SUCCEEDS and returns an EMPTY slice. Measured on
+//! 0.16 (Enix finding-20260915110938): `readFileAlloc`, `readFileAllocOptions` and `openFile` +
+//! `.reader` + `allocRemaining` all read 0 bytes of `/proc/self/stat`; `readFile` into a caller
+//! buffer read 298. Unchanged in 0.17.1 (measured 2026-12-02: `readFileAlloc` 0 bytes, `readFile` 297).
 //! It bit `git_tools.zig` twice: `buildEnv` handed every git child an empty inherited environment,
 //! and the `processGone` test helper never saw a zombie.
 //!

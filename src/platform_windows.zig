@@ -6,8 +6,10 @@
 //! stated once, in `platform.zig` and docs/server.md "Platforms"; the comments here carry only what
 //! is specific to Windows.
 //!
-//! Zig 0.16's `std.os.windows.kernel32` no longer carries the process and snapshot calls, so each
-//! one this file needs is declared here against `kernel32` directly.
+//! `std.os.windows.kernel32` does not carry the process and snapshot calls (0.16, and still none of
+//! them in 0.17.1), so each one this file needs is declared here against `kernel32` directly. These
+//! externs are this layer's chosen boundary, not a stopgap: the cross-built executables import each
+//! one from KERNEL32.dll (`zig objdump --imports`, 0.17.1).
 
 const std = @import("std");
 const Io = std.Io;

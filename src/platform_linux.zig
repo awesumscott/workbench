@@ -29,8 +29,8 @@ pub const E = std.posix.E;
 pub const own_group: ?std.posix.pid_t = 0;
 
 /// `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9, `include/uapi/linux/pidfd.h`): deliver to the process
-/// group of the process the pidfd pins, not only to that process. Zig 0.16's `std.os.linux` does
-/// not name it.
+/// group of the process the pidfd pins, not only to that process. `std.os.linux` does not name it
+/// (0.16, and still not in 0.17.1).
 pub const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
 
 // ── procfs read fault injection and the raw chunk read ───────────────────────────────────────────
