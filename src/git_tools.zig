@@ -481,16 +481,9 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
         if (err_r.bufferedLen() > stderr_keep) err_r.toss(err_r.bufferedLen() - stderr_keep);
     }
     if (!timed_out) try mr.checkAnyError();
-    // A timeout leaves a read pending on each pipe, and on Windows that read is the kernel's, aimed at
-    // the reader's buffer: `toOwnedSlice` below reallocates (frees) that buffer, so the reads must be
-    // finished first, else the bytes git or a hook writes next land in freed memory. The group dies
-    // FIRST, which closes the pipes and completes the reads: cancelling alone (`NtCancelIoFileEx`) left
-    // the call waiting out the hook's whole sleep (30 s measured). `deinit` cancels too, but only
-    // after the slices were taken.
-    if (timed_out) {
-        platform.terminateGroup(pgid);
-        mr.batch.cancel(io);
-    }
+    // A timeout leaves a read pending on each pipe; `proc.settleReads` finishes them before
+    // `toOwnedSlice` below frees the buffers they aim at (`deinit` cancels too, but only after).
+    if (timed_out) proc.settleReads(io, &mr, pgid, .terminate);
 
     const exit_code: i32 = if (timed_out) -1 else termExitCode(try child.wait(io));
 

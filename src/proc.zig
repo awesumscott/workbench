@@ -649,6 +649,25 @@ fn isAllowlisted(real_exe: []const u8, allowlist: []const []const u8) bool {
     return false;
 }
 
+/// How `settleReads` ends the group: `.terminate` is `platform.terminateGroup` (SIGTERM on Linux, so a
+/// git can release its locks), `.kill` is `platform.killGroup`.
+pub const GroupEnd = enum { terminate, kill };
+
+/// Ends the pipe reads of an early-stopped child (timeout, cancel, byte limit) before the output is
+/// taken. On Windows a read left pending on a pipe is the kernel's, aimed at the reader's buffer;
+/// `MultiReader.toOwnedSlice` reallocates (frees) that buffer, so bytes the child or a descendant writes
+/// next land in freed memory. The group `pgid` leads dies FIRST, which closes the pipe ends and
+/// completes the reads (cancelling alone waited out a descendant's whole life), then the batch is
+/// cancelled. `pgid` is `platform.childPid` taken right after the spawn (on Windows that call forms the
+/// group). A no-op on a read that is not pending, so every path may call it.
+pub fn settleReads(io: Io, mr: *Io.File.MultiReader, pgid: platform.Pid, end: GroupEnd) void {
+    switch (end) {
+        .terminate => platform.terminateGroup(pgid),
+        .kill => platform.killGroup(pgid),
+    }
+    mr.batch.cancel(io);
+}
+
 /// Runs a Windows PE directly (WSL's own interop, never a shell): refuses a relative `exe`, anything
 /// without an `MZ` header, and anything whose REAL resolved path is not on `opts.allowlist`, composes
 /// `WSLENV` itself from `env`'s keys (a caller-supplied `WSLENV` entry, or an invalid/duplicate key,
@@ -743,6 +762,8 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .stderr = .pipe,
     });
     defer child.kill(io); // safe as a bare defer in every path below: a no-op once already reaped
+    // Right after the spawn (on Windows this forms the group a descendant is killed through).
+    const pgid = platform.childPid(child.id.?);
 
     var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
@@ -813,7 +834,12 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
     // call for the child's whole life (29 s against a 30-ping run). Terminating the child closes its
     // pipe ends, which completes every pending read at once. A no-op once reaped, so the deferred
     // `child.kill` above stays the cleanup for every other path.
-    if (timed_out or truncated or cancelled) child.kill(io);
+    if (timed_out or truncated or cancelled) {
+        child.kill(io);
+        // The child's own death closes ITS pipe ends, not a descendant's: the group goes too, and the
+        // reads are cancelled, before `toOwnedSlice` frees the buffers they aim at (`settleReads`).
+        settleReads(io, &mr, pgid, .kill);
+    }
 
     // Review finding 8 (RISK): the OLD shape returned `stdout: &.{}, stderr: &.{}` on timeout (and
     // discarded everything on a byte-limit overflow via `error.StreamTooLong`) -- whatever was
@@ -2189,6 +2215,28 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
     // AND the old code returned `stdout: &.{}` on ANY timeout, discarding real data the ping
     // process had already printed well within the 2-second bound.
     try testing.expect(res.stdout.len > 0);
+}
+
+test "runWindowsExe: a timeout with a descendant holding the pipes open returns promptly, the group ended before the output is taken" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    Io.Dir.accessAbsolute(io, ts.system32("cmd.exe"), .{}) catch return error.SkipZigTest;
+    Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, ts.system32("cmd.exe"));
+    defer gpa.free(real);
+
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try runWindowsExe(gpa, io, .{
+        .exe = ts.system32("cmd.exe"),
+        .allowlist = &.{real},
+        .args = &.{ .{ .text = "/c" }, .{ .text = "C:\\Windows\\System32\\PING.EXE" }, .{ .text = "-n" }, .{ .text = "30" }, .{ .text = "127.0.0.1" } },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    defer gpa.free(res.env_passed);
+    try testing.expect(res.timed_out);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
 }
 
 test "runWindowsExe: an already-requested cancellation ends the call almost immediately, never waiting for the timeout (docs/server.md exe_run: a cancelled call terminates its child)" {

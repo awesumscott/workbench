@@ -339,6 +339,9 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
             }
         }
         if (!timed_out) try mr.checkAnyError();
+        // A timeout leaves a read pending on the pipe; the group dies and the read ends before
+        // `toOwnedSlice` frees the buffer it aims at (`proc.settleReads`).
+        if (timed_out) proc.settleReads(io, &mr, pgid, .kill);
         const len = r.bufferedLen();
         if (len > tail_bytes) {
             dropped += len - tail_bytes;
@@ -809,6 +812,23 @@ test "01M2JST7B: runBounded's tail, cut inside a UTF-8 character, starts past th
     const whole = try runBounded(gpa, io, &.{ "sh", "-c", script }, cwd, null, bound, 14);
     try testing.expectEqualStrings("x\xe2\x82\xacyyyyyyyyyy", whole.stderr_tail);
     try testing.expectEqual(@as(u64, 0), whole.stderr_dropped);
+}
+
+test "runBounded: a timeout with a descendant holding the stderr pipe open returns promptly, the group ended before the tail is taken" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ts.skipIfUnc(io, tmp.dir);
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try runBounded(gpa, io, ts.descendantArgv(20), cwd, null, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }, 1024);
+    try testing.expect(res.timed_out);
+    try testing.expect(res.term == null);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
 }
 
 test "runBounded: a child outliving the bound is reported timed_out promptly, and the grandchild it spawned dies with its process group" {

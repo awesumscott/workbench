@@ -20,6 +20,14 @@ pub fn sleepArgv(comptime secs: u32) []const []const u8 {
     return &.{ "sleep", std.fmt.comptimePrint("{d}", .{secs}) };
 }
 
+/// argv of a child that lives about `secs` seconds through a DESCENDANT it does not exec into: the child
+/// is a shell, and the sleeper is its child, which inherits the pipes. Killing the leader alone leaves
+/// the pipes open.
+pub fn descendantArgv(comptime secs: u32) []const []const u8 {
+    if (is_windows) return &.{ "cmd.exe", "/c", "ping", "-n", std.fmt.comptimePrint("{d}", .{secs + 1}), "127.0.0.1" };
+    return &.{ "sh", "-c", std.fmt.comptimePrint("sleep {d}; :", .{secs}) };
+}
+
 /// The process name `sleepArgv`'s child shows in the process table.
 pub const sleep_name = if (is_windows) "PING.EXE" else "sleep";
 

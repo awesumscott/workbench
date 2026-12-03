@@ -41,6 +41,8 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const proc = @import("proc");
+const platform = @import("platform");
 
 pub fn Outcome(comptime Ok: type) type {
     return union(enum) { ok: Ok, refused: Refused };
@@ -241,11 +243,13 @@ fn runBinutils(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: f64,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = platform.own_group,
     }) catch |e| switch (e) {
         error.FileNotFound => return error.FileNotFound,
         else => return e,
     };
     defer child.kill(io);
+    const pgid = platform.childPid(child.id.?); // right after the spawn: on Windows this forms the group
 
     var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
@@ -281,6 +285,9 @@ fn runBinutils(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: f64,
         if (kept_stderr != null) err_r.tossBuffered();
     }
     if (!timed_out) try mr.checkAnyError();
+    // A timeout leaves a read pending on each pipe; the group dies and the reads end before
+    // `toOwnedSlice` frees the buffers they aim at (`proc.settleReads`).
+    if (timed_out) proc.settleReads(io, &mr, pgid, .kill);
 
     const exit_code: ?i64 = if (timed_out) null else switch (try child.wait(io)) {
         .exited => |c| @as(i64, c),
@@ -639,6 +646,17 @@ test "runBinutils: a process that outlives the deadline is reported timed_out wi
     defer gpa.free(run.stderr);
     try testing.expect(run.timed_out);
     try testing.expect(run.exit_code == null);
+}
+
+test "runBinutils: a timeout with a descendant holding the pipes open returns promptly, the child's group ended before its output is taken" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const start = Io.Timestamp.now(io, .awake);
+    const run = try runBinutils(gpa, io, ts.descendantArgv(20), 0.5, default_max_bytes);
+    defer gpa.free(run.stdout);
+    defer gpa.free(run.stderr);
+    try testing.expect(run.timed_out);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
 }
 
 test "bin_inspect: timeout_s bounds a run that would otherwise run long, reporting timed_out rather than blocking forever" {
