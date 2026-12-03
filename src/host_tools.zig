@@ -597,17 +597,13 @@ test "processList: argv_contains and ppid/descendants_of filters" {
     defer _ = child.kill(io);
     const pid = platform.childPid(child.id.?);
 
-    // The Windows table carries no argv until lane win-gaps' PEB read (2fc193a) merges, so this
-    // filter finds nothing there; un-skip it once that lands.
-    if (!ts.is_windows) {
-        const by_argv = try processList(gpa, io, arena, .{ .argv_contains = "31415" });
-        var found_by_argv = false;
-        for (by_argv) |p| if (p.pid == pid) {
-            found_by_argv = true;
-        };
-        try testing.expect(found_by_argv);
-    }
+    // Windows' `ping -n N` stands in for a sleep of N-1 seconds.
+    const by_argv = try processList(gpa, io, arena, .{ .argv_contains = if (ts.is_windows) "31416" else "31415" });
     var seen = false;
+    for (by_argv) |p| if (p.pid == pid) {
+        seen = true;
+    };
+    try testing.expect(seen);
 
     const by_ppid = try processList(gpa, io, arena, .{ .ppid = proc.selfPid() });
     seen = false;

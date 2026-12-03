@@ -278,9 +278,9 @@ const Cond = struct {
     }
 };
 
-/// The ONE file watcher a `wait` call uses for all of its file conditions (A26): inotify on Linux,
-/// and on Windows a watcher that refuses every watch, which sends the condition to the fixed-interval
-/// poll (`platform.Watcher`).
+/// The ONE file watcher a `wait` call uses for all of its file conditions (A26): inotify on Linux, a
+/// `ReadDirectoryChangesW` per watched directory on Windows (`platform.Watcher`); a directory neither
+/// can watch sends the condition to the fixed-interval poll.
 const Watcher = platform.Watcher;
 
 const BuildResult = union(enum) { ok: Cond, refused: []const u8 };
@@ -949,7 +949,7 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
     const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
-    var child = try proc.spawn(io, gpa, .{ .argv = ts.brief_argv }); // exits quickly, never writes PASS
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(1) }); // exits within the bound, never writes PASS; long enough that the wait starts first
     const pid = platform.childPid(child.id.?);
 
     const result = try wait(gpa, io, arena, .{
@@ -957,7 +957,7 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
             .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
             .{ .process_exits = .{ .pid = pid } },
         } },
-        .timeout_s = 1.5,
+        .timeout_s = 5.0,
     }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
@@ -1147,33 +1147,45 @@ test "wait: any_of requires at least one member" {
     try testing.expect(r == .refused);
 }
 
+/// Writes `data` to `path` after `delay_ms` from a background thread: the portable stand-in for a
+/// shell writer, since the test must start blocking before the change happens.
+const DelayedWrite = struct {
+    thread: std.Thread,
+
+    fn start(io: Io, path: []const u8, delay_ms: i64, data: []const u8) DelayedWrite {
+        return .{ .thread = std.Thread.spawn(.{}, run, .{ io, path, delay_ms, data }) catch @panic("thread spawn") };
+    }
+
+    fn run(io: Io, path: []const u8, delay_ms: i64, data: []const u8) void {
+        Io.sleep(io, .fromMilliseconds(delay_ms), .awake) catch {};
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch {};
+    }
+
+    fn join(self: *DelayedWrite) void {
+        self.thread.join();
+    }
+};
+
 test "wait: file_line wakes via inotify when a writer appends after the wait starts" {
-    // POSIX-only: needs an `sh` writer and asserts the wake came from inotify (mode "inotify");
-    // the Windows file watcher is lane win-gaps' (785bdb4) -- port with it once it merges.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "log.txt" });
     defer gpa.free(file_path);
 
-    // A background writer appends the matching line 0.3s after this wait has already started
+    // A background writer writes the matching line 0.3s after this wait has already started
     // blocking (the file starts empty, so the pre-loop immediate check cannot satisfy this). If
     // the poll fallback (20ms ticks) were doing the work instead of inotify, `mode` would read
     // "poll", not "inotify" -- the direct proof the coordinator asked for, stronger than timing
     // alone (elapsed_s is also asserted, as a generous secondary check).
-    const cmd = try gpa.print("sleep 0.3; echo PASS >> {s}", .{file_path});
-    defer gpa.free(cmd);
-    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
-    defer _ = writer.kill(io);
+    var writer = DelayedWrite.start(io, file_path, 300, "PASS\n");
+    defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
@@ -1183,30 +1195,22 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
     try testing.expect(result.ok.elapsed_s < 2.0); // generous bound; the writer only sleeps 0.3s
-    _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
 test "wait: file_exists wakes via inotify when the file is created after the wait starts" {
-    // POSIX-only: needs an `sh` writer and asserts the wake came from inotify (mode "inotify");
-    // the Windows file watcher is lane win-gaps' (785bdb4) -- port with it once it merges.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "marker" });
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "marker" });
     defer gpa.free(file_path);
 
-    const cmd = try gpa.print("sleep 0.3; touch {s}", .{file_path});
-    defer gpa.free(cmd);
-    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
-    defer _ = writer.kill(io);
+    var writer = DelayedWrite.start(io, file_path, 300, "");
+    defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .file_exists = .{ .path = file_path } },
@@ -1216,35 +1220,27 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
     try testing.expect(result.ok.elapsed_s < 2.0);
-    _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
 test "wait: any_of races inotify against a pidfd, and whichever fires first wins (mode proves it)" {
-    // POSIX-only: needs an `sh` writer and asserts mode "inotify"; the Windows file watcher is
-    // lane win-gaps' (785bdb4) -- port with it once it merges.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "log.txt" });
     defer gpa.free(file_path);
 
     var long_lived = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) }); // outlives the bound
     defer _ = long_lived.kill(io);
     const pid = platform.childPid(long_lived.id.?);
 
-    const cmd = try gpa.print("sleep 0.2; echo PASS >> {s}", .{file_path});
-    defer gpa.free(cmd);
-    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
-    defer _ = writer.kill(io);
+    var writer = DelayedWrite.start(io, file_path, 200, "PASS\n");
+    defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .any_of = &.{
@@ -1258,7 +1254,6 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
     try testing.expectEqualStrings("file_line", result.ok.which.?);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
     try testing.expect(result.ok.elapsed_s < 2.0);
-    _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
 test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still works" {
@@ -1299,15 +1294,18 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
-test "Watcher.add: refuses a /mnt/ path outright, without ever creating an inotify instance" {
-    // POSIX-only: asserts on the Linux Watcher's inotify fd and its /mnt/ refusal; the Windows
-    // watcher is lane win-gaps' (785bdb4) -- un-skip a Windows twin once it merges.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+test "Watcher.add: refuses a path it cannot watch outright, without a watch to wait on" {
     const gpa = testing.allocator;
     var w: Watcher = .{};
     defer w.deinit();
-    try testing.expectEqual(@as(i32, -1), w.add(gpa, "/mnt/c/whatever/path", .appears));
-    try testing.expectEqual(@as(std.posix.fd_t, -1), w.fd);
+    if (builtin.os.tag == .windows) {
+        // A directory that does not exist: nothing to open a change notification on.
+        try testing.expectEqual(@as(i32, -1), w.add(gpa, "C:\\wb-no-such-dir\\path", .appears));
+    } else {
+        // /mnt/ is DrvFs, which Linux refuses inotify on: no inotify instance is ever created.
+        try testing.expectEqual(@as(i32, -1), w.add(gpa, "/mnt/c/whatever/path", .appears));
+        try testing.expectEqual(@as(std.posix.fd_t, -1), w.fd);
+    }
 }
 
 /// Absolute path of `name` inside `tmp` (caller-owned).

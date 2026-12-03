@@ -35,7 +35,12 @@ const Io = std.Io;
 const Child = std.process.Child;
 const doclint = @import("doclint");
 
+const Allocator = std.mem.Allocator;
+
 const usage =
+    \\doclint linux-reach [<repo>]  -- refuse any `std.os.linux` (or a `linux.` alias of it) in <repo>/src
+    \\                                  outside src/platform_linux.zig and the justified allowlist
+    \\                                  (doclint.zig), printing file:line (default repo: the cwd)
     \\doclint check [<base> <head>]  -- refuse src/** commits with no same-commit docs/ hunk
     \\                                  and no `Doc-Exempt: <reason>` line (default base HEAD;
     \\                                  default head a GITHEAD_<sha> env var if the caller set
@@ -98,6 +103,32 @@ fn splitLines(gpa: std.mem.Allocator, text: []const u8) ![][]const u8 {
         if (trimmed.len > 0) try list.append(gpa, trimmed);
     }
     return list.toOwnedSlice(gpa);
+}
+
+/// The whole `linux-reach` verb: every `src/**.zig` under `repo` that names `std.os.linux` outside the
+/// layer and the allowlist is reported to `out` as `<path>:<line>: <text>`; returns how many were. Built
+/// into `zig build check` because `windows-check` cannot see this reach: syscall wrappers in
+/// `std.os.linux` compile for any x86_64 target (docs/server.md "Platforms", "The check").
+pub fn linuxReach(gpa: Allocator, io: Io, repo: Io.Dir, out: *Io.Writer) !usize {
+    var src = try repo.openDir(io, "src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(gpa);
+    defer walker.deinit();
+    var found: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const rel = try gpa.print("src/{s}", .{entry.path});
+        defer gpa.free(rel);
+        std.mem.replaceScalar(u8, rel, '\\', '/');
+        if (doclint.linuxReachAllowed(rel)) continue;
+        const source = try src.readFileAlloc(io, entry.path, gpa, .limited(16 << 20));
+        defer gpa.free(source);
+        const hits = try doclint.findLinuxReach(gpa, source);
+        defer gpa.free(hits);
+        for (hits) |h| try out.print("{s}:{d}: {s}\n", .{ rel, h.line, h.text });
+        found += hits.len;
+    }
+    return found;
 }
 
 /// The whole `check` verb, parametrized on `cwd` so a test can point it at a throwaway repo
@@ -169,6 +200,29 @@ pub fn main(init: std.process.Init) !void {
     var err_w = Io.File.stderr().writerStreaming(io, &err_buf);
     const err_out = &err_w.interface;
     defer err_out.flush() catch {};
+
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "linux-reach")) {
+        var repo = Io.Dir.cwd().openDir(io, if (argv.len > 2) argv[2] else ".", .{}) catch |e| {
+            try err_out.print("doclint: cannot open the repository: {s}\n", .{@errorName(e)});
+            std.process.exit(2);
+        };
+        defer repo.close(io);
+        const n = linuxReach(gpa, io, repo, out) catch |e| {
+            try err_out.print("doclint: linux-reach failed: {s}\n", .{@errorName(e)});
+            std.process.exit(2);
+        };
+        if (n != 0) {
+            try out.print(
+                \\doclint: REFUSING -- {d} `std.os.linux` reach(es) outside src/platform_linux.zig: a tool module goes through `platform`
+                \\doclint: (docs/server.md "Platforms"); `zig build windows-check` cannot see these, so this does.
+                \\
+            , .{n});
+            try out.flush();
+            std.process.exit(1);
+        }
+        try out.flush();
+        return;
+    }
 
     if (argv.len < 2 or !std.mem.eql(u8, argv[1], "check")) {
         try err_out.writeAll(usage);
@@ -263,6 +317,27 @@ const TestRepo = struct {
         try runGitTest(self.tmp.dir, io, &.{ "git", "commit", "-q", "-m", message });
     }
 };
+
+test "linux-reach: a raw std.os.linux outside the layer is reported with file:line; the layer, the allowlist and a clean tree are not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "src", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/platform_linux.zig", .data = "const l = std.os.linux;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/proc.zig", .data = "const linux = std.os.linux;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tool.zig", .data = "const ok = platform.selfPid();\n// std.os.linux in a comment\n" });
+
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try testing.expectEqual(@as(usize, 0), try linuxReach(testing.allocator, io, tmp.dir, &w));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
+
+    // The paired sabotage: a raw reach in a tool module.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tool.zig", .data = "const ok = platform.selfPid();\nconst pid = std.os.linux.getpid();\n" });
+    var w2: Io.Writer = .fixed(&buf);
+    try testing.expectEqual(@as(usize, 1), try linuxReach(testing.allocator, io, tmp.dir, &w2));
+    try testing.expectEqualStrings("src/tool.zig:2: const pid = std.os.linux.getpid();\n", w2.buffered());
+}
 
 test "check: a src-only commit with no docs/ hunk is a VIOLATION (the RED case)" {
     const gpa = testing.allocator;

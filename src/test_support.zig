@@ -8,6 +8,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const platform = @import("platform");
 
 pub const is_windows = builtin.os.tag == .windows;
 
@@ -89,3 +91,53 @@ pub const git_bash_sh = if (is_windows) "C:\\Program Files\\Git\\bin\\sh.exe" el
 
 /// Windows PowerShell 5's `powershell.exe`.
 pub const powershell_exe = if (is_windows) "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" else "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+
+/// A scratch directory on a local disk, for the tests that need a change notification or a git child.
+/// Windows: under `%TEMP%`, because the test tree may sit on a `\\wsl.localhost` share, which carries
+/// no change notification (the `Watcher` refuses it by design) and cannot be a process's working
+/// directory. Elsewhere: `std.testing.tmpDir`.
+pub const ScratchDir = struct {
+    dir: Io.Dir,
+    /// The directory's absolute path (owned).
+    root: []u8,
+    base: ?Io.Dir = null,
+    sub: []u8 = &.{},
+    tmp: ?std.testing.TmpDir = null,
+
+    pub fn init(gpa: Allocator, io: Io) !ScratchDir {
+        if (!is_windows) {
+            var t = std.testing.tmpDir(.{});
+            errdefer t.cleanup();
+            const z = try t.dir.realPathFileAlloc(io, ".", gpa);
+            defer gpa.free(z);
+            return .{ .dir = t.dir, .root = try gpa.dupe(u8, z), .tmp = t };
+        }
+        const blk = (try platform.environBlock(gpa, io)) orelse return error.SkipZigTest;
+        defer gpa.free(blk.bytes);
+        var temp: ?[]const u8 = null;
+        var it = std.mem.splitScalar(u8, blk.bytes, 0);
+        while (it.next()) |entry| if (entry.len > 5 and std.ascii.eqlIgnoreCase(entry[0..5], "TEMP=")) {
+            temp = entry[5..];
+        };
+        var rnd: [6]u8 = undefined;
+        io.random(&rnd);
+        const sub = try std.fmt.allocPrint(gpa, "workbench-test-{x}", .{rnd});
+        errdefer gpa.free(sub);
+        var base = try Io.Dir.openDirAbsolute(io, temp orelse return error.SkipZigTest, .{});
+        errdefer base.close(io);
+        const dir = try base.createDirPathOpen(io, sub, .{});
+        return .{ .dir = dir, .root = try Io.Dir.path.join(gpa, &.{ temp.?, sub }), .base = base, .sub = sub };
+    }
+
+    pub fn deinit(self: *ScratchDir, gpa: Allocator, io: Io) void {
+        if (self.tmp) |*t| {
+            t.cleanup();
+        } else {
+            self.dir.close(io);
+            self.base.?.deleteTree(io, self.sub) catch {};
+            self.base.?.close(io);
+            gpa.free(self.sub);
+        }
+        gpa.free(self.root);
+    }
+};

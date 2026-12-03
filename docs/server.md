@@ -283,6 +283,12 @@ reachable from an executable stops compiling for Windows, and its host half fail
 neither arm can pass for the other. `zig build windows-check` is the Windows half alone, and a bare
 `zig build -Dtarget=x86_64-windows-gnu` builds the host graph for that target.
 
+`windows-check` cannot see a raw `std.os.linux` call, whose syscall wrappers compile for any x86_64 target, so `check`
+also runs `doclint linux-reach`: a source scan (comments and string literals ignored) that fails with `file:line` for
+any `std.os.linux`, or a `linux.` alias of it, outside `src/platform_linux.zig` and the allowlist in `src/doclint.zig`.
+Each allowlist entry states its reason; today they are the Linux-implementation host tests in `proc.zig` and one test
+in `install.zig`. A tool module goes through `platform` rather than joining the list.
+
 **Tests.** Each primitive has a behaviour test in `platform.zig` that pairs the arm that must succeed with the arm
 that must refuse (an existing `noreplace` target, a pid that names nothing, a signal after the process is reaped).
 Every other module's inline tests run on both targets: `zig build test` runs the host's, and
@@ -290,8 +296,8 @@ Every other module's inline tests run on both targets: `zig build test` runs the
 WSL interop from Linux). A test that exercises a POSIX-only thing (`/bin/sh` scripts, `/proc`, an ELF binutils run,
 `chmod`, an atomic path exchange, a non-UTF-8 file name) skips with `error.SkipZigTest` behind an explicit
 `builtin.os.tag` check whose comment names that thing; the rest are ported (`cmd.exe`, `ping`, Windows paths,
-`src/test_support.zig`). Tests that need what the Windows gaps above lack (process groups, a file watcher, argv and
-cwd in the process table) skip until the primitive exists. The runtime proof needs a
+`src/test_support.zig`). A test that needs a change notification or a git child runs in `test_support.ScratchDir`,
+a directory under `%TEMP%` on Windows, because the watcher refuses a `\\wsl.localhost` tree. The runtime proof needs a
 drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file locks, hard-link or delete open files,
 so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
 copied to a drive letter.
@@ -304,8 +310,8 @@ selftest` passed and `edt.exe` printed its usage. `git_status` and `git_rev_pars
 git's "dubious ownership" refusal (git.exe distrusts a `\\wsl.localhost` owner; a `safe.directory` entry is the
 user's to add), which is the host's policy, not a platform-layer fault. `windows-check` goes red for a raw
 `std.posix.kill` reachable from `main`, while the host build still passes; a raw `std.os.linux.getpid()` does
-**not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target. The check catches
-`std.posix` and libc reach, not `std.os.linux` reach.
+**not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target. `windows-check`
+catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
 
 ### Paths: every path is absolute or relative to an explicit root
 
@@ -441,7 +447,9 @@ repository while the root check looked at another. Batch mode is appended to the
 run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
 substituted for it, and only when that program is `ssh`. Every git invocation is bounded at 60 s
 (`git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s at 900 s (below). A call
-that outlives its bound has its whole process group killed, so a hook git started ends with it. Output is read from porcelain and `-z` formats
+that outlives its bound has its whole process group killed, so a hook git started ends with it. The group is killed before the output
+is taken, and the pipe reads still pending are drained first: on Windows the kernel owns a read's buffer until it completes, and
+freeing it earlier made the bytes the dying git or hook wrote next a write after free. Output is read from porcelain and `-z` formats
 only.
 
 **A rev is never an option.** Every rev, range, `from`/`to`, `a`/`b` and remote is refused when empty or
