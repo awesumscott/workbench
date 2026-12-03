@@ -1630,8 +1630,7 @@ test "wait: http_ok times out against a port nothing listens on, never blocking 
 }
 
 /// A minimal, single-shot HTTP responder on `127.0.0.1`, ephemeral port: accepts ONE connection,
-/// writes `response` without reading the request (a real client's request fits in the kernel's
-/// receive buffer regardless), then closes. Runs on its own `std.Thread` against the SAME `io` the
+/// reads the request head, writes `response`, then closes. Runs on its own `std.Thread` against the SAME `io` the
 /// test's `wait()` call uses -- the same pattern this file's own `WaitThread` fixture already uses
 /// in the opposite direction (a background actor performing I/O concurrently with a foreground
 /// `wait()`/being-waited-on call, both sharing `testing.io`).
@@ -1659,6 +1658,14 @@ const TestHttpServer = struct {
     fn acceptOnce(server: *Io.net.Server, io: Io, response: []const u8) void {
         var stream = server.accept(io) catch return;
         defer stream.close(io);
+        // Read the whole request head first: closing a socket that still holds unread request bytes
+        // makes the OS send a RST, and Windows then drops the response the client has not yet read
+        // (about one run in three, measured).
+        var rbuf: [1024]u8 = undefined;
+        var r = stream.reader(io, &rbuf);
+        while (r.interface.takeDelimiterExclusive('\n')) |line| {
+            if (line.len <= 1) break; // the blank line ending the head
+        } else |_| {}
         var wbuf: [512]u8 = undefined;
         var w = stream.writer(io, &wbuf);
         w.interface.writeAll(response) catch {};
@@ -1672,10 +1679,6 @@ const TestHttpServer = struct {
 };
 
 test "wait: http_ok is satisfied by a real 200 response, and observed.http_status carries the code" {
-    // Gap: platform.socketReadTimeout (std's receiveTimeout) never delivers the loopback
-    // response on Windows, so every http_ok attempt reads as not yet satisfied; cause not
-    // diagnosed -- the platform layer is lane win-gaps'.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1724,10 +1727,6 @@ test "wait: http_ok's expect_status must match -- a 503 does not satisfy expect_
 }
 
 test "wait: http_ok's expect_status omitted accepts a non-200 response, matching the measured curl invocations (none passed -f)" {
-    // Gap: platform.socketReadTimeout (std's receiveTimeout) never delivers the loopback
-    // response on Windows, so every http_ok attempt reads as not yet satisfied; cause not
-    // diagnosed -- the platform layer is lane win-gaps'.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1750,10 +1749,6 @@ test "wait: http_ok's expect_status omitted accepts a non-200 response, matching
 }
 
 test "wait: any_of(http_ok, process_exits) is satisfied by whichever fires first -- http_ok composes into any_of like every other condition" {
-    // Gap: platform.socketReadTimeout (std's receiveTimeout) never delivers the loopback
-    // response on Windows, so every http_ok attempt reads as not yet satisfied; cause not
-    // diagnosed -- the platform layer is lane win-gaps'.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);

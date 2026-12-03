@@ -71,6 +71,10 @@ pub const FsStats = struct { total: u64, free: u64, available: u64 };
 
 pub const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, AccessDenied, PermissionDenied, ReadOnlyFileSystem, InputOutput, NameTooLong, Unexpected };
 
+/// What `hardLink` can refuse. `HardLinksUnsupported` names a filesystem that has none (a `\\wsl.localhost`
+/// share, FAT, some network mounts); nothing was linked.
+pub const HardLinkError = error{ PathAlreadyExists, SourceNotFound, LinkAcrossMountPoints, HardLinksUnsupported, AccessDenied, PermissionDenied, ReadOnlyFileSystem, NameTooLong, Unexpected };
+
 pub const ExchangeError = error{ ExchangeUnsupported, FileNotFound, AccessDenied, Unexpected, OutOfMemory };
 
 /// What a read of a process-table pseudo-file can do other than succeed (`readProcFileBounded`).
@@ -183,6 +187,12 @@ pub fn timeoutMs(io: Io, timeout: Io.Timeout) i32 {
 pub fn msTimeout(ms: i64) Io.Timeout {
     if (ms < 0) return .none;
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+}
+
+/// Whether two process names are the same name. Linux compares bytes (names are case-sensitive);
+/// Windows compares ASCII-case-insensitively, as the OS does for image names (`PING.EXE` is `ping.exe`).
+pub fn processNameEql(a: []const u8, b: []const u8) bool {
+    return if (builtin.target.os.tag == .windows) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
 // ── bounded reads of pseudo-files ─────────────────────────────────────────────────────────────
@@ -343,6 +353,9 @@ pub const socketReadTimeout = impl.socketReadTimeout;
 pub const syncDir = impl.syncDir;
 pub const renameExchange = impl.renameExchange;
 pub const rename = impl.rename;
+/// Makes `new_abs` a second name for the file `existing_abs`; refused as `PathAlreadyExists` when `new_abs`
+/// exists. The kernel call std 0.17.1 lacks on Windows (`Io.Dir.hardLink` answers OperationUnsupported).
+pub const hardLink = impl.hardLink;
 pub const fsStats = impl.fsStats;
 pub const loadAverage = impl.loadAverage;
 pub const uptimeSeconds = impl.uptimeSeconds;
@@ -407,6 +420,40 @@ test "rename: noreplace refuses an existing target and changes nothing; without 
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "a", .{}));
 
     try testing.expectError(error.SourceNotFound, rename(a, b, true));
+}
+
+test "hardLink: two names for one file, and a name that exists or a source that does not is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "O" });
+    const a = try tmpPath(gpa, io, &tmp, "a");
+    defer gpa.free(a);
+    const b = try tmpPath(gpa, io, &tmp, "b");
+    defer gpa.free(b);
+    const other = try tmpPath(gpa, io, &tmp, "other");
+    defer gpa.free(other);
+    const missing = try tmpPath(gpa, io, &tmp, "missing");
+    defer gpa.free(missing);
+    const unlinked = try tmpPath(gpa, io, &tmp, "unlinked");
+    defer gpa.free(unlinked);
+
+    hardLink(a, b) catch |e| switch (e) {
+        // A `\\wsl.localhost` share has no hard links; the refusal is the contract, not a failure.
+        error.HardLinksUnsupported => return error.SkipZigTest,
+        else => return e,
+    };
+    const b_now = try tmp.dir.readFileAlloc(io, "b", gpa, .limited(16));
+    defer gpa.free(b_now);
+    try testing.expectEqualStrings("A", b_now);
+    const sa = try tmp.dir.statFile(io, "a", .{});
+    const sb = try tmp.dir.statFile(io, "b", .{});
+    try testing.expectEqual(fileId(sa), fileId(sb));
+
+    try testing.expectError(error.PathAlreadyExists, hardLink(a, other));
+    try testing.expectError(error.SourceNotFound, hardLink(missing, unlinked));
 }
 
 test "renameExchange: swaps two files where supported, and is refused by name -- changing nothing -- where not" {
@@ -492,6 +539,34 @@ test "fileId: one file has one id; two files have two" {
     const s2 = try tmp.dir.statFile(io, "f2", .{});
     try testing.expectEqual(fileId(s1), fileId(s1_again));
     try testing.expect(fileId(s1) != fileId(s2));
+}
+
+test "socketReadTimeout: nothing to read times out, data arrives, a closed peer reads as null" {
+    const io = testing.io;
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    var client = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var peer = try server.accept(io);
+    var buf: [16]u8 = undefined;
+    const short: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } };
+    const long: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+    const t0 = Io.Timestamp.now(io, .awake);
+    try testing.expect(socketReadTimeout(io, &client.socket, &buf, short) == null);
+    const waited = t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(waited >= 100 and waited < 3000);
+
+    var wbuf: [16]u8 = undefined;
+    var w = peer.writer(io, &wbuf);
+    try w.interface.writeAll("hi");
+    try w.interface.flush();
+    const n = socketReadTimeout(io, &client.socket, &buf, long) orelse return error.NoData;
+    try testing.expectEqualStrings("hi", buf[0..n]);
+
+    peer.close(io);
+    try testing.expect(socketReadTimeout(io, &client.socket, &buf, long) == null);
 }
 
 test "process table: this process is listed with its stable start time; a pid that names nothing is absent" {

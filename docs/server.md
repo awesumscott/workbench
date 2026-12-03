@@ -98,7 +98,7 @@ new ones.
 - **An install is crash-atomic: `workbench` exists at every instant.** Renaming current to
   `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
   every session in every project starts. So no step removes the current name: current is hard-linked
-  to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
+  (`platform.hardLink`: `linkat`, or `CreateHardLinkW` on Windows) to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
   current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` of the
   binaries and another of their sidecars -- a filesystem without it refuses the swap and changes
   nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them, and
@@ -247,9 +247,10 @@ because one source file may belong to only one module.
 | Supervise a spawned child | `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)` | the child's own handle, and a Job Object formed after the spawn by the first `childPid`/`openChildHandle` (`own_group` stays null: Windows has no group spawn option). `killGroup`/`terminateGroup` are `TerminateJobObject` (there is no polite stop), `groupAlive` is the job's `ActiveProcesses > 0`, `ownGroupIs` is `IsProcessInJob` on this process. The job handle lives in a 64-slot registry keyed by the leader's pid, so the group is askable after the leader is reaped; the job is also named by the leader's pid and creation time, so another process (the server cancelling a run the shim started) reaches it from a handle to the leader. No kill-on-close: a group outlives the process that formed it, as a Linux group does |
 | File leases | none: `Io.File.lock`/`tryLock`/`unlock` | `flock` | `LockFileEx` |
 | The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; uid always 0, state `R`, `start_time` the creation time. `argv` and `cwd` come from the target's own memory: `NtQueryInformationProcess(ProcessBasicInformation)` gives the PEB, `ReadProcessMemory` fetches `ProcessParameters`, and `std.process.Args.Iterator.Windows` splits the command line (post-2008 C runtime rules, not `CommandLineToArgvW`'s). The open needs `PROCESS_QUERY_INFORMATION \| PROCESS_VM_READ`: a process that refuses it (another user's, protected, System, elevated when we are not), one that exits mid-read, and a 32-bit WOW64 process (x86_64 PEB only) read as empty `argv` and null `cwd`, which is the platform saying "unreadable", never an invented value; `cwd` loses its trailing separator except at a drive root |
-| Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `syncDir` | `renameat2`, `fsync` on the directory | `MoveFileExW` with write-through; **no exchange**, so `renameExchange` is refused as `ExchangeUnsupported` and `server_install` reports `exchange_unsupported` |
+| Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `hardLink`, `syncDir` | `renameat2`, `linkat`, `fsync` on the directory | `MoveFileExW` with write-through, `CreateHardLinkW` (std 0.17.1 has no Windows `Dir.hardLink`: it answers `OperationUnsupported`); **no exchange**, so `renameExchange` is refused as `ExchangeUnsupported` and `server_install` reports `exchange_unsupported`. A filesystem with no hard links (a `\\wsl.localhost` share, FAT) is refused as `HardLinksUnsupported`, changing nothing |
 | Host status | `loadAverage`, `uptimeSeconds`, `memInfo`, `fsStats` | `/proc`, `statfs` | `GetTickCount64`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`; **no load average**, so `system_status.load` is null |
 | Waiting on a file | `Watcher` | inotify | `ReadDirectoryChangesW`, one overlapped request per watched directory (up to 32) completing into one manual-reset event that `Watcher.handle()` returns, so `waitHandles` waits on it as on the inotify fd. Like inotify it watches the file's parent directory and shares one watch per directory. `.appears` also wakes on a delete or rename-away (the filter cannot tell), and the directory is not watched recursively. A directory that cannot be watched is refused (-1) and the condition polls: one that does not exist, past 32 directories, or on a filesystem with no change notification (a `\\wsl.localhost` share answers `ERROR_INVALID_FUNCTION`; the twin of the Linux `/mnt/` refusal) |
+| Reading a socket with a bound | `socketReadTimeout` | `poll`, `read` | `IOCTL_AFD_POLL` with the kernel's own timeout, then a stream `net_read`. std's `Socket.receiveTimeout` is a timed batch operation, and its Windows backend refuses a timed `net_receive` as `ConcurrencyUnavailable` (it never starts the read), so a bounded read through std never delivers; `SO_RCVTIMEO` is not involved, and `ws2_32` calls fail with `WSAENOTSOCK` because std's socket is a bare `\\Device\\Afd` endpoint |
 | This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock` | `getpid`, `/proc/self/exe`, `/proc/self/environ` | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW` |
 | Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
 
@@ -268,6 +269,13 @@ spawn anything (milliseconds); `platform.zig`'s group-kill test (`cmd.exe /c pin
 groups, or the child is already in a job that forbids nesting, i.e. Windows 7) leaves the child leading nothing:
 group operations then reach the leader alone.
 
+**A stopped `exe_run` ends its child before it tears down the pipe readers.** `std.Io.Batch.cancel` on Windows
+sleeps alertably until some APC arrives before it cancels the pending pipe reads, and a read pending on a child that is
+still running completes only when the child writes or exits. A cancelled `exe_run` whose child had a quiet pipe (`ping`'s
+stderr) therefore waited out the child's whole life (29 s against `ping -n 30`). On a timeout, a cancel or a byte limit
+`runWindowsExe` now terminates the child first, which closes its pipe ends and completes the reads at once; the cancelled
+call returns within the first 100 ms tick.
+
 **The check.** `zig build check` is the row that says both targets build: the host graph's install step and
 `windows-check`, which compiles every executable (`edt`, `workbench`, `doclint`, and the `runs` shim fixture, the
 only one that reaches the `runs` module) for `x86_64-windows-gnu` from the same sources. It fails when a module
@@ -283,7 +291,7 @@ WSL interop from Linux). A test that exercises a POSIX-only thing (`/bin/sh` scr
 `chmod`, an atomic path exchange, a non-UTF-8 file name) skips with `error.SkipZigTest` behind an explicit
 `builtin.os.tag` check whose comment names that thing; the rest are ported (`cmd.exe`, `ping`, Windows paths,
 `src/test_support.zig`). Tests that need what the Windows gaps above lack (process groups, a file watcher, argv and
-cwd in the process table, hard links for `promote`) skip until the primitive exists. The runtime proof needs a
+cwd in the process table) skip until the primitive exists. The runtime proof needs a
 drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file locks, hard-link or delete open files,
 so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
 copied to a drive letter.
@@ -519,7 +527,7 @@ push, history rewriting) is not refused per call; it has no tool.
 
 - **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
   to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
-  bytes (the `pkill -x` bite), and never a substring or pattern. `argv_contains` exists on the list verb
+  bytes (the `pkill -x` bite), and never a substring or pattern. "Exactly" is byte for byte on Linux and ASCII-case-insensitive on Windows, where image names are (`platform.processNameEql`). `argv_contains` exists on the list verb
   only, where a match cannot kill anything. **A WSL interop (Windows) process's `exe` resolves to `/init`**
   (the binfmt_misc interpreter registered for an `MZ` header), and its `argv` is `[/init,
   <full-path>.exe, <full-path>.exe, ...]`, so both `exe` and `argv[0]` read "init" -- corrected
