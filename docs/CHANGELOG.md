@@ -18,6 +18,15 @@
       `createFileAtomic` retries `FileBusy` without bound; `writeJsonFileAtomic` now creates its own temp
       file.
     - git's group was formed after the hook had started, so the hook escaped it.
+  - *Found by a native Windows run* (Windows Zig building a C: clone; trk `01M8YMWRT`). The server panicked when
+    `HOME` was unset, which is normal on Windows: the home directory now comes from `platform.homeDir` (`HOME`,
+    then `USERPROFILE`), and with no absolute home the dependent tools refuse instead of asserting. A
+    Git-for-Windows CRLF checkout failed the edt doc-parity tests: a root `.gitattributes` keeps every file LF,
+    and the parser accepts CRLF. Native `exe_run` gave the program a literally empty environment, so even
+    `ping` misbehaved; it now starts from the user's default environment (`CreateEnvironmentBlock`), as WSL
+    interop already provides, with `env` on top. `still_running_windows_pids` lists the run's own Job Object
+    natively instead of every process sharing the image name. `env` keys differing only in case are refused
+    as duplicates.
   - *Tests.* Every module's tests compile and run for `x86_64-windows-gnu`, and the separate `test-platform`
     step is gone. A test that needs a POSIX-only thing skips behind a named `builtin.os.tag` check, and tests
     that need a drive letter skip on a `\\wsl.localhost` checkout. The flaky `processKill` test's 1 s grace
