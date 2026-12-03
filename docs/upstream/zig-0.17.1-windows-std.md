@@ -1,6 +1,6 @@
-Zig 0.17.1 `std` bugs on Windows: upstream status and ready-to-file reports
+# Zig 0.17.1 `std` bugs on Windows: upstream status and ready-to-file reports
 
-Five defects found while porting a program to Windows on Zig 0.17.1 (the fifth was found later by a separate lane). Upstream search was read-only (Codeberg API plus the archived GitHub issue search) on 2026-12-03, and master was `a4d7425e56` (`0.18.0-dev`) at that time.
+Five defects found while porting a program to Windows on Zig 0.17.1. Upstream search was read-only (Codeberg API plus the archived GitHub issue search) on 2026-12-03, and master was `a4d7425e56` (`0.18.0-dev`) at that time.
 
 | # | Bug | Upstream |
 |---|-----|----------|
@@ -374,7 +374,7 @@ BUG: Batch.cancel still blocked after 8014 ms
 exit code: 2
 ```
 
-Further measurements (same child, `Batch.cancel` after a 300 ms `fill`; measured by the lane that found the bug, with a longer variant of this repro): silent child, cancel returns after 20224 ms and 20156 ms (when the child exits); child writes once at about 3 s, 3040 ms; another thread kills the child 3 s into the cancel, 3005 ms; child killed before cancel, 0 ms; child writing every second, 0 ms; a no-op APC queued to the current thread right before cancel (`NtQueueApcThread(GetCurrentThread(), ...)`), 0 ms. The last shows the leading wait is what blocks.
+Further measurements (same child, `Batch.cancel` after a 300 ms `fill`; measured with a longer variant of this repro): silent child, cancel returns after 20224 ms and 20156 ms (when the child exits); child writes once at about 3 s, 3040 ms; another thread kills the child 3 s into the cancel, 3005 ms; child killed before cancel, 0 ms; child writing every second, 0 ms; a no-op APC queued to the current thread right before cancel (`NtQueueApcThread(GetCurrentThread(), ...)`), 0 ms. The last shows the leading wait is what blocks.
 
 Expected: `Batch.cancel` returns promptly (cancelled reads report `error.Canceled` or equivalent), independent of the peer's behaviour.
 
