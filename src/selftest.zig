@@ -61,7 +61,7 @@ const scope_cases = [_]ScopeCase{
 /// A failure whose detail is allocated from `gpa`. (It used to be formatted into a stack buffer
 /// local to the formatting function and returned -- a slice of a dead frame.)
 fn failAlloc(gpa: Allocator, comptime fmt: []const u8, args: anytype) SelftestResult {
-    const msg = std.fmt.allocPrint(gpa, fmt, args) catch fmt;
+    const msg = gpa.print(fmt, args) catch fmt;
     return .{ .ok = false, .detail = msg };
 }
 
@@ -270,11 +270,11 @@ test "selftest: against the freshly built workbench binary, if this test build c
 /// Writes an executable `/bin/sh` script standing in for a staged binary, returning its absolute
 /// path (arena-owned). `$1` is the mode (`serve` or `scope-check`).
 fn fakeBinary(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, body: []const u8) ![]const u8 {
-    const script = try std.fmt.allocPrint(arena, "#!/bin/sh\n{s}\n", .{body});
+    const script = try arena.print("#!/bin/sh\n{s}\n", .{body});
     try dir.writeFile(io, .{ .sub_path = name, .data = script, .flags = .{ .permissions = .executable_file } });
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try dir.realPath(io, &buf);
-    return std.fs.path.join(arena, &.{ buf[0..n], name });
+    return Io.Dir.path.join(arena, &.{ buf[0..n], name });
 }
 
 /// A `serve` that answers both requests correctly, then exits at end of input.
@@ -320,7 +320,7 @@ test "selftest: a staged binary that crashes, prints a non-object line, or hangs
         const start = Io.Clock.awake.now(io);
         const res = try runWith(arena, io, path, opts);
         const elapsed_ms = @divTrunc(Io.Clock.awake.now(io).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
-        if (res.ok or std.mem.indexOf(u8, res.detail, c.detail) == null) {
+        if (res.ok or std.mem.find(u8, res.detail, c.detail) == null) {
             std.debug.print("case {s}: ok={} detail={s}\n", .{ c.name, res.ok, res.detail });
             return error.TestUnexpectedResult;
         }
@@ -345,7 +345,7 @@ test "selftest: a staged build whose scope-check denies everything FAILS; one wh
     const deny_all = try fakeBinary(arena, io, tmp.dir, "deny-all", good_serve ++ "\ncat >/dev/null\nexit 2");
     const r1 = try runWith(arena, io, deny_all, opts);
     try testing.expect(!r1.ok);
-    try testing.expect(std.mem.indexOf(u8, r1.detail, "mcp__workbench__server_info expected exit 0") != null);
+    try testing.expect(std.mem.find(u8, r1.detail, "mcp__workbench__server_info expected exit 0") != null);
 
     // Knows only bare names: a prefixed name is "unknown" and denied, the prefixed install included
     // -- so the paired allow is what catches it.
@@ -364,7 +364,7 @@ test "selftest: a staged build whose scope-check denies everything FAILS; one wh
     const allow_all = try fakeBinary(arena, io, tmp.dir, "allow-all", good_serve ++ "\ncat >/dev/null\nexit 0");
     const r3 = try runWith(arena, io, allow_all, opts);
     try testing.expect(!r3.ok);
-    try testing.expect(std.mem.indexOf(u8, r3.detail, "expected exit 2") != null);
+    try testing.expect(std.mem.find(u8, r3.detail, "expected exit 2") != null);
 
     const correct = try fakeBinary(arena, io, tmp.dir, "correct", good_serve ++ "\n" ++ good_scope);
     const r4 = try runWith(arena, io, correct, opts);

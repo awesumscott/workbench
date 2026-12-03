@@ -61,7 +61,7 @@ fn scopeCheck(arena: std.mem.Allocator, io: Io, in: *Io.Reader, err_out: *Io.Wri
 }
 
 fn defaultInstallPrefix(gpa: std.mem.Allocator, home: []const u8) []const u8 {
-    return std.fs.path.join(gpa, &.{ home, ".local", "share", "workbench" }) catch home;
+    return Io.Dir.path.join(gpa, &.{ home, ".local", "share", "workbench" }) catch home;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -180,8 +180,16 @@ test "serve: initialize's serverInfo.version is build.zig.zon's .version, in-pro
     // The expected value comes from the package manifest itself, parsed here, not from build.zig's
     // reading of it -- so a build.zig that sends anything else (the old configure timestamp) fails.
     const Manifest = struct { version: []const u8 };
-    const manifest = try std.zon.parse.fromSliceAlloc(Manifest, gpa, @embedFile("build_zon"), null, .{ .ignore_unknown_fields = true });
-    defer std.zon.parse.free(gpa, manifest);
+    var manifest_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer manifest_arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const manifest = try std.zon.parse.fromSlice(Manifest, .{
+        .gpa = gpa,
+        .arena = manifest_arena.allocator(),
+        .source = @embedFile("build_zon"),
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    });
     _ = try std.SemanticVersion.parse(manifest.version);
 
     var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, server_name, server_version);
@@ -222,7 +230,7 @@ test "serve: tools/list includes every registered family, and an edt tool call a
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root = buf[0..n];
     try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "alpha beta" });
@@ -230,7 +238,7 @@ test "serve: tools/list includes every registered family, and an edt tool call a
     var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "test");
     defer srv.deinit();
 
-    const apply_req = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}\n" ++
+    const apply_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}\n" ++
         "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":\"{s}\",\"file\":\"f.txt\",\"find\":\"beta\",\"to\":\"gamma\",\"count\":1}}}}}}\n" ++
         "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":\"{s}\",\"file\":\"f.txt\",\"find\":\"nonexistent\",\"to\":\"x\",\"count\":1}}}}}}\n", .{ root, root });
     defer gpa.free(apply_req);
@@ -242,12 +250,12 @@ test "serve: tools/list includes every registered family, and an edt tool call a
 
     const output = writer.written();
     for ([_][]const u8{ "edt_apply", "process_list", "wait", "fs_mkdir", "server_info" }) |name| {
-        try testing.expect(std.mem.indexOf(u8, output, name) != null);
+        try testing.expect(std.mem.find(u8, output, name) != null);
     }
     const content = try tmp.dir.readFileAlloc(io, "f.txt", gpa, .limited(4096));
     defer gpa.free(content);
     try testing.expectEqualStrings("alpha gamma", content);
-    try testing.expect(std.mem.indexOf(u8, output, "\"isError\":true") != null);
+    try testing.expect(std.mem.find(u8, output, "\"isError\":true") != null);
 }
 
 test "scope-check: an orchestrator hook input larger than 1 MiB (but under the server's cap) is allowed; a subagent's orchestrator-only call of the same size is still denied (review A24)" {
@@ -263,7 +271,7 @@ test "scope-check: an orchestrator hook input larger than 1 MiB (but under the s
         .{ .agent = ",\"agent_id\":\"lane\"", .tool = "mcp__workbench__server_install", .code = 2 },
         .{ .agent = ",\"agent_id\":\"lane\"", .tool = "mcp__workbench__server_info", .code = 0 },
     }) |c| {
-        const input = try std.fmt.allocPrint(arena, "{{\"tool_name\":\"{s}\",\"tool_input\":{{\"source\":\"{s}\"}}{s}}}", .{ c.tool, big, c.agent });
+        const input = try arena.print("{{\"tool_name\":\"{s}\",\"tool_input\":{{\"source\":\"{s}\"}}{s}}}", .{ c.tool, big, c.agent });
         var reader: Io.Reader = .fixed(input);
         var err_w: Io.Writer.Allocating = .init(gpa);
         defer err_w.deinit();
@@ -324,11 +332,11 @@ test "serve: a relative root reaching the real registry (edt_replace \"main\", g
         const text = result.get("content").?.array.items[0].object.get("text").?.string;
         if (result.get("isError").?.bool) {
             refused += 1;
-            try testing.expect(std.mem.indexOf(u8, text, "absolute path") != null);
-            try testing.expect(std.mem.indexOf(u8, text, "did you mean") != null); // cwd is the workbench checkout
+            try testing.expect(std.mem.find(u8, text, "absolute path") != null);
+            try testing.expect(std.mem.find(u8, text, "did you mean") != null); // cwd is the workbench checkout
         } else {
             answered += 1;
-            try testing.expect(std.mem.indexOf(u8, text, "build_id") != null);
+            try testing.expect(std.mem.find(u8, text, "build_id") != null);
         }
     }
     try testing.expectEqual(@as(usize, 3), refused);
