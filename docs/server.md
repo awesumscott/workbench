@@ -286,8 +286,7 @@ neither arm can pass for the other. `zig build windows-check` is the Windows hal
 `windows-check` cannot see a raw `std.os.linux` call, whose syscall wrappers compile for any x86_64 target, so `check`
 also runs `doclint linux-reach`: a source scan (comments and string literals ignored) that fails with `file:line` for
 any `std.os.linux`, or a `linux.` alias of it, outside `src/platform_linux.zig` and the allowlist in `src/doclint.zig`.
-Each allowlist entry states its reason; today they are the Linux-implementation host tests in `proc.zig` and one test
-in `install.zig`. A tool module goes through `platform` rather than joining the list.
+Each allowlist entry states its reason; today the only entry is the Linux-implementation host tests in `proc.zig`. A tool module goes through `platform` rather than joining the list.
 
 **Tests.** Each primitive has a behaviour test in `platform.zig` that pairs the arm that must succeed with the arm
 that must refuse (an existing `noreplace` target, a pid that names nothing, a signal after the process is reaped).

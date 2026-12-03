@@ -887,7 +887,7 @@ test "procStat: a live process's stat names its state (the grandchild check depe
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const stat = try procStat(arena_state.allocator(), testing.io, std.os.linux.getpid());
+    const stat = try procStat(arena_state.allocator(), testing.io, proc.selfPid());
     const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse return error.TestUnexpectedResult;
     try testing.expect(close_paren + 2 < stat.len);
     try testing.expect(std.mem.findScalar(u8, "RS", stat[close_paren + 2]) != null);

@@ -174,11 +174,6 @@ pub const linux_reach_allowlist = [_]struct { path: []const u8, reason: []const 
         .reason = "its `linux` alias is used only by the host tests of the Linux implementation (pidfd, waitid, " ++
             "signal and pipe tests), which skip on Windows",
     },
-    .{
-        .path = "src/install.zig",
-        .reason = "one skipped-on-Windows test reads its own `/proc` stat with `std.os.linux.getpid()`; " ++
-            "`proc.selfPid()` is the portable spelling, to be used once that file's owner lands it",
-    },
 };
 
 /// Whether `path` (relative to the repository root, `/`-separated) may name `std.os.linux`.
