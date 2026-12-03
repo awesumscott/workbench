@@ -18,7 +18,8 @@ pub fn build(b: *std.Build) void {
     // "Platforms"): the host graph's install step (the Linux build when run on Linux) and the same
     // source graph cross-compiled for x86_64-windows-gnu. `windows-check` alone is the Windows half;
     // it fails the build the moment any module reachable from an executable stops compiling for
-    // Windows, which is what a raw `std.os.linux` call in a module outside `platform` does.
+    // Windows, which a raw `std.posix` call in a module outside `platform` does. A raw `std.os.linux`
+    // syscall wrapper still compiles for Windows (inline asm), so this step does not see it.
     const windows_check = b.step("windows-check", "Cross-compile every executable for x86_64-windows-gnu (fails when the Windows build breaks)");
     const check = b.step("check", "The host build and the x86_64-windows-gnu cross-build both pass");
     check.dependOn(b.getInstallStep());

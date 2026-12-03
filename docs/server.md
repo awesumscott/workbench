@@ -283,6 +283,17 @@ after the process is reaped). The Linux implementation's longer tests stay besid
 Windows host: that step runs `platform.zig`'s tests alone, since `zig build test` as a whole cannot compile
 there.
 
+**Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** `zig build
+test-platform -Dtarget=x86_64-windows-gnu` ran 9/9. The cross-built `workbench.exe serve` answered `initialize`,
+`tools/list`, `server_info`, `system_status` (`load` null, `C:\` sizes real), `process_list` (its own `workbench.exe`:
+argv empty, cwd null, state `R`), `disk_usage` on a `\\wsl.localhost\...` path and `wait` `file_exists`; `workbench.exe
+selftest` passed and `edt.exe` printed its usage. `git_status` and `git_rev_parse` on that UNC worktree reported
+git's "dubious ownership" refusal (git.exe distrusts a `\\wsl.localhost` owner; a `safe.directory` entry is the
+user's to add), which is the host's policy, not a platform-layer fault. `windows-check` goes red for a raw
+`std.posix.kill` reachable from `main`, while the host build still passes; a raw `std.os.linux.getpid()` does
+**not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target. The check catches
+`std.posix` and libc reach, not `std.os.linux` reach.
+
 ### Paths: every path is absolute or relative to an explicit root
 
 **No path is ever resolved against the server's cwd.** Every path a tool accepts is either absolute, or
