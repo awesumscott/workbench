@@ -975,6 +975,7 @@ extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: DWORD, share: DWO
 extern "kernel32" fn ReadDirectoryChangesW(dir: Handle, buf: *anyopaque, len: DWORD, subtree: BOOL, filter: DWORD, returned: ?*DWORD, ov: *Overlapped, completion: ?*anyopaque) callconv(.winapi) BOOL;
 extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: BOOL, initial: BOOL, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
 extern "kernel32" fn ResetEvent(h: Handle) callconv(.winapi) BOOL;
+extern "kernel32" fn Sleep(ms: DWORD) callconv(.winapi) void;
 extern "kernel32" fn CancelIoEx(h: Handle, ov: ?*Overlapped) callconv(.winapi) BOOL;
 extern "kernel32" fn GetOverlappedResult(h: Handle, ov: *Overlapped, transferred: *DWORD, wait: BOOL) callconv(.winapi) BOOL;
 
@@ -999,12 +1000,20 @@ const Watch = struct {
         return self.armed;
     }
 
-    /// Cancels the outstanding request and waits for the kernel to let go of `ov` and `buf`.
+    /// Cancels the outstanding request and waits until the kernel has completed it and let go of `ov`
+    /// and `buf`. `GetOverlappedResult(bWait = TRUE)` is not that wait: it waits on `ov.hEvent`, which
+    /// here is the event ALL watches share, so another watch's completion that already set it returns
+    /// at once with this request still pending (a redirector or network share completes a cancel
+    /// asynchronously), and the caller would free memory the kernel is about to write. A per-watch
+    /// event would fix that but `handle()` must be one event for `waitHandles`. So the request's own
+    /// state is polled: `GetOverlappedResult(bWait = FALSE)` answers `ERROR_IO_INCOMPLETE` exactly
+    /// while `ov.Internal` is still `STATUS_PENDING`, and any other answer (success, or the cancelled
+    /// or failed status) is the completion.
     fn stop(self: *Watch) void {
         if (!self.armed) return;
         _ = CancelIoEx(self.dir, &self.ov);
         var n: DWORD = 0;
-        _ = GetOverlappedResult(self.dir, &self.ov, &n, 1);
+        while (GetOverlappedResult(self.dir, &self.ov, &n, 0) == 0 and GetLastError() == ERROR_IO_INCOMPLETE) Sleep(1);
         self.armed = false;
     }
 };
