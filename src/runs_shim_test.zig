@@ -47,14 +47,22 @@ fn killShim(pid: platform.Pid) !void {
     if (platform.signal(h, .kill)) |_| return error.KillFailed;
 }
 
+/// Every shim a test here started, by pid and the start time `runs.start` read at spawn, so the
+/// last test can tell a still-live shim from a reused pid.
+var started: [64]struct { pid: platform.Pid, start_time: ?u64 } = undefined;
+var started_len: usize = 0;
+
 fn startTest(root: []const u8, argv: []const []const u8) !runs.StartResult {
-    return runs.start(gpa, io, .{
+    const r = try runs.start(gpa, io, .{
         .root = root,
         .repo_key = "t",
         .argv = argv,
         .shim_exe = build_options.test_shim_path,
         .shim_prefix_args = &.{"run"},
     });
+    started[started_len] = .{ .pid = r.pid, .start_time = r.shim_start_time };
+    started_len += 1;
+    return r;
 }
 
 test "a run that exits 0 produces exit.json and a terminal event" {
@@ -106,6 +114,11 @@ test "start: StartResult.shim_start_time is the shim's own /proc start_time as o
     try std.testing.expect(result.shim_start_time != null);
     const fresh = try proc.startTime(gpa, io, result.pid);
     try std.testing.expectEqual(result.shim_start_time, fresh);
+
+    // Leave only when the shim has: `tmp.cleanup` deletes the run directory, and a shim still
+    // running in a deleted directory is a leaked process (on Windows it also keeps the test
+    // runner's inherited stdio open, so a run under WSL interop never returns).
+    try waitForState(root, "t", result.run_id, .exited, 5000);
 }
 
 test "a run that exits non-zero records its exit code" {
@@ -471,4 +484,50 @@ test "cancel: an exited run is a no-op reported as already_terminal; a crashed r
     try killShim(killed.pid);
     try waitForState(root, "t", killed.run_id, .crashed, 5000);
     try std.testing.expect((try runs.cancel(gpa, io, root, "t", killed.run_id, .{})) == .crashed);
+}
+
+test "writeJsonFileAtomic: refuses a second write to the same path, leaves no temp file, and returns (rather than spins) in a directory deleted while open" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ts.skipIfUnc(io, tmp.dir);
+
+    try runs.record.writeJsonFileAtomic(gpa, io, tmp.dir, "x.json", runs.record.CancelRequest{ .requested_ms = 1, .grace_ms = 2 });
+    try std.testing.expectError(error.PathAlreadyExists, runs.record.writeJsonFileAtomic(gpa, io, tmp.dir, "x.json", runs.record.CancelRequest{ .requested_ms = 3, .grace_ms = 4 }));
+    var names: usize = 0;
+    var listed = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer listed.close(io);
+    var it = listed.iterate();
+    while (try it.next(io)) |_| names += 1;
+    try std.testing.expectEqual(@as(usize, 1), names);
+
+    // The run directory removed under a live shim: the held handle stays valid, creating in it fails.
+    try tmp.dir.createDirPath(io, "outer/gone");
+    var gone = try tmp.dir.openDir(io, "outer/gone", .{});
+    defer gone.close(io);
+    try tmp.dir.deleteTree(io, "outer");
+    if (runs.record.writeJsonFileAtomic(gpa, io, gone, "exit.json", runs.record.CancelRequest{ .requested_ms = 1, .grace_ms = 2 })) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+// Keep this the LAST test of the file (tests run in declaration order): it fails, naming the shims,
+// when a test above left one running, and kills them so the runner can exit. A shim that outlives
+// its test holds the runner's inherited stdio on Windows, which turned a leak into a hang.
+test "no test above leaked a shim" {
+    var leaked: usize = 0;
+    for (started[0..started_len]) |s| {
+        const want = s.start_time orelse continue;
+        var tries: u32 = 0;
+        while (tries < 500 and try shimAlive(s.pid, want)) : (tries += 1) try Io.sleep(io, .fromMilliseconds(20), .awake);
+        if (try shimAlive(s.pid, want)) {
+            leaked += 1;
+            killShim(s.pid) catch {};
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), leaked);
+}
+
+fn shimAlive(pid: platform.Pid, start_time: u64) !bool {
+    const now = try proc.startTime(gpa, io, pid);
+    return now != null and now.? == start_time;
 }

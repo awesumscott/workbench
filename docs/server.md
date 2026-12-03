@@ -825,7 +825,10 @@ repository key are parameters on every call.
 - **`runs_shim.zig`** -- `runMain(allocator, io, run_dir)`, what a host binary's `run` mode calls (Enix:
   `enixdev run <dir>`). This process IS the run's own parent for its whole life: it takes an exclusive
   `flock` on `<run-dir>/lock` before anything else and holds it until the run's command exits and
-  `exit.json` is written atomically (temp file + `File.Atomic.link`, `std.Io.Dir.createFileAtomic`).
+  `exit.json` is written atomically (`writeJsonFileAtomic`: a temp file in the run directory, then a
+  no-replace rename; not `std.Io.Dir.createFileAtomic`, whose temp-name loop retries `FileBusy` for ever, so on Windows a
+  shim whose run directory was deleted under it never exited and held the inherited stdio of the process that started
+  it: the shim now fails with the error and exits).
   **Liveness is the held lock, never a pid** -- a lock is released by the kernel the instant its
   holding process dies for any reason, so "is this run alive" is "can another process take this lock
   right now", with no `/proc` start-time comparison and no pid-reuse hazard. The run's command is
