@@ -776,6 +776,35 @@ test "exe_run natively: an unrelated process of the same image is never listed a
     try testing.expect(wall_ms < 2500);
 }
 
+test "groupOrImageQuery natively answers from the run's job: exactly its own process, with a same-image stranger alive, and confirmed-empty once it is killed" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest; // a WSL host has no job to list
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const ping = ts.system32("PING.EXE");
+    Io.Dir.accessAbsolute(io, ping, .{}) catch return error.SkipZigTest;
+    const argv = [_][]const u8{ ping, "-n", "30", "127.0.0.1" };
+    var stranger = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer stranger.kill(io);
+    var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    var group: GroupQuery = .{ .leader = platform.childPid(child.id.?) };
+
+    // By image name this would list both pings; the job lists only ours.
+    const live = groupOrImageQuery(&group, gpa, io, "PING.EXE", 5000).?;
+    defer gpa.free(live);
+    try testing.expectEqualSlices(i64, &.{group.leader}, live);
+
+    platform.killGroup(group.leader);
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const now = groupOrImageQuery(&group, gpa, io, "PING.EXE", 5000).?;
+        defer gpa.free(now);
+        if (now.len == 0) return;
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "exe_run args: an unknown top-level, env-entry or path-object key is refused, naming its path; every known key still parses (A27)" {
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_byte\": 100}", "stdout_max_byte: unknown field");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"env\": [{\"key\": \"A\", \"value\": \"b\", \"is_path\": true}]}", "env[0].is_path: unknown field");

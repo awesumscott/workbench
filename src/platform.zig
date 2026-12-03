@@ -572,6 +572,11 @@ test "homeDir: the first absolute variable wins; unset, empty and relative value
         try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
         try env.put("HOME", "//server/share/a");
         try std.testing.expectEqualStrings("//server/share/a", homeDir(&env).?);
+        // No share, or a device namespace: not a home.
+        try env.put("HOME", "\\\\server");
+        try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
+        try env.put("HOME", "\\\\?\\C:\\Users\\a");
+        try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
         _ = env.swapRemove("HOME");
         try std.testing.expectEqualStrings(abs_b, homeDir(&env).?);
         try env.put("USERPROFILE", "Users\\b");
@@ -771,6 +776,9 @@ test "groupMembers: a group lists its own processes and not a same-image strange
     var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
     const pid = childPid(child.id.?);
+
+    // A pid that leads no job is "cannot say" (null), never an empty list.
+    try testing.expect((try groupMembers(gpa, 0x7ffffff0)) == null);
 
     const live = (try groupMembers(gpa, pid)).?;
     defer gpa.free(live);

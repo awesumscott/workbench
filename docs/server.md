@@ -284,8 +284,8 @@ write into freed memory.
 
 **The home directory is resolved once, through the platform layer.** `platform.homeDir` takes the first of
 `home_env_vars` that is set to an absolute path: `HOME` on Linux; `HOME`, then `USERPROFILE`, on Windows, where a
-native shell normally leaves `HOME` unset and a POSIX-flavoured one may set it to `/c/Users/...` (rooted but not
-a drive-less path, so it is skipped: `HOME` must be `X:\...` or a UNC path). An unset, empty or relative value counts as unset, so no path is ever resolved against
+native shell normally leaves `HOME` unset and a POSIX-flavoured one may set it to `/c/Users/...` (rooted but drive-less, so it is skipped: `HOME` must be
+`X:\...` or `\\server\share\...`; `\\x` and the `\\?\` device namespace are not homes). An unset, empty or relative value counts as unset, so no path is ever resolved against
 the cwd. `main` calls it once and hands the result to `fs_*`, `exe_run` and the install prefix. The per-user layout is
 `~`-relative on both platforms, under that resolved home: `~/.config/workbench/config.json` and
 `~/.local/share/workbench/bin/workbench` (`workbench.exe` on Windows; `.prev` and the sidecars follow the file name),
@@ -678,7 +678,7 @@ argument or `env` entry key outside the schema is refused, never ignored.
   with (`SystemRoot`, `windir`, `Path`, `TEMP`, `USERPROFILE`, `ComSpec`, ...): on a WSL host interop
   supplies it, natively `platform.seedUserEnvironment` reads it with `CreateEnvironmentBlock` for the
   process token. A program with no `SystemRoot` is not a clean slate but a broken one (`ping` loses its host
-  name: Winsock needs it), so an empty block is never passed. `env` wins over a base variable of the same
+  name: Winsock needs it), so an empty block is never passed. Two `env` entries whose keys differ only in ASCII case are refused as duplicates on both hosts. `env` wins over a base variable of the same
   name: natively case-insensitively, as Windows does; on a WSL host by interop's own rule, which merges a
   `WSLENV` variable under the spelling given. The server composes `WSLENV` itself from `env`'s keys with the
   `/w` flag (the Linux-to-Windows direction; `/u` is the other way, the flag that silently dropped
@@ -712,7 +712,7 @@ argument or `env` entry key outside the schema is refused, never ignored.
   `still_running_windows_pids`, within a 5 s settle window. **Native Windows lists the run's own job**:
   the child leads a Job Object, so `platform.groupMembers` (`JobObjectBasicProcessIdList`) returns exactly the
   processes still in it, and an unrelated process of the same image (a cmd.exe that was already running) is never
-  listed and never delays the call. **A WSL host cannot see a Windows job**, so the list there is `tasklist.exe`
+  listed and never delays the call. `groupMembers` answers an empty list only for a job it saw empty; if the query fails or the child led no job (none could be formed, or a later group's formation dropped the emptied job after its leader was reaped), it answers null and the call falls back to the image-name list below, never to a confident `[]`. **A WSL host cannot see a Windows job**, so the list there is `tasklist.exe`
   by argv, **matched by image name**: interop exposes no Windows pid for the process it launched, so it is every
   same-named process still running, which can include an unrelated one (a sibling lane's `enixnet.exe`); it is
   never presented as this call's own pid.
@@ -794,7 +794,9 @@ hygiene.
 `server_info` returns the running binary's path and build id, the commit it was compiled from, the
 installed and previous binaries (each present or not, its build id, and its source when the sidecar names
 that binary, else `sidecar_mismatch`), whether the running binary is either, and the config files the
-last call on a given root read, with `lossy` covering every path. `server_install(source)` is above; its
+last call on a given root read, with `lossy` covering every path. `installed` and `prev` are null, and
+`install_unavailable` (null on every reply otherwise, on Linux too) names the cause, when no absolute home directory
+lets the install prefix be located ("Platforms"); `running` and `source_commit` are answered regardless. `server_install(source)` is above; its
 result is the install's outcome, `installed`/`swapped` or the refusal that left the installed binaries
 untouched; `installed`, `swapped` and `build_failed` carry `lossy`, and `stage_failed` and
 `selftest_failed` (which can quote the candidate binary's own output) are `{detail, lossy}`.

@@ -607,7 +607,7 @@ pub const WindowsRunRefusal = error{
     /// An `env` key is empty, or contains `=`, `:`, `/` or a NUL byte (review finding 9: any of
     /// these corrupts the Linux `KEY=VALUE` line, the composed `WSLENV` key list, or both).
     EnvKeyInvalid,
-    /// Two `env` entries name the same key (review finding 9: the second silently wins in the
+    /// Two `env` entries name the same key, compared ASCII-case-insensitively (review finding 9: the second silently wins in the
     /// built map while `WSLENV` and `env_passed` would still list the key twice).
     EnvKeyDuplicate,
     PathTranslationFailed,
@@ -705,7 +705,9 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         if (!validEnvKey(e.key)) return error.EnvKeyInvalid;
     }
     for (opts.env, 0..) |e, i| {
-        for (opts.env[0..i]) |prior| if (std.mem.eql(u8, prior.key, e.key)) return error.EnvKeyDuplicate;
+        // Case-insensitive on both hosts: natively Windows folds case (the child would see only the
+        // later one), and interop merges by its own rule, so neither spelling pair can mean two variables.
+        for (opts.env[0..i]) |prior| if (std.ascii.eqlIgnoreCase(prior.key, e.key)) return error.EnvKeyDuplicate;
     }
 
     var owned: std.ArrayList([]u8) = .empty;
@@ -2109,6 +2111,13 @@ test "runWindowsExe refuses two env entries naming the same key (review finding 
         .{ .key = "FOO", .value = "2" },
     } });
     try testing.expectError(error.EnvKeyDuplicate, res);
+
+    // The same key in another case is the same variable to Windows, so it is a duplicate too.
+    const cased = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{
+        .{ .key = "TMP", .value = "a" },
+        .{ .key = "tmp", .value = "b" },
+    } });
+    try testing.expectError(error.EnvKeyDuplicate, cased);
 }
 
 test "runWindowsExe refuses a relative exe outright (review finding 10's floor)" {
@@ -2310,7 +2319,9 @@ test "runWindowsExe: the child starts from the user's default Windows environmen
     defer gpa.free(plain.stderr);
     defer gpa.free(plain.env_passed);
     try testing.expect(setOutputHas(plain.stdout, "SystemRoot", null));
-    try testing.expect(!setOutputHas(plain.stdout, "WORKBENCH_SERVER_ONLY_PROBE", null));
+    // Windows only: a WSL host has no portable way to set a variable in this process, so the probe
+    // would not exist and the assertion would pass vacuously.
+    if (builtin.os.tag == .windows) try testing.expect(!setOutputHas(plain.stdout, "WORKBENCH_SERVER_ONLY_PROBE", null));
     try testing.expectEqual(@as(usize, 0), plain.env_passed.len);
 
     const over = try runWindowsExe(gpa, io, .{

@@ -179,7 +179,15 @@ pub fn isHomePath(path: []const u8) bool {
         }
     }.is;
     if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and sep(path[2])) return true;
-    return path.len >= 3 and sep(path[0]) and sep(path[1]) and !sep(path[2]);
+    // `\\server\share[\...]`: both parts named. `\\x` has no share, and `\\?\` / `\\.\` are device
+    // namespaces, not a home.
+    if (path.len < 5 or !sep(path[0]) or !sep(path[1])) return false;
+    const rest = path[2..];
+    var it = std.mem.tokenizeAny(u8, rest, "\\/");
+    const server = it.next() orelse return false;
+    const share = it.next() orelse return false;
+    if (std.mem.eql(u8, server, "?") or std.mem.eql(u8, server, ".")) return false;
+    return share.len > 0 and !sep(rest[0]);
 }
 
 pub fn selfPid() Pid {
@@ -643,28 +651,32 @@ fn activeProcesses(job: Handle) ?DWORD {
 
 const JobObjectBasicProcessIdList: c_int = 3;
 
-/// The pids in `job` right now (`JobObjectBasicProcessIdList`), caller-owned. The list is a header of
-/// two counts and then one pointer-sized id each; a buffer too small fails with `ERROR_MORE_DATA`
-/// and the call is repeated larger.
-fn jobProcessIds(gpa: Allocator, job: Handle) error{OutOfMemory}![]Pid {
+/// The pids in `job` right now (`JobObjectBasicProcessIdList`), caller-owned; null when the query
+/// fails, which is "cannot say", never "empty". The list is a header of two counts and then one
+/// pointer-sized id each. A buffer too small fails with `ERROR_MORE_DATA`, and one that succeeds can
+/// still hold fewer ids than were assigned (a process joined between sizing and reading), so either
+/// repeats the call with room for the larger count.
+fn jobProcessIds(gpa: Allocator, job: Handle) error{OutOfMemory}!?[]Pid {
+    const max_ids: usize = 1 << 20;
     var cap: usize = 64;
-    while (true) : (cap *= 2) {
+    while (true) {
         const words = try gpa.alloc(usize, 1 + cap); // [assigned: DWORD, in_list: DWORD] is one word, then ids
         defer gpa.free(words);
         if (QueryInformationJobObject(job, JobObjectBasicProcessIdList, words.ptr, @intCast(words.len * @sizeOf(usize)), null) == 0) {
-            if (GetLastError() == ERROR_MORE_DATA and cap < (1 << 20)) continue;
-            return gpa.alloc(Pid, 0);
+            if (GetLastError() != ERROR_MORE_DATA or cap >= max_ids) return null;
+            cap *= 2;
+            continue;
         }
         const header: *const [2]DWORD = @ptrCast(words.ptr);
+        if (header[0] > header[1] and cap < max_ids) {
+            cap = @min(max_ids, @max(cap * 2, @as(usize, header[0]) + 16));
+            continue;
+        }
         const n = @min(header[1], cap);
         const out = try gpa.alloc(Pid, n);
         for (out, words[1..][0..n]) |*o, w| o.* = @intCast(w);
         return out;
     }
-}
-
-fn collectJobPids(gpa: Allocator, job: Handle) ?[]Pid {
-    return jobProcessIds(gpa, job) catch null;
 }
 
 fn processInJob(process: Handle, job: Handle) bool {
@@ -806,17 +818,19 @@ fn selfInJob(_: void, job: Handle) bool {
 }
 
 /// The processes still alive in the group the leader `pgid` leads, and no others: a same-named process
-/// that was never in the job is not listed. Empty when the group is gone, or the leader led none.
-/// Askable after the leader is reaped, like `groupAlive`.
+/// that was never in the job is not listed. A job that is seen and holds nothing is an empty list.
+/// Null means "cannot say" and the caller must not read it as empty: the query failed, or the leader
+/// leads no job (none could be formed, the name collided, or the emptied job was dropped from the
+/// registry by a later group's formation and the leader is reaped). Askable after the leader is
+/// reaped, like `groupAlive`.
 pub fn groupMembers(gpa: Allocator, pgid: Pid) error{OutOfMemory}!?[]Pid {
     const Ctx = struct {
         gpa: Allocator,
         fn f(self: @This(), job: Handle) ?[]Pid {
-            return collectJobPids(self.gpa, job);
+            return jobProcessIds(self.gpa, job) catch null;
         }
     };
-    const found = withJob(pgid, null, ?[]Pid, Ctx{ .gpa = gpa }, Ctx.f) orelse return try gpa.alloc(Pid, 0);
-    return found orelse error.OutOfMemory;
+    return withJob(pgid, null, ?[]Pid, Ctx{ .gpa = gpa }, Ctx.f) orelse null;
 }
 
 /// Terminates every process in the group the leader `pgid` leads. The leader may already be reaped
