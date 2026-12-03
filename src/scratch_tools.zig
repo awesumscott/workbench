@@ -105,7 +105,7 @@ test "scratch_tools: fs_mkdir under a fixture HOME creates inside its scratch ro
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const fake_home = buf[0..n];
 
@@ -117,7 +117,7 @@ test "scratch_tools: fs_mkdir under a fixture HOME creates inside its scratch ro
     // arbitrary absolute path under a fixture home is NOT itself a scratch root unless configured;
     // this asserts the wiring calls through with the fixture home (never the real one), and that
     // an unconfigured path is refused rather than silently allowed.
-    const path = try std.fs.path.join(gpa, &.{ fake_home, "scratch-test-dir" });
+    const path = try Io.Dir.path.join(gpa, &.{ fake_home, "scratch-test-dir" });
     defer gpa.free(path);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -125,7 +125,7 @@ test "scratch_tools: fs_mkdir under a fixture HOME creates inside its scratch ro
     // No scratch root is configured for this fixture home, so this must be a structured refusal
     // (isError), never a silent success against an unconfigured location.
     try testing.expect(out.is_error);
-    try testing.expect(std.mem.indexOf(u8, out.text, "outside_scratch_roots") != null);
+    try testing.expect(std.mem.find(u8, out.text, "outside_scratch_roots") != null);
 }
 
 test "01M2JST7B: a refusal whose detail names a non-UTF-8 real path is a lossy JSON string; a UTF-8 one is not" {

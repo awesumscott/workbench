@@ -144,7 +144,7 @@ pub const MkdirOk = struct {
 pub const MkdirOutcome = Outcome(MkdirOk);
 
 pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOutcome {
-    if (!std.fs.path.isAbsolute(args.path))
+    if (!Io.Dir.path.isAbsolute(args.path))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "path", args.path, "path must be absolute") };
 
     const roots = try config.scratchRootsFor(io, gpa, args.path, home);
@@ -167,13 +167,13 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
     // `resolved` already checked -- unlike `rm`/`cp`/`mv` below, mkdir's own prefix-by-prefix
     // `createDirAbsolute` calls resolve symlinks the normal (kernel) way at each step, so they land
     // exactly where the containment check says.
-    const normalized = try std.fs.path.resolve(arena, &.{args.path});
+    const normalized = try Io.Dir.path.resolveAlloc(arena, &.{args.path});
 
     var prefixes: std.ArrayList([]const u8) = .empty;
     {
         var end: usize = 1; // skip the leading '/'
         while (end <= normalized.len) {
-            const slash = std.mem.indexOfScalarPos(u8, normalized, end, '/') orelse normalized.len;
+            const slash = std.mem.findScalarPos(u8, normalized, end, '/') orelse normalized.len;
             if (slash > end or slash == normalized.len) {
                 // Guard against a doubled separator; ordinary case is slash > 1-past-start.
             }
@@ -236,7 +236,7 @@ pub const RmOk = struct {
 pub const RmOutcome = Outcome(RmOk);
 
 pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
-    if (!std.fs.path.isAbsolute(args.path))
+    if (!Io.Dir.path.isAbsolute(args.path))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "path", args.path, "path must be absolute") };
 
     const roots = try config.scratchRootsFor(io, gpa, args.path, home);
@@ -331,7 +331,7 @@ fn removeAny(io: Io, abs_path: []const u8) RemoveError!void {
 /// destination -- exactly where it needs to, since the whole tree moved together -- and an
 /// already-absolute target is preserved exactly as it was, matching `cp -a`'s own default.
 fn copySymlinkEntry(io: Io, from_abs: []const u8, dest_abs: []const u8) !void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try Io.Dir.readLinkAbsolute(io, from_abs, &buf);
     // NOT `symLinkAbsolute`: it asserts its TARGET argument is absolute too, which a verbatim-copy
     // of a genuinely relative link (the common case, and the exact one review finding 19 is about)
@@ -353,17 +353,17 @@ fn copyTree(io: Io, gpa: Allocator, src_abs: []const u8, dst_abs: []const u8) !v
     var walker = try src_dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
-        const dest_path = try std.fs.path.join(gpa, &.{ dst_abs, entry.path });
+        const dest_path = try Io.Dir.path.join(gpa, &.{ dst_abs, entry.path });
         defer gpa.free(dest_path);
         switch (entry.kind) {
             .directory => try Io.Dir.createDirAbsolute(io, dest_path, .default_dir),
             .sym_link => {
-                const src_path = try std.fs.path.join(gpa, &.{ src_abs, entry.path });
+                const src_path = try Io.Dir.path.join(gpa, &.{ src_abs, entry.path });
                 defer gpa.free(src_path);
                 try copySymlinkEntry(io, src_path, dest_path);
             },
             .file => {
-                const src_path = try std.fs.path.join(gpa, &.{ src_abs, entry.path });
+                const src_path = try Io.Dir.path.join(gpa, &.{ src_abs, entry.path });
                 defer gpa.free(src_path);
                 try Io.Dir.copyFileAbsolute(src_path, dest_path, io, .{ .replace = false });
             },
@@ -399,9 +399,9 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
 }
 
 fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams) !CpOutcome {
-    if (!std.fs.path.isAbsolute(args.from))
+    if (!Io.Dir.path.isAbsolute(args.from))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "from", args.from, "from must be absolute") };
-    if (!std.fs.path.isAbsolute(args.to))
+    if (!Io.Dir.path.isAbsolute(args.to))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "to", args.to, "to must be absolute") };
 
     // `from` is a read: no allowlist check (docs/server.md, "Scratch fs") -- but it IS resolved
@@ -491,7 +491,7 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
                 // delete of the superseded old `to` is residue to report, never a failed copy.
                 .superseded_residue => |r| {
                     defer gpa.free(r.tomb);
-                    const detail = try std.fmt.allocPrint(gpa, "the copy committed -- {s} holds the complete copy -- but cleanup left residue: the replaced to's tombstone {s} ({s}); remove the residue with fs_rm; the copy itself needs no retry", .{ resolved_to, r.tomb, @errorName(r.cause) });
+                    const detail = try gpa.print("the copy committed -- {s} holds the complete copy -- but cleanup left residue: the replaced to's tombstone {s} ({s}); remove the residue with fs_rm; the copy itself needs no retry", .{ resolved_to, r.tomb, @errorName(r.cause) });
                     defer gpa.free(detail);
                     return .{ .refused = try makeRefused(gpa, .copied_with_residue, "to", args.to, detail) };
                 },
@@ -540,7 +540,7 @@ fn renameViaSyscall(from_abs: []const u8, to_abs: []const u8, noreplace: bool) R
 /// A fresh name beside `abs_path` (same directory, so the same filesystem and the same scratch
 /// root) for a staged copy (`tag` "wbtmp") or a set-aside original ("wbtomb"). Caller owns it.
 fn siblingName(io: Io, gpa: Allocator, abs_path: []const u8, tag: []const u8) ![]u8 {
-    return std.fmt.allocPrint(gpa, "{s}.{s}-{d}", .{ abs_path, tag, Io.Timestamp.now(io, .awake).nanoseconds });
+    return gpa.print("{s}.{s}-{d}", .{ abs_path, tag, Io.Timestamp.now(io, .awake).nanoseconds });
 }
 
 /// Put the fully built `staged_abs` at `to_abs`, replacing whatever is there, without ever deleting
@@ -618,11 +618,11 @@ const UnrestoredResidue = struct {
 /// claim about another writer. Both details say the operation did not happen and name the tombstone.
 fn unrestoredRefusal(gpa: Allocator, verb: []const u8, to_arg: []const u8, to_abs: []const u8, r: UnrestoredResidue) !Refused {
     if (r.put_back == error.PathAlreadyExists) {
-        const detail = try std.fmt.allocPrint(gpa, "to was (re)created by another writer during this {s}, so the {s} did not happen ({s}) and the previous to could not be put back: it is preserved at {s}, while {s} holds the other writer's entry; nothing was deleted", .{ verb, verb, @errorName(r.cause), r.tomb, to_abs });
+        const detail = try gpa.print("to was (re)created by another writer during this {s}, so the {s} did not happen ({s}) and the previous to could not be put back: it is preserved at {s}, while {s} holds the other writer's entry; nothing was deleted", .{ verb, verb, @errorName(r.cause), r.tomb, to_abs });
         defer gpa.free(detail);
         return makeRefused(gpa, .raced_with_residue, "to", to_arg, detail);
     }
-    const detail = try std.fmt.allocPrint(gpa, "the {s} did not happen ({s}), and putting the previous to back at {s} failed ({s}): the previous to was set aside at {s} and is kept there; nothing was deleted", .{ verb, @errorName(r.cause), to_abs, @errorName(r.put_back), r.tomb });
+    const detail = try gpa.print("the {s} did not happen ({s}), and putting the previous to back at {s} failed ({s}): the previous to was set aside at {s} and is kept there; nothing was deleted", .{ verb, @errorName(r.cause), to_abs, @errorName(r.put_back), r.tomb });
     defer gpa.free(detail);
     return makeRefused(gpa, .rollback_failed_with_residue, "to", to_arg, detail);
 }
@@ -729,9 +729,9 @@ pub fn mv(io: Io, gpa: Allocator, home: []const u8, args: MvArgs) !MvOutcome {
 }
 
 fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams) !MvOutcome {
-    if (!std.fs.path.isAbsolute(args.from))
+    if (!Io.Dir.path.isAbsolute(args.from))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "from", args.from, "from must be absolute") };
-    if (!std.fs.path.isAbsolute(args.to))
+    if (!Io.Dir.path.isAbsolute(args.to))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "to", args.to, "to must be absolute") };
 
     // Unlike cp, mv's `from` IS checked: a move removes its source (docs/server.md, "Scratch fs").
@@ -881,7 +881,7 @@ const TestEnv = struct {
 fn setupTestEnv(gpa: Allocator, io: Io) !TestEnv {
     var tmp = testing.tmpDir(.{});
     errdefer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home = try gpa.dupe(u8, buf[0..n]);
     errdefer gpa.free(home);
@@ -891,14 +891,14 @@ fn setupTestEnv(gpa: Allocator, io: Io) !TestEnv {
     try tmp.dir.createDirPath(io, "outside");
     try tmp.dir.createDirPath(io, ".config/workbench");
 
-    const root_a = try std.fs.path.join(gpa, &.{ home, "root-a" });
+    const root_a = try Io.Dir.path.join(gpa, &.{ home, "root-a" });
     errdefer gpa.free(root_a);
-    const root_b = try std.fs.path.join(gpa, &.{ home, "root-b" });
+    const root_b = try Io.Dir.path.join(gpa, &.{ home, "root-b" });
     errdefer gpa.free(root_b);
-    const outside = try std.fs.path.join(gpa, &.{ home, "outside" });
+    const outside = try Io.Dir.path.join(gpa, &.{ home, "outside" });
     errdefer gpa.free(outside);
 
-    const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}\", \"{s}\"]}}", .{ root_a, root_b });
+    const cfg = try gpa.print("{{\"scratch\": [\"{s}\", \"{s}\"]}}", .{ root_a, root_b });
     defer gpa.free(cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
 
@@ -937,13 +937,13 @@ test "fs_mkdir: outside every scratch root is refused; inside succeeds" {
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const bad = try std.fs.path.join(gpa, &.{ env.outside, "newdir" });
+    const bad = try Io.Dir.path.join(gpa, &.{ env.outside, "newdir" });
     defer gpa.free(bad);
     const bad_outcome = try mkdir(io, gpa, env.home, .{ .path = bad });
     try expectRefused(bad_outcome, .outside_scratch_roots);
     freeRefused(gpa, bad_outcome);
 
-    const good = try std.fs.path.join(gpa, &.{ env.root_a, "newdir" });
+    const good = try Io.Dir.path.join(gpa, &.{ env.root_a, "newdir" });
     defer gpa.free(good);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = good });
     switch (good_outcome) {
@@ -971,20 +971,20 @@ test "fs_mkdir: any `..` segment is refused outright -- an escaping one AND a be
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const escape = try std.fs.path.join(gpa, &.{ env.root_a, "..", "outside", "newdir" });
+    const escape = try Io.Dir.path.join(gpa, &.{ env.root_a, "..", "outside", "newdir" });
     defer gpa.free(escape);
     const bad_outcome = try mkdir(io, gpa, env.home, .{ .path = escape });
     try expectRefused(bad_outcome, .outside_scratch_roots);
     freeRefused(gpa, bad_outcome);
 
-    const benign = try std.fs.path.join(gpa, &.{ env.root_a, "sub", "..", "newdir2" });
+    const benign = try Io.Dir.path.join(gpa, &.{ env.root_a, "sub", "..", "newdir2" });
     defer gpa.free(benign);
     const benign_outcome = try mkdir(io, gpa, env.home, .{ .path = benign });
     try expectRefused(benign_outcome, .outside_scratch_roots);
     freeRefused(gpa, benign_outcome);
 
     // No `..` at all still works.
-    const clean = try std.fs.path.join(gpa, &.{ env.root_a, "newdir3" });
+    const clean = try Io.Dir.path.join(gpa, &.{ env.root_a, "newdir3" });
     defer gpa.free(clean);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = clean });
     switch (good_outcome) {
@@ -1005,13 +1005,13 @@ test "fs_mkdir: the root-prefix-sibling trick is refused; the real root is not" 
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const sibling = try std.fmt.allocPrint(gpa, "{s}-evil/newdir", .{env.root_a});
+    const sibling = try gpa.print("{s}-evil/newdir", .{env.root_a});
     defer gpa.free(sibling);
     const bad_outcome = try mkdir(io, gpa, env.home, .{ .path = sibling });
     try expectRefused(bad_outcome, .outside_scratch_roots);
     freeRefused(gpa, bad_outcome);
 
-    const real = try std.fs.path.join(gpa, &.{ env.root_a, "newdir" });
+    const real = try Io.Dir.path.join(gpa, &.{ env.root_a, "newdir" });
     defer gpa.free(real);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = real });
     switch (good_outcome) {
@@ -1032,11 +1032,11 @@ test "fs_mkdir: a symlinked ancestor pointing outside every root is refused" {
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const link_path = try std.fs.path.join(gpa, &.{ env.root_a, "escape-link" });
+    const link_path = try Io.Dir.path.join(gpa, &.{ env.root_a, "escape-link" });
     defer gpa.free(link_path);
     try Io.Dir.symLinkAbsolute(io, env.outside, link_path, .{ .is_directory = true });
 
-    const via_link = try std.fs.path.join(gpa, &.{ link_path, "newdir" });
+    const via_link = try Io.Dir.path.join(gpa, &.{ link_path, "newdir" });
     defer gpa.free(via_link);
     const outcome = try mkdir(io, gpa, env.home, .{ .path = via_link });
     try expectRefused(outcome, .outside_scratch_roots);
@@ -1049,7 +1049,7 @@ test "fs_mkdir: a missing intermediate directory without parents is its OWN refu
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const deep = try std.fs.path.join(gpa, &.{ env.root_a, "missing-parent", "leaf" });
+    const deep = try Io.Dir.path.join(gpa, &.{ env.root_a, "missing-parent", "leaf" });
     defer gpa.free(deep);
     const bad_outcome = try mkdir(io, gpa, env.home, .{ .path = deep, .parents = false });
     try expectRefused(bad_outcome, .missing_parent_without_parents);
@@ -1078,7 +1078,7 @@ test "fs_rm: a scratch root itself is refused; something inside it is removed" {
     try expectRefused(root_outcome, .is_scratch_root);
     freeRefused(gpa, root_outcome);
 
-    const file = try std.fs.path.join(gpa, &.{ env.root_a, "f.txt" });
+    const file = try Io.Dir.path.join(gpa, &.{ env.root_a, "f.txt" });
     defer gpa.free(file);
     try touchFile(io, file);
     const ok_outcome = try rm(io, gpa, env.home, .{ .path = file });
@@ -1113,10 +1113,10 @@ test "fs_rm: a non-empty directory without recursive is refused; with recursive 
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const dir = try std.fs.path.join(gpa, &.{ env.root_a, "nonempty" });
+    const dir = try Io.Dir.path.join(gpa, &.{ env.root_a, "nonempty" });
     defer gpa.free(dir);
     try Io.Dir.createDirAbsolute(io, dir, .default_dir);
-    const inner = try std.fs.path.join(gpa, &.{ dir, "f.txt" });
+    const inner = try Io.Dir.path.join(gpa, &.{ dir, "f.txt" });
     defer gpa.free(inner);
     try touchFile(io, inner);
 
@@ -1144,11 +1144,11 @@ test "fs_rm: removes a symlink inside a root that points outside it, and never f
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const victim = try std.fs.path.join(gpa, &.{ env.outside, "victim.txt" });
+    const victim = try Io.Dir.path.join(gpa, &.{ env.outside, "victim.txt" });
     defer gpa.free(victim);
     try touchFile(io, victim);
 
-    const link_path = try std.fs.path.join(gpa, &.{ env.root_a, "outward-link" });
+    const link_path = try Io.Dir.path.join(gpa, &.{ env.root_a, "outward-link" });
     defer gpa.free(link_path);
     try Io.Dir.symLinkAbsolute(io, victim, link_path, .{});
 
@@ -1169,7 +1169,7 @@ test "fs_rm: removes a symlink inside a root that points outside it, and never f
 
 test "fs_rm: a symlink-then-`..` escape is refused, not silently resolved to somewhere outside every root (review finding 1)" {
     // root_a/escape-link -> env.outside (a directory OUTSIDE every scratch root). The raw path
-    // `root_a/escape-link/../victim.txt` LEXICALLY collapses (std.fs.path.resolve, symlink-blind)
+    // `root_a/escape-link/../victim.txt` LEXICALLY collapses (Io.Dir.path.resolveAlloc, symlink-blind)
     // to `root_a/victim.txt` -- inside root_a, so a lexical-only containment check passes it. But
     // the kernel resolves the SAME raw string PHYSICALLY: it follows `escape-link` to
     // `env.outside`, then applies `..` relative to THAT real location (env.outside's parent is
@@ -1181,15 +1181,15 @@ test "fs_rm: a symlink-then-`..` escape is refused, not silently resolved to som
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const link_path = try std.fs.path.join(gpa, &.{ env.root_a, "escape-link" });
+    const link_path = try Io.Dir.path.join(gpa, &.{ env.root_a, "escape-link" });
     defer gpa.free(link_path);
     try Io.Dir.symLinkAbsolute(io, env.outside, link_path, .{ .is_directory = true });
 
-    const victim = try std.fs.path.join(gpa, &.{ env.home, "victim.txt" });
+    const victim = try Io.Dir.path.join(gpa, &.{ env.home, "victim.txt" });
     defer gpa.free(victim);
     try touchFile(io, victim);
 
-    const escape = try std.fs.path.join(gpa, &.{ link_path, "..", "victim.txt" });
+    const escape = try Io.Dir.path.join(gpa, &.{ link_path, "..", "victim.txt" });
     defer gpa.free(escape);
 
     const outcome = try rm(io, gpa, env.home, .{ .path = escape });
@@ -1231,7 +1231,7 @@ const GlobTestEnv = struct {
 fn setupGlobTestEnv(gpa: Allocator, io: Io) !GlobTestEnv {
     var tmp = testing.tmpDir(.{});
     errdefer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const home = try gpa.dupe(u8, buf[0..n]);
     errdefer gpa.free(home);
@@ -1240,15 +1240,15 @@ fn setupGlobTestEnv(gpa: Allocator, io: Io) !GlobTestEnv {
     try tmp.dir.createDirPath(io, "claude-1000/sess/iter/scratchpad");
     try tmp.dir.createDirPath(io, "claude-1000/sess/iter/scratchpad-evil");
 
-    const cfg = try std.fmt.allocPrint(gpa, "{{\"scratch\": [\"{s}/claude-*/*/*/scratchpad\"]}}", .{home});
+    const cfg = try gpa.print("{{\"scratch\": [\"{s}/claude-*/*/*/scratchpad\"]}}", .{home});
     defer gpa.free(cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
 
-    const scratchpad = try std.fs.path.join(gpa, &.{ home, "claude-1000/sess/iter/scratchpad" });
+    const scratchpad = try Io.Dir.path.join(gpa, &.{ home, "claude-1000/sess/iter/scratchpad" });
     errdefer gpa.free(scratchpad);
-    const scratchpad_evil = try std.fs.path.join(gpa, &.{ home, "claude-1000/sess/iter/scratchpad-evil" });
+    const scratchpad_evil = try Io.Dir.path.join(gpa, &.{ home, "claude-1000/sess/iter/scratchpad-evil" });
     errdefer gpa.free(scratchpad_evil);
-    const too_short = try std.fs.path.join(gpa, &.{ home, "claude-1000/sess/scratchpad" });
+    const too_short = try Io.Dir.path.join(gpa, &.{ home, "claude-1000/sess/scratchpad" });
     errdefer gpa.free(too_short);
 
     return .{ .tmp = tmp, .home = home, .scratchpad = scratchpad, .scratchpad_evil = scratchpad_evil, .too_short = too_short };
@@ -1260,7 +1260,7 @@ test "fs_mkdir: a glob-segment host scratch root allows a path inside it, refuse
     var env = try setupGlobTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const inside = try std.fs.path.join(gpa, &.{ env.scratchpad, "newdir" });
+    const inside = try Io.Dir.path.join(gpa, &.{ env.scratchpad, "newdir" });
     defer gpa.free(inside);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = inside });
     switch (good_outcome) {
@@ -1301,17 +1301,17 @@ test "fs_cp: `to` outside every scratch root is refused; inside succeeds" {
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.outside, "src.txt" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.outside, "src.txt" });
     defer gpa.free(src);
     try touchFile(io, src);
 
-    const bad_to = try std.fs.path.join(gpa, &.{ env.outside, "dst.txt" });
+    const bad_to = try Io.Dir.path.join(gpa, &.{ env.outside, "dst.txt" });
     defer gpa.free(bad_to);
     const bad_outcome = try cp(io, gpa, env.home, .{ .from = src, .to = bad_to });
     try expectRefused(bad_outcome, .outside_scratch_roots);
     freeRefused(gpa, bad_outcome);
 
-    const good_to = try std.fs.path.join(gpa, &.{ env.root_a, "dst.txt" });
+    const good_to = try Io.Dir.path.join(gpa, &.{ env.root_a, "dst.txt" });
     defer gpa.free(good_to);
     const good_outcome = try cp(io, gpa, env.home, .{ .from = src, .to = good_to });
     switch (good_outcome) {
@@ -1335,11 +1335,11 @@ test "fs_cp: `from` outside every scratch root is ALLOWED -- it is a read" {
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.outside, "unrestricted.txt" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.outside, "unrestricted.txt" });
     defer gpa.free(src);
     try touchFile(io, src);
 
-    const to = try std.fs.path.join(gpa, &.{ env.root_a, "copy.txt" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_a, "copy.txt" });
     defer gpa.free(to);
     const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to });
     switch (outcome) {
@@ -1363,10 +1363,10 @@ test "fs_cp: an existing `to` without overwrite is refused; with overwrite it re
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src.txt" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src.txt" });
     defer gpa.free(src);
     try touchFile(io, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_a, "dst.txt" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_a, "dst.txt" });
     defer gpa.free(to);
     try touchFile(io, to);
 
@@ -1396,10 +1396,10 @@ test "fs_mv: `from` outside every scratch root is refused (unlike cp, a move rem
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.outside, "src.txt" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.outside, "src.txt" });
     defer gpa.free(src);
     try touchFile(io, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_a, "dst.txt" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_a, "dst.txt" });
     defer gpa.free(to);
 
     const outcome = try mv(io, gpa, env.home, .{ .from = src, .to = to });
@@ -1414,16 +1414,16 @@ test "fs_mv: `to` outside every scratch root is refused; a same-tree move succee
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src.txt" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src.txt" });
     defer gpa.free(src);
     try touchFile(io, src);
-    const bad_to = try std.fs.path.join(gpa, &.{ env.outside, "dst.txt" });
+    const bad_to = try Io.Dir.path.join(gpa, &.{ env.outside, "dst.txt" });
     defer gpa.free(bad_to);
     const bad_outcome = try mv(io, gpa, env.home, .{ .from = src, .to = bad_to });
     try expectRefused(bad_outcome, .outside_scratch_roots);
     freeRefused(gpa, bad_outcome);
 
-    const good_to = try std.fs.path.join(gpa, &.{ env.root_b, "dst.txt" });
+    const good_to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst.txt" });
     defer gpa.free(good_to);
     const good_outcome = try mv(io, gpa, env.home, .{ .from = src, .to = good_to });
     switch (good_outcome) {
@@ -1449,10 +1449,10 @@ test "fs_mv: an existing `to` without overwrite is refused; with overwrite it re
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src.txt" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src.txt" });
     defer gpa.free(src);
     try touchFile(io, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst.txt" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst.txt" });
     defer gpa.free(to);
     try touchFile(io, to);
 
@@ -1486,10 +1486,10 @@ test "fs_cp: to == from is refused outright, never deleting the source (review f
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const dir = try std.fs.path.join(gpa, &.{ env.root_a, "d" });
+    const dir = try Io.Dir.path.join(gpa, &.{ env.root_a, "d" });
     defer gpa.free(dir);
     try Io.Dir.createDirAbsolute(io, dir, .default_dir);
-    const f = try std.fs.path.join(gpa, &.{ dir, "f.txt" });
+    const f = try Io.Dir.path.join(gpa, &.{ dir, "f.txt" });
     defer gpa.free(f);
     try touchFile(io, f);
 
@@ -1507,10 +1507,10 @@ test "fs_cp: to inside from is refused outright, never descending into its own g
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const from = try std.fs.path.join(gpa, &.{ env.root_a, "a" });
+    const from = try Io.Dir.path.join(gpa, &.{ env.root_a, "a" });
     defer gpa.free(from);
     try Io.Dir.createDirAbsolute(io, from, .default_dir);
-    const to = try std.fs.path.join(gpa, &.{ from, "sub" });
+    const to = try Io.Dir.path.join(gpa, &.{ from, "sub" });
     defer gpa.free(to);
 
     const outcome = try cp(io, gpa, env.home, .{ .from = from, .to = to, .recursive = true });
@@ -1524,11 +1524,11 @@ test "fs_cp: refuses a FIFO instead of reading it as content (review finding 18)
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const fifo = try std.fs.path.join(gpa, &.{ env.root_a, "fifo" });
+    const fifo = try Io.Dir.path.join(gpa, &.{ env.root_a, "fifo" });
     defer gpa.free(fifo);
     try makeFifo(fifo);
 
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "copy" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "copy" });
     defer gpa.free(to);
     const outcome = try cp(io, gpa, env.home, .{ .from = fifo, .to = to });
     try expectRefused(outcome, .special_file_not_copyable);
@@ -1541,14 +1541,14 @@ test "fs_cp: a FIFO found while walking a recursive copy is refused too, leaving
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "srcdir" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "srcdir" });
     defer gpa.free(src);
     try Io.Dir.createDirAbsolute(io, src, .default_dir);
-    const fifo = try std.fs.path.join(gpa, &.{ src, "fifo" });
+    const fifo = try Io.Dir.path.join(gpa, &.{ src, "fifo" });
     defer gpa.free(fifo);
     try makeFifo(fifo);
 
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "destdir" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "destdir" });
     defer gpa.free(to);
     const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true });
     try expectRefused(outcome, .special_file_not_copyable);
@@ -1562,17 +1562,17 @@ test "fs_cp: a RELATIVE symlink is copied verbatim, so it resolves inside the CO
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "srcdir" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "srcdir" });
     defer gpa.free(src);
     try Io.Dir.createDirAbsolute(io, src, .default_dir);
-    const target = try std.fs.path.join(gpa, &.{ src, "real.txt" });
+    const target = try Io.Dir.path.join(gpa, &.{ src, "real.txt" });
     defer gpa.free(target);
     try touchFile(io, target);
-    const link = try std.fs.path.join(gpa, &.{ src, "link.txt" });
+    const link = try Io.Dir.path.join(gpa, &.{ src, "link.txt" });
     defer gpa.free(link);
     try Io.Dir.cwd().symLink(io, "real.txt", link, .{}); // a RELATIVE target (symLinkAbsolute asserts an absolute target)
 
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "destdir" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "destdir" });
     defer gpa.free(to);
     const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true });
     switch (outcome) {
@@ -1589,14 +1589,14 @@ test "fs_cp: a RELATIVE symlink is copied verbatim, so it resolves inside the CO
         },
     }
 
-    const copied_link = try std.fs.path.join(gpa, &.{ to, "link.txt" });
+    const copied_link = try Io.Dir.path.join(gpa, &.{ to, "link.txt" });
     defer gpa.free(copied_link);
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try Io.Dir.readLinkAbsolute(io, copied_link, &buf);
     // Before the fix, this was rewritten into an ABSOLUTE path back at `src` (env.root_a/srcdir).
     try testing.expectEqualStrings("real.txt", buf[0..n]);
     // And it genuinely resolves inside the copy, not merely unchanged text.
-    const copied_target = try std.fs.path.join(gpa, &.{ to, "real.txt" });
+    const copied_target = try Io.Dir.path.join(gpa, &.{ to, "real.txt" });
     defer gpa.free(copied_target);
     try testing.expect(try existsNoFollow(io, copied_target));
 }
@@ -1609,23 +1609,23 @@ test "moveAcrossDevices: recreates a directory by content and removes the origin
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     const root_real = buf[0..n];
 
-    const from = try std.fs.path.join(gpa, &.{ root_real, "from" });
+    const from = try Io.Dir.path.join(gpa, &.{ root_real, "from" });
     defer gpa.free(from);
     try Io.Dir.createDirAbsolute(io, from, .default_dir);
-    const inner = try std.fs.path.join(gpa, &.{ from, "x.txt" });
+    const inner = try Io.Dir.path.join(gpa, &.{ from, "x.txt" });
     defer gpa.free(inner);
     try touchFile(io, inner);
 
-    const to = try std.fs.path.join(gpa, &.{ root_real, "to" });
+    const to = try Io.Dir.path.join(gpa, &.{ root_real, "to" });
     defer gpa.free(to);
 
     try testing.expect(try moveAcrossDevices(io, gpa, from, to, .{}) == null);
     try testing.expect(!try existsNoFollow(io, from));
-    const moved_inner = try std.fs.path.join(gpa, &.{ to, "x.txt" });
+    const moved_inner = try Io.Dir.path.join(gpa, &.{ to, "x.txt" });
     defer gpa.free(moved_inner);
     try testing.expect(try existsNoFollow(io, moved_inner));
     try expectNoStagingDebris(io, root_real);
@@ -1637,7 +1637,7 @@ fn expectNoStagingDebris(io: Io, dir_abs: []const u8) !void {
     defer d.close(io);
     var it = d.iterate();
     while (try it.next(io)) |ent| {
-        if (std.mem.indexOf(u8, ent.name, ".wbtmp-") != null or std.mem.indexOf(u8, ent.name, ".wbtomb-") != null) {
+        if (std.mem.find(u8, ent.name, ".wbtmp-") != null or std.mem.find(u8, ent.name, ".wbtomb-") != null) {
             std.debug.print("staging debris left in {s}: {s}\n", .{ dir_abs, ent.name });
             return error.TestUnexpectedResult;
         }
@@ -1683,12 +1683,12 @@ test "fs_mv: overwrite onto its own source, or onto an ancestor of it, is refuse
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const build = try std.fs.path.join(gpa, &.{ env.root_a, "build" });
+    const build = try Io.Dir.path.join(gpa, &.{ env.root_a, "build" });
     defer gpa.free(build);
-    const out = try std.fs.path.join(gpa, &.{ build, "out" });
+    const out = try Io.Dir.path.join(gpa, &.{ build, "out" });
     defer gpa.free(out);
     try Io.Dir.cwd().createDirPath(io, out);
-    const precious = try std.fs.path.join(gpa, &.{ out, "precious.txt" });
+    const precious = try Io.Dir.path.join(gpa, &.{ out, "precious.txt" });
     defer gpa.free(precious);
     try writeSmall(io, precious, "keep me");
 
@@ -1700,7 +1700,7 @@ test "fs_mv: overwrite onto its own source, or onto an ancestor of it, is refuse
     const onto_self = try mv(io, gpa, env.home, .{ .from = out, .to = out, .overwrite = true });
     try expectRefused(onto_self, .source_dest_overlap);
     freeRefused(gpa, onto_self);
-    const inside = try std.fs.path.join(gpa, &.{ out, "sub" });
+    const inside = try Io.Dir.path.join(gpa, &.{ out, "sub" });
     defer gpa.free(inside);
     const into_self = try mv(io, gpa, env.home, .{ .from = out, .to = inside });
     try expectRefused(into_self, .source_dest_overlap);
@@ -1711,10 +1711,10 @@ test "fs_mv: overwrite onto its own source, or onto an ancestor of it, is refuse
     try testing.expectEqualStrings("keep me", body);
 
     // Paired positive: a sibling of the source is not an overlap (`out` -> `build/out2`).
-    const sibling = try std.fs.path.join(gpa, &.{ build, "out2" });
+    const sibling = try Io.Dir.path.join(gpa, &.{ build, "out2" });
     defer gpa.free(sibling);
     try expectOk(gpa, try mv(io, gpa, env.home, .{ .from = out, .to = sibling }));
-    const moved = try std.fs.path.join(gpa, &.{ sibling, "precious.txt" });
+    const moved = try Io.Dir.path.join(gpa, &.{ sibling, "precious.txt" });
     defer gpa.free(moved);
     try testing.expect(try existsNoFollow(io, moved));
 }
@@ -1725,19 +1725,19 @@ test "fs_cp/fs_mv: a scratch root itself is refused as cp `to`, mv `from` and mv
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const keep_a = try std.fs.path.join(gpa, &.{ env.root_a, "keep.txt" });
+    const keep_a = try Io.Dir.path.join(gpa, &.{ env.root_a, "keep.txt" });
     defer gpa.free(keep_a);
     try writeSmall(io, keep_a, "a");
-    const keep_b = try std.fs.path.join(gpa, &.{ env.root_b, "keep.txt" });
+    const keep_b = try Io.Dir.path.join(gpa, &.{ env.root_b, "keep.txt" });
     defer gpa.free(keep_b);
     try writeSmall(io, keep_b, "b");
-    const src_dir = try std.fs.path.join(gpa, &.{ env.outside, "src" });
+    const src_dir = try Io.Dir.path.join(gpa, &.{ env.outside, "src" });
     defer gpa.free(src_dir);
     try Io.Dir.createDirAbsolute(io, src_dir, .default_dir);
-    const src_file = try std.fs.path.join(gpa, &.{ src_dir, "s.txt" });
+    const src_file = try Io.Dir.path.join(gpa, &.{ src_dir, "s.txt" });
     defer gpa.free(src_file);
     try writeSmall(io, src_file, "s");
-    const inner_a = try std.fs.path.join(gpa, &.{ env.root_a, "inner" });
+    const inner_a = try Io.Dir.path.join(gpa, &.{ env.root_a, "inner" });
     defer gpa.free(inner_a);
     try Io.Dir.createDirAbsolute(io, inner_a, .default_dir);
 
@@ -1746,7 +1746,7 @@ test "fs_cp/fs_mv: a scratch root itself is refused as cp `to`, mv `from` and mv
     try expectRefused(cp_root, .is_scratch_root);
     freeRefused(gpa, cp_root);
     // Before the fix: root_b was renamed into root_a, leaving no root_b at all.
-    const moved_root_to = try std.fs.path.join(gpa, &.{ env.root_a, "moved-root" });
+    const moved_root_to = try Io.Dir.path.join(gpa, &.{ env.root_a, "moved-root" });
     defer gpa.free(moved_root_to);
     const mv_from_root = try mv(io, gpa, env.home, .{ .from = env.root_b, .to = moved_root_to });
     try expectRefused(mv_from_root, .is_scratch_root);
@@ -1761,10 +1761,10 @@ test "fs_cp/fs_mv: a scratch root itself is refused as cp `to`, mv `from` and mv
     try expectNoStagingDebris(io, env.home);
 
     // Paired positives: the same calls aimed INSIDE the roots succeed.
-    const cp_inside = try std.fs.path.join(gpa, &.{ env.root_a, "copied" });
+    const cp_inside = try Io.Dir.path.join(gpa, &.{ env.root_a, "copied" });
     defer gpa.free(cp_inside);
     try expectOk(gpa, try cp(io, gpa, env.home, .{ .from = src_dir, .to = cp_inside, .recursive = true }));
-    const mv_inside = try std.fs.path.join(gpa, &.{ env.root_b, "inner" });
+    const mv_inside = try Io.Dir.path.join(gpa, &.{ env.root_b, "inner" });
     defer gpa.free(mv_inside);
     try expectOk(gpa, try mv(io, gpa, env.home, .{ .from = inner_a, .to = mv_inside }));
 }
@@ -1775,19 +1775,19 @@ test "fs_cp: a `from` symlink to a directory is overlap-checked on the directory
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const dir = try std.fs.path.join(gpa, &.{ env.root_a, "dir" });
+    const dir = try Io.Dir.path.join(gpa, &.{ env.root_a, "dir" });
     defer gpa.free(dir);
     try Io.Dir.createDirAbsolute(io, dir, .default_dir);
-    const f = try std.fs.path.join(gpa, &.{ dir, "f.txt" });
+    const f = try Io.Dir.path.join(gpa, &.{ dir, "f.txt" });
     defer gpa.free(f);
     try writeSmall(io, f, "f");
-    const link = try std.fs.path.join(gpa, &.{ env.root_a, "link" });
+    const link = try Io.Dir.path.join(gpa, &.{ env.root_a, "link" });
     defer gpa.free(link);
     try Io.Dir.symLinkAbsolute(io, dir, link, .{ .is_directory = true });
 
     // Before the fix the overlap check compared `root_a/link` (the dirent) with `root_a/dir/sub`,
     // found no overlap, and `copyTree` walked `dir` while creating `dir/sub` inside it.
-    const into_target = try std.fs.path.join(gpa, &.{ dir, "sub" });
+    const into_target = try Io.Dir.path.join(gpa, &.{ dir, "sub" });
     defer gpa.free(into_target);
     const refused = try cp(io, gpa, env.home, .{ .from = link, .to = into_target, .recursive = true });
     try expectRefused(refused, .source_dest_overlap);
@@ -1795,20 +1795,20 @@ test "fs_cp: a `from` symlink to a directory is overlap-checked on the directory
     try testing.expect(!try existsNoFollow(io, into_target));
 
     // A dangling `from` link is a missing source.
-    const dangling = try std.fs.path.join(gpa, &.{ env.root_a, "dangling" });
+    const dangling = try Io.Dir.path.join(gpa, &.{ env.root_a, "dangling" });
     defer gpa.free(dangling);
     try Io.Dir.cwd().symLink(io, "no-such-target", dangling, .{});
-    const elsewhere = try std.fs.path.join(gpa, &.{ env.root_b, "x" });
+    const elsewhere = try Io.Dir.path.join(gpa, &.{ env.root_b, "x" });
     defer gpa.free(elsewhere);
     const missing = try cp(io, gpa, env.home, .{ .from = dangling, .to = elsewhere });
     try expectRefused(missing, .source_not_found);
     freeRefused(gpa, missing);
 
     // Paired positive: the same link copied somewhere outside its target copies the directory.
-    const copy = try std.fs.path.join(gpa, &.{ env.root_b, "copy" });
+    const copy = try Io.Dir.path.join(gpa, &.{ env.root_b, "copy" });
     defer gpa.free(copy);
     try expectOk(gpa, try cp(io, gpa, env.home, .{ .from = link, .to = copy, .recursive = true }));
-    const copied_f = try std.fs.path.join(gpa, &.{ copy, "f.txt" });
+    const copied_f = try Io.Dir.path.join(gpa, &.{ copy, "f.txt" });
     defer gpa.free(copied_f);
     try testing.expect(try existsNoFollow(io, copied_f));
 }
@@ -1826,17 +1826,17 @@ test "installReplacing: a failed install keeps the old `to` (set aside, then ren
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const to = try std.fs.path.join(gpa, &.{ env.root_a, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_a, "dst" });
     defer gpa.free(to);
     try Io.Dir.createDirAbsolute(io, to, .default_dir);
-    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ to, "old.txt" });
     defer gpa.free(old_file);
     try writeSmall(io, old_file, "old");
 
     // A staged copy that does not exist makes the install rename fail: the stand-in for any failure
     // between setting the old `to` aside and the new one landing. Deleting `to` first (the pre-fix
     // order) loses old.txt here.
-    const missing_staged = try std.fs.path.join(gpa, &.{ env.root_a, "never-staged" });
+    const missing_staged = try Io.Dir.path.join(gpa, &.{ env.root_a, "never-staged" });
     defer gpa.free(missing_staged);
     try testing.expectError(error.SourceNotFound, installReplacing(io, gpa, missing_staged, to, .{}));
     const old_body = try readSmall(io, gpa, old_file);
@@ -1845,14 +1845,14 @@ test "installReplacing: a failed install keeps the old `to` (set aside, then ren
     try expectNoStagingDebris(io, env.root_a);
 
     // Paired positive: a real staged copy replaces `to` and no tombstone survives.
-    const staged = try std.fs.path.join(gpa, &.{ env.root_a, "staged" });
+    const staged = try Io.Dir.path.join(gpa, &.{ env.root_a, "staged" });
     defer gpa.free(staged);
     try Io.Dir.createDirAbsolute(io, staged, .default_dir);
-    const staged_file = try std.fs.path.join(gpa, &.{ staged, "new.txt" });
+    const staged_file = try Io.Dir.path.join(gpa, &.{ staged, "new.txt" });
     defer gpa.free(staged_file);
     try writeSmall(io, staged_file, "new");
     try testing.expect(try installReplacing(io, gpa, staged, to, .{}) == .installed);
-    const new_file = try std.fs.path.join(gpa, &.{ to, "new.txt" });
+    const new_file = try Io.Dir.path.join(gpa, &.{ to, "new.txt" });
     defer gpa.free(new_file);
     const new_body = try readSmall(io, gpa, new_file);
     defer gpa.free(new_body);
@@ -1868,20 +1868,20 @@ test "fs_mv: a failed cross-device overwrite keeps the old `to` and the source, 
     defer env.deinit(gpa);
 
     // The source holds a FIFO, so the cross-device copy fails partway -- the stand-in for ENOSPC.
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src" });
     defer gpa.free(src);
     try Io.Dir.createDirAbsolute(io, src, .default_dir);
-    const src_file = try std.fs.path.join(gpa, &.{ src, "a.txt" });
+    const src_file = try Io.Dir.path.join(gpa, &.{ src, "a.txt" });
     defer gpa.free(src_file);
     try writeSmall(io, src_file, "new");
-    const fifo = try std.fs.path.join(gpa, &.{ src, "zz-fifo" });
+    const fifo = try Io.Dir.path.join(gpa, &.{ src, "zz-fifo" });
     defer gpa.free(fifo);
     try makeFifo(fifo);
 
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     defer gpa.free(to);
     try Io.Dir.createDirAbsolute(io, to, .default_dir);
-    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ to, "old.txt" });
     defer gpa.free(old_file);
     try writeSmall(io, old_file, "old");
 
@@ -1901,7 +1901,7 @@ test "fs_mv: a failed cross-device overwrite keeps the old `to` and the source, 
     // replaces the old one, the source is gone, and neither staged copy nor tombstone remains.
     try Io.Dir.deleteFileAbsolute(io, fifo);
     try expectOk(gpa, try mvWith(io, gpa, env.home, .{ .from = src, .to = to, .overwrite = true }, .{ .primary_rename = renameReportingExdev }));
-    const new_file = try std.fs.path.join(gpa, &.{ to, "a.txt" });
+    const new_file = try Io.Dir.path.join(gpa, &.{ to, "a.txt" });
     defer gpa.free(new_file);
     const new_body = try readSmall(io, gpa, new_file);
     defer gpa.free(new_body);
@@ -1930,7 +1930,7 @@ const tomb_test_files = [_][]const u8{ "a.txt", "b.txt", "c.txt" };
 fn makeTombTestTree(io: Io, gpa: Allocator, dir_abs: []const u8) !void {
     try Io.Dir.createDirAbsolute(io, dir_abs, .default_dir);
     for (tomb_test_files) |name| {
-        const f = try std.fs.path.join(gpa, &.{ dir_abs, name });
+        const f = try Io.Dir.path.join(gpa, &.{ dir_abs, name });
         defer gpa.free(f);
         try writeSmall(io, f, name);
     }
@@ -1939,7 +1939,7 @@ fn makeTombTestTree(io: Io, gpa: Allocator, dir_abs: []const u8) !void {
 /// Fails unless `dir_abs` holds every `tomb_test_files` entry with its full content.
 fn expectTombTestTreeComplete(io: Io, gpa: Allocator, dir_abs: []const u8) !void {
     for (tomb_test_files) |name| {
-        const f = try std.fs.path.join(gpa, &.{ dir_abs, name });
+        const f = try Io.Dir.path.join(gpa, &.{ dir_abs, name });
         defer gpa.free(f);
         const body = try readSmall(io, gpa, f);
         defer gpa.free(body);
@@ -1987,7 +1987,7 @@ fn onlyEntryWithPrefix(io: Io, gpa: Allocator, dir_abs: []const u8, prefix: []co
             std.debug.print("unexpected entry in {s}: {s}\n", .{ dir_abs, ent.name });
             return error.TestUnexpectedResult;
         }
-        found = try std.fs.path.join(gpa, &.{ dir_abs, ent.name });
+        found = try Io.Dir.path.join(gpa, &.{ dir_abs, ent.name });
     }
     return found orelse {
         std.debug.print("no {s}* entry in {s}\n", .{ prefix, dir_abs });
@@ -2002,7 +2002,7 @@ fn expectResidue(outcome: anytype, reason: Refusal, field: []const u8, named: []
         .refused => |r| {
             try testing.expectEqual(reason, r.reason);
             try testing.expectEqualStrings(field, r.field);
-            for (named) |p| if (std.mem.indexOf(u8, r.detail, p) == null) {
+            for (named) |p| if (std.mem.find(u8, r.detail, p) == null) {
                 std.debug.print("refusal detail does not name {s}: {s}\n", .{ p, r.detail });
                 return error.TestUnexpectedResult;
             };
@@ -2017,10 +2017,10 @@ test "fs_mv: a cross-device move whose source delete fails partway refuses as mo
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src" });
     defer gpa.free(src);
     try makeTombTestTree(io, gpa, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     defer gpa.free(to);
 
     const outcome = try mvWith(io, gpa, env.home, .{ .from = src, .to = to }, .{
@@ -2053,7 +2053,7 @@ test "fs_mv: a cross-device move whose source delete fails partway refuses as mo
     // source nor a tombstone, and the destination complete.
     try Io.Dir.cwd().deleteTree(io, tomb_abs);
     try makeTombTestTree(io, gpa, src);
-    const to2 = try std.fs.path.join(gpa, &.{ env.root_b, "dst2" });
+    const to2 = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst2" });
     defer gpa.free(to2);
     try expectOk(gpa, try mvWith(io, gpa, env.home, .{ .from = src, .to = to2 }, .{ .primary_rename = renameReportingExdev }));
     try testing.expect(!try existsNoFollow(io, src));
@@ -2068,13 +2068,13 @@ test "fs_mv: a committed cross-device OVERWRITE whose source cleanup fails delet
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src" });
     defer gpa.free(src);
     try makeTombTestTree(io, gpa, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     defer gpa.free(to);
     try Io.Dir.createDirAbsolute(io, to, .default_dir);
-    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ to, "old.txt" });
     defer gpa.free(old_file);
     try writeSmall(io, old_file, "old");
 
@@ -2102,10 +2102,10 @@ test "fs_mv: a committed cross-device move whose source vanished before its tomb
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src" });
     defer gpa.free(src);
     try makeTombTestTree(io, gpa, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     defer gpa.free(to);
 
     // Before the fix: `refused: source_not_found` ("no such file or directory") for a move whose
@@ -2126,10 +2126,10 @@ test "fs_mv: a committed cross-device move whose source cannot be renamed aside 
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src" });
     defer gpa.free(src);
     try makeTombTestTree(io, gpa, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     defer gpa.free(to);
 
     // Before the fix: the collision read as `exists_without_overwrite` ("to was (re)created by
@@ -2152,13 +2152,13 @@ test "fs_mv: a committed overwrite whose superseded old-`to` tombstone cannot be
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src" });
     defer gpa.free(src);
     try makeTombTestTree(io, gpa, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     defer gpa.free(to);
     try Io.Dir.createDirAbsolute(io, to, .default_dir);
-    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ to, "old.txt" });
     defer gpa.free(old_file);
     try writeSmall(io, old_file, "old");
 
@@ -2189,20 +2189,20 @@ test "fs_cp: a failed recursive overwrite keeps the old `to` and leaves no stage
     var env = try setupTestEnv(gpa, io);
     defer env.deinit(gpa);
 
-    const src = try std.fs.path.join(gpa, &.{ env.outside, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.outside, "src" });
     defer gpa.free(src);
     try Io.Dir.createDirAbsolute(io, src, .default_dir);
-    const src_file = try std.fs.path.join(gpa, &.{ src, "a.txt" });
+    const src_file = try Io.Dir.path.join(gpa, &.{ src, "a.txt" });
     defer gpa.free(src_file);
     try writeSmall(io, src_file, "new");
-    const fifo = try std.fs.path.join(gpa, &.{ src, "zz-fifo" });
+    const fifo = try Io.Dir.path.join(gpa, &.{ src, "zz-fifo" });
     defer gpa.free(fifo);
     try makeFifo(fifo);
 
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     defer gpa.free(to);
     try Io.Dir.createDirAbsolute(io, to, .default_dir);
-    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ to, "old.txt" });
     defer gpa.free(old_file);
     try writeSmall(io, old_file, "old");
 
@@ -2215,7 +2215,7 @@ test "fs_cp: a failed recursive overwrite keeps the old `to` and leaves no stage
     try Io.Dir.deleteFileAbsolute(io, fifo);
     try expectOk(gpa, try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true, .overwrite = true }));
     try testing.expect(!try existsNoFollow(io, old_file));
-    const new_file = try std.fs.path.join(gpa, &.{ to, "a.txt" });
+    const new_file = try Io.Dir.path.join(gpa, &.{ to, "a.txt" });
     defer gpa.free(new_file);
     try testing.expect(try existsNoFollow(io, new_file));
     try expectNoStagingDebris(io, env.root_b);
@@ -2224,13 +2224,13 @@ test "fs_cp: a failed recursive overwrite keeps the old `to` and leaves no stage
 /// A recursive `fs_cp` overwrite fixture: a complete source tree outside every scratch root (`from`
 /// is a read) and an existing `to` in root-b holding only `old.txt`. Returns `{from, to}`, both owned.
 fn makeCpOverwriteFixture(io: Io, gpa: Allocator, env: *const TestEnv) !struct { from: []u8, to: []u8 } {
-    const src = try std.fs.path.join(gpa, &.{ env.outside, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.outside, "src" });
     errdefer gpa.free(src);
     try makeTombTestTree(io, gpa, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     errdefer gpa.free(to);
     try Io.Dir.createDirAbsolute(io, to, .default_dir);
-    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ to, "old.txt" });
     defer gpa.free(old_file);
     try writeSmall(io, old_file, "old");
     return .{ .from = src, .to = to };
@@ -2257,10 +2257,10 @@ test "fs_cp: a committed recursive overwrite whose superseded old-`to` tombstone
     // The refusal's claims are true: `to` holds the complete copy, the old `to` survives only under
     // the named tombstone, and the source is untouched.
     try expectTombTestTreeComplete(io, gpa, fx.to);
-    const old_at_to = try std.fs.path.join(gpa, &.{ fx.to, "old.txt" });
+    const old_at_to = try Io.Dir.path.join(gpa, &.{ fx.to, "old.txt" });
     defer gpa.free(old_at_to);
     try testing.expect(!try existsNoFollow(io, old_at_to));
-    const old_in_tomb = try std.fs.path.join(gpa, &.{ dst_tomb, "old.txt" });
+    const old_in_tomb = try Io.Dir.path.join(gpa, &.{ dst_tomb, "old.txt" });
     defer gpa.free(old_in_tomb);
     const old_body = try readSmall(io, gpa, old_in_tomb);
     defer gpa.free(old_body);
@@ -2283,7 +2283,7 @@ test "fs_cp: a clean recursive overwrite through the production remover is ok, r
 
     try expectOk(gpa, try cpWith(io, gpa, env.home, .{ .from = fx.from, .to = fx.to, .recursive = true, .overwrite = true }, .{}));
     try expectTombTestTreeComplete(io, gpa, fx.to);
-    const old_at_to = try std.fs.path.join(gpa, &.{ fx.to, "old.txt" });
+    const old_at_to = try Io.Dir.path.join(gpa, &.{ fx.to, "old.txt" });
     defer gpa.free(old_at_to);
     try testing.expect(!try existsNoFollow(io, old_at_to));
     try expectTombTestTreeComplete(io, gpa, fx.from);
@@ -2332,9 +2332,9 @@ fn renameFailingAccessDenied(from_abs: []const u8, to_abs: []const u8, noreplace
 /// another writer (that is `raced_with_residue`'s, and untrue here).
 fn expectRollbackFailed(outcome: anytype, verb: []const u8, tomb: []const u8) !void {
     var did_not_happen: [64]u8 = undefined;
-    const phrase = try std.fmt.bufPrint(&did_not_happen, "the {s} did not happen", .{verb});
+    const phrase = try std.mem.print(&did_not_happen, "the {s} did not happen", .{verb});
     try expectResidue(outcome, .rollback_failed_with_residue, "to", &.{ phrase, "(AccessDenied)", tomb });
-    if (std.mem.indexOf(u8, outcome.refused.detail, "another writer") != null) {
+    if (std.mem.find(u8, outcome.refused.detail, "another writer") != null) {
         std.debug.print("rollback_failed_with_residue detail claims another writer: {s}\n", .{outcome.refused.detail});
         return error.TestUnexpectedResult;
     }
@@ -2342,7 +2342,7 @@ fn expectRollbackFailed(outcome: anytype, verb: []const u8, tomb: []const u8) !v
 
 /// Fails unless `dir_abs` holds the overwrite fixtures' `old.txt` with its content "old".
 fn expectOldTo(io: Io, gpa: Allocator, dir_abs: []const u8) !void {
-    const old_file = try std.fs.path.join(gpa, &.{ dir_abs, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ dir_abs, "old.txt" });
     defer gpa.free(old_file);
     const body = try readSmall(io, gpa, old_file);
     defer gpa.free(body);
@@ -2359,13 +2359,13 @@ fn expectOtherWriterEntry(io: Io, gpa: Allocator, abs_path: []const u8) !void {
 /// An `fs_mv` overwrite fixture: a complete source tree in root-a and an existing `to` in root-b
 /// holding only `old.txt`. Returns `{from, to}`, both owned.
 fn makeMvOverwriteFixture(io: Io, gpa: Allocator, env: *const TestEnv) !struct { from: []u8, to: []u8 } {
-    const src = try std.fs.path.join(gpa, &.{ env.root_a, "src" });
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "src" });
     errdefer gpa.free(src);
     try makeTombTestTree(io, gpa, src);
-    const to = try std.fs.path.join(gpa, &.{ env.root_b, "dst" });
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst" });
     errdefer gpa.free(to);
     try Io.Dir.createDirAbsolute(io, to, .default_dir);
-    const old_file = try std.fs.path.join(gpa, &.{ to, "old.txt" });
+    const old_file = try Io.Dir.path.join(gpa, &.{ to, "old.txt" });
     defer gpa.free(old_file);
     try writeSmall(io, old_file, "old");
     return .{ .from = src, .to = to };
@@ -2537,14 +2537,14 @@ test "fs_mv: overwrite replaces across DIFFERENT kinds -- a directory replacing 
     defer env.deinit(gpa);
 
     {
-        const src_dir = try std.fs.path.join(gpa, &.{ env.root_a, "srcdir" });
+        const src_dir = try Io.Dir.path.join(gpa, &.{ env.root_a, "srcdir" });
         defer gpa.free(src_dir);
         try Io.Dir.createDirAbsolute(io, src_dir, .default_dir);
-        const inner = try std.fs.path.join(gpa, &.{ src_dir, "x.txt" });
+        const inner = try Io.Dir.path.join(gpa, &.{ src_dir, "x.txt" });
         defer gpa.free(inner);
         try touchFile(io, inner);
 
-        const to = try std.fs.path.join(gpa, &.{ env.root_b, "target1" });
+        const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "target1" });
         defer gpa.free(to);
         try touchFile(io, to); // an existing FILE at `to`
 
@@ -2563,20 +2563,20 @@ test "fs_mv: overwrite replaces across DIFFERENT kinds -- a directory replacing 
             },
         }
         try testing.expect(!try existsNoFollow(io, src_dir));
-        const moved_inner = try std.fs.path.join(gpa, &.{ to, "x.txt" });
+        const moved_inner = try Io.Dir.path.join(gpa, &.{ to, "x.txt" });
         defer gpa.free(moved_inner);
         try testing.expect(try existsNoFollow(io, moved_inner));
     }
 
     {
-        const src_file = try std.fs.path.join(gpa, &.{ env.root_a, "src2.txt" });
+        const src_file = try Io.Dir.path.join(gpa, &.{ env.root_a, "src2.txt" });
         defer gpa.free(src_file);
         try touchFile(io, src_file);
 
-        const to_dir = try std.fs.path.join(gpa, &.{ env.root_b, "target2" });
+        const to_dir = try Io.Dir.path.join(gpa, &.{ env.root_b, "target2" });
         defer gpa.free(to_dir);
         try Io.Dir.createDirAbsolute(io, to_dir, .default_dir);
-        const inner2 = try std.fs.path.join(gpa, &.{ to_dir, "y.txt" });
+        const inner2 = try Io.Dir.path.join(gpa, &.{ to_dir, "y.txt" });
         defer gpa.free(inner2);
         try touchFile(io, inner2); // a NON-EMPTY directory at `to`
 
@@ -2695,15 +2695,15 @@ test "tool_table: field names and requiredness match each verb's actual Args str
             if (std.mem.eql(u8, s.name, case.name)) spec = s;
         }
         const found = spec orelse return error.ToolNotFoundInTable;
-        const struct_fields = std.meta.fields(case.Args);
-        try testing.expectEqual(struct_fields.len, found.fields.len);
-        inline for (struct_fields, found.fields) |sf, tf| {
-            try testing.expectEqualStrings(sf.name, tf.name);
+        const struct_info = @typeInfo(case.Args).@"struct";
+        try testing.expectEqual(struct_info.field_names.len, found.fields.len);
+        inline for (struct_info.field_names, struct_info.field_attrs, found.fields) |sf_name, sf_attrs, tf| {
+            try testing.expectEqualStrings(sf_name, tf.name);
             // A field with a default value in the real Args struct is optional over MCP; one with
             // none is required -- `edt_*`'s own rule (docs/server.md "edt": "a field without a
             // default is required"), applied here so a new struct field can't silently drift from
             // `tool_table`'s hand-copied `required` flag.
-            const has_default = sf.default_value_ptr != null;
+            const has_default = sf_attrs.default_value_ptr != null;
             try testing.expectEqual(!has_default, tf.required);
         }
     }
