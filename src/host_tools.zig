@@ -768,7 +768,10 @@ test "processKill: pid form refuses a start_time mismatch, and succeeds with the
     // Still alive: the mismatched call must not have signalled it.
     try testing.expect((try proc.startTime(gpa, io, pid)) != null);
 
-    const ok = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start, .signal = .kill, .grace_s = 1 }, null);
+    // The grace is a ceiling, not a delay: the wait returns the moment the pidfd turns readable. It is
+    // sized for a host at load average 30+ (a SIGKILLed child can wait seconds for a CPU slice to die
+    // on; a 1 s grace failed here at that load, trk 01M8X3J6T), not for the property under test.
+    const ok = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start, .signal = .kill, .grace_s = 60 }, null);
     try testing.expect(ok == .ok);
     try testing.expectEqual(@as(usize, 1), ok.ok.signalled.len);
     try testing.expectEqual(@as(usize, 1), ok.ok.exited.len);
@@ -829,7 +832,10 @@ test "processKill: name form with an exact count kills and reports still_running
     var child = try proc.spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
     const pid = child.id.?;
 
-    const result = try processKill(gpa, io, arena, .{ .name = unique_name, .count = 1, .signal = .kill, .grace_s = 1 }, null);
+    // The grace is a ceiling, not a delay: the wait returns the moment the pidfd turns readable. It is
+    // sized for a host at load average 30+ (a SIGKILLed child can wait seconds for a CPU slice to die
+    // on; a 1 s grace failed here at that load, trk 01M8X3J6T), not for the property under test.
+    const result = try processKill(gpa, io, arena, .{ .name = unique_name, .count = 1, .signal = .kill, .grace_s = 60 }, null);
     try testing.expect(result == .ok);
     var found_exited = false;
     for (result.ok.exited) |p| if (p == pid) {
