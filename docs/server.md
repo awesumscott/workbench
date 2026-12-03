@@ -101,7 +101,9 @@ new ones.
   (`platform.hardLink`: `linkat`, or `CreateHardLinkW` on Windows) to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
   current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` of the
   binaries and another of their sidecars -- a filesystem without it refuses the swap and changes
-  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them, and
+  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them (the staged
+  file is opened read-only on Linux, where `fsync` needs no write access and a read-only or running file must still
+  sync; Windows opens it read-write because `FlushFileBuffers` refuses a read-only handle), and
   each sidecar is written by temp file and rename. A crash can leave a sidecar describing another
   binary, never a missing binary, and `server_info` reports that as a mismatch (below).
 - **The build id is the binary's SHA-256.** `server_info` exists to answer whether the running server is
@@ -273,7 +275,7 @@ group operations then reach the leader alone.
 sleeps alertably until some APC arrives before it cancels the pending pipe reads, and a read pending on a child that is
 still running completes only when the child writes or exits. A cancelled `exe_run` whose child had a quiet pipe (`ping`'s
 stderr) therefore waited out the child's whole life (29 s against `ping -n 30`). On a timeout, a cancel or a byte limit
-`runWindowsExe` now terminates the child first, which closes its pipe ends and completes the reads at once; the cancelled
+`runWindowsExe` now kills the child's group first (`settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows) and only then reaps it, which closes its pipe ends and completes the reads at once, and never signals a group id whose leader is already reaped; the cancelled
 call returns within the first 100 ms tick. The same rule holds for every bounded child whose output is read through a
 `MultiReader` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`): on an early stop `proc.settleReads`
 ends the child's whole group and cancels the pending reads BEFORE the output slices are taken, because the kernel owns a
@@ -290,7 +292,7 @@ neither arm can pass for the other. `zig build windows-check` is the Windows hal
 `windows-check` cannot see a raw `std.os.linux` call, whose syscall wrappers compile for any x86_64 target, so `check`
 also runs `doclint linux-reach`: a source scan (comments and string literals ignored) that fails with `file:line` for
 any `std.os.linux`, or a `linux.` alias of it, outside `src/platform_linux.zig` and the allowlist in `src/doclint.zig`.
-Each allowlist entry states its reason; today the only entry is the Linux-implementation host tests in `proc.zig`. A tool module goes through `platform` rather than joining the list.
+Each allowlist entry states its reason and its scope; today the only entry is the Linux-implementation host tests in `proc.zig`, exempt from the file's first top-level `test` on, so a production `linux.` call above it is refused (the tests declare their own `linux` alias). A tool module goes through `platform` rather than joining the list.
 
 **Tests.** Each primitive has a behaviour test in `platform.zig` that pairs the arm that must succeed with the arm
 that must refuse (an existing `noreplace` target, a pid that names nothing, a signal after the process is reaped).
@@ -305,16 +307,16 @@ drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file lo
 so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
 copied to a drive letter.
 
-**Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** `zig build
-test-platform -Dtarget=x86_64-windows-gnu` ran 9/9. The cross-built `workbench.exe serve` answered `initialize`,
-`tools/list`, `server_info`, `system_status` (`load` null, `C:\` sizes real), `process_list` (its own `workbench.exe`:
-argv empty, cwd null, state `R`), `disk_usage` on a `\\wsl.localhost\...` path and `wait` `file_exists`; `workbench.exe
-selftest` passed and `edt.exe` printed its usage. `git_status` and `git_rev_parse` on that UNC worktree reported
-git's "dubious ownership" refusal (git.exe distrusts a `\\wsl.localhost` owner; a `safe.directory` entry is the
-user's to add), which is the host's policy, not a platform-layer fault. `windows-check` goes red for a raw
-`std.posix.kill` reachable from `main`, while the host build still passes; a raw `std.os.linux.getpid()` does
-**not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target. `windows-check`
-catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
+**Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** The cross-built
+`workbench.exe serve` answered `initialize`, `tools/list`, `server_info`, `system_status` (`load` null, `C:\` sizes
+real), `process_list` (its own `workbench.exe`: state `R`; its `argv` and `cwd` were measured empty and null before the
+PEB read described in the process-table row, and `proc`'s Windows test asserts the real values now), `disk_usage` on a
+`\\wsl.localhost\...` path and `wait` `file_exists`; `workbench.exe selftest` passed and `edt.exe` printed its usage.
+`git_status` and `git_rev_parse` on that UNC worktree reported git's "dubious ownership" refusal (git.exe distrusts a
+`\\wsl.localhost` owner; a `safe.directory` entry is the user's to add), which is the host's policy, not a platform-layer
+fault. `windows-check` goes red for a raw `std.posix.kill` reachable from `main`, while the host build still passes; a raw
+`std.os.linux.getpid()` does **not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target.
+`windows-check` catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
 
 ### Paths: every path is absolute or relative to an explicit root
 
@@ -825,7 +827,10 @@ repository key are parameters on every call.
 - **`runs_shim.zig`** -- `runMain(allocator, io, run_dir)`, what a host binary's `run` mode calls (Enix:
   `enixdev run <dir>`). This process IS the run's own parent for its whole life: it takes an exclusive
   `flock` on `<run-dir>/lock` before anything else and holds it until the run's command exits and
-  `exit.json` is written atomically (temp file + `File.Atomic.link`, `std.Io.Dir.createFileAtomic`).
+  `exit.json` is written atomically (`writeJsonFileAtomic`: a temp file in the run directory, then a
+  no-replace rename; not `std.Io.Dir.createFileAtomic`, whose temp-name loop retries `FileBusy` for ever, so on Windows a
+  shim whose run directory was deleted under it never exited and held the inherited stdio of the process that started
+  it: the shim now fails with the error and exits).
   **Liveness is the held lock, never a pid** -- a lock is released by the kernel the instant its
   holding process dies for any reason, so "is this run alive" is "can another process take this lock
   right now", with no `/proc` start-time comparison and no pid-reuse hazard. The run's command is

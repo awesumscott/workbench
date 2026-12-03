@@ -32,7 +32,6 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux; // the host tests of the Linux implementation only
 const builtin = @import("builtin");
 const platform = @import("platform");
 
@@ -760,6 +759,10 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
+        // Linux: the child leads its own group, so the group kill below reaches a descendant that
+        // holds the pipes and can never name a stranger's group. Windows: null (the Job Object is
+        // formed by `childPid`).
+        .pgid = platform.own_group,
     });
     defer child.kill(io); // safe as a bare defer in every path below: a no-op once already reaped
     // Right after the spawn (on Windows this forms the group a descendant is killed through).
@@ -827,18 +830,19 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         };
     }
 
-    // An early stop (timeout, cancel, byte limit) ends the child BEFORE `mr.deinit` runs. On Windows
-    // `Batch.cancel` (Threaded.zig `batchCancel`) first sleeps alertably until SOME APC arrives, and
-    // only then cancels the pending pipe reads; a read that is pending on a child still running
-    // completes only when the child writes or exits, so a quiet pipe (ping's stderr) held a cancelled
-    // call for the child's whole life (29 s against a 30-ping run). Terminating the child closes its
-    // pipe ends, which completes every pending read at once. A no-op once reaped, so the deferred
-    // `child.kill` above stays the cleanup for every other path.
+    // An early stop (timeout, cancel, byte limit) ends the child's whole group BEFORE `mr.deinit`
+    // runs. On Windows `Batch.cancel` (Threaded.zig `batchCancel`) first sleeps alertably until SOME
+    // APC arrives, and only then cancels the pending pipe reads; a read that is pending on a child
+    // still running completes only when the child writes or exits, so a quiet pipe (ping's stderr)
+    // held a cancelled call for the child's whole life (29 s against a 30-ping run). Killing the group
+    // (the leader alone when none could be formed) closes the pipe ends, which completes every
+    // pending read at once, and a descendant's too: and the reads are cancelled before `toOwnedSlice`
+    // frees the buffers they aim at (`settleReads`). The leader is still unreaped here, so on Linux
+    // `kill(-pgid)` names its group and no other; the `child.kill` after it only reaps. A no-op once
+    // reaped, so the deferred `child.kill` above stays the cleanup for every other path.
     if (timed_out or truncated or cancelled) {
-        child.kill(io);
-        // The child's own death closes ITS pipe ends, not a descendant's: the group goes too, and the
-        // reads are cancelled, before `toOwnedSlice` frees the buffers they aim at (`settleReads`).
         settleReads(io, &mr, pgid, .kill);
+        child.kill(io);
     }
 
     // Review finding 8 (RISK): the OLD shape returned `stdout: &.{}, stderr: &.{}` on timeout (and
@@ -1216,6 +1220,7 @@ test "killPidChecked: refuses pid 1 and a start_time mismatch; a correct call si
 }
 
 test "killPidChecked: a process that has already exited (an unreaped zombie) is refused as gone, never reported signalled (A19)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: needs an unreaped zombie (Windows has none: a process is gone the moment it
     // exits) and a pidfd.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -1237,6 +1242,7 @@ test "killPidChecked: a process that has already exited (an unreaped zombie) is 
 }
 
 test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped process) and null for a delivered one (A19)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: needs pidfd_send_signal's ESRCH on a reaped task and a raw pidfd.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1262,6 +1268,7 @@ test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped proc
 /// (measured 2026-09-15, Enix 01M2K803M: 23 of 400 runs under a parallel `zig build test`, every one
 /// reaped as CLD_KILLED by signal 15). Once stopped, a SIGTERM stays pending until SIGCONT.
 fn waitUntilStopped(pid: Pid) !void {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     while (true) {
         var info = std.mem.zeroes(linux.siginfo_t);
         const rc = linux.waitid(.PID, pid, &info, linux.W.STOPPED | linux.W.NOWAIT, null);
@@ -1364,6 +1371,7 @@ fn eintrHandler(_: std.posix.SIG) callconv(.c) void {
 }
 
 test "pollDeadline: an EINTR re-polls with the REMAINING time, never restarting the full timeout" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: needs poll(2) interrupted by a signal (EINTR) and a pipe fd; the Windows wait
     // is WaitForMultipleObjects.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -1435,10 +1443,23 @@ test "readWholeFileBounded: content beyond the bound is reported truncated; cont
 }
 
 test "listProcesses: a command line longer than max_cmdline_bytes is flagged argv_truncated; an ordinary one is not" {
-    // POSIX-only: needs a command line past 128 KiB per argument, which CreateProcess cannot
-    // create (32,767 characters in all), and argv in the process table (lane win-gaps' PEB
-    // read, 2fc193a).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The long arm is POSIX-only: it needs a command line past 128 KiB per argument, which
+    // CreateProcess cannot create (32,767 characters in all, far under `max_cmdline_bytes`), so on
+    // Windows only the ordinary command line is checked: read from the PEB, not truncated.
+    if (ts.is_windows) {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        var short = try spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
+        defer _ = short.kill(io);
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        for (procs) |p| if (p.pid == platform.childPid(short.id.?)) {
+            try testing.expect(p.argv.len == 4);
+            try testing.expect(!p.argv_truncated);
+            return;
+        };
+        return error.TestUnexpectedResult;
+    }
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1499,9 +1520,13 @@ test "listProcesses finds our own spawned child by exact exe basename" {
     try testing.expect(found != null);
     const f = found.?;
     if (ts.is_windows) {
-        // Image names are case-insensitive; the Windows table carries no argv until lane win-gaps'
-        // PEB read (2fc193a) merges, so the name is the whole assertion here.
+        // Image names are case-insensitive; `argv` is the command line the spawn wrote, read back from
+        // the child's PEB and split (`ping -n 2 127.0.0.1`).
         try testing.expect(std.ascii.eqlIgnoreCase(f.name(), ts.sleep_name));
+        try testing.expectEqual(@as(usize, 4), f.argv.len);
+        try testing.expect(std.ascii.eqlIgnoreCase(f.argv[0], "ping"));
+        try testing.expectEqualStrings("-n", f.argv[1]);
+        try testing.expectEqualStrings("127.0.0.1", f.argv[3]);
         return;
     }
     try testing.expect(f.argv.len >= 1);
@@ -1707,7 +1732,48 @@ test "listProcesses: an allocation failure inside a per-pid read propagates, whe
     }
 }
 
+test "listProcesses (Windows): an allocation failure at any point of the table build, the PEB reads included, is OutOfMemory and leaks nothing" {
+    // POSIX-only counterpart: the `/proc` walk above. Here the table is one Toolhelp snapshot plus a
+    // `readPebStrings` per process (the argv split and the cwd copy allocate).
+    if (!ts.is_windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(10) });
+    defer _ = child.kill(io);
+
+    // Paired positive: healthy, the child's argv came out of the PEB (so the path under test ran).
+    {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        var found = false;
+        for (procs) |p| if (p.pid == platform.childPid(child.id.?)) {
+            try testing.expectEqual(@as(usize, 4), p.argv.len);
+            found = true;
+        };
+        try testing.expect(found);
+    }
+
+    // The first allocations of the walk are the first processes' names, image paths and PEB strings:
+    // each failure must surface as `OutOfMemory` (`testing.allocator` then proves nothing leaked on
+    // the way out), never a short table and never another error.
+    var induced: usize = 0;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = i });
+        if (listProcesses(failing.allocator(), io)) |procs| {
+            freeProcesses(failing.allocator(), procs);
+            try testing.expect(!failing.has_induced_failure);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(failing.has_induced_failure);
+            induced += 1;
+        }
+    }
+    try testing.expect(induced > 100);
+}
+
 test "identity/statFields/openCheckedPidfd: an allocator failure is an error, never the null that reads as 'no such process' (Enix 01M2KRTY7)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     // POSIX-only: asserts on the Linux /proc reads and a raw pidfd.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The `?`-returning readers are where the ripple lands, and they had the same defect in a form

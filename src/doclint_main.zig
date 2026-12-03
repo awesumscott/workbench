@@ -120,13 +120,15 @@ pub fn linuxReach(gpa: Allocator, io: Io, repo: Io.Dir, out: *Io.Writer) !usize 
         const rel = try gpa.print("src/{s}", .{entry.path});
         defer gpa.free(rel);
         std.mem.replaceScalar(u8, rel, '\\', '/');
-        if (doclint.linuxReachAllowed(rel)) continue;
         const source = try src.readFileAlloc(io, entry.path, gpa, .limited(16 << 20));
         defer gpa.free(source);
         const hits = try doclint.findLinuxReach(gpa, source);
         defer gpa.free(hits);
-        for (hits) |h| try out.print("{s}:{d}: {s}\n", .{ rel, h.line, h.text });
-        found += hits.len;
+        for (hits) |h| {
+            if (doclint.linuxReachAllowed(rel, source, h.line)) continue;
+            try out.print("{s}:{d}: {s}\n", .{ rel, h.line, h.text });
+            found += 1;
+        }
     }
     return found;
 }
@@ -324,7 +326,7 @@ test "linux-reach: a raw std.os.linux outside the layer is reported with file:li
     defer tmp.cleanup();
     try tmp.dir.createDir(io, "src", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "src/platform_linux.zig", .data = "const l = std.os.linux;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/proc.zig", .data = "const linux = std.os.linux;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/proc.zig", .data = "const x = 1;\ntest \"t\" {\n    _ = std.os.linux.getpid();\n}\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "src/tool.zig", .data = "const ok = platform.selfPid();\n// std.os.linux in a comment\n" });
 
     var buf: [1024]u8 = undefined;
@@ -337,6 +339,13 @@ test "linux-reach: a raw std.os.linux outside the layer is reported with file:li
     var w2: Io.Writer = .fixed(&buf);
     try testing.expectEqual(@as(usize, 1), try linuxReach(testing.allocator, io, tmp.dir, &w2));
     try testing.expectEqualStrings("src/tool.zig:2: const pid = std.os.linux.getpid();\n", w2.buffered());
+
+    // proc.zig is exempt in its test section only: the same reach above its first test is reported.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tool.zig", .data = "const ok = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/proc.zig", .data = "const linux = std.os.linux;\ntest \"t\" {\n    _ = linux.getpid();\n}\n" });
+    var w3: Io.Writer = .fixed(&buf);
+    try testing.expectEqual(@as(usize, 1), try linuxReach(testing.allocator, io, tmp.dir, &w3));
+    try testing.expectEqualStrings("src/proc.zig:1: const linux = std.os.linux;\n", w3.buffered());
 }
 
 test "check: a src-only commit with no docs/ hunk is a VIOLATION (the RED case)" {
