@@ -275,6 +275,12 @@ reachable from an executable stops compiling for Windows, and its host half fail
 neither arm can pass for the other. `zig build windows-check` is the Windows half alone, and a bare
 `zig build -Dtarget=x86_64-windows-gnu` builds the host graph for that target.
 
+`windows-check` cannot see a raw `std.os.linux` call, whose syscall wrappers compile for any x86_64 target, so `check`
+also runs `doclint linux-reach`: a source scan (comments and string literals ignored) that fails with `file:line` for
+any `std.os.linux`, or a `linux.` alias of it, outside `src/platform_linux.zig` and the allowlist in `src/doclint.zig`.
+Each allowlist entry states its reason; today they are the Linux-implementation host tests in `proc.zig` and one test
+in `install.zig`. A tool module goes through `platform` rather than joining the list.
+
 **Tests.** Each primitive has a behaviour test in `platform.zig` that pairs the arm that must succeed with the arm
 that must refuse (an existing `noreplace` target, a pid that names nothing, a signal after the process is reaped).
 Every other module's inline tests run on both targets: `zig build test` runs the host's, and
@@ -297,8 +303,8 @@ selftest` passed and `edt.exe` printed its usage. `git_status` and `git_rev_pars
 git's "dubious ownership" refusal (git.exe distrusts a `\\wsl.localhost` owner; a `safe.directory` entry is the
 user's to add), which is the host's policy, not a platform-layer fault. `windows-check` goes red for a raw
 `std.posix.kill` reachable from `main`, while the host build still passes; a raw `std.os.linux.getpid()` does
-**not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target. The check catches
-`std.posix` and libc reach, not `std.os.linux` reach.
+**not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target. `windows-check`
+catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
 
 ### Paths: every path is absolute or relative to an explicit root
 
