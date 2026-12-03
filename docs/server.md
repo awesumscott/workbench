@@ -433,7 +433,9 @@ repository while the root check looked at another. Batch mode is appended to the
 run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
 substituted for it, and only when that program is `ssh`. Every git invocation is bounded at 60 s
 (`git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s at 900 s (below). A call
-that outlives its bound has its whole process group killed, so a hook git started ends with it. Output is read from porcelain and `-z` formats
+that outlives its bound has its whole process group killed, so a hook git started ends with it. The group is killed before the output
+is taken, and the pipe reads still pending are drained first: on Windows the kernel owns a read's buffer until it completes, and
+freeing it earlier made the bytes the dying git or hook wrote next a write after free. Output is read from porcelain and `-z` formats
 only.
 
 **A rev is never an option.** Every rev, range, `from`/`to`, `a`/`b` and remote is refused when empty or
