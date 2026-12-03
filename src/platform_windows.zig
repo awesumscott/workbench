@@ -1014,6 +1014,29 @@ pub fn translateWindowsPath(gpa: Allocator, io: Io, abs_path: []const u8) (Alloc
     return gpa.dupe(u8, abs_path);
 }
 
+extern "advapi32" fn OpenProcessToken(process: Handle, access: DWORD, token: *Handle) callconv(.winapi) BOOL;
+extern "userenv" fn CreateEnvironmentBlock(block: *?*anyopaque, token: ?Handle, inherit: BOOL) callconv(.winapi) BOOL;
+extern "userenv" fn DestroyEnvironmentBlock(block: *anyopaque) callconv(.winapi) BOOL;
+
+const TOKEN_QUERY: DWORD = 0x0008;
+const TOKEN_DUPLICATE: DWORD = 0x0002;
+
+/// Fills `map` with this user's DEFAULT environment block (`CreateEnvironmentBlock` for the process
+/// token, `bInherit` false): SystemRoot, windir, Path, TEMP, USERPROFILE, ... -- what a freshly
+/// logged-on user's program starts with, and what WSL interop supplies on a WSL host. NOT this
+/// process's own environment, which can carry a parent's tokens. Keys are matched case-insensitively
+/// by the map, so a caller's `put` afterwards overrides. A failure to read the block is an error:
+/// a child silently started without SystemRoot is the failure this exists to prevent.
+pub fn seedUserEnvironment(map: *std.process.Environ.Map) error{ OutOfMemory, UserEnvironmentUnavailable }!void {
+    var token: Handle = undefined;
+    if (OpenProcessToken(windows.GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token) == 0) return error.UserEnvironmentUnavailable;
+    defer _ = CloseHandle(token);
+    var block: ?*anyopaque = null;
+    if (CreateEnvironmentBlock(&block, token, 0) == 0 or block == null) return error.UserEnvironmentUnavailable;
+    defer _ = DestroyEnvironmentBlock(block.?);
+    try map.putWindowsBlock(.{ .ptr = @ptrCast(@alignCast(block.?)) });
+}
+
 /// A native Windows host passes the environment to its child directly; no variable carries it.
 pub fn crossingEnv(gpa: Allocator, keys: []const []const u8) !?[]u8 {
     _ = gpa;

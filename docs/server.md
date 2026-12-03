@@ -253,7 +253,7 @@ because one source file may belong to only one module.
 | Host status | `loadAverage`, `uptimeSeconds`, `memInfo`, `fsStats` | `/proc`, `statfs` | `GetTickCount64`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`; **no load average**, so `system_status.load` is null |
 | Waiting on a file | `Watcher` | inotify | `ReadDirectoryChangesW`, one overlapped request per watched directory (up to 32) completing into one manual-reset event that `Watcher.handle()` returns, so `waitHandles` waits on it as on the inotify fd. Like inotify it watches the file's parent directory and shares one watch per directory. `.appears` also wakes on a delete or rename-away (the filter cannot tell), and the directory is not watched recursively. Stopping, widening or tearing down a watch cancels its request and then polls its own `OVERLAPPED` until the kernel has completed it (`GetOverlappedResult` without wait answering other than `ERROR_IO_INCOMPLETE`), because the event the requests share can already be set by another watch and a waiting `GetOverlappedResult` would return with the cancel still pending. A directory that cannot be watched is refused (-1) and the condition polls: one that does not exist, past 32 directories, or on a filesystem with no change notification (a `\\wsl.localhost` share answers `ERROR_INVALID_FUNCTION`; the twin of the Linux `/mnt/` refusal) |
 | Reading a socket with a bound | `socketReadTimeout` | `poll`, `read` | `IOCTL_AFD_POLL` with the kernel's own timeout, then a stream `net_read`. std's `Socket.receiveTimeout` is a timed batch operation, and its Windows backend refuses a timed `net_receive` as `ConcurrencyUnavailable` (it never starts the read), so a bounded read through std never delivers; `SO_RCVTIMEO` is not involved, and `ws2_32` calls fail with `WSAENOTSOCK` because std's socket is a bare `\\Device\\Afd` endpoint |
-| This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock` | `getpid`, `/proc/self/exe`, `/proc/self/environ` | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW` |
+| This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock`, `seedUserEnvironment` | `getpid`, `/proc/self/exe`, `/proc/self/environ`; `seedUserEnvironment` does nothing (interop supplies the Windows default environment) | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW`; `seedUserEnvironment` is `CreateEnvironmentBlock` for the process token |
 | Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
 
 A platform that lacks a primitive says so by name or by an optional result in this interface, never by a silent
@@ -672,10 +672,19 @@ still_running_windows_pids: [pid], lossy}`; `lossy` covers `stdout` and `stderr`
 console program writes in its OEM or ANSI code page, not UTF-8. `env` is a list of `{key, value}`. An
 argument or `env` entry key outside the schema is refused, never ignored.
 
-- **The environment is exactly `env`.** The server composes `WSLENV` itself from `env`'s keys with the
+- **The environment is the user's default Windows environment, with exactly `env` layered on top.**
+  Nothing of the server's own environment crosses (it can carry a parent's tokens, and would be the hidden
+  preset "No environment presets" refuses). The base is what a freshly logged-on user's program starts
+  with (`SystemRoot`, `windir`, `Path`, `TEMP`, `USERPROFILE`, `ComSpec`, ...): on a WSL host interop
+  supplies it, natively `platform.seedUserEnvironment` reads it with `CreateEnvironmentBlock` for the
+  process token. A program with no `SystemRoot` is not a clean slate but a broken one (`ping` loses its host
+  name: Winsock needs it), so an empty block is never passed. `env` wins over a base variable of the same
+  name: natively case-insensitively, as Windows does; on a WSL host by interop's own rule, which merges a
+  `WSLENV` variable under the spelling given. The server composes `WSLENV` itself from `env`'s keys with the
   `/w` flag (the Linux-to-Windows direction; `/u` is the other way, the flag that silently dropped
   `ENIXNET_TFTP_NOOACK` in finding-20260726233657), and a caller-supplied `WSLENV` key is refused.
-  `env_passed` echoes what crossed.
+  `env_passed` echoes what the caller crossed, never the base. If the default block cannot be read, the call
+  is refused rather than started without it.
 - **Path translation is explicit, never inferred.** An `args` element or `env` value is either a string,
   passed verbatim, or `{path: "<absolute Linux path>"}`, translated to its Windows form by `wslpath -w` run
   by argv; `wslpath` is the authority because the automount root is host configuration. A string that

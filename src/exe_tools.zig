@@ -364,6 +364,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
         error.EnvKeyInvalid => return mcp.Outcome.err("an env key is empty or contains '=', ':', '/', or NUL"),
         error.EnvKeyDuplicate => return mcp.Outcome.err("two env entries name the same key"),
         error.PathTranslationFailed => return mcp.Outcome.err("wslpath -w failed to translate a `path` value"),
+        error.UserEnvironmentUnavailable => return mcp.Outcome.err("exe_run: the user's default Windows environment could not be read (CreateEnvironmentBlock failed)"),
         else => return mcp.Outcome.err("exe_run failed"),
     };
     defer gpa.free(result.stdout);
@@ -386,7 +387,7 @@ pub const tool_table = [_]mcp.Tool(void){
         void,
         ExeRunArgs,
         "exe_run",
-        "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The environment is exactly `env` ([{key, value}]). `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
+        "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The program starts from the user's default Windows environment with `env` ([{key, value}]) layered on top; the server's own environment never crosses. `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
         .{ .read_only = false, .destructive = false, .is_write = false },
         exeRunHandler,
     ),
