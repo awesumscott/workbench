@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
 /// report an enclosing repository's commit for a package unpacked inside one.
 fn headCommit(init: std.process.Init) ?[]const u8 {
     std.Io.Dir.cwd().access(init.io, ".git", .{}) catch return null;
-    const result = std.process.run(init.gpa, init.io, .{ .argv = &.{ "git", "rev-parse", "HEAD" } }) catch return null;
+    const result = std.process.run(init.arena.allocator(), init.io, .{ .argv = &.{ "git", "rev-parse", "HEAD" } }) catch return null;
     switch (result.term) {
         .exited => |code| if (code != 0) return null,
         else => return null,
