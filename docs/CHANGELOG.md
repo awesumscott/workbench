@@ -1,5 +1,43 @@
 # Changelog
 
+## 2026-12-03
+
+- **The Windows port is complete and proven on the owner's Windows host** (trk `01M8X1RY2`, `01M8X1S36`,
+  `01M8XD3A9`, `01M8XD3AB`; docs/server.md "Platforms").
+  - *Gaps closed.* A Job Object is a child's process group: kill, terminate and alive by group, reachable from
+    another process by its name, with the registry keyed by (pid, creation time). A ReadDirectoryChangesW
+    watcher replaces the fixed-interval poll. `process_list` reads argv and cwd from the target's PEB.
+    `platform.hardLink` (CreateHardLinkW) lets `install.promote` run. `process_kill` and `process_list` match
+    image names case-insensitively. `socketReadTimeout` polls AFD itself, because std's timed receive is
+    unsupported there.
+  - *Bugs the Windows run found.*
+    - A timed-out git, exe_run, `runBounded` or binutils child left overlapped reads pending into a buffer
+      that `toOwnedSlice` then freed (a write-after-free). `proc.settleReads` now ends the group and cancels
+      the reads first.
+    - The `runs` shim spun forever writing `exit.json` into a delete-pending run directory. std 0.17.1's
+      `createFileAtomic` retries `FileBusy` without bound; `writeJsonFileAtomic` now creates its own temp
+      file.
+    - git's group was formed after the hook had started, so the hook escaped it.
+  - *Found by a native Windows run* (Windows Zig building a C: clone; trk `01M8YMWRT`). The server panicked when
+    `HOME` was unset, which is normal on Windows: the home directory now comes from `platform.homeDir` (`HOME`,
+    then `USERPROFILE`), and with no absolute home the dependent tools refuse instead of asserting. A
+    Git-for-Windows CRLF checkout failed the edt doc-parity tests: a root `.gitattributes` keeps every file LF,
+    and the parser accepts CRLF. Native `exe_run` gave the program a literally empty environment, so even
+    `ping` misbehaved; it now starts from the user's default environment (`CreateEnvironmentBlock`), as WSL
+    interop already provides, with `env` on top. `still_running_windows_pids` lists the run's own Job Object
+    natively instead of every process sharing the image name. `env` keys differing only in case are refused
+    as duplicates.
+  - *Tests.* Every module's tests compile and run for `x86_64-windows-gnu`, and the separate `test-platform`
+    step is gone. A test that needs a POSIX-only thing skips behind a named `builtin.os.tag` check, and tests
+    that need a drive letter skip on a `\\wsl.localhost` checkout. The flaky `processKill` test's 1 s grace
+    is now 60 s (`01M8X3J6T`).
+  - *Check.* `zig build windows-check` stays green with a raw `std.os.linux` call, because those wrappers
+    compile for any x86_64 target (measured by sabotage). `zig build check` now runs `doclint linux-reach`,
+    which fails on `std.os.linux` outside `platform_linux.zig` and proc.zig's test section.
+  - *Verified.* `zig build test` passes on Linux, and `zig build test -Dtarget=x86_64-windows-gnu` passes
+    with 0 failures. A faithful drive-letter run of every module's Windows test binary also passed. Two Opus
+    batch reviews checked the branch, and their findings are fixed.
+
 ## 2026-12-02
 
 - **workbench builds with Zig 0.17.1** (trk arc `01M8X1S4V`; never 0.17.0, whose compiler-rt cannot build

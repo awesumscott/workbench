@@ -213,11 +213,35 @@ pub fn writeJsonFileAtomic(allocator: Allocator, io: Io, dir: Io.Dir, sub_path: 
     comptime assertTextFree(@TypeOf(value));
     const bytes = try std.json.Stringify.valueAlloc(allocator, value, .{});
     defer allocator.free(bytes);
-    var af = try dir.createFileAtomic(io, sub_path, .{ .replace = false });
-    defer af.deinit(io);
-    try af.file.writeStreamingAll(io, bytes);
-    try af.link(io);
+
+    // Not `Dir.createFileAtomic`: std's temp-name loop `continue`s on `error.FileBusy` forever. On
+    // Windows a directory that was deleted while this process holds it open answers every create in
+    // it with DELETE_PENDING, which std surfaces as `FileBusy` after its own bounded retries, so a
+    // shim whose run directory was removed under it spun there for ever (holding every handle it had
+    // inherited). Only a name collision is retried here, and only a few times.
+    var tmp_name: [16 + tmp_suffix.len]u8 = undefined;
+    var attempt: u8 = 0;
+    const file = while (true) : (attempt += 1) {
+        var random_integer: u64 = undefined;
+        io.random(@ptrCast(&random_integer));
+        _ = std.fmt.bufPrint(&tmp_name, "{x:0>16}{s}", .{ random_integer, tmp_suffix }) catch unreachable;
+        break dir.createFile(io, &tmp_name, .{ .exclusive = true }) catch |e| switch (e) {
+            error.PathAlreadyExists => if (attempt + 1 < max_tmp_attempts) continue else return e,
+            else => return e,
+        };
+    };
+    var published = false;
+    defer if (!published) dir.deleteFile(io, &tmp_name) catch {};
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+    }
+    try dir.renamePreserve(&tmp_name, dir, sub_path, io);
+    published = true;
 }
+
+const tmp_suffix = ".tmp";
+const max_tmp_attempts = 8;
 
 /// The key beside a string field that says how its bytes are carried: `"<field>_encoding"`, present
 /// only when that field needed base64.

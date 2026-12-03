@@ -32,7 +32,6 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux; // the host tests of the Linux implementation only
 const builtin = @import("builtin");
 const platform = @import("platform");
 
@@ -371,7 +370,8 @@ pub const KillByNameResult = struct {
     outcome: KillByNameOutcome,
 };
 
-/// Finds every live process whose name (`ProcessInfo.name()`) equals `name` EXACTLY, checks that
+/// Finds every live process whose name (`ProcessInfo.name()`) equals `name` (`platform.processNameEql`:
+/// byte-for-byte on Linux, ASCII-case-insensitive on Windows, where image names are), checks that
 /// there are exactly `count` of them (a mismatch signals none and returns what it found), then --
 /// per finding 11/12 and A19 -- opens and checks a pidfd for EVERY match (`openCheckedPidfd`)
 /// before signalling any of them (atomic all-or-nothing), and signals through `pidfd_send_signal`
@@ -386,7 +386,7 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
     const procs = try listProcesses(gpa, io);
     defer freeProcesses(gpa, procs);
     for (procs) |p| {
-        if (std.mem.eql(u8, p.name(), name)) try matched.append(gpa, p.pid);
+        if (platform.processNameEql(p.name(), name)) try matched.append(gpa, p.pid);
     }
 
     if (matched.items.len != count) {
@@ -586,6 +586,9 @@ pub const WindowsRunResult = struct {
     /// The env var NAMES that crossed into the child (never values) -- `run.json`'s own choice,
     /// mirrored here for the same reason (`runs_record.RunRecord.env_names`'s doc comment).
     env_passed: [][]const u8,
+    /// The group the child led (`platform.childPid`), for `platform.groupMembers` after a timeout or
+    /// cancel.
+    group_leader: platform.Pid = 0,
 };
 
 /// The refusals `runWindowsExe` itself names (its full return type also carries whatever
@@ -604,10 +607,12 @@ pub const WindowsRunRefusal = error{
     /// An `env` key is empty, or contains `=`, `:`, `/` or a NUL byte (review finding 9: any of
     /// these corrupts the Linux `KEY=VALUE` line, the composed `WSLENV` key list, or both).
     EnvKeyInvalid,
-    /// Two `env` entries name the same key (review finding 9: the second silently wins in the
+    /// Two `env` entries name the same key, compared ASCII-case-insensitively (review finding 9: the second silently wins in the
     /// built map while `WSLENV` and `env_passed` would still list the key twice).
     EnvKeyDuplicate,
     PathTranslationFailed,
+    /// Native Windows: the user's default environment block could not be read.
+    UserEnvironmentUnavailable,
 };
 
 /// Resolves `path` (already checked absolute by the caller) to its real, symlink-free form, as a
@@ -648,6 +653,25 @@ fn isAllowlisted(real_exe: []const u8, allowlist: []const []const u8) bool {
     return false;
 }
 
+/// How `settleReads` ends the group: `.terminate` is `platform.terminateGroup` (SIGTERM on Linux, so a
+/// git can release its locks), `.kill` is `platform.killGroup`.
+pub const GroupEnd = enum { terminate, kill };
+
+/// Ends the pipe reads of an early-stopped child (timeout, cancel, byte limit) before the output is
+/// taken. On Windows a read left pending on a pipe is the kernel's, aimed at the reader's buffer;
+/// `MultiReader.toOwnedSlice` reallocates (frees) that buffer, so bytes the child or a descendant writes
+/// next land in freed memory. The group `pgid` leads dies FIRST, which closes the pipe ends and
+/// completes the reads (cancelling alone waited out a descendant's whole life), then the batch is
+/// cancelled. `pgid` is `platform.childPid` taken right after the spawn (on Windows that call forms the
+/// group). A no-op on a read that is not pending, so every path may call it.
+pub fn settleReads(io: Io, mr: *Io.File.MultiReader, pgid: platform.Pid, end: GroupEnd) void {
+    switch (end) {
+        .terminate => platform.terminateGroup(pgid),
+        .kill => platform.killGroup(pgid),
+    }
+    mr.batch.cancel(io);
+}
+
 /// Runs a Windows PE directly (WSL's own interop, never a shell): refuses a relative `exe`, anything
 /// without an `MZ` header, and anything whose REAL resolved path is not on `opts.allowlist`, composes
 /// `WSLENV` itself from `env`'s keys (a caller-supplied `WSLENV` entry, or an invalid/duplicate key,
@@ -681,7 +705,9 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         if (!validEnvKey(e.key)) return error.EnvKeyInvalid;
     }
     for (opts.env, 0..) |e, i| {
-        for (opts.env[0..i]) |prior| if (std.mem.eql(u8, prior.key, e.key)) return error.EnvKeyDuplicate;
+        // Case-insensitive on both hosts: natively Windows folds case (the child would see only the
+        // later one), and interop merges by its own rule, so neither spelling pair can mean two variables.
+        for (opts.env[0..i]) |prior| if (std.ascii.eqlIgnoreCase(prior.key, e.key)) return error.EnvKeyDuplicate;
     }
 
     var owned: std.ArrayList([]u8) = .empty;
@@ -712,10 +738,15 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
     // same WSL interop path: an EXPLICIT, EMPTY `environ_map` still launches the child successfully
     // ("newnuc\scott", matching every other variant tried) -- WSL interop needs no `WSL_INTEROP`,
     // `PATH`, or any other var present in the child's own environment to work, so "the environment
-    // is exactly `env`" needs no extra plumbing added on top: an empty `env` now means a genuinely
-    // empty child environment, not a full inherited one.
+    // is exactly `env`" needs no extra plumbing added on top: an empty `env` now means an empty
+    // CALLER contribution, not a full inherited one. (The child still starts from the user's default
+    // Windows environment -- see `seedUserEnvironment` below.)
     var env_map: std.process.Environ.Map = .init(gpa);
     defer env_map.deinit();
+    // The user's default Windows environment is the base on both hosts (WSL interop supplies it
+    // there, `CreateEnvironmentBlock` here); the server's own environment is never inherited, and
+    // the caller's `env` keys are layered on top, winning on a case-insensitive key match.
+    try platform.seedUserEnvironment(&env_map);
     for (opts.env) |e| {
         const val = if (e.is_path) blk: {
             const w = try translateWindowsPath(gpa, io, e.value);
@@ -740,8 +771,14 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
+        // Linux: the child leads its own group, so the group kill below reaches a descendant that
+        // holds the pipes and can never name a stranger's group. Windows: null (the Job Object is
+        // formed by `childPid`).
+        .pgid = platform.own_group,
     });
     defer child.kill(io); // safe as a bare defer in every path below: a no-op once already reaped
+    // Right after the spawn (on Windows this forms the group a descendant is killed through).
+    const pgid = platform.childPid(child.id.?);
 
     var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
@@ -805,6 +842,21 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         };
     }
 
+    // An early stop (timeout, cancel, byte limit) ends the child's whole group BEFORE `mr.deinit`
+    // runs. On Windows `Batch.cancel` (Threaded.zig `batchCancel`) first sleeps alertably until SOME
+    // APC arrives, and only then cancels the pending pipe reads; a read that is pending on a child
+    // still running completes only when the child writes or exits, so a quiet pipe (ping's stderr)
+    // held a cancelled call for the child's whole life (29 s against a 30-ping run). Killing the group
+    // (the leader alone when none could be formed) closes the pipe ends, which completes every
+    // pending read at once, and a descendant's too: and the reads are cancelled before `toOwnedSlice`
+    // frees the buffers they aim at (`settleReads`). The leader is still unreaped here, so on Linux
+    // `kill(-pgid)` names its group and no other; the `child.kill` after it only reaps. A no-op once
+    // reaped, so the deferred `child.kill` above stays the cleanup for every other path.
+    if (timed_out or truncated or cancelled) {
+        settleReads(io, &mr, pgid, .kill);
+        child.kill(io);
+    }
+
     // Review finding 8 (RISK): the OLD shape returned `stdout: &.{}, stderr: &.{}` on timeout (and
     // discarded everything on a byte-limit overflow via `error.StreamTooLong`) -- whatever was
     // already read is real data the caller asked for and is never thrown away here, in ANY of
@@ -852,12 +904,14 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .cancelled = cancelled,
         .truncated = truncated,
         .env_passed = try env_names.toOwnedSlice(gpa),
+        .group_leader = pgid,
     };
 }
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 /// Copies the real `sleep` binary into `tmp` under a per-call unique basename
 /// (`wbtest-sleep-<hex>`) and returns its absolute path (caller-owned). Used instead of spawning
@@ -867,9 +921,9 @@ const testing = std.testing;
 /// between `killByName`'s own two internal reads a moment apart) -- a name nothing else on the
 /// host can possibly share removes the race (and the test-skips-when-busy escape hatch) entirely.
 fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    const bytes = (try readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20)) orelse return error.SleepBinaryNotFound;
+    const bytes = (try readWholeFile(gpa, io, ts.sleep_exe_path, 8 << 20)) orelse return error.SleepBinaryNotFound;
     defer gpa.free(bytes);
-    const name = try gpa.print("wbtest-sleep-{d}-{d}", .{ selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    const name = try gpa.print("wbtest-sleep-{d}-{d}{s}", .{ selfPid(), Io.Timestamp.now(io, .awake).nanoseconds, ts.exe_suffix });
     defer gpa.free(name);
     var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
     defer f.close(io);
@@ -899,12 +953,12 @@ test "killByName: a name matching a different count than asserted signals nothin
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = child.kill(io);
 
     // "sleep" matches at least our own child; asserting a deliberately wrong count (0) must
     // signal nothing and report what it actually found.
-    const res = try killByName(gpa, io, "sleep", 0, .term, .none, null);
+    const res = try killByName(gpa, io, ts.sleep_name, 0, .term, .none, null);
     defer gpa.free(res.matched);
     try testing.expect(res.outcome == .count_mismatch);
     try testing.expect(res.matched.len >= 1);
@@ -912,6 +966,24 @@ test "killByName: a name matching a different count than asserted signals nothin
     // The child is still alive: a short non-blocking-shaped wait times out rather than reporting exit.
     const w = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
     try testing.expect(w == .timed_out);
+}
+
+test "killByName: a name in another case matches on Windows (image names are case-insensitive) and not on Linux" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
+    defer _ = child.kill(io);
+    const pid = platform.childPid(child.id.?);
+
+    // An asserted count no host has signals nothing and reports what matched, so the match rule is observable alone.
+    const other_case = try gpa.dupe(u8, ts.sleep_name);
+    defer gpa.free(other_case);
+    for (other_case) |*c| c.* = if (ts.is_windows) std.ascii.toLower(c.*) else std.ascii.toUpper(c.*);
+    const res = try killByName(gpa, io, other_case, 1 << 20, .term, .none, null);
+    defer gpa.free(res.matched);
+    try testing.expect(res.outcome == .count_mismatch);
+    const found = std.mem.indexOfScalar(Pid, res.matched, pid) != null;
+    try testing.expectEqual(ts.is_windows, found);
 }
 
 test "killByName: an exact count signals through pidfd_send_signal and reports exited/still_running" {
@@ -928,8 +1000,9 @@ test "killByName: an exact count signals through pidfd_send_signal and reports e
     defer gpa.free(unique_path);
     const unique_name = Io.Dir.path.basename(unique_path);
 
-    var child = try spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
-    const pid = child.id.?;
+    var argv_buf: [4][]const u8 = undefined;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgvExe(&argv_buf, unique_path, 5) });
+    const pid = platform.childPid(child.id.?);
 
     const res = try killByName(gpa, io, unique_name, 1, .kill, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, null);
     defer gpa.free(res.matched);
@@ -951,6 +1024,9 @@ test "killByName: an exact count signals through pidfd_send_signal and reports e
 }
 
 test "killByName: a match that fails openCheckedPidfd (pid 1) refuses atomically, signalling nothing" {
+    // POSIX-only: needs pid 1 (init), which always exists and is always refused; a Windows host
+    // has no pid 1 (System is pid 4).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -986,8 +1062,8 @@ test "killByName: an exactly-asserted count signals the match, and waitDeadline 
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
-    const pid = child.id.?;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
+    const pid = platform.childPid(child.id.?);
 
     // Isolate this test's assertion from any OTHER "sleep" process that might be running on the
     // host by first proving our own pid is among the matches, then asserting that exact subset
@@ -1017,7 +1093,7 @@ test "killByName: an exactly-asserted count signals the match, and waitDeadline 
 test "waitDeadline: an unbounded wait observes a fast exit" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{"true"} });
+    var child = try spawn(io, gpa, .{ .argv = ts.true_argv });
     const w = try waitDeadline(&child, io, .none);
     try testing.expect(w == .term);
 }
@@ -1025,7 +1101,7 @@ test "waitDeadline: an unbounded wait observes a fast exit" {
 test "waitDeadline: a bound shorter than the child's lifetime times out without killing it" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     const w = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
     try testing.expect(w == .timed_out);
     child.kill(io); // clean up: waitDeadline's contract never kills on our behalf
@@ -1041,7 +1117,7 @@ test "waitDeadline: TWO timeouts on the same child leave it waitable and killabl
     // rebuild above: two back-to-back short timeouts, then a real kill-and-reap.
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
 
     const w1 = try waitDeadline(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
     try testing.expect(w1 == .timed_out);
@@ -1051,7 +1127,7 @@ test "waitDeadline: TWO timeouts on the same child leave it waitable and killabl
     try testing.expect(w2 == .timed_out);
     try testing.expect(child.id != null); // and would have PANICKED getting here, pre-fix
 
-    killPid(child.id.?, .kill) catch {};
+    killPid(platform.childPid(child.id.?), .kill) catch {};
     const w3 = try waitDeadline(&child, io, .none);
     switch (w3) {
         .term => |t| switch (t) {
@@ -1072,9 +1148,9 @@ test "ProcessInfo.name(): a WSL interop process's real name is basename(argv[1])
     // Fabricated, not a live process -- name() is a pure function of already-populated fields, and
     // this shape was MEASURED live 2026-09-15 against a real `PING.EXE` interop process: readlink
     // /proc/<pid>/exe -> "/init" (the binfmt_misc interpreter for an MZ header), cmdline ->
-    // ["/init", "/mnt/c/Windows/System32/PING.EXE", "/mnt/c/Windows/System32/PING.EXE", "-n", "8",
+    // ["/init", ts.system32("PING.EXE"), ts.system32("PING.EXE"), "-n", "8",
     // "127.0.0.1"].
-    const argv = [_][]const u8{ "/init", "/mnt/c/Windows/System32/PING.EXE", "/mnt/c/Windows/System32/PING.EXE", "-n", "8", "127.0.0.1" };
+    const argv = [_][]const u8{ "/init", ts.system32("PING.EXE"), ts.system32("PING.EXE"), "-n", "8", "127.0.0.1" };
     const p = ProcessInfo{
         .pid = 1234,
         .ppid = 1,
@@ -1143,8 +1219,8 @@ test "killPidChecked: refuses pid 1 and a start_time mismatch; a correct call si
 
     try testing.expectError(error.RefusedPidRange, killPidChecked(gpa, io, 1, .term, null, .none, null));
 
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
-    const pid = child.id.?;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
+    const pid = platform.childPid(child.id.?);
     const real_start = (try startTime(gpa, io, pid)).?;
 
     try testing.expectError(error.RefusedStartTimeMismatch, killPidChecked(gpa, io, pid, .term, real_start + 999999, .none, null));
@@ -1157,12 +1233,16 @@ test "killPidChecked: refuses pid 1 and a start_time mismatch; a correct call si
 }
 
 test "killPidChecked: a process that has already exited (an unreaped zombie) is refused as gone, never reported signalled (A19)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
+    // POSIX-only: needs an unreaped zombie (Windows has none: a process is gone the moment it
+    // exits) and a pidfd.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var child = try spawn(io, gpa, .{ .argv = &.{"true"} });
+    var child = try spawn(io, gpa, .{ .argv = ts.true_argv });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
     // Not reaped: /proc/<pid> still answers (uid, ppid, start_time all readable) while the process
     // is dead -- the state in which its identity reads can no longer be trusted to name it once it
     // is reaped. The pidfd opened before the reads is readable, so the check must refuse.
@@ -1175,17 +1255,20 @@ test "killPidChecked: a process that has already exited (an unreaped zombie) is 
 }
 
 test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped process) and null for a delivered one (A19)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
+    // POSIX-only: needs pidfd_send_signal's ESRCH on a reaped task and a raw pidfd.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var live = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var live = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = live.kill(io);
-    const live_fd = try openPidfd(live.id.?);
+    const live_fd = try openPidfd(platform.childPid(live.id.?));
     defer _ = linux.close(live_fd);
     try testing.expect(sendSignal(live_fd, .kill) == null);
 
-    var gone = try spawn(io, gpa, .{ .argv = &.{"true"} });
-    const gone_fd = try openPidfd(gone.id.?);
+    var gone = try spawn(io, gpa, .{ .argv = ts.true_argv });
+    const gone_fd = try openPidfd(platform.childPid(gone.id.?));
     defer _ = linux.close(gone_fd);
     _ = try gone.wait(io); // reaped: the pidfd now names no task at all
     try testing.expectEqual(std.posix.E.SRCH, sendSignal(gone_fd, .term).?);
@@ -1198,6 +1281,7 @@ test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped proc
 /// (measured 2026-09-15, Enix 01M2K803M: 23 of 400 runs under a parallel `zig build test`, every one
 /// reaped as CLD_KILLED by signal 15). Once stopped, a SIGTERM stays pending until SIGCONT.
 fn waitUntilStopped(pid: Pid) !void {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
     while (true) {
         var info = std.mem.zeroes(linux.siginfo_t);
         const rc = linux.waitid(.PID, pid, &info, linux.W.STOPPED | linux.W.NOWAIT, null);
@@ -1227,12 +1311,15 @@ const CountingCancel = struct {
 };
 
 test "killPidChecked: a cancellation ends the grace wait promptly, with the process reported still running (A10)" {
+    // POSIX-only: needs SIGSTOP, a stopped process that can never exit inside the grace;
+    // Windows has no stop signal.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
     // A stopped process holds a delivered SIGTERM pending until SIGCONT, so it outlives any grace
     // -- but only once the stop has TAKEN EFFECT, which `waitUntilStopped` proves. `child.kill`
     // sends SIGTERM and waits, which a stopped child would never answer: SIGKILL it first (declared
@@ -1255,9 +1342,9 @@ test "killPidChecked: a cancellation ends the grace wait promptly, with the proc
 
     // Paired positive: without a request the same grace observes a real exit.
     var never: CountingCancel = .{ .request_from = 0 };
-    var other = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    var other = try spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
     defer _ = other.kill(io);
-    const ok = try killPidChecked(gpa, io, other.id.?, .kill, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, never.check());
+    const ok = try killPidChecked(gpa, io, platform.childPid(other.id.?), .kill, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, never.check());
     try testing.expect(ok.exited);
     try testing.expect(!ok.cancelled);
 }
@@ -1266,7 +1353,7 @@ test "waitDeadlineCancelable: bounded and cancelable even for a child that never
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
     defer _ = child.kill(io);
     const start = Io.Timestamp.now(io, .awake);
     const w = try waitDeadlineCancelable(&child, io, .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } }, null);
@@ -1284,7 +1371,7 @@ test "waitDeadlineCancelable: bounded and cancelable even for a child that never
     const c = try waitDeadlineCancelable(&child, io, .none, check);
     try testing.expect(c == .cancelled);
 
-    var quick = try spawn(io, gpa, .{ .argv = &.{"true"} });
+    var quick = try spawn(io, gpa, .{ .argv = ts.true_argv });
     const q = try waitDeadlineCancelable(&quick, io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }, check);
     // A child already dead is reaped and reported even with a request pending.
     try testing.expect(q == .term);
@@ -1297,6 +1384,10 @@ fn eintrHandler(_: std.posix.SIG) callconv(.c) void {
 }
 
 test "pollDeadline: an EINTR re-polls with the REMAINING time, never restarting the full timeout" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
+    // POSIX-only: needs poll(2) interrupted by a signal (EINTR) and a pipe fd; the Windows wait
+    // is WaitForMultipleObjects.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
 
     var act: linux.Sigaction = .{ .handler = .{ .handler = eintrHandler }, .mask = linux.sigemptyset(), .flags = 0 };
@@ -1365,6 +1456,23 @@ test "readWholeFileBounded: content beyond the bound is reported truncated; cont
 }
 
 test "listProcesses: a command line longer than max_cmdline_bytes is flagged argv_truncated; an ordinary one is not" {
+    // The long arm is POSIX-only: it needs a command line past 128 KiB per argument, which
+    // CreateProcess cannot create (32,767 characters in all, far under `max_cmdline_bytes`), so on
+    // Windows only the ordinary command line is checked: read from the PEB, not truncated.
+    if (ts.is_windows) {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        var short = try spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
+        defer _ = short.kill(io);
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        for (procs) |p| if (p.pid == platform.childPid(short.id.?)) {
+            try testing.expect(p.argv.len == 4);
+            try testing.expect(!p.argv_truncated);
+            return;
+        };
+        return error.TestUnexpectedResult;
+    }
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1379,17 +1487,17 @@ test "listProcesses: a command line longer than max_cmdline_bytes is flagged arg
     for (argv[2..]) |*a| a.* = zeros;
     var long = try spawn(io, gpa, .{ .argv = &argv });
     defer _ = long.kill(io);
-    var short = try spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    var short = try spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
     defer _ = short.kill(io);
 
     const procs = try listProcesses(gpa, io);
     defer freeProcesses(gpa, procs);
     var seen: u8 = 0;
     for (procs) |p| {
-        if (p.pid == long.id.?) {
+        if (p.pid == platform.childPid(long.id.?)) {
             try testing.expect(p.argv_truncated);
             seen += 1;
-        } else if (p.pid == short.id.?) {
+        } else if (p.pid == platform.childPid(short.id.?)) {
             try testing.expect(!p.argv_truncated);
             seen += 1;
         }
@@ -1398,6 +1506,8 @@ test "listProcesses: a command line longer than max_cmdline_bytes is flagged arg
 }
 
 test "parseIdentity: a status missing or mangling PPid/Uid is null, never uid 0 / ppid 0" {
+    // POSIX-only: parses the Linux /proc/<pid>/status text.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     try testing.expect(parseIdentity("Name:\tx\nPPid:\t42\n") == null);
     try testing.expect(parseIdentity("Name:\tx\nUid:\t1000\t1000\t1000\t1000\n") == null);
     try testing.expect(parseIdentity("PPid:\tbogus\nUid:\t1000\n") == null);
@@ -1410,9 +1520,9 @@ test "parseIdentity: a status missing or mangling PPid/Uid is null, never uid 0 
 test "listProcesses finds our own spawned child by exact exe basename" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "1" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(1) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const procs = try listProcesses(gpa, io);
     defer freeProcesses(gpa, procs);
@@ -1422,12 +1532,24 @@ test "listProcesses finds our own spawned child by exact exe basename" {
     };
     try testing.expect(found != null);
     const f = found.?;
+    if (ts.is_windows) {
+        // Image names are case-insensitive; `argv` is the command line the spawn wrote, read back from
+        // the child's PEB and split (`ping -n 2 127.0.0.1`).
+        try testing.expect(std.ascii.eqlIgnoreCase(f.name(), ts.sleep_name));
+        try testing.expectEqual(@as(usize, 4), f.argv.len);
+        try testing.expect(std.ascii.eqlIgnoreCase(f.argv[0], "ping"));
+        try testing.expectEqualStrings("-n", f.argv[1]);
+        try testing.expectEqualStrings("127.0.0.1", f.argv[3]);
+        return;
+    }
     try testing.expect(f.argv.len >= 1);
     try testing.expectEqualStrings("sleep", Io.Dir.path.basename(f.argv[0]));
     if (f.exe) |e| try testing.expectEqualStrings("sleep", Io.Dir.path.basename(e));
 }
 
 test "readProcFileBounded: a pid that vanishes mid-READ is ProcessGone, never std's unexpected-errno diagnostic" {
+    // POSIX-only: reads /proc/<pid>/* with an injected read fault.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The failure this names cannot be raced into existence on demand: it needs the process to die
     // between the `open` and the `read` of an already-open `/proc/<pid>/...` file, which is why the
     // errno is injected. It flows through `readChunkRaw`'s real classification switch, so this
@@ -1460,11 +1582,14 @@ test "readProcFileBounded: a pid that vanishes mid-READ is ProcessGone, never st
 }
 
 test "listProcesses: a pid that vanishes mid-walk is omitted, at either read, and every live pid is still reported in full" {
+    // POSIX-only: walks /proc with an injected read fault; the Windows table is one Toolhelp
+    // snapshot.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const contains = struct {
         fn f(procs: []const ProcessInfo, want: Pid) bool {
@@ -1514,6 +1639,8 @@ test "listProcesses: a pid that vanishes mid-walk is omitted, at either read, an
 }
 
 test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid is ProcessGone -- the same call, the same pid, the same leaf, two classes (Enix 01M2KRTY7)" {
+    // POSIX-only: reads /proc/<pid>/* with an injected read fault.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The discriminating pair, at the site where the classes are decided. Before the fix an
     // allocation failure inside the read came out as `error.ReadFailed`, which `listProcesses` skips
     // exactly as it skips a vanished pid -- so "the pid is gone" and "this machine is out of memory"
@@ -1521,9 +1648,9 @@ test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid i
     // fault is armed.
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     // Paired positive: unharmed, the read returns this pid's real `status` in full.
     {
@@ -1556,15 +1683,18 @@ test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid i
 }
 
 test "listProcesses: an allocation failure inside a per-pid read propagates, where a vanished pid is skipped (Enix 01M2KRTY7)" {
+    // POSIX-only: walks /proc with an injected read fault; the Windows table is one Toolhelp
+    // snapshot.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The consequence of the class split above, at the level that matters: `process_kill`'s `count`
     // is an ASSERTION evaluated against this table (docs/server.md), so a table shortened by memory
     // pressure makes that assertion compare against an under-count -- a kill refused, or aimed, on
     // the strength of processes that were never absent.
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const contains = struct {
         fn f(procs: []const ProcessInfo, want: Pid) bool {
@@ -1615,15 +1745,68 @@ test "listProcesses: an allocation failure inside a per-pid read propagates, whe
     }
 }
 
+test "readPebStrings (Windows): an allocation failure at any point of the PEB read is OutOfMemory and leaks nothing" {
+    // POSIX-only counterpart: the `/proc` walk above.
+    if (!ts.is_windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(10) });
+    defer _ = child.kill(io);
+
+    // Paired positive: healthy, the child's argv came out of the PEB (so the path under test ran).
+    {
+        const procs = try listProcesses(gpa, io);
+        defer freeProcesses(gpa, procs);
+        var found = false;
+        for (procs) |p| if (p.pid == platform.childPid(child.id.?)) {
+            try testing.expectEqual(@as(usize, 4), p.argv.len);
+            found = true;
+        };
+        try testing.expect(found);
+    }
+
+    // The table walk allocates for hundreds of processes before (and between) the PEB reads, so a
+    // fail-index sweep of `listProcesses` never reaches them for a child of ours. Sweep the reader
+    // itself on our own child, whose PEB is readable: every index below the allocations it makes must
+    // surface as `OutOfMemory` (`testing.allocator` proves nothing leaked on the way out), until one
+    // index lets it succeed.
+    const pid = platform.childPid(child.id.?);
+    var induced: usize = 0;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = i });
+        if (platform.impl.readPebStrings(failing.allocator(), pid)) |peb| {
+            defer {
+                for (peb.argv) |a| failing.allocator().free(a);
+                failing.allocator().free(peb.argv);
+                if (peb.cwd) |c| failing.allocator().free(c);
+            }
+            try testing.expect(!failing.has_induced_failure);
+            try testing.expectEqual(@as(usize, 4), peb.argv.len); // the read really ran to the end
+            try testing.expect(peb.cwd != null);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(failing.has_induced_failure);
+            induced += 1;
+        }
+        try testing.expect(i < 64); // far more than the reader allocates: it is not terminating
+    }
+    try testing.expect(induced >= 3); // cwd string, command-line string, argv pieces at least
+}
+
 test "identity/statFields/openCheckedPidfd: an allocator failure is an error, never the null that reads as 'no such process' (Enix 01M2KRTY7)" {
+    const linux = std.os.linux; // `doclint linux-reach` allows this in the test section only
+    // POSIX-only: asserts on the Linux /proc reads and a raw pidfd.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The `?`-returning readers are where the ripple lands, and they had the same defect in a form
     // that is worse than a short table: `openCheckedPidfd` turned a null into `RefusedNoSuchProcess`,
     // so an OOM refused a kill by CLAIMING the target did not exist.
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     // Paired positive: healthy, all three describe the live child.
     try testing.expect((try identity(gpa, io, pid)) != null);
@@ -1650,9 +1833,9 @@ test "identity/statFields/openCheckedPidfd: an allocator failure is an error, ne
 test "listProcesses reports a live start_time/rss/state for our own spawned child" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "1" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(1) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const procs = try listProcesses(gpa, io);
     defer freeProcesses(gpa, procs);
@@ -1708,8 +1891,8 @@ test "listProcesses: an allocation failure mid-entry frees that pid's own comm/e
 test "statFields/startTime: a value for a live process, null once it is gone" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
-    const pid = child.id.?;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
+    const pid = platform.childPid(child.id.?);
 
     try testing.expect((try startTime(gpa, io, pid)) != null);
     const st = (try statFields(gpa, io, pid)).?;
@@ -1723,9 +1906,9 @@ test "statFields/startTime: a value for a live process, null once it is gone" {
 test "identity: matches listProcesses' own uid/ppid for our spawned child" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "1" } });
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(1) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const id = (try identity(gpa, io, pid)).?;
     try testing.expectEqual(selfPid(), id.ppid); // we are the direct parent
@@ -1745,7 +1928,8 @@ test "selfAndAncestors starts with our own pid and walks up to pid 1" {
     defer gpa.free(chain);
     try testing.expect(chain.len >= 1);
     try testing.expectEqual(selfPid(), chain[0]);
-    try testing.expectEqual(@as(Pid, 1), chain[chain.len - 1]);
+    // Linux chains end at init; a Windows chain ends at whichever ancestor has no live parent.
+    if (!ts.is_windows) try testing.expectEqual(@as(Pid, 1), chain[chain.len - 1]);
 }
 
 test "waitPidExit: a pid that never existed is no_such_process, not an instant success" {
@@ -1757,8 +1941,8 @@ test "waitPidExit: a pid that never existed is no_such_process, not an instant s
 test "waitPidExit: exited when the process exits before the deadline" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "0.1" } });
-    const pid = child.id.?;
+    var child = try spawn(io, gpa, .{ .argv = ts.brief_argv });
+    const pid = platform.childPid(child.id.?);
     const outcome = try waitPidExit(io, pid, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expectEqual(PidWaitOutcome.exited, outcome);
     _ = try waitDeadline(&child, io, .none); // reap
@@ -1767,8 +1951,8 @@ test "waitPidExit: exited when the process exits before the deadline" {
 test "waitPidExit: timed_out (data, not an error) when the process outlives the bound" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
-    const pid = child.id.?;
+    var child = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
+    const pid = platform.childPid(child.id.?);
     const outcome = try waitPidExit(io, pid, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } });
     try testing.expectEqual(PidWaitOutcome.timed_out, outcome);
     _ = child.kill(io); // kill() itself reaps -- a further waitDeadline would assert on child.id
@@ -1783,8 +1967,12 @@ test "spawn: explicit env replaces rather than layers, and cwd is honored" {
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
 
+    try ts.skipIfUnc(io, tmp.dir); // cmd.exe falls back to C:\Windows when its cwd is a UNC path
     var child = try spawn(io, gpa, .{
-        .argv = &.{ "sh", "-c", "echo \"$ONLY_VAR\" > out.txt; pwd >> out.txt" },
+        .argv = if (ts.is_windows)
+            &.{ "cmd", "/c", "echo %ONLY_VAR%> out.txt & cd >> out.txt" }
+        else
+            &.{ "sh", "-c", "echo \"$ONLY_VAR\" > out.txt; pwd >> out.txt" },
         .cwd = dir_path,
         .env = &.{"ONLY_VAR=hello"},
         .stdout = .ignore,
@@ -1824,6 +2012,7 @@ test "composeWslenv builds the /w-flagged colon-joined key list" {
 }
 
 fn wslpathAvailable(io: Io) bool {
+    if (ts.is_windows) return false; // `wslpath` is WSL's own tool; a Windows host's path is already its own
     Io.Dir.accessAbsolute(io, "/usr/bin/wslpath", .{}) catch return false;
     return true;
 }
@@ -1856,7 +2045,7 @@ test "translateWindowsPath: a wslpath failure frees run.stdout exactly once (rev
 }
 
 fn realWindowsExe(io: Io) ?[]const u8 {
-    const p = "/mnt/c/Windows/System32/whoami.exe";
+    const p = ts.system32("whoami.exe");
     Io.Dir.accessAbsolute(io, p, .{}) catch return null;
     return p;
 }
@@ -1922,6 +2111,13 @@ test "runWindowsExe refuses two env entries naming the same key (review finding 
         .{ .key = "FOO", .value = "2" },
     } });
     try testing.expectError(error.EnvKeyDuplicate, res);
+
+    // The same key in another case is the same variable to Windows, so it is a duplicate too.
+    const cased = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{
+        .{ .key = "TMP", .value = "a" },
+        .{ .key = "tmp", .value = "b" },
+    } });
+    try testing.expectError(error.EnvKeyDuplicate, cased);
 }
 
 test "runWindowsExe refuses a relative exe outright (review finding 10's floor)" {
@@ -1955,7 +2151,7 @@ test "runWindowsExe checks the allowlist against a symlink's REAL target, never 
     defer gpa.free(real_cmd);
     const link_path = try Io.Dir.path.join(gpa, &.{ dir_path, "tool.exe" });
     defer gpa.free(link_path);
-    try Io.Dir.symLinkAbsolute(io, real_cmd, link_path, .{});
+    try ts.symLinkAbsolute(io, real_cmd, link_path, .{});
 
     // Negative: the symlink's OWN path is what a caller-supplied allowlist entry naming it (rather
     // than its real target) would be -- proving the check follows the symlink rather than accepting
@@ -1965,7 +2161,7 @@ test "runWindowsExe checks the allowlist against a symlink's REAL target, never 
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
     const link2 = try Io.Dir.path.join(gpa, &.{ dir_path, "whoami-link.exe" });
     defer gpa.free(link2);
-    try Io.Dir.symLinkAbsolute(io, exe, link2, .{});
+    try ts.symLinkAbsolute(io, exe, link2, .{});
     const real_exe = try realPathAlloc(gpa, io, exe);
     defer gpa.free(real_exe);
     const res = try runWindowsExe(gpa, io, .{ .exe = link2, .allowlist = &.{real_exe}, .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } } });
@@ -1990,19 +2186,19 @@ test "runWindowsExe checks the allowlist against a symlink's REAL target, never 
 // with, because nothing is admitted without being named first.
 
 fn realForfilesExe(io: Io) ?[]const u8 {
-    const p = "/mnt/c/Windows/System32/forfiles.exe";
+    const p = ts.system32("forfiles.exe");
     Io.Dir.accessAbsolute(io, p, .{}) catch return null;
     return p;
 }
 
 fn realMshtaExe(io: Io) ?[]const u8 {
-    const p = "/mnt/c/Windows/System32/mshta.exe";
+    const p = ts.system32("mshta.exe");
     Io.Dir.accessAbsolute(io, p, .{}) catch return null;
     return p;
 }
 
 fn realGitBashShExe(io: Io) ?[]const u8 {
-    const p = "/mnt/c/Program Files/Git/bin/sh.exe";
+    const p = ts.git_bash_sh;
     Io.Dir.accessAbsolute(io, p, .{}) catch return null;
     return p;
 }
@@ -2031,13 +2227,13 @@ test "runWindowsExe refuses forfiles.exe, mshta.exe and Git-for-Windows sh.exe -
 }
 
 fn realCmdExe(io: Io) ?[]const u8 {
-    const p = "/mnt/c/Windows/System32/cmd.exe";
+    const p = ts.system32("cmd.exe");
     Io.Dir.accessAbsolute(io, p, .{}) catch return null;
     return p;
 }
 
 fn realPowershellExe(io: Io) ?[]const u8 {
-    const p = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+    const p = ts.powershell_exe;
     Io.Dir.accessAbsolute(io, p, .{}) catch return null;
     return p;
 }
@@ -2085,16 +2281,95 @@ test "runWindowsExe runs a real Windows PE directly through WSL interop and capt
     try testing.expect(res.stdout.len > 0);
 }
 
+/// Whether `set`'s output has a line `KEY=value` (key case-insensitive, as on Windows).
+fn setOutputHas(out: []const u8, key: []const u8, value: ?[]const u8) bool {
+    var it = std.mem.tokenizeAny(u8, out, "\r\n");
+    while (it.next()) |line| {
+        if (line.len <= key.len or line[key.len] != '=') continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..key.len], key)) continue;
+        return if (value) |v| std.mem.eql(u8, line[key.len + 1 ..], v) else true;
+    }
+    return false;
+}
+
+extern "kernel32" fn SetEnvironmentVariableW(name: [*:0]const u16, value: ?[*:0]const u16) callconv(.winapi) i32;
+
+test "runWindowsExe: the child starts from the user's default Windows environment (SystemRoot present), a caller key overrides a default one, and the server's own variables never cross" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const cmd = ts.system32("cmd.exe");
+    Io.Dir.accessAbsolute(io, cmd, .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, cmd);
+    defer gpa.free(real);
+
+    // A server-only variable: set in THIS process before the spawn, never named in `env`.
+    const server_only = std.unicode.utf8ToUtf16LeStringLiteral("WORKBENCH_SERVER_ONLY_PROBE");
+    if (builtin.os.tag == .windows) {
+        try testing.expect(SetEnvironmentVariableW(server_only, std.unicode.utf8ToUtf16LeStringLiteral("leak")) != 0);
+    }
+    defer if (builtin.os.tag == .windows) {
+        _ = SetEnvironmentVariableW(server_only, null);
+    };
+
+    const args = [_]PathArg{ .{ .text = "/c" }, .{ .text = "set" } };
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
+
+    const plain = try runWindowsExe(gpa, io, .{ .exe = cmd, .allowlist = &.{real}, .args = &args, .timeout = timeout });
+    defer gpa.free(plain.stdout);
+    defer gpa.free(plain.stderr);
+    defer gpa.free(plain.env_passed);
+    try testing.expect(setOutputHas(plain.stdout, "SystemRoot", null));
+    // Windows only: a WSL host has no portable way to set a variable in this process, so the probe
+    // would not exist and the assertion would pass vacuously.
+    if (builtin.os.tag == .windows) try testing.expect(!setOutputHas(plain.stdout, "WORKBENCH_SERVER_ONLY_PROBE", null));
+    try testing.expectEqual(@as(usize, 0), plain.env_passed.len);
+
+    const over = try runWindowsExe(gpa, io, .{
+        .exe = cmd,
+        .allowlist = &.{real},
+        .args = &args,
+        .env = &.{.{ .key = "TMP", .value = "zzz" }},
+        .timeout = timeout,
+    });
+    defer gpa.free(over.stdout);
+    defer gpa.free(over.stderr);
+    defer gpa.free(over.env_passed);
+    try testing.expect(setOutputHas(over.stdout, "TMP", "zzz"));
+    try testing.expect(setOutputHas(over.stdout, "SystemRoot", null));
+    try testing.expectEqual(@as(usize, 1), over.env_passed.len);
+    try testing.expectEqualStrings("TMP", over.env_passed[0]);
+
+    // Natively the match is case-insensitive, as Windows' own: `Tmp` replaces `TMP`, never joins it.
+    if (builtin.os.tag != .windows) return;
+    const cased = try runWindowsExe(gpa, io, .{
+        .exe = cmd,
+        .allowlist = &.{real},
+        .args = &args,
+        .env = &.{.{ .key = "tMp", .value = "yyy" }},
+        .timeout = timeout,
+    });
+    defer gpa.free(cased.stdout);
+    defer gpa.free(cased.stderr);
+    defer gpa.free(cased.env_passed);
+    try testing.expect(setOutputHas(cased.stdout, "TMP", "yyy"));
+    var n: usize = 0;
+    var it = std.mem.tokenizeAny(u8, cased.stdout, "\r\n");
+    while (it.next()) |line| if (line.len > 3 and std.ascii.eqlIgnoreCase(line[0..4], "tmp=")) {
+        n += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), n);
+}
+
 test "runWindowsExe: a timeout is a REAL total bound, and output already read is never discarded (review finding 8)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    Io.Dir.accessAbsolute(io, "/mnt/c/Windows/System32/PING.EXE", .{}) catch return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, "/mnt/c/Windows/System32/PING.EXE");
+    Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, ts.system32("PING.EXE"));
     defer gpa.free(real);
 
     const start = Io.Timestamp.now(io, .awake);
     const res = try runWindowsExe(gpa, io, .{
-        .exe = "/mnt/c/Windows/System32/PING.EXE",
+        .exe = ts.system32("PING.EXE"),
         .allowlist = &.{real},
         .args = &.{ .{ .text = "-n" }, .{ .text = "30" }, .{ .text = "127.0.0.1" } },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
@@ -2117,11 +2392,33 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
     try testing.expect(res.stdout.len > 0);
 }
 
+test "runWindowsExe: a timeout with a descendant holding the pipes open returns promptly, the group ended before the output is taken" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    Io.Dir.accessAbsolute(io, ts.system32("cmd.exe"), .{}) catch return error.SkipZigTest;
+    Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, ts.system32("cmd.exe"));
+    defer gpa.free(real);
+
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try runWindowsExe(gpa, io, .{
+        .exe = ts.system32("cmd.exe"),
+        .allowlist = &.{real},
+        .args = &.{ .{ .text = "/c" }, .{ .text = "C:\\Windows\\System32\\PING.EXE" }, .{ .text = "-n" }, .{ .text = "30" }, .{ .text = "127.0.0.1" } },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    defer gpa.free(res.env_passed);
+    try testing.expect(res.timed_out);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+}
+
 test "runWindowsExe: an already-requested cancellation ends the call almost immediately, never waiting for the timeout (docs/server.md exe_run: a cancelled call terminates its child)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    Io.Dir.accessAbsolute(io, "/mnt/c/Windows/System32/PING.EXE", .{}) catch return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, "/mnt/c/Windows/System32/PING.EXE");
+    Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
+    const real = try realPathAlloc(gpa, io, ts.system32("PING.EXE"));
     defer gpa.free(real);
 
     var flag = std.atomic.Value(bool).init(true); // already requested before the call ever starts
@@ -2134,7 +2431,7 @@ test "runWindowsExe: an already-requested cancellation ends the call almost imme
 
     const start = Io.Timestamp.now(io, .awake);
     const res = try runWindowsExe(gpa, io, .{
-        .exe = "/mnt/c/Windows/System32/PING.EXE",
+        .exe = ts.system32("PING.EXE"),
         .allowlist = &.{real},
         .args = &.{ .{ .text = "-n" }, .{ .text = "30" }, .{ .text = "127.0.0.1" } },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }, // generous: cancellation must cut this way short

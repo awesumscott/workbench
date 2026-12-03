@@ -98,10 +98,12 @@ new ones.
 - **An install is crash-atomic: `workbench` exists at every instant.** Renaming current to
   `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
   every session in every project starts. So no step removes the current name: current is hard-linked
-  to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
+  (`platform.hardLink`: `linkat`, or `CreateHardLinkW` on Windows) to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
   current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` of the
   binaries and another of their sidecars -- a filesystem without it refuses the swap and changes
-  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them, and
+  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them (the staged
+  file is opened read-only on Linux, where `fsync` needs no write access and a read-only or running file must still
+  sync; Windows opens it read-write because `FlushFileBuffers` refuses a read-only handle), and
   each sidecar is written by temp file and rename. A crash can leave a sidecar describing another
   binary, never a missing binary, and `server_info` reports that as a mismatch (below).
 - **The build id is the binary's SHA-256.** `server_info` exists to answer whether the running server is
@@ -243,20 +245,54 @@ because one source file may belong to only one module.
 | Need | Interface | Linux | Windows |
 |---|---|---|---|
 | Name a process and wait for it | `openHandle`, `closeHandle`, `waitHandles` | pidfd, `poll` | process `HANDLE`, `WaitForMultipleObjects` (a set over 64 is probed every 10 ms) |
-| Signal it | `signal`, `signalGroup` | `pidfd_send_signal`; the group form carries `PIDFD_SIGNAL_PROCESS_GROUP` | `TerminateProcess` for every `Signal`; the group form is the leader alone |
-| Supervise a spawned child | `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)` | the child's own handle; no group exists, so a group operation reaches only the leader and `groupAlive` is false |
+| Signal it | `signal`, `signalGroup` | `pidfd_send_signal`; the group form carries `PIDFD_SIGNAL_PROCESS_GROUP` | `TerminateProcess` for every `Signal`; the group form is `TerminateJobObject` on the job the process leads (the leader alone when it leads none) |
+| Supervise a spawned child | `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `groupMembers`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)`; `groupMembers` answers null (no group listing) | the child's own handle, and a Job Object formed after the spawn by the first `childPid`/`openChildHandle` (`own_group` stays null: Windows has no group spawn option). `killGroup`/`terminateGroup` are `TerminateJobObject` (there is no polite stop), `groupAlive` is the job's `ActiveProcesses > 0`, `ownGroupIs` is `IsProcessInJob` on this process. The job handle lives in a 64-slot registry keyed by the leader's pid AND creation time (Windows reuses a pid as soon as its last handle closes): a lookup that can see the process now holding the pid (the caller's handle, else one opened by pid) accepts only that process's own entry, confirmed by `IsProcessInJob`, so a reused pid never reaches an earlier group's job; a by-pid lookup whose current holder owns no entry (the leader is reaped, the pid free or reused by a stranger) reaches the newest entry for the pid, so the group is askable after the leader is reaped; `killGroup`/`terminateGroup` never kill a pid by itself (it may be a stranger), only `killGroupOfChild`, called before the reap, falls back to the leader alone. Entries whose job has emptied are dropped whenever a group is formed; the job is also named by the leader's pid and creation time, so another process (the server cancelling a run the shim started) reaches it from a handle to the leader. A name that already exists (`ERROR_ALREADY_EXISTS` from `CreateJobObjectW`) is someone else's job, never adopted: the child then leads no group. `groupMembers` is the job's `JobObjectBasicProcessIdList`: its live processes and no others. No kill-on-close: a group outlives the process that formed it, as a Linux group does |
 | File leases | none: `Io.File.lock`/`tryLock`/`unlock` | `flock` | `LockFileEx` |
-| The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; `argv` empty, `cwd` null, uid always 0, state `R`, `start_time` the creation time |
-| Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `syncDir` | `renameat2`, `fsync` on the directory | `MoveFileExW` with write-through; **no exchange**, so `renameExchange` is refused as `ExchangeUnsupported` and `server_install` reports `exchange_unsupported` |
+| The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; uid always 0, state `R`, `start_time` the creation time. `argv` and `cwd` come from the target's own memory: `NtQueryInformationProcess(ProcessBasicInformation)` gives the PEB, `ReadProcessMemory` fetches `ProcessParameters`, and `std.process.Args.Iterator.Windows` splits the command line (post-2008 C runtime rules, not `CommandLineToArgvW`'s). The open needs `PROCESS_QUERY_INFORMATION \| PROCESS_VM_READ`: a process that refuses it (another user's, protected, System, elevated when we are not), one that exits mid-read, and a 32-bit WOW64 process (x86_64 PEB only) read as empty `argv` and null `cwd`, which is the platform saying "unreadable", never an invented value; `cwd` loses its trailing separator except at a drive root |
+| Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `hardLink`, `syncDir` | `renameat2`, `linkat`, `fsync` on the directory | `MoveFileExW` with write-through, `CreateHardLinkW` (std 0.17.1 has no Windows `Dir.hardLink`: it answers `OperationUnsupported`); **no exchange**, so `renameExchange` is refused as `ExchangeUnsupported` and `server_install` reports `exchange_unsupported`. A filesystem with no hard links (a `\\wsl.localhost` share, FAT) is refused as `HardLinksUnsupported`, changing nothing |
 | Host status | `loadAverage`, `uptimeSeconds`, `memInfo`, `fsStats` | `/proc`, `statfs` | `GetTickCount64`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`; **no load average**, so `system_status.load` is null |
-| Waiting on a file | `Watcher` | inotify | none: every watch is refused and the condition takes the fixed-interval poll |
-| This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock` | `getpid`, `/proc/self/exe`, `/proc/self/environ` | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW` |
+| Waiting on a file | `Watcher` | inotify | `ReadDirectoryChangesW`, one overlapped request per watched directory (up to 32) completing into one manual-reset event that `Watcher.handle()` returns, so `waitHandles` waits on it as on the inotify fd. Like inotify it watches the file's parent directory and shares one watch per directory. `.appears` also wakes on a delete or rename-away (the filter cannot tell), and the directory is not watched recursively. Stopping, widening or tearing down a watch cancels its request and then polls its own `OVERLAPPED` until the kernel has completed it (`GetOverlappedResult` without wait answering other than `ERROR_IO_INCOMPLETE`), because the event the requests share can already be set by another watch and a waiting `GetOverlappedResult` would return with the cancel still pending. A directory that cannot be watched is refused (-1) and the condition polls: one that does not exist, past 32 directories, or on a filesystem with no change notification (a `\\wsl.localhost` share answers `ERROR_INVALID_FUNCTION`; the twin of the Linux `/mnt/` refusal) |
+| Reading a socket with a bound | `socketReadTimeout` | `poll`, `read` | `IOCTL_AFD_POLL` with the kernel's own timeout, then a stream `net_read`. std's `Socket.receiveTimeout` is a timed batch operation, and its Windows backend refuses a timed `net_receive` as `ConcurrencyUnavailable` (it never starts the read), so a bounded read through std never delivers; `SO_RCVTIMEO` is not involved, and `ws2_32` calls fail with `WSAENOTSOCK` because std's socket is a bare `\\Device\\Afd` endpoint |
+| This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock`, `seedUserEnvironment` | `getpid`, `/proc/self/exe`, `/proc/self/environ`; `seedUserEnvironment` does nothing (interop supplies the Windows default environment) | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW`; `seedUserEnvironment` is `CreateEnvironmentBlock` for the process token |
 | Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
 
 A platform that lacks a primitive says so by name or by an optional result in this interface, never by a silent
 no-op. The Windows column's gaps are the contract, not defects: a pid-reuse guard on Windows compares process
 creation times, `process_kill` signals terminate rather than ask, and `process_list`'s `argv_contains` finds
-nothing because a command line lives in the target's own memory, which workbench does not read.
+nothing in a process whose memory cannot be read (see the process-table row), which is not "no match" but "not
+readable".
+
+**The Windows group is formed after the spawn, so one race remains.** `std.process.spawn` does not start a child
+suspended: it runs from the moment `CreateProcess` returns until the `AssignProcessToJobObject` in the first
+`childPid` call lands, one kernel call later. A grandchild it spawned inside that window is outside the job and a
+group kill does not reach it. The window is tens of microseconds and a child needs its image loaded before it can
+spawn anything (milliseconds); `platform.zig`'s group-kill test (`cmd.exe /c ping`) put the grandchild in the job on
+20 of 20 runs. The race is documented, not closed. A job that cannot be formed (the 64-slot registry holds 64 live
+groups, or the child is already in a job that forbids nesting, i.e. Windows 7) leaves the child leading nothing:
+group operations then reach the leader alone.
+
+**A stopped `exe_run` ends its child before it tears down the pipe readers.** `std.Io.Batch.cancel` on Windows
+sleeps alertably until some APC arrives before it cancels the pending pipe reads, and a read pending on a child that is
+still running completes only when the child writes or exits. A cancelled `exe_run` whose child had a quiet pipe (`ping`'s
+stderr) therefore waited out the child's whole life (29 s against `ping -n 30`). On a timeout, a cancel or a byte limit
+`runWindowsExe` now kills the child's group first (`settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows) and only then reaps it, which closes its pipe ends and completes the reads at once, and never signals a group id whose leader is already reaped; the cancelled
+call returns within the first 100 ms tick. The same rule holds for every bounded child whose output is read through a
+`MultiReader` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`): on an early stop `proc.settleReads`
+ends the child's whole group and cancels the pending reads BEFORE the output slices are taken, because the kernel owns a
+pending read's buffer and `toOwnedSlice` frees it; a descendant that outlives its leader and holds the pipes would otherwise
+write into freed memory.
+
+**The home directory is resolved once, through the platform layer.** `platform.homeDir` takes the first of
+`home_env_vars` that is set to an absolute path: `HOME` on Linux; `HOME`, then `USERPROFILE`, on Windows, where a
+native shell normally leaves `HOME` unset and a POSIX-flavoured one may set it to `/c/Users/...` (rooted but drive-less, so it is skipped: `HOME` must be
+`X:\...` or `\\server\share\...`; `\\x` and the `\\?\` device namespace are not homes). An unset, empty or relative value counts as unset, so no path is ever resolved against
+the cwd. `main` calls it once and hands the result to `fs_*`, `exe_run` and the install prefix. The per-user layout is
+`~`-relative on both platforms, under that resolved home: `~/.config/workbench/config.json` and
+`~/.local/share/workbench/bin/workbench` (`workbench.exe` on Windows; `.prev` and the sidecars follow the file name),
+not `%APPDATA%`/`%LOCALAPPDATA%`. When no variable yields an absolute home, nothing asserts: `exe_run` and every `fs_*`
+verb refuse with `no absolute home directory: neither HOME nor USERPROFILE is set to an absolute path` (Linux: `HOME
+is not set...`) and say which file cannot be located, `server_install` refuses likewise, and `server_info` still
+answers with `installed` and `prev` null and `install_unavailable` naming the cause. The server stays up.
 
 **The check.** `zig build check` is the row that says both targets build: the host graph's install step and
 `windows-check`, which compiles every executable (`edt`, `workbench`, `doclint`, and the `runs` shim fixture, the
@@ -265,13 +301,38 @@ reachable from an executable stops compiling for Windows, and its host half fail
 neither arm can pass for the other. `zig build windows-check` is the Windows half alone, and a bare
 `zig build -Dtarget=x86_64-windows-gnu` builds the host graph for that target.
 
-**Tests.** Each primitive has a behaviour test in `platform.zig` that runs on the host OS and pairs the arm that
-must succeed with the arm that must refuse (an existing `noreplace` target, a pid that names nothing, a signal
-after the process is reaped). The Linux implementation's longer tests stay beside the policy that uses it, in
-`proc`, `install`, `scratch`, `host_tools` and `wait_tools`; those are POSIX programs (`sleep`, `/proc`,
-`/bin/sh`) and compile only for the host they run on. The Windows runtime proof is `zig build test-platform` on a
-Windows host: that step runs `platform.zig`'s tests alone, since `zig build test` as a whole cannot compile
-there.
+`windows-check` cannot see a raw `std.os.linux` call, whose syscall wrappers compile for any x86_64 target, so `check`
+also runs `doclint linux-reach`: a source scan (comments and string literals ignored) that fails with `file:line` for
+any `std.os.linux`, or a `linux.` alias of it, outside `src/platform_linux.zig` and the allowlist in `src/doclint.zig`.
+Each allowlist entry states its reason and its scope; today the only entry is the Linux-implementation host tests in `proc.zig`, exempt from the file's first top-level `test` on, so a production `linux.` call above it is refused (the tests declare their own `linux` alias). A tool module goes through `platform` rather than joining the list.
+
+**Tests.** Each primitive has a behaviour test in `platform.zig` that pairs the arm that must succeed with the arm
+that must refuse (an existing `noreplace` target, a pid that names nothing, a signal after the process is reaped).
+Every other module's inline tests run on both targets: `zig build test` runs the host's, and
+`zig build test -Dtarget=x86_64-windows-gnu` compiles every module's tests for Windows and runs them there (through
+WSL interop from Linux). A test that exercises a POSIX-only thing (`/bin/sh` scripts, `/proc`, an ELF binutils run,
+`chmod`, an atomic path exchange, a non-UTF-8 file name) skips with `error.SkipZigTest` behind an explicit
+`builtin.os.tag` check whose comment names that thing; the rest are ported (`cmd.exe`, `ping`, Windows paths,
+`src/test_support.zig`). A test that needs a change notification or a git child runs in `test_support.ScratchDir`,
+a directory under `%TEMP%` on Windows, because the watcher refuses a `\\wsl.localhost` tree. The runtime proof needs a
+drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file locks, hard-link or delete open files,
+so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
+copied to a drive letter.
+**Line endings.** A root `.gitattributes` (`* text=auto eol=lf`) keeps every checkout LF, because Git for Windows'
+default `core.autocrlf=true` would otherwise hand CRLF to the parsers that read this file (the `edt` doc-parity
+test) and to `doclint`'s source scan; both parsers also accept CRLF input themselves, so a clone that predates the
+attribute still passes.
+
+**Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** The cross-built
+`workbench.exe serve` answered `initialize`, `tools/list`, `server_info`, `system_status` (`load` null, `C:\` sizes
+real), `process_list` (its own `workbench.exe`: state `R`; its `argv` and `cwd` were measured empty and null before the
+PEB read described in the process-table row, and `proc`'s Windows test asserts the real values now), `disk_usage` on a
+`\\wsl.localhost\...` path and `wait` `file_exists`; `workbench.exe selftest` passed and `edt.exe` printed its usage.
+`git_status` and `git_rev_parse` on that UNC worktree reported git's "dubious ownership" refusal (git.exe distrusts a
+`\\wsl.localhost` owner; a `safe.directory` entry is the user's to add), which is the host's policy, not a platform-layer
+fault. `windows-check` goes red for a raw `std.posix.kill` reachable from `main`, while the host build still passes; a raw
+`std.os.linux.getpid()` does **not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target.
+`windows-check` catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
 
 ### Paths: every path is absolute or relative to an explicit root
 
@@ -297,6 +358,9 @@ What a root must be, per family:
 | `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
 | `bin_inspect` | none | each `tool` variant's own `path`, an absolute Linux path to the ELF to inspect | a relative `path` |
 | `fs_*` | none; confinement comes from the allowlist, not the caller | absolute paths | any written, removed or moved path outside an allowlisted scratch root (below) |
+
+On Windows both `/` and `\` separate segments everywhere a path is split: the `..` check, the root and scratch
+confinement checks, and the glob and scratch entry rules, so a `\`-spelled `..` is refused like a `/`-spelled one.
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
 `edt` and git, and to the configured scratch roots for fs. Confinement is checked on real paths: the
@@ -404,7 +468,9 @@ repository while the root check looked at another. Batch mode is appended to the
 run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
 substituted for it, and only when that program is `ssh`. Every git invocation is bounded at 60 s
 (`git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s at 900 s (below). A call
-that outlives its bound has its whole process group killed, so a hook git started ends with it. Output is read from porcelain and `-z` formats
+that outlives its bound has its whole process group killed, so a hook git started ends with it. The group is killed before the output
+is taken, and the pipe reads still pending are drained first: on Windows the kernel owns a read's buffer until it completes, and
+freeing it earlier made the bytes the dying git or hook wrote next a write after free. Output is read from porcelain and `-z` formats
 only.
 
 **A rev is never an option.** Every rev, range, `from`/`to`, `a`/`b` and remote is refused when empty or
@@ -483,14 +549,14 @@ push, history rewriting) is not refused per call; it has no tool.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `process_list` | filters: `name` (exact), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
+| `process_list` | filters: `name` (exact; ASCII-case-insensitive on Windows, as `process_kill` matches), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
 | `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
 | `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
 | `disk_usage` | `path`, `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |
 
 - **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
   to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
-  bytes (the `pkill -x` bite), and never a substring or pattern. `argv_contains` exists on the list verb
+  bytes (the `pkill -x` bite), and never a substring or pattern. "Exactly" is byte for byte on Linux and ASCII-case-insensitive on Windows, where image names are (`platform.processNameEql`). `argv_contains` exists on the list verb
   only, where a match cannot kill anything. **A WSL interop (Windows) process's `exe` resolves to `/init`**
   (the binfmt_misc interpreter registered for an `MZ` header), and its `argv` is `[/init,
   <full-path>.exe, <full-path>.exe, ...]`, so both `exe` and `argv[0]` read "init" -- corrected
@@ -606,10 +672,19 @@ still_running_windows_pids: [pid], lossy}`; `lossy` covers `stdout` and `stderr`
 console program writes in its OEM or ANSI code page, not UTF-8. `env` is a list of `{key, value}`. An
 argument or `env` entry key outside the schema is refused, never ignored.
 
-- **The environment is exactly `env`.** The server composes `WSLENV` itself from `env`'s keys with the
+- **The environment is the user's default Windows environment, with exactly `env` layered on top.**
+  Nothing of the server's own environment crosses (it can carry a parent's tokens, and would be the hidden
+  preset "No environment presets" refuses). The base is what a freshly logged-on user's program starts
+  with (`SystemRoot`, `windir`, `Path`, `TEMP`, `USERPROFILE`, `ComSpec`, ...): on a WSL host interop
+  supplies it, natively `platform.seedUserEnvironment` reads it with `CreateEnvironmentBlock` for the
+  process token. A program with no `SystemRoot` is not a clean slate but a broken one (`ping` loses its host
+  name: Winsock needs it), so an empty block is never passed. Two `env` entries whose keys differ only in ASCII case are refused as duplicates on both hosts. `env` wins over a base variable of the same
+  name: natively case-insensitively, as Windows does; on a WSL host by interop's own rule, which merges a
+  `WSLENV` variable under the spelling given. The server composes `WSLENV` itself from `env`'s keys with the
   `/w` flag (the Linux-to-Windows direction; `/u` is the other way, the flag that silently dropped
   `ENIXNET_TFTP_NOOACK` in finding-20260726233657), and a caller-supplied `WSLENV` key is refused.
-  `env_passed` echoes what crossed.
+  `env_passed` echoes what the caller crossed, never the base. If the default block cannot be read, the call
+  is refused rather than started without it.
 - **Path translation is explicit, never inferred.** An `args` element or `env` value is either a string,
   passed verbatim, or `{path: "<absolute Linux path>"}`, translated to its Windows form by `wslpath -w` run
   by argv; `wslpath` is the authority because the automount root is host configuration. A string that
@@ -634,10 +709,13 @@ argument or `env` entry key outside the schema is refused, never ignored.
   can close its stdio and keep running. Terminating the WSL-side interop process ends the Windows
   process (measured 2026-09-15 against a long-lived `PING.EXE`). For the residue that measurement does
   not cover -- a Windows child of the PE's own -- a timed-out or cancelled call fills
-  `still_running_windows_pids` from `tasklist.exe` by argv, within a 5 s settle window. Those pids are
-  **matched by image name**: interop exposes no Windows pid for the process it launched, so the list is
-  every same-named process still running, which can include an unrelated one (a sibling lane's
-  `enixnet.exe`); it is never presented as this call's own pid.
+  `still_running_windows_pids`, within a 5 s settle window. **Native Windows lists the run's own job**:
+  the child leads a Job Object, so `platform.groupMembers` (`JobObjectBasicProcessIdList`) returns exactly the
+  processes still in it, and an unrelated process of the same image (a cmd.exe that was already running) is never
+  listed and never delays the call. `groupMembers` answers an empty list only for a job it saw empty; if the query fails or the child led no job (none could be formed, or a later group's formation dropped the emptied job after its leader was reaped), it answers null and the call falls back to the image-name list below, never to a confident `[]`. **A WSL host cannot see a Windows job**, so the list there is `tasklist.exe`
+  by argv, **matched by image name**: interop exposes no Windows pid for the process it launched, so it is every
+  same-named process still running, which can include an unrelated one (a sibling lane's `enixnet.exe`); it is
+  never presented as this call's own pid.
 
 #### bin_inspect
 
@@ -716,7 +794,9 @@ hygiene.
 `server_info` returns the running binary's path and build id, the commit it was compiled from, the
 installed and previous binaries (each present or not, its build id, and its source when the sidecar names
 that binary, else `sidecar_mismatch`), whether the running binary is either, and the config files the
-last call on a given root read, with `lossy` covering every path. `server_install(source)` is above; its
+last call on a given root read, with `lossy` covering every path. `installed` and `prev` are null, and
+`install_unavailable` (null on every reply otherwise, on Linux too) names the cause, when no absolute home directory
+lets the install prefix be located ("Platforms"); `running` and `source_commit` are answered regardless. `server_install(source)` is above; its
 result is the install's outcome, `installed`/`swapped` or the refusal that left the installed binaries
 untouched; `installed`, `swapped` and `build_failed` carry `lossy`, and `stage_failed` and
 `selftest_failed` (which can quote the candidate binary's own output) are `{detail, lossy}`.
@@ -777,7 +857,10 @@ repository key are parameters on every call.
 - **`runs_shim.zig`** -- `runMain(allocator, io, run_dir)`, what a host binary's `run` mode calls (Enix:
   `enixdev run <dir>`). This process IS the run's own parent for its whole life: it takes an exclusive
   `flock` on `<run-dir>/lock` before anything else and holds it until the run's command exits and
-  `exit.json` is written atomically (temp file + `File.Atomic.link`, `std.Io.Dir.createFileAtomic`).
+  `exit.json` is written atomically (`writeJsonFileAtomic`: a temp file in the run directory, then a
+  no-replace rename; not `std.Io.Dir.createFileAtomic`, whose temp-name loop retries `FileBusy` for ever, so on Windows a
+  shim whose run directory was deleted under it never exited and held the inherited stdio of the process that started
+  it: the shim now fails with the error and exits).
   **Liveness is the held lock, never a pid** -- a lock is released by the kernel the instant its
   holding process dies for any reason, so "is this run alive" is "can another process take this lock
   right now", with no `/proc` start-time comparison and no pid-reuse hazard. The run's command is

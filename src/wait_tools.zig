@@ -73,6 +73,7 @@
 //! `tool_table` is registered by `registry.zig`. `void` context: no per-server state needed.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const platform = @import("platform");
@@ -277,9 +278,9 @@ const Cond = struct {
     }
 };
 
-/// The ONE file watcher a `wait` call uses for all of its file conditions (A26): inotify on Linux,
-/// and on Windows a watcher that refuses every watch, which sends the condition to the fixed-interval
-/// poll (`platform.Watcher`).
+/// The ONE file watcher a `wait` call uses for all of its file conditions (A26): inotify on Linux, a
+/// `ReadDirectoryChangesW` per watched directory on Windows (`platform.Watcher`); a directory neither
+/// can watch sends the condition to the fixed-interval poll.
 const Watcher = platform.Watcher;
 
 const BuildResult = union(enum) { ok: Cond, refused: []const u8 };
@@ -731,6 +732,7 @@ pub const tool_table = [_]mcp.Tool(void){
 // ---- tests -------------------------------------------------------------------------------------
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 test "tool_table: one entry, matching docs/server.md's wait row" {
     try testing.expectEqual(@as(usize, 1), tool_table.len);
@@ -758,12 +760,12 @@ test "wait: process_exits returns satisfied when the process exits before the bo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "0.1" } });
-    const pid = child.id.?;
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(1) }); // long enough that a loaded host still starts the wait first
+    const pid = platform.childPid(child.id.?);
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .process_exits = .{ .pid = pid } },
-        .timeout_s = 1.5,
+        .timeout_s = 5.0,
     }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
@@ -780,9 +782,9 @@ test "wait: process_exits times out (data, not an error) when the process outliv
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .process_exits = .{ .pid = pid } },
@@ -939,23 +941,24 @@ test "wait: any_of(file_line, process_exits) returns when the writer dies withou
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    // A watchable directory: `mode` names the path that woke the call, and a member whose file
+    // cannot be watched (a `\\wsl.localhost` tmpDir) puts the call on the poll tick, where an exit
+    // noticed during a tick's evaluation is legitimately reported "poll".
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "log.txt" });
     defer gpa.free(file_path);
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "0.1" } }); // exits quickly, never writes PASS
-    const pid = child.id.?;
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(2) }); // exits within the bound, never writes PASS; long enough that a loaded host starts the wait first
+    const pid = platform.childPid(child.id.?);
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .any_of = &.{
             .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
             .{ .process_exits = .{ .pid = pid } },
         } },
-        .timeout_s = 1.5,
+        .timeout_s = 5.0,
     }, null);
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
@@ -979,9 +982,9 @@ test "wait: any_of returns via file_line when the write wins the race" {
     const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
     defer gpa.free(file_path);
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } }); // outlives the bound
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) }); // outlives the bound
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .any_of = &.{
@@ -1145,6 +1148,25 @@ test "wait: any_of requires at least one member" {
     try testing.expect(r == .refused);
 }
 
+/// Writes `data` to `path` after `delay_ms` from a background thread: the portable stand-in for a
+/// shell writer, since the test must start blocking before the change happens.
+const DelayedWrite = struct {
+    thread: std.Thread,
+
+    fn start(io: Io, path: []const u8, delay_ms: i64, data: []const u8) DelayedWrite {
+        return .{ .thread = std.Thread.spawn(.{}, run, .{ io, path, delay_ms, data }) catch @panic("thread spawn") };
+    }
+
+    fn run(io: Io, path: []const u8, delay_ms: i64, data: []const u8) void {
+        Io.sleep(io, .fromMilliseconds(delay_ms), .awake) catch {};
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch {};
+    }
+
+    fn join(self: *DelayedWrite) void {
+        self.thread.join();
+    }
+};
+
 test "wait: file_line wakes via inotify when a writer appends after the wait starts" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1152,23 +1174,19 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "log.txt" });
     defer gpa.free(file_path);
 
-    // A background writer appends the matching line 0.3s after this wait has already started
+    // A background writer writes the matching line 0.3s after this wait has already started
     // blocking (the file starts empty, so the pre-loop immediate check cannot satisfy this). If
     // the poll fallback (20ms ticks) were doing the work instead of inotify, `mode` would read
     // "poll", not "inotify" -- the direct proof the coordinator asked for, stronger than timing
     // alone (elapsed_s is also asserted, as a generous secondary check).
-    const cmd = try gpa.print("sleep 0.3; echo PASS >> {s}", .{file_path});
-    defer gpa.free(cmd);
-    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
-    defer _ = writer.kill(io);
+    var writer = DelayedWrite.start(io, file_path, 300, "PASS\n");
+    defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
@@ -1178,7 +1196,6 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
     try testing.expect(result.ok.elapsed_s < 2.0); // generous bound; the writer only sleeps 0.3s
-    _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
 test "wait: file_exists wakes via inotify when the file is created after the wait starts" {
@@ -1188,17 +1205,13 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "marker" });
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "marker" });
     defer gpa.free(file_path);
 
-    const cmd = try gpa.print("sleep 0.3; touch {s}", .{file_path});
-    defer gpa.free(cmd);
-    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
-    defer _ = writer.kill(io);
+    var writer = DelayedWrite.start(io, file_path, 300, "");
+    defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .file_exists = .{ .path = file_path } },
@@ -1208,7 +1221,6 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
     try testing.expect(result.ok.elapsed_s < 2.0);
-    _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
 test "wait: any_of races inotify against a pidfd, and whichever fires first wins (mode proves it)" {
@@ -1218,22 +1230,18 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var tmp = try ts.ScratchDir.init(gpa, io);
+    defer tmp.deinit(gpa, io);
     try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "" });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
+    const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "log.txt" });
     defer gpa.free(file_path);
 
-    var long_lived = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } }); // outlives the bound
+    var long_lived = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) }); // outlives the bound
     defer _ = long_lived.kill(io);
-    const pid = long_lived.id.?;
+    const pid = platform.childPid(long_lived.id.?);
 
-    const cmd = try gpa.print("sleep 0.2; echo PASS >> {s}", .{file_path});
-    defer gpa.free(cmd);
-    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
-    defer _ = writer.kill(io);
+    var writer = DelayedWrite.start(io, file_path, 200, "PASS\n");
+    defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .any_of = &.{
@@ -1247,10 +1255,12 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
     try testing.expectEqualStrings("file_line", result.ok.which.?);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
     try testing.expect(result.ok.elapsed_s < 2.0);
-    _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
 test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still works" {
+    // WSL-only: /mnt/c is a DrvFs mount, which Linux refuses inotify on; a Windows host has no
+    // such path.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1285,12 +1295,18 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
-test "Watcher.add: refuses a /mnt/ path outright, without ever creating an inotify instance" {
+test "Watcher.add: refuses a path it cannot watch outright, without a watch to wait on" {
     const gpa = testing.allocator;
     var w: Watcher = .{};
     defer w.deinit();
-    try testing.expectEqual(@as(i32, -1), w.add(gpa, "/mnt/c/whatever/path", .appears));
-    try testing.expectEqual(@as(std.posix.fd_t, -1), w.fd);
+    if (builtin.os.tag == .windows) {
+        // A directory that does not exist: nothing to open a change notification on.
+        try testing.expectEqual(@as(i32, -1), w.add(gpa, "C:\\wb-no-such-dir\\path", .appears));
+    } else {
+        // /mnt/ is DrvFs, which Linux refuses inotify on: no inotify instance is ever created.
+        try testing.expectEqual(@as(i32, -1), w.add(gpa, "/mnt/c/whatever/path", .appears));
+        try testing.expectEqual(@as(std.posix.fd_t, -1), w.fd);
+    }
 }
 
 /// Absolute path of `name` inside `tmp` (caller-owned).
@@ -1455,6 +1471,8 @@ fn countInotifyInstances(io: Io) !usize {
 }
 
 test "wait: an any_of of several file conditions holds ONE inotify instance, not one per member (A26)" {
+    // POSIX-only: counts inotify instances through /proc/self/fd.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1611,8 +1629,7 @@ test "wait: http_ok times out against a port nothing listens on, never blocking 
 }
 
 /// A minimal, single-shot HTTP responder on `127.0.0.1`, ephemeral port: accepts ONE connection,
-/// writes `response` without reading the request (a real client's request fits in the kernel's
-/// receive buffer regardless), then closes. Runs on its own `std.Thread` against the SAME `io` the
+/// reads the request head, writes `response`, then closes. Runs on its own `std.Thread` against the SAME `io` the
 /// test's `wait()` call uses -- the same pattern this file's own `WaitThread` fixture already uses
 /// in the opposite direction (a background actor performing I/O concurrently with a foreground
 /// `wait()`/being-waited-on call, both sharing `testing.io`).
@@ -1640,6 +1657,14 @@ const TestHttpServer = struct {
     fn acceptOnce(server: *Io.net.Server, io: Io, response: []const u8) void {
         var stream = server.accept(io) catch return;
         defer stream.close(io);
+        // Read the whole request head first: closing a socket that still holds unread request bytes
+        // makes the OS send a RST, and Windows then drops the response the client has not yet read
+        // (about one run in three, measured).
+        var rbuf: [1024]u8 = undefined;
+        var r = stream.reader(io, &rbuf);
+        while (r.interface.takeDelimiterExclusive('\n')) |line| {
+            if (line.len <= 1) break; // the blank line ending the head
+        } else |_| {}
         var wbuf: [512]u8 = undefined;
         var w = stream.writer(io, &wbuf);
         w.interface.writeAll(response) catch {};
@@ -1735,9 +1760,9 @@ test "wait: any_of(http_ok, process_exits) is satisfied by whichever fires first
     defer gpa.free(url);
     try srv.serve(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } }); // outlives the bound
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) }); // outlives the bound
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     const r = try wait(gpa, io, arena, .{
         .condition = .{ .any_of = &.{

@@ -59,6 +59,7 @@
 //! text.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -430,8 +431,12 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
         .stderr = .pipe,
         .pgid = platform.own_group, // its own group, so a timeout reaches the hooks git spawned
     });
+    // Right after the spawn, never later: on Windows the first `childPid` call is what forms the
+    // child's group (a Job Object), so a call made at the deadline would form it around git alone and
+    // leave the hook it already started outside it.
+    const pgid = platform.childPid(child.id.?);
     defer {
-        if (child.id) |id| platform.terminateGroup(platform.childPid(id));
+        platform.terminateGroup(pgid);
         child.kill(io); // a no-op once reaped
     }
 
@@ -476,6 +481,9 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
         if (err_r.bufferedLen() > stderr_keep) err_r.toss(err_r.bufferedLen() - stderr_keep);
     }
     if (!timed_out) try mr.checkAnyError();
+    // A timeout leaves a read pending on each pipe; `proc.settleReads` finishes them before
+    // `toOwnedSlice` below frees the buffers they aim at (`deinit` cancels too, but only after).
+    if (timed_out) proc.settleReads(io, &mr, pgid, .terminate);
 
     const exit_code: i32 = if (timed_out) -1 else termExitCode(try child.wait(io));
 
@@ -1908,8 +1916,10 @@ pub const tool_table = [_]mcp.Tool(void){
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 fn runGitTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
     const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);
@@ -1961,7 +1971,8 @@ const TestRepo = struct {
         var buf: [256]u8 = undefined;
         const sub = try std.mem.print(&buf, ".git/hooks/{s}", .{name});
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = script });
-        try runGitTest(self.tmp.dir, io, &.{ "chmod", "+x", sub });
+        // Git for Windows runs a hook by its shebang, whatever its mode; there is no chmod to run.
+        if (!ts.is_windows) try runGitTest(self.tmp.dir, io, &.{ "chmod", "+x", sub });
     }
 
     fn removeHook(self: *TestRepo, io: Io, name: []const u8) !void {
@@ -1992,16 +2003,19 @@ fn elapsedMs(io: Io, since: Io.Timestamp) i64 {
     return since.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 }
 
-fn processGone(pid_text: []const u8) error{OutOfMemory}!bool {
-    var buf: [64]u8 = undefined;
-    const p = std.mem.print(&buf, "/proc/{s}/stat", .{std.mem.trim(u8, pid_text, " \t\r\n")}) catch return false;
-    // Streamed, never `readFileAlloc`: procfs's st_size 0 made that read "" -- no `)`, so a zombie
-    // read as alive and only a REAPED pid (FileNotFound) as gone.
-    const stat = (try proc.readWholeFile(testing.allocator, testing.io, p, 4096)) orelse return true;
-    defer testing.allocator.free(stat);
-    // A zombie awaiting its reaper is gone for this purpose: it runs nothing.
-    const close = std.mem.findScalarLast(u8, stat, ')') orelse return false;
-    return stat.len > close + 2 and stat[close + 2] == 'Z';
+/// What a hook script runs to print its own process id as the OS names it: `$$` on Linux, but Git for
+/// Windows' `sh` is an MSYS program whose `$$` is an MSYS pid, so it reads the Windows pid from
+/// `/proc/$$/winpid`.
+const hook_pid_cmd = if (ts.is_windows) "cat /proc/$$/winpid" else "echo $$";
+
+/// Whether the process `pid_text` names runs nothing any more: it does not exist, or (Linux) is a
+/// zombie awaiting its reaper.
+fn processGone(pid_text: []const u8) !bool {
+    const pid = try std.fmt.parseInt(platform.Pid, std.mem.trim(u8, pid_text, " \t\r\n"), 10);
+    // `statFields` streams procfs (never `readFileAlloc`: procfs's st_size 0 read "" there, so a
+    // zombie read as alive); null is a pid that is gone, a 'Z' state a zombie.
+    const stat = (try proc.statFields(testing.allocator, testing.io, pid)) orelse return true;
+    return stat.state == 'Z';
 }
 
 test "tool_table: one entry per docs/server.md git row" {
@@ -2122,6 +2136,8 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
 }
 
 test "GIT_LITERAL_PATHSPECS: a file literally named '*' is staged alone" {
+    // POSIX-only: needs a file named `*`, which NTFS cannot hold (BadPathName).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2669,6 +2685,9 @@ fn envBlockGet(block: []const u8, key: []const u8) ?[]const u8 {
 }
 
 test "A12b: a real git child inherits the server's environment -- the /proc/self/environ read is not stat-sized -- minus the scrub" {
+    // POSIX-only: reads /proc/self/environ and asserts on the POSIX environment a git child
+    // inherits.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     // Preconditions: build.zig sets both variables on this test run. Read streamed, so a missing
@@ -2709,15 +2728,19 @@ test "wholeEntries: a truncated environment block drops its cut entry; a whole o
 }
 
 test "processGone: a live process is not gone; its unreaped zombie is" {
+    // POSIX-only: reads /proc/<pid>/stat for a zombie, which Windows has none of.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
-    var child = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try std.process.spawn(io, .{ .argv = ts.sleepArgv(30), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
     var buf: [16]u8 = undefined;
     const pid_text = try std.mem.print(&buf, "{d}", .{pid});
     try testing.expect(!(try processGone(pid_text)));
 
-    _ = std.os.linux.kill(pid, .KILL);
+    const h = try platform.openHandle(pid);
+    defer platform.closeHandle(h);
+    try testing.expectEqual(@as(?platform.E, null), platform.signal(h, .kill));
     // Not reaped: /proc/<pid> stays, in state Z, until `child.kill` waits it.
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
@@ -2737,7 +2760,7 @@ test "A13: a push attempt that times out is a network attempt -- retried, report
     const bare_path = try repo.addBareRemote(gpa, io, "origin");
     defer gpa.free(bare_path);
     try repo.tmp.dir.writeFile(io, .{ .sub_path = ".git/hook-pids", .data = "" });
-    try repo.writeHook(io, "pre-push", "#!/bin/sh\necho $$ >> .git/hook-pids\nexec sleep 30\n");
+    try repo.writeHook(io, "pre-push", "#!/bin/sh\n" ++ hook_pid_cmd ++ " >> .git/hook-pids\nexec sleep 30\n");
 
     const start = Io.Timestamp.now(io, .awake);
     const runner: GitPushRunner = .{ .gpa = gpa, .io = io, .root = repo.root, .remote = "origin", .branch = "main", .core_ssh_command = null, .timeout_s = 0.5 };
@@ -2778,7 +2801,7 @@ test "A14: a git_commit whose hook outlives the bound is killed with its hook, a
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try repo.writeHook(io, "pre-commit", "#!/bin/sh\necho $$ > .git/hook-pid\nexec sleep 30\n");
+    try repo.writeHook(io, "pre-commit", "#!/bin/sh\n" ++ hook_pid_cmd ++ " > .git/hook-pid\nexec sleep 30\n");
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
     const head_before = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head_before);
@@ -2834,6 +2857,8 @@ test "A17: SSH batch mode is appended to the command git would run, never substi
 }
 
 test "A17: git_push runs the repository's core.sshCommand with batch mode appended, and a failed push carries its reports" {
+    // POSIX-only: the fake `ssh` is a `#!/bin/sh` script run through core.sshCommand.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3051,6 +3076,8 @@ test "01M2JST7B: git_show mode:file carries exact bytes (utf8 or base64); a non-
 }
 
 test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the record flagged; UTF-8 records are not; a rename carries orig_path" {
+    // POSIX-only: needs file and ref names that are not valid Unicode, which NTFS refuses.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3128,6 +3155,8 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
 }
 
 test "01M2JST7B: a failed push's per-remote reports, embedded in the refusal text, carry non-UTF-8 stderr as a lossy string, never an integer array" {
+    // POSIX-only: needs a hook that writes non-UTF-8 bytes to stderr from a `sh` script.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3182,7 +3211,7 @@ test "validateRoot: a symlink to a main checkout is that checkout, not a separat
     const n = try links.dir.realPath(io, &buf);
     const link = try Io.Dir.path.join(gpa, &.{ buf[0..n], "main-link" });
     defer gpa.free(link);
-    try Io.Dir.symLinkAbsolute(io, repo.root, link, .{ .is_directory = true });
+    try ts.symLinkAbsolute(io, repo.root, link, .{ .is_directory = true });
     switch (try validateRoot(gpa, io, link)) {
         .ok => {},
         .refused => |r| {

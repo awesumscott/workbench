@@ -20,9 +20,15 @@
 //!     imports this module (as `roots`) for exactly these functions, keeping no local copy.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const edt = @import("edt");
+
+/// The characters that separate path segments on this platform: `/` everywhere, and `\` too on
+/// Windows. Every segment split of a path in this layer uses these, never a bare `/`, so a `..`
+/// written `..\` on Windows is the same refused segment as `../`.
+pub const path_seps: []const u8 = if (builtin.os.tag == .windows) "/\\" else "/";
 
 pub const tree_param_desc =
     "Which checkout to act on: \"main\" (this repository's main checkout) or the absolute path " ++
@@ -62,9 +68,9 @@ pub const Resolver = struct {
         // knob (this fn's own doc-comment: "so a test can fixture 'outside git' at all"), never
         // live argv, so a `ceiling` that isn't an ancestor of `start` is a bug in this binary's OWN
         // test suite to catch loudly, not runtime input to validate.
-        const norm_ceiling: ?[]const u8 = if (ceiling) |c| std.mem.trimEnd(u8, c, "/") else null;
+        const norm_ceiling: ?[]const u8 = if (ceiling) |c| std.mem.trimEnd(u8, c, path_seps) else null;
         if (norm_ceiling) |c| {
-            std.debug.assert(std.mem.startsWith(u8, start, c) and (start.len == c.len or start[c.len] == '/'));
+            std.debug.assert(std.mem.startsWith(u8, start, c) and (start.len == c.len or Io.Dir.path.isSep(start[c.len])));
         }
 
         var dir: []const u8 = start;
@@ -220,7 +226,7 @@ pub fn resolveForContainment(io: Io, gpa: Allocator, abs_path: []const u8) ![]co
     // outright (as `edt_*` already does, per docs/server.md's "Paths" table) removes the segment
     // that makes the two interpretations able to diverge at all, rather than trying to make the
     // lexical collapse "correct" (it cannot be, without itself walking the filesystem).
-    var segs = std.mem.splitScalar(u8, abs_path, '/');
+    var segs = std.mem.splitAny(u8, abs_path, path_seps);
     while (segs.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return error.DotDotSegment;
     }
@@ -298,7 +304,9 @@ fn resolveExistingAncestorReal(io: Io, gpa: Allocator, dir_abs: []const u8) ![]c
             }
             return result;
         } else |err| switch (err) {
-            error.FileNotFound, error.NotDir => {
+            // `BadPathName`: a name Windows cannot hold at all (a glob root's `*`) is as absent as one
+            // that is merely missing.
+            error.FileNotFound, error.NotDir, error.BadPathName => {
                 const next_parent = Io.Dir.path.dirname(cur) orelse return err;
                 const base = Io.Dir.path.basename(cur);
                 try missing.append(gpa, base);
@@ -342,7 +350,7 @@ pub fn containingRoot(gpa: Allocator, resolved_abs: []const u8, roots: []const [
             if (std.mem.eql(u8, resolved_abs, root)) return .{ .root = root, .is_root_itself = true };
             if (resolved_abs.len > root.len and
                 std.mem.startsWith(u8, resolved_abs, root) and
-                resolved_abs[root.len] == '/')
+                Io.Dir.path.isSep(resolved_abs[root.len]))
             {
                 return .{ .root = root, .is_root_itself = false };
             }
@@ -358,7 +366,7 @@ pub fn containingRoot(gpa: Allocator, resolved_abs: []const u8, roots: []const [
 fn splitAbsSegs(gpa: Allocator, abs: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
-    var it = std.mem.splitScalar(u8, abs, '/');
+    var it = std.mem.splitAny(u8, abs, path_seps);
     while (it.next()) |seg| {
         if (seg.len == 0) continue; // the leading "" before an absolute path's first '/'
         try out.append(gpa, seg);
@@ -388,8 +396,10 @@ fn globRootMatch(gpa: Allocator, resolved_abs: []const u8, pattern: []const u8) 
 // exercises the exact on-disk shapes git itself writes.
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 fn runGit(dir: Io.Dir, argv: []const []const u8) !void {
+    try ts.skipIfUnc(testing.io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
     const r = try std.process.run(testing.allocator, testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);
@@ -615,7 +625,7 @@ test "resolveForContainment: a symlinked ancestor resolves through to its real t
     defer gpa.free(outside_dir);
     const link_path = try Io.Dir.path.join(gpa, &.{ root_real, "root", "escape-link" });
     defer gpa.free(link_path);
-    try Io.Dir.symLinkAbsolute(io, outside_dir, link_path, .{ .is_directory = true });
+    try ts.symLinkAbsolute(io, outside_dir, link_path, .{ .is_directory = true });
 
     const target = try Io.Dir.path.join(gpa, &.{ root_real, "root", "escape-link", "newdir" });
     defer gpa.free(target);
@@ -641,7 +651,7 @@ test "resolveForContainment: never dereferences the target's OWN final symlink c
     try tmp.dir.createDir(io, "root", .default_dir);
     const link_path = try Io.Dir.path.join(gpa, &.{ root_real, "root", "outward-link" });
     defer gpa.free(link_path);
-    try Io.Dir.symLinkAbsolute(io, "/etc", link_path, .{ .is_directory = true });
+    try ts.symLinkAbsolute(io, "/etc", link_path, .{ .is_directory = true });
 
     const resolved = try resolveForContainment(io, gpa, link_path);
     defer gpa.free(resolved);
@@ -667,18 +677,18 @@ test "resolveForWriteThrough: follows a final-component symlink to its real targ
     defer gpa.free(victim);
     const out_link = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "x.md" });
     defer gpa.free(out_link);
-    try Io.Dir.symLinkAbsolute(io, victim, out_link, .{});
+    try ts.symLinkAbsolute(io, victim, out_link, .{});
     // A chain: docs/chain.md -> docs/x.md -> outside/victim.md.
     const chain = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "chain.md" });
     defer gpa.free(chain);
-    try Io.Dir.cwd().symLink(io, "x.md", chain, .{});
+    try ts.symLink(io, "x.md", chain, .{});
     // An in-root relative link: docs/in.md -> ../real.md.
     const in_link = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "in.md" });
     defer gpa.free(in_link);
-    try Io.Dir.cwd().symLink(io, "../real.md", in_link, .{});
+    try ts.symLink(io, "../real.md", in_link, .{});
     const dangling = try Io.Dir.path.join(gpa, &.{ base, "root", "docs", "dangling.md" });
     defer gpa.free(dangling);
-    try Io.Dir.cwd().symLink(io, "../../outside/not-yet.md", dangling, .{});
+    try ts.symLink(io, "../../outside/not-yet.md", dangling, .{});
 
     // The escaping link and the chain both resolve to the victim OUTSIDE root.
     for ([_][]const u8{ out_link, chain }) |p| {

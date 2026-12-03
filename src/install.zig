@@ -43,6 +43,7 @@
 //! name.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const proc = @import("proc");
@@ -183,7 +184,10 @@ pub fn hashOrNull(gpa: Allocator, io: Io, path: []const u8) ?[]const u8 {
 }
 
 fn syncPath(io: Io, path: []const u8) !void {
-    var f = try Io.Dir.cwd().openFile(io, path, .{});
+    // Windows only: `FlushFileBuffers` refuses a handle opened read-only (AccessDenied), which failed
+    // every promote there. `fsync(2)` takes a read-only handle, and asking for write access on Linux
+    // would fail on a read-only staged file (EACCES) or a running binary (ETXTBSY) for nothing.
+    var f = try Io.Dir.cwd().openFile(io, path, .{ .mode = if (builtin.os.tag == .windows) .read_write else .read_only });
     defer f.close(io);
     try f.sync(io);
 }
@@ -237,7 +241,7 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
     deleteIfExists(io, p.prev_new);
     if (fileExists(io, p.current)) {
         const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch null;
-        try Io.Dir.hardLink(Io.Dir.cwd(), p.current, Io.Dir.cwd(), p.prev_new, io, .{});
+        try platform.hardLink(p.current, p.prev_new);
         try fault.at(1);
         try Io.Dir.renameAbsolute(p.prev_new, p.prev, io);
         // rename(2) is a successful no-op when both names link one inode -- the state a retry after a
@@ -336,6 +340,9 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
             }
         }
         if (!timed_out) try mr.checkAnyError();
+        // A timeout leaves a read pending on the pipe; the group dies and the read ends before
+        // `toOwnedSlice` frees the buffer it aims at (`proc.settleReads`).
+        if (timed_out) proc.settleReads(io, &mr, pgid, .kill);
         const len = r.bufferedLen();
         if (len > tail_bytes) {
             dropped += len - tail_bytes;
@@ -566,17 +573,25 @@ fn eqlOpt(a: ?[]const u8, b: ?[]const u8) bool {
     return a != null and b != null and std.mem.eql(u8, a.?, b.?);
 }
 
+/// The running binary alone: `self_exe` is the path to report and `self_exe_open` the path to hash
+/// (see `binaries`). For a caller with no install prefix to look under.
+pub fn runningInfo(gpa: Allocator, io: Io, self_exe: ?[]const u8, self_exe_open: []const u8) !RunningInfo {
+    const id: ?[]const u8 = if (hashFile(io, self_exe_open)) |h| try gpa.dupe(u8, &h) else |_| null;
+    return .{ .path = self_exe, .build_id = id };
+}
+
 /// The running, installed and previous binaries, each by hash. `self_exe` is the path to report for
 /// the running binary and `self_exe_open` the path to hash: `/proc/self/exe` in real use, which opens
 /// the inode this process started from even after a rename replaced its name. A test passes a file of
 /// its choosing for both.
 pub fn binaries(gpa: Allocator, io: Io, target: Target, self_exe: ?[]const u8, self_exe_open: []const u8) !Binaries {
     const p = try Paths.init(gpa, target);
-    const running_id: ?[]const u8 = if (hashFile(io, self_exe_open)) |h| try gpa.dupe(u8, &h) else |_| null;
+    const running = try runningInfo(gpa, io, self_exe, self_exe_open);
+    const running_id = running.build_id;
     const installed = binaryInfo(gpa, io, p.current, p.cur_meta);
     const prev = binaryInfo(gpa, io, p.prev, p.prev_meta);
     return .{
-        .running = .{ .path = self_exe, .build_id = running_id },
+        .running = running,
         .installed = installed,
         .prev = prev,
         .running_is_installed = eqlOpt(running_id, installed.build_id),
@@ -587,11 +602,14 @@ pub fn binaries(gpa: Allocator, io: Io, target: Target, self_exe: ?[]const u8, s
 // ── tests: every one inside a tmpDir prefix ──────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 /// A fresh `<tmp>/<name>/bin` holding current ("OLD"), prev ("OLDER") and a staged "NEW", each with a
 /// sidecar naming its content's hash -- stand-in binaries, since `promote`/`swapPrev` only rename and
 /// link them.
 fn fixturePaths(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) !Paths {
+    // `promote` hard-links, which a `\\wsl.localhost` share refuses (`HardLinksUnsupported`); a drive letter works.
+    try ts.skipIfUnc(io, tmp.dir);
     try tmp.dir.createDirPath(io, name);
     const root = try tmp.dir.realPathFileAlloc(io, name, gpa);
     const p = try Paths.init(gpa, .{ .prefix = root, .binary_name = "srv" });
@@ -622,18 +640,26 @@ fn expectPair(gpa: Allocator, io: Io, bin: []const u8, meta: []const u8, commit:
     try testing.expectEqualStrings(commit, info.source.?.commit.?);
 }
 
+/// A literal `/p/...` path as `Paths` spells it on this platform: the `/p` prefix verbatim, the joined
+/// rest with `\` separators on Windows.
+fn posixToNative(gpa: Allocator, path: []const u8) ![]u8 {
+    const out = try gpa.dupe(u8, path);
+    if (ts.is_windows) std.mem.replaceScalar(u8, out[2..], '/', '\\'); // the "/p" prefix is kept as given
+    return out;
+}
+
 test "Paths: every name derives from the binary name and the prefix" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const p = try Paths.init(arena_state.allocator(), .{ .prefix = "/p", .binary_name = "enixdev" });
-    try testing.expectEqualStrings("/p/bin/enixdev", p.current);
-    try testing.expectEqualStrings("/p/bin/enixdev.prev", p.prev);
-    try testing.expectEqualStrings("/p/bin/enixdev.staging", p.staging);
-    try testing.expectEqualStrings("/p/bin/enixdev.prev.new", p.prev_new);
-    try testing.expectEqualStrings("/p/bin/enixdev.build.json", p.cur_meta);
-    try testing.expectEqualStrings("/p/bin/enixdev.prev.build.json", p.prev_meta);
-    try testing.expectEqualStrings("/p/stage", p.stage_prefix);
-    try testing.expectEqualStrings("/p/install.lock", p.lock);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev"), p.current);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.prev"), p.prev);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.staging"), p.staging);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.prev.new"), p.prev_new);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.build.json"), p.cur_meta);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.prev.build.json"), p.prev_meta);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/stage"), p.stage_prefix);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/install.lock"), p.lock);
 }
 
 test "promote: a crash after ANY step leaves a binary, and re-running completes the install with binaries and sidecars paired" {
@@ -674,6 +700,20 @@ test "promote: a crash after ANY step leaves a binary, and re-running completes 
     }
 }
 
+test "syncPath: a read-only staged file syncs on Linux (no write access is asked for)" {
+    // Windows asks for write access on purpose (`FlushFileBuffers` refuses a read-only handle), so a
+    // read-only file is the one case it cannot sync.
+    if (ts.is_windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "staged", .data = "NEW", .flags = .{ .permissions = Io.File.Permissions.default_file.setReadOnly(true) } });
+    const path = try tmp.dir.realPathFileAlloc(io, "staged", gpa);
+    defer gpa.free(path);
+    try syncPath(io, path);
+}
+
 test "promote: an uninterrupted install makes staging current and the old current prev, with no leftovers; a first install creates no prev" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -699,6 +739,9 @@ test "promote: an uninterrupted install makes staging current and the old curren
 }
 
 test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an uninterrupted swap exchanges binaries and sidecars and inverts itself" {
+    // POSIX-only: swapPrev needs an atomic exchange of two paths, which Windows lacks (refused
+    // as ExchangeUnsupported, docs/server.md "Platforms").
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -733,6 +776,9 @@ test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an
 }
 
 test "swapPrev: the sidecars are exchanged whole, so fields beyond the build id travel with their binary" {
+    // POSIX-only: swapPrev needs an atomic exchange of two paths, which Windows lacks (refused
+    // as ExchangeUnsupported, docs/server.md "Platforms").
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -749,6 +795,8 @@ test "swapPrev: the sidecars are exchanged whole, so fields beyond the build id 
 }
 
 test "runBounded: a child writing far more than the tail to stderr is drained to completion, keeping only the tail" {
+    // POSIX-only: drives `dd if=/dev/zero of=/dev/stderr`.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -766,6 +814,8 @@ test "runBounded: a child writing far more than the tail to stderr is drained to
 }
 
 test "01M2JST7B: runBounded's tail, cut inside a UTF-8 character, starts past the orphaned bytes and counts them dropped; an uncut tail is whole" {
+    // POSIX-only: drives `sh -c printf` for exact stderr bytes.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -787,7 +837,28 @@ test "01M2JST7B: runBounded's tail, cut inside a UTF-8 character, starts past th
     try testing.expectEqual(@as(u64, 0), whole.stderr_dropped);
 }
 
+test "runBounded: a timeout with a descendant holding the stderr pipe open returns promptly, the group ended before the tail is taken" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try ts.skipIfUnc(io, tmp.dir);
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try runBounded(gpa, io, ts.descendantArgv(20), cwd, null, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }, 1024);
+    try testing.expect(res.timed_out);
+    try testing.expect(res.term == null);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+}
+
 test "runBounded: a child outliving the bound is reported timed_out promptly, and the grandchild it spawned dies with its process group" {
+    // The rest of this test is POSIX-only (`sh` spawns the grandchild, `/proc/<pid>/stat` reads it);
+    // Windows has its own arm: `cmd.exe /c ping` and the Job Object, the grandchild found by its
+    // command line in the process table.
+    if (builtin.os.tag == .windows) return windowsGrandchildDiesWithGroup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -841,6 +912,59 @@ test "runBounded: a child outliving the bound is reported timed_out promptly, an
     }
 }
 
+/// The pid of a running `ping` whose command line carries `marker` as an argument, or null.
+fn pingWithMarker(gpa: Allocator, io: Io, marker: []const u8) !?proc.Pid {
+    const procs = try proc.listProcesses(gpa, io);
+    defer proc.freeProcesses(gpa, procs);
+    for (procs) |p| {
+        if (!std.ascii.eqlIgnoreCase(p.name(), ts.sleep_name)) continue;
+        for (p.argv) |a| if (std.mem.eql(u8, a, marker)) return p.pid;
+    }
+    return null;
+}
+
+/// Windows arm of "the grandchild dies with its process group": `cmd.exe /c ping -l <marker>` is the
+/// child and the ping its grandchild, which `runBounded`'s Job Object kill must end with it. The
+/// marker is the ping's payload size, unique to this test, so the process table names the grandchild
+/// without the test knowing its pid; a control ping with a second marker proves the lookup finds a
+/// live ping at all (an absent grandchild would otherwise pass for a broken lookup).
+fn windowsGrandchildDiesWithGroup() !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    var control = try std.process.spawn(io, .{ .argv = &.{ "ping", "-n", "31", "-l", "1014", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer control.kill(io);
+    var seen_control = false;
+    var tries: u32 = 0;
+    while (tries < 100 and !seen_control) : (tries += 1) {
+        seen_control = (try pingWithMarker(gpa, io, "1014")) != null;
+        if (!seen_control) try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    try testing.expect(seen_control);
+
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try runBounded(gpa, io, &.{ "cmd.exe", "/c", "ping", "-n", "31", "-l", "1013", "127.0.0.1" }, cwd, null, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } }, 1024);
+    try testing.expect(res.timed_out);
+    try testing.expect(res.term == null);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+
+    // TerminateJobObject ends the processes asynchronously: a bounded moment to finish.
+    var alive = true;
+    tries = 0;
+    while (tries < 100 and alive) : (tries += 1) {
+        alive = (try pingWithMarker(gpa, io, "1013")) != null;
+        if (alive) try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    try testing.expect(!alive);
+    // The control, outside the group, is untouched.
+    try testing.expect((try pingWithMarker(gpa, io, "1014")) != null);
+}
+
 /// `/proc/<pid>/stat`, read as a stream. procfs reports every file's size as 0, and `readFileAlloc`
 /// on it returns an EMPTY slice (measured: a live `sleep`, and a killed zombie, both read back ""),
 /// so a state check built on it never sees a state at all. That was the grandchild test's
@@ -855,9 +979,11 @@ fn procStat(gpa: Allocator, io: Io, pid: std.posix.pid_t) ![]const u8 {
 }
 
 test "procStat: a live process's stat names its state (the grandchild check depends on it)" {
+    // POSIX-only: reads /proc/<pid>/stat.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const stat = try procStat(arena_state.allocator(), testing.io, std.os.linux.getpid());
+    const stat = try procStat(arena_state.allocator(), testing.io, proc.selfPid());
     const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse return error.TestUnexpectedResult;
     try testing.expect(close_paren + 2 < stat.len);
     try testing.expect(std.mem.findScalar(u8, "RS", stat[close_paren + 2]) != null);
@@ -915,6 +1041,8 @@ const Probe = struct {
 };
 
 test "installOrSwap build: runs the build with the caller's environment and cwd, self-tests the STAGED binary, promotes it with its hash and source; a second install keeps the first as prev" {
+    // POSIX-only: the fake builder and fixture checkout are `#!/bin/sh` scripts.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -957,6 +1085,8 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
 }
 
 test "installOrSwap build: a failed build, an unstartable build, a build that stages nothing and a staged binary that fails its self-test all leave the installed binary untouched" {
+    // POSIX-only: the fake builders are `#!/bin/sh` scripts and `sh -c`.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -997,6 +1127,9 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
 }
 
 test "installOrSwap prev: no prev refuses; a held install lock refuses a concurrent install and changes nothing; a self-tested prev swaps back; a prev that fails its self-test does not" {
+    // POSIX-only: swapping to prev needs an atomic exchange of two paths, which Windows lacks
+    // (refused as ExchangeUnsupported, docs/server.md "Platforms").
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();

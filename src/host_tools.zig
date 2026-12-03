@@ -24,6 +24,7 @@
 //! round-tripping through JSON.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -124,7 +125,7 @@ pub fn processList(gpa: Allocator, io: Io, arena: Allocator, args: ProcessListAr
 
     var out: std.ArrayList(ProcessEntry) = .empty;
     for (procs) |p| {
-        if (args.name) |n| if (!std.mem.eql(u8, p.name(), n)) continue;
+        if (args.name) |n| if (!platform.processNameEql(p.name(), n)) continue;
         if (args.argv_contains) |needle| {
             var found = false;
             for (p.argv) |a| {
@@ -537,15 +538,16 @@ pub const tool_table = [_]mcp.Tool(void){
 // ---- tests -------------------------------------------------------------------------------------
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 /// Copies the real `sleep` binary into `tmp` under a per-call unique basename so an exact
 /// name-match count can never collide with anything else on a shared host (proc.zig's own copy of
 /// this same helper: nothing here can import a `proc.zig` test-only function, and it is not worth
 /// making `pub` for production callers that will never need it).
 fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    const bytes = (try proc.readWholeFile(gpa, io, "/usr/bin/sleep", 8 << 20)) orelse return error.SleepBinaryNotFound;
+    const bytes = (try proc.readWholeFile(gpa, io, ts.sleep_exe_path, 8 << 20)) orelse return error.SleepBinaryNotFound;
     defer gpa.free(bytes);
-    const name = try gpa.print("wbtest-sleep-{d}-{d}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds });
+    const name = try gpa.print("wbtest-sleep-{d}-{d}{s}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds, ts.exe_suffix });
     defer gpa.free(name);
     var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
     defer f.close(io);
@@ -568,11 +570,11 @@ test "processList: name filter finds our spawned child and excludes an unrelated
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "1" } });
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(1) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
-    const found = try processList(gpa, io, arena, .{ .name = "sleep" });
+    const found = try processList(gpa, io, arena, .{ .name = ts.sleep_name });
     var seen = false;
     for (found) |p| if (p.pid == pid) {
         seen = true;
@@ -584,6 +586,27 @@ test "processList: name filter finds our spawned child and excludes an unrelated
     for (none) |p| try testing.expect(p.pid != pid);
 }
 
+test "processList: the name filter matches as process_kill does (case-insensitive on Windows, exact on Linux)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(1) });
+    defer _ = child.kill(io);
+    const pid = platform.childPid(child.id.?);
+
+    const recased = try arena.dupe(u8, ts.sleep_name);
+    for (recased) |*c| c.* = if (std.ascii.isUpper(c.*)) std.ascii.toLower(c.*) else std.ascii.toUpper(c.*);
+    const found = try processList(gpa, io, arena, .{ .name = recased });
+    var seen = false;
+    for (found) |p| if (p.pid == pid) {
+        seen = true;
+    };
+    try testing.expectEqual(ts.is_windows, seen);
+}
+
 test "processList: argv_contains and ppid/descendants_of filters" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -591,11 +614,12 @@ test "processList: argv_contains and ppid/descendants_of filters" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "31415" } });
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(31415) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
-    const by_argv = try processList(gpa, io, arena, .{ .argv_contains = "31415" });
+    // Windows' `ping -n N` stands in for a sleep of N-1 seconds.
+    const by_argv = try processList(gpa, io, arena, .{ .argv_contains = if (ts.is_windows) "31416" else "31415" });
     var seen = false;
     for (by_argv) |p| if (p.pid == pid) {
         seen = true;
@@ -622,6 +646,9 @@ test "processList: argv_contains and ppid/descendants_of filters" {
 }
 
 test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or directory name as a lossy string, flagging only that record" {
+    // POSIX-only: needs `sh`, an argv element that is not UTF-8 (Windows command lines are
+    // UTF-16), and directory names that are not valid Unicode (NTFS refuses them).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -643,12 +670,12 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
         const pid = e.object.get("pid").?.integer;
         const argv = e.object.get("argv").?.array.items;
         const last = argv[argv.len - 1].string;
-        if (pid == latin.id.?) {
+        if (pid == platform.childPid(latin.id.?)) {
             try testing.expectEqualStrings("wbenc-marker-caf\u{FFFD}", last);
             try testing.expect(e.object.get("lossy").?.bool);
             saw_latin = true;
         }
-        if (pid == utf8.id.?) {
+        if (pid == platform.childPid(utf8.id.?)) {
             try testing.expectEqualStrings("wbenc-marker-caf\xc3\xa9", last);
             try testing.expect(!e.object.get("lossy").?.bool);
             saw_utf8 = true;
@@ -687,7 +714,7 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
     try Io.Dir.copyFileAbsolute("/bin/sleep", sleep_copy, io, .{});
     var odd = try proc.spawn(io, gpa, .{ .argv = &.{ sleep_copy, "5" } });
     defer _ = odd.kill(io);
-    var plain = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var plain = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = plain.kill(io);
     const Kill = struct {
         fn signalled(a: Allocator, g: Allocator, i: Io, c: *mcp.Cancel, pid: i32) !std.json.Value {
@@ -697,10 +724,10 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
             return v.object.get("signalled").?.array.items[0];
         }
     };
-    const odd_kill = try Kill.signalled(arena, gpa, io, &cancel, odd.id.?);
+    const odd_kill = try Kill.signalled(arena, gpa, io, &cancel, platform.childPid(odd.id.?));
     try testing.expectEqualStrings("sl\u{FFFD}ep", odd_kill.object.get("name").?.string);
     try testing.expect(odd_kill.object.get("lossy").?.bool);
-    const plain_kill = try Kill.signalled(arena, gpa, io, &cancel, plain.id.?);
+    const plain_kill = try Kill.signalled(arena, gpa, io, &cancel, platform.childPid(plain.id.?));
     try testing.expectEqualStrings("sleep", plain_kill.object.get("name").?.string);
     try testing.expect(!plain_kill.object.get("lossy").?.bool);
 }
@@ -759,8 +786,8 @@ test "processKill: pid form refuses a start_time mismatch, and succeeds with the
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
-    const pid = child.id.?;
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
+    const pid = platform.childPid(child.id.?);
     const real_start = (try proc.startTime(gpa, io, pid)).?;
 
     const mismatched = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start + 999999 }, null);
@@ -768,7 +795,10 @@ test "processKill: pid form refuses a start_time mismatch, and succeeds with the
     // Still alive: the mismatched call must not have signalled it.
     try testing.expect((try proc.startTime(gpa, io, pid)) != null);
 
-    const ok = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start, .signal = .kill, .grace_s = 1 }, null);
+    // The grace is a ceiling, not a delay: the wait returns the moment the pidfd turns readable. It is
+    // sized for a host at load average 30+ (a SIGKILLed child can wait seconds for a CPU slice to die
+    // on; a 1 s grace failed here at that load, trk 01M8X3J6T), not for the property under test.
+    const ok = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start, .signal = .kill, .grace_s = 60 }, null);
     try testing.expect(ok == .ok);
     try testing.expectEqual(@as(usize, 1), ok.ok.signalled.len);
     try testing.expectEqual(@as(usize, 1), ok.ok.exited.len);
@@ -783,11 +813,11 @@ test "processKill: name form refuses on a count mismatch, signalling nothing, an
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "5" } });
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
-    const wrong = try processKill(gpa, io, arena, .{ .name = "sleep", .count = 0 }, null);
+    const wrong = try processKill(gpa, io, arena, .{ .name = ts.sleep_name, .count = 0 }, null);
     try testing.expect(wrong == .refused);
     try testing.expect(wrong.refused.matched.len >= 1);
     var found = false;
@@ -826,10 +856,14 @@ test "processKill: name form with an exact count kills and reports still_running
     defer gpa.free(unique_path);
     const unique_name = try arena.dupe(u8, Io.Dir.path.basename(unique_path));
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ unique_path, "5" } });
-    const pid = child.id.?;
+    var argv_buf: [4][]const u8 = undefined;
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgvExe(&argv_buf, unique_path, 5) });
+    const pid = platform.childPid(child.id.?);
 
-    const result = try processKill(gpa, io, arena, .{ .name = unique_name, .count = 1, .signal = .kill, .grace_s = 1 }, null);
+    // The grace is a ceiling, not a delay: the wait returns the moment the pidfd turns readable. It is
+    // sized for a host at load average 30+ (a SIGKILLed child can wait seconds for a CPU slice to die
+    // on; a 1 s grace failed here at that load, trk 01M8X3J6T), not for the property under test.
+    const result = try processKill(gpa, io, arena, .{ .name = unique_name, .count = 1, .signal = .kill, .grace_s = 60 }, null);
     try testing.expect(result == .ok);
     var found_exited = false;
     for (result.ok.exited) |p| if (p == pid) {
@@ -939,10 +973,10 @@ test "diskUsage: depth 2 lists the nested directory with its own total, and deep
     const r = try diskUsage(gpa, io, arena, .{ .path = root_path, .depth = 2 }, null);
     try testing.expect(r == .ok);
     try testing.expectEqual(@as(usize, 3), r.ok.len); // root, a, a/b -- not a/b/c
-    const Want = struct { suffix: []const u8, bytes: u64 };
-    const want = [_]Want{ .{ .suffix = "", .bytes = 7 }, .{ .suffix = "/a", .bytes = 7 }, .{ .suffix = "/a/b", .bytes = 6 } };
+    const Want = struct { segs: []const []const u8, bytes: u64 };
+    const want = [_]Want{ .{ .segs = &.{}, .bytes = 7 }, .{ .segs = &.{"a"}, .bytes = 7 }, .{ .segs = &.{ "a", "b" }, .bytes = 6 } };
     for (want) |w| {
-        const path = try arena.print("{s}{s}", .{ root_path, w.suffix });
+        const path = try Io.Dir.path.join(arena, try std.mem.concat(arena, []const u8, &.{ &.{root_path}, w.segs }));
         var found = false;
         for (r.ok) |e| if (std.mem.eql(u8, e.path, path)) {
             try testing.expectEqual(w.bytes, e.bytes);
@@ -1016,9 +1050,9 @@ test "processKill: grace_s beyond 900, negative, or infinite is refused before a
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var child = try proc.spawn(io, gpa, .{ .argv = &.{ "sleep", "30" } });
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
     defer _ = child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
 
     for ([_]f64{ 1e300, std.math.inf(f64), 900.001, -1 }) |g| {
         const r = try processKill(gpa, io, arena, .{ .pid = pid, .signal = .kill, .grace_s = g }, null);

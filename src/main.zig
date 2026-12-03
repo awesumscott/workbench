@@ -7,6 +7,7 @@
 //! plan is or whether an anchor count matched.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const edt = @import("edt");
 const edit = edt.edit;
@@ -520,6 +521,7 @@ test "wantsHelp finds the flag anywhere in the args" {
 // ---- `.workbench.json` `edt.exclude` discovery (the hard cutover, 01M2JMMNH/01M2HQBYF) ----------
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 fn realTmpPath(gpa: std.mem.Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -616,7 +618,7 @@ test "resolveCallRoot: a single --file's own directory is the call root, not cwd
     const cwd_abs = "/repo";
     // A relative --file under a subdirectory: the call root is that subdirectory, joined onto cwd.
     const root1 = try resolveCallRoot(gp, cwd_abs, "sub/dir/file.zig");
-    try testing.expectEqualStrings("/repo/sub/dir", root1);
+    try testing.expectEqualStrings(if (ts.is_windows) "\\repo\\sub\\dir" else "/repo/sub/dir", root1);
 
     // No --file (a --glob or --plan call): the call root is cwd itself.
     const root2 = try resolveCallRoot(gp, cwd_abs, null);

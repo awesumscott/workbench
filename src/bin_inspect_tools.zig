@@ -37,9 +37,12 @@
 //! `registry.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const proc = @import("proc");
+const platform = @import("platform");
 
 pub fn Outcome(comptime Ok: type) type {
     return union(enum) { ok: Ok, refused: Refused };
@@ -240,11 +243,13 @@ fn runBinutils(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: f64,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = platform.own_group,
     }) catch |e| switch (e) {
         error.FileNotFound => return error.FileNotFound,
         else => return e,
     };
     defer child.kill(io);
+    const pgid = platform.childPid(child.id.?); // right after the spawn: on Windows this forms the group
 
     var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
@@ -280,6 +285,9 @@ fn runBinutils(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: f64,
         if (kept_stderr != null) err_r.tossBuffered();
     }
     if (!timed_out) try mr.checkAnyError();
+    // A timeout leaves a read pending on each pipe; the group dies and the reads end before
+    // `toOwnedSlice` frees the buffers they aim at (`proc.settleReads`).
+    if (timed_out) proc.settleReads(io, &mr, pgid, .kill);
 
     const exit_code: ?i64 = if (timed_out) null else switch (try child.wait(io)) {
         .exited => |c| @as(i64, c),
@@ -352,6 +360,7 @@ pub const tool_table = [_]mcp.Tool(void){
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 test "tool_table: one entry, matching docs/server.md's bin_inspect row" {
     try testing.expectEqual(@as(usize, 1), tool_table.len);
@@ -489,6 +498,9 @@ fn smallElfPath(io: Io) ?[]const u8 {
 }
 
 test "bin_inspect end to end: nm on this test binary's own ELF finds a real symbol, sized and demangled" {
+    // POSIX-only: runs the host's binutils (`nm`) on this test binary's ELF; a Windows binary
+    // is a PE and the host has no binutils.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -507,6 +519,9 @@ test "bin_inspect end to end: nm on this test binary's own ELF finds a real symb
 }
 
 test "bin_inspect end to end: objdump -d disassembles this test binary's .text, and a bogus symbol still exits cleanly with empty disassembly" {
+    // POSIX-only: runs the host's `objdump` on this test binary's ELF; a Windows binary is a PE
+    // and the host has no binutils.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -531,6 +546,9 @@ test "bin_inspect end to end: objdump -d disassembles this test binary's .text, 
 }
 
 test "bin_inspect end to end: readelf's four views each run cleanly and print view-specific content" {
+    // POSIX-only: runs the host's binutils (`readelf`) on this test binary's ELF; a Windows
+    // binary is a PE and the host has no binutils.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -557,6 +575,9 @@ test "bin_inspect end to end: readelf's four views each run cleanly and print vi
 }
 
 test "bin_inspect end to end: addr2line resolves an address in this test binary without crashing, for one and for several addresses" {
+    // POSIX-only: runs the host's binutils (`addr2line`) on this test binary's ELF; a Windows
+    // binary is a PE and the host has no binutils.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -575,6 +596,9 @@ test "bin_inspect end to end: addr2line resolves an address in this test binary 
 }
 
 test "bin_inspect: max_bytes truncates a large objdump dump instead of failing, cutting on a whole UTF-8 character" {
+    // POSIX-only: runs the host's `objdump` on this test binary's ELF; a Windows binary is a PE
+    // and the host has no binutils.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -596,6 +620,8 @@ test "bin_inspect: max_bytes truncates a large objdump dump instead of failing, 
 }
 
 test "bin_inspect: a nonexistent path runs the real tool, which exits non-zero with a stderr message -- never a crash" {
+    // POSIX-only: runs the host's binutils, which a Windows host does not have.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -615,14 +641,27 @@ test "runBinutils: a process that outlives the deadline is reported timed_out wi
     // Exercises the runner directly (never reachable through the public bin_inspect handler, whose
     // argv is always one of the four fixed binaries) so the timeout MECHANISM itself has a real
     // failing path to assert on, per docs/debugging.md rule 5.
-    const run = try runBinutils(gpa, io, &.{ "sleep", "5" }, 0.2, default_max_bytes);
+    const run = try runBinutils(gpa, io, ts.sleepArgv(5), 0.2, default_max_bytes);
     defer gpa.free(run.stdout);
     defer gpa.free(run.stderr);
     try testing.expect(run.timed_out);
     try testing.expect(run.exit_code == null);
 }
 
+test "runBinutils: a timeout with a descendant holding the pipes open returns promptly, the child's group ended before its output is taken" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const start = Io.Timestamp.now(io, .awake);
+    const run = try runBinutils(gpa, io, ts.descendantArgv(20), 0.5, default_max_bytes);
+    defer gpa.free(run.stdout);
+    defer gpa.free(run.stderr);
+    try testing.expect(run.timed_out);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+}
+
 test "bin_inspect: timeout_s bounds a run that would otherwise run long, reporting timed_out rather than blocking forever" {
+    // POSIX-only: stands in `sleep` for a binutils tool.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);

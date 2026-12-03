@@ -18,7 +18,9 @@ pub fn build(b: *std.Build) void {
     // "Platforms"): the host graph's install step (the Linux build when run on Linux) and the same
     // source graph cross-compiled for x86_64-windows-gnu. `windows-check` alone is the Windows half;
     // it fails the build the moment any module reachable from an executable stops compiling for
-    // Windows, which is what a raw `std.os.linux` call in a module outside `platform` does.
+    // Windows, which a raw `std.posix` call in a module outside `platform` does. A raw `std.os.linux`
+    // syscall wrapper still compiles for Windows (inline asm), so this step does not see it: `doclint
+    // linux-reach` scans for it, and `check` depends on that too (below, beside the doclint executable).
     const windows_check = b.step("windows-check", "Cross-compile every executable for x86_64-windows-gnu (fails when the Windows build breaks)");
     const check = b.step("check", "The host build and the x86_64-windows-gnu cross-build both pass");
     check.dependOn(b.getInstallStep());
@@ -47,15 +49,15 @@ pub fn build(b: *std.Build) void {
     const source_commit = source_commit_run.captureStdOut(.{ .basename = "source_commit.zig" });
 
     const windows_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
-    addGraph(b, target, optimize, .host, windows_check, source_commit);
-    addGraph(b, windows_target, optimize, .cross, windows_check, source_commit);
+    addGraph(b, target, optimize, .host, windows_check, check, source_commit);
+    addGraph(b, windows_target, optimize, .cross, windows_check, check, source_commit);
 }
 
 /// One module graph for `target`. `.host` registers the exported modules, the install, run and test
 /// steps; `.cross` builds the same graph with internal modules only and hangs each executable on
 /// `cross_step`, so nothing is installed or run for the cross target and no step name is registered
 /// twice.
-fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, kind: Kind, cross_step: *std.Build.Step, source_commit: std.Build.LazyPath) void {
+fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, kind: Kind, cross_step: *std.Build.Step, check_step: *std.Build.Step, source_commit: std.Build.LazyPath) void {
     // The platform-free library module (importable by a host project's adoption -- the future
     // workbench MCP server, 01M29TNCR -- and by the CLI below).
     const edt = addMod(b, kind, "edt", .{
@@ -85,12 +87,17 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .target = target,
         .optimize = optimize,
     });
+    // Test-only helpers the modules' inline tests share so one test body runs on both platforms
+    // (`src/test_support.zig`); imported by name into each module that has such a test, named at the
+    // end of this graph once every module exists.
+    const test_support = b.createModule(.{
+        .root_source_file = b.path("src/test_support.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const platform_test = b.addTest(.{ .root_module = platform });
     const platform_run = b.addRunArtifact(platform_test);
     test_step.dependOn(&platform_run.step);
-    // The platform layer's tests alone: the other modules' tests are POSIX programs (`sleep`, `/proc`)
-    // that compile only on a POSIX host, so this is the step a Windows host runs.
-    if (kind == .host) b.step("test-platform", "Run the platform layer's behaviour tests (what a Windows host runs)").dependOn(&platform_run.step);
 
     // `roots` also carries the explicit-root confinement primitives (docs/server.md "Paths"; moved
     // here from the scratch-fs lane's own scratch_paths.zig, 01M2JCA4H), whose glob-segment root
@@ -365,6 +372,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
             .{ .name = "mcp", .module = mcp },
             .{ .name = "proc", .module = proc },
             .{ .name = "config", .module = config },
+            .{ .name = "platform", .module = platform },
         },
     });
     const exe_tools_test = b.addTest(.{ .root_module = exe_tools });
@@ -419,6 +427,26 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     finish(b, kind, cross_step, doclint_exe);
     const doclint_main_test = b.addTest(.{ .root_module = doclint_main_mod });
     test_step.dependOn(&b.addRunArtifact(doclint_main_test).step);
+
+    // `doclint linux-reach` is the half of the Windows guard `windows-check` cannot be: a raw
+    // `std.os.linux` call in a module outside `platform_linux.zig` still compiles for Windows, so the
+    // sources are scanned for it instead. It runs on the build host whatever the target (its own
+    // host-target copy of the lint), reads the tree every time (`has_side_effects`: no declared input
+    // would otherwise re-run it after the first pass), and `check` depends on it.
+    if (kind == .host) {
+        const lint_core = b.createModule(.{ .root_source_file = b.path("src/doclint.zig"), .target = b.graph.host, .optimize = .debug });
+        const lint_mod = b.createModule(.{
+            .root_source_file = b.path("src/doclint_main.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+            .imports = &.{.{ .name = "doclint", .module = lint_core }},
+        });
+        const lint_run = b.addRunArtifact(b.addExecutable(.{ .name = "doclint-linux-reach", .root_module = lint_mod }));
+        lint_run.addArgs(&.{"linux-reach"});
+        lint_run.setCwd(b.path("."));
+        lint_run.has_side_effects = true;
+        check_step.dependOn(&lint_run.step);
+    }
 
     // `workbench` -- the cross-project MCP server executable (docs/server.md; Enix 01M2G69M9 +
     // 01M29TNCR): one binary, four modes (serve/scope-check/selftest/install). `edt` stays its own
@@ -500,6 +528,8 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     workbench_test_mod.addAnonymousImport("server_md", .{ .root_source_file = b.path("docs/server.md") });
     // `workbench_main.zig`'s serverInfo.version test parses the manifest itself (01M2K2W12).
     workbench_test_mod.addAnonymousImport("build_zon", .{ .root_source_file = b.path("build.zig.zon") });
+    for ([_]*std.Build.Module{ proc, install, scratch, host_tools, wait_tools, git_tools, roots, config, exe_tools, main_test_mod, runs_test_mod, workbench_test_mod, doclint_main_mod, procfs_guard }) |m| m.addImport("test_support", test_support);
+    test_support.addImport("platform", platform);
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
     test_step.dependOn(&b.addRunArtifact(workbench_test).step);
 }

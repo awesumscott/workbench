@@ -202,6 +202,27 @@ pub fn startTime(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?u64 {
     return s.start_time;
 }
 
+/// Nothing to seed: the Windows process `exe_run` starts through WSL interop already receives the
+/// user's default Windows environment from interop itself, and `env` crosses over it via `WSLENV`.
+pub fn seedUserEnvironment(map: *std.process.Environ.Map) error{ OutOfMemory, UserEnvironmentUnavailable }!void {
+    _ = map;
+}
+
+/// Null: this platform cannot list a Windows job's processes. A WSL host sees a Windows process only
+/// through `tasklist.exe`, by image name, which `exe_run` falls back to (docs/server.md "exe_run").
+pub fn groupMembers(gpa: Allocator, pgid: Pid) error{OutOfMemory}!?[]Pid {
+    _ = gpa;
+    _ = pgid;
+    return null;
+}
+
+/// The variables that name the user's home directory, in the order they are tried.
+pub const home_env_vars = [_][]const u8{"HOME"};
+
+pub fn isHomePath(path: []const u8) bool {
+    return path.len > 0 and path[0] == '/';
+}
+
 /// This process's own pid (`getpid(2)`).
 pub fn selfPid() Pid {
     return @intCast(linux.getpid());
@@ -602,6 +623,26 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
         .PERM => error.PermissionDenied,
         .ROFS => error.ReadOnlyFileSystem,
         .IO => error.InputOutput,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
+/// `linkat(2)`: `new_abs` becomes a second name for `existing_abs`'s file (a symlink is linked itself,
+/// not followed).
+pub fn hardLink(existing_abs: []const u8, new_abs: []const u8) P.HardLinkError!void {
+    var old_buf = std.posix.toPosixPath(existing_abs) catch return error.NameTooLong;
+    var new_buf = std.posix.toPosixPath(new_abs) catch return error.NameTooLong;
+    const rc = linux.linkat(linux.AT.FDCWD, &old_buf, linux.AT.FDCWD, &new_buf, 0);
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        .EXIST => error.PathAlreadyExists,
+        .NOENT => error.SourceNotFound,
+        .XDEV => error.LinkAcrossMountPoints,
+        .NAMETOOLONG => error.NameTooLong,
+        .ACCES => error.AccessDenied,
+        // EPERM is also how a filesystem without hard links answers.
+        .PERM, .MLINK, .OPNOTSUPP => error.HardLinksUnsupported,
+        .ROFS => error.ReadOnlyFileSystem,
         else => |e| std.posix.unexpectedErrno(e),
     };
 }

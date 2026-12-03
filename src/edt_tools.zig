@@ -27,6 +27,7 @@
 //! enters a symlinked directory, so a symlink is never a glob match.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -391,6 +392,7 @@ pub const tool_table = [_]mcp.Tool(void){
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 // ---- verb/tool parity (docs/server.md "edt": "a new verb cannot ship without its tool") ----------
 //
@@ -641,14 +643,30 @@ fn docFields(arena: Allocator, cell: []const u8) ![]const DocField {
     return out.toOwnedSlice(arena);
 }
 
+/// The lines of `md` under the heading line `heading` (compared whole, CR-tolerant: a Windows
+/// checkout with `core.autocrlf` ends every line `\r\n`), up to the next line that starts a heading.
+/// Null when no line is that heading. The returned span is a slice of `md`.
+fn docSection(md: []const u8, heading: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    var start: ?usize = null;
+    while (pos < md.len) {
+        const nl = std.mem.findScalarPos(u8, md, pos, '\n') orelse md.len;
+        const line = std.mem.trimEnd(u8, md[pos..nl], "\r");
+        if (start) |s| {
+            if (std.mem.startsWith(u8, line, "#")) return md[s..pos];
+        } else if (std.mem.eql(u8, line, heading)) start = @min(nl + 1, md.len);
+        pos = nl + 1;
+    }
+    return if (start) |s| md[s..] else null;
+}
+
 /// The table rows under `md`'s `#### edt` heading, up to the next heading.
 fn docEdtRows(arena: Allocator, md: []const u8) ![]const DocRow {
-    const heading = "\n#### edt\n";
-    const start = (std.mem.find(u8, md, heading) orelse return error.DocSectionMissing) + heading.len;
-    const end = std.mem.findPos(u8, md, start, "\n#") orelse md.len;
+    const section = docSection(md, "#### edt") orelse return error.DocSectionMissing;
     var rows: std.ArrayList(DocRow) = .empty;
-    var lines = std.mem.splitScalar(u8, md[start..end], '\n');
-    while (lines.next()) |line| {
+    var lines = std.mem.splitScalar(u8, section, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
         if (!std.mem.startsWith(u8, line, "| `")) continue;
         const cells = try docCells(arena, line);
         if (cells.len < 2) return error.DocRowMalformed;
@@ -703,6 +721,23 @@ fn checkDocParity(arena: Allocator, md: []const u8) !void {
             if (!listed) return docMismatch("{s}: takes {s}, which the doc does not list", .{ p.tool, f_name });
         }
     }
+}
+
+test "edt_tools: the doc parity parser reads a CRLF checkout of docs/server.md the same as an LF one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const crlf = try std.mem.replaceOwned(u8, arena, server_md, "\n", "\r\n");
+    try testing.expect(std.mem.find(u8, crlf, "\r\n#### edt\r\n") != null);
+    try checkDocParity(arena, crlf);
+    const lf_rows = try docEdtRows(arena, server_md);
+    const crlf_rows = try docEdtRows(arena, crlf);
+    try testing.expectEqual(lf_rows.len, crlf_rows.len);
+    for (lf_rows, crlf_rows) |a, b| {
+        try testing.expectEqual(a.tools.len, b.tools.len);
+        try testing.expectEqual(a.fields.len, b.fields.len);
+    }
+    try testing.expectError(error.DocSectionMissing, docEdtRows(arena, "# x\r\n#### edtx\r\n"));
 }
 
 test "edt_tools: docs/server.md's edt table lists exactly each tool's inputs, with matching requiredness (01M2JS5XC)" {
@@ -763,13 +798,13 @@ test "edt_tools: a final-component symlink leaving root is refused and its targe
     defer gpa.free(victim);
     const out_link = try Io.Dir.path.join(gpa, &.{ root, "docs", "x.md" });
     defer gpa.free(out_link);
-    try Io.Dir.symLinkAbsolute(io, victim, out_link, .{});
+    try ts.symLinkAbsolute(io, victim, out_link, .{});
     const in_link = try Io.Dir.path.join(gpa, &.{ root, "docs", "in.md" });
     defer gpa.free(in_link);
-    try Io.Dir.cwd().symLink(io, "../real.md", in_link, .{});
+    try ts.symLink(io, "../real.md", in_link, .{});
     const dangling = try Io.Dir.path.join(gpa, &.{ root, "docs", "dangling.md" });
     defer gpa.free(dangling);
-    try Io.Dir.cwd().symLink(io, "../../outside/not-yet.md", dangling, .{});
+    try ts.symLink(io, "../../outside/not-yet.md", dangling, .{});
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -911,6 +946,9 @@ test "edt_tools: edt_conflict_list/resolve round-trip on a real conflicted file"
 }
 
 test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file name are lossy JSON strings; UTF-8 ones are not; a preview never ends in half a character" {
+    // POSIX-only: needs a glob-expanded file name that is not valid Unicode, which NTFS
+    // refuses.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

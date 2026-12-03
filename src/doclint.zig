@@ -161,6 +161,177 @@ pub fn githeadSha(names: []const []const u8) ?[]const u8 {
     return found;
 }
 
+/// The file that IS the Linux implementation of the platform layer: the one place `std.os.linux` is
+/// reached by design (docs/server.md "Platforms").
+pub const linux_layer_file = "src/platform_linux.zig";
+
+/// How much of a file an allowlist entry exempts.
+pub const ReachScope = enum {
+    /// Every line.
+    whole_file,
+    /// Only the lines from the file's first top-level `test` on: its test section, including the helpers
+    /// the tests use. Production code above it still may not name `std.os.linux`.
+    from_first_test,
+};
+
+/// Files other than the layer that may name `std.os.linux`, each with the reason. Every entry is a
+/// debt or a fixture, never a convenience: a new tool-module use is moved behind `platform`, not added
+/// here.
+pub const linux_reach_allowlist = [_]struct { path: []const u8, scope: ReachScope, reason: []const u8 }{
+    .{
+        .path = "src/proc.zig",
+        .scope = .from_first_test,
+        .reason = "its test section's `linux` alias is used only by the host tests of the Linux implementation " ++
+            "(pidfd, waitid, signal and pipe tests), which skip on Windows",
+    },
+};
+
+/// The 1-based line of the first top-level `test` in `source` (a line that starts, at column 0, with
+/// `test` and a space or a quote), or null when there is none. A multi-line string line starts with
+/// `\\` after its indent, so it can never be mistaken for one.
+pub fn firstTestLine(source: []const u8) ?usize {
+    var it = std.mem.splitScalar(u8, source, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        n += 1;
+        if (std.mem.startsWith(u8, line, "test ") or std.mem.startsWith(u8, line, "test\"")) return n;
+    }
+    return null;
+}
+
+/// Whether line `line` of `source`, the file at `path` (relative to the repository root, `/`-separated),
+/// may name `std.os.linux`.
+pub fn linuxReachAllowed(path: []const u8, source: []const u8, line: usize) bool {
+    if (std.mem.eql(u8, path, linux_layer_file)) return true;
+    for (linux_reach_allowlist) |a| {
+        if (!std.mem.eql(u8, path, a.path)) continue;
+        switch (a.scope) {
+            .whole_file => return true,
+            .from_first_test => return if (firstTestLine(source)) |t| line >= t else false,
+        }
+    }
+    return false;
+}
+
+/// One `std.os.linux` reach: the 1-based line it is on.
+pub const LinuxReach = struct { line: usize, text: []const u8 };
+
+fn isIdent(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// `line` with its `//` comment and every string or character literal body blanked out, so a mention
+/// in prose or in a message never counts. A multi-line string line (`\\ ...`) is blank wholesale.
+fn codeOnly(line: []const u8, buf: []u8) []const u8 {
+    const t = std.mem.trimStart(u8, line, " \t");
+    if (std.mem.startsWith(u8, t, "\\\\")) return buf[0..0];
+    const n = @min(line.len, buf.len);
+    @memcpy(buf[0..n], line[0..n]);
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const c = buf[i];
+        if (quote != 0) {
+            if (c == '\\' and i + 1 < n) {
+                buf[i] = ' ';
+                i += 1;
+                buf[i] = ' ';
+            } else if (c == quote) {
+                quote = 0;
+            } else buf[i] = ' ';
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == '/' and i + 1 < n and buf[i + 1] == '/') {
+            return buf[0..i];
+        }
+    }
+    return buf[0..n];
+}
+
+/// Whether the code text `code` names `std.os.linux`: `os.linux` (so `std.os.linux`, `@import("std").os.linux`
+/// and an `os` alias alike) or a bare `linux.` -- the alias `const linux = std.os.linux;` leaves behind.
+fn namesLinux(code: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, code, from, "linux")) |at| : (from = at + 1) {
+        const end = at + "linux".len;
+        if (end < code.len and isIdent(code[end])) continue;
+        if (at == 0) {
+            if (end < code.len and code[end] == '.') return true;
+            continue;
+        }
+        const before = code[at - 1];
+        if (isIdent(before)) continue;
+        if (before == '.') {
+            if (at >= 3 and std.mem.eql(u8, code[at - 3 .. at], "os.") and (at == 3 or !isIdent(code[at - 4]))) return true;
+        } else if (end < code.len and code[end] == '.') return true;
+    }
+    return false;
+}
+
+/// Every line of Zig `source` that reaches `std.os.linux`, in order. Syscall wrappers there compile for
+/// any x86_64 target, so `zig build windows-check` cannot see them; this is the check that does. Caller
+/// frees the result.
+pub fn findLinuxReach(gpa: std.mem.Allocator, source: []const u8) ![]LinuxReach {
+    var out: std.ArrayList(LinuxReach) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    var it = std.mem.splitScalar(u8, source, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        n += 1;
+        if (namesLinux(codeOnly(line, &buf))) try out.append(gpa, .{ .line = n, .text = std.mem.trim(u8, line, " \t\r") });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "findLinuxReach: std.os.linux, an os alias and a bare linux alias are found; prose, strings and look-alikes are not" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\const a = std.os.linux; // the alias
+        \\const b = @import("std").os.linux.getpid();
+        \\const os = std.os;
+        \\const c = os.linux.close(fd);
+        \\_ = linux.kill(pid, .KILL);
+        \\fn f() void { _ = (linux.getpid()); }
+        \\// std.os.linux is named only in this comment
+        \\const s = "std.os.linux in a string";
+        \\const t = builtin.os.tag == .linux;
+        \\switch (tag) { .linux => {}, else => {} }
+        \\const u = Tag.linux;
+        \\const v = my_linux.x + linux_x.y + oslinux.z + pos.linux;
+        \\const w = "a\"b" ++ std.os.linux.getpid();
+        \\
+    ;
+    const got = try findLinuxReach(gpa, src);
+    defer gpa.free(got);
+    const want = [_]usize{ 1, 2, 4, 5, 6, 13 };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqual(w, g.line);
+}
+
+test "linuxReachAllowed: the layer everywhere, a listed file only in its allowed scope, nothing else" {
+    const src =
+        \\const linux = std.os.linux;
+        \\fn prod() void { _ = linux.getpid(); }
+        \\
+        \\test "t" {
+        \\    _ = linux.getpid();
+        \\}
+        \\
+    ;
+    try std.testing.expectEqual(@as(?usize, 4), firstTestLine(src));
+    try std.testing.expect(firstTestLine("const a = 1;\n") == null);
+    try std.testing.expect(linuxReachAllowed("src/platform_linux.zig", src, 1));
+    // proc.zig: its test section only; the alias and a production call above the first test are not.
+    try std.testing.expect(!linuxReachAllowed("src/proc.zig", src, 1));
+    try std.testing.expect(!linuxReachAllowed("src/proc.zig", src, 2));
+    try std.testing.expect(linuxReachAllowed("src/proc.zig", src, 5));
+    try std.testing.expect(!linuxReachAllowed("src/proc.zig", "const a = 1;\n", 1));
+    try std.testing.expect(!linuxReachAllowed("src/workbench_main.zig", src, 5));
+    try std.testing.expect(!linuxReachAllowed("src/platform.zig", src, 5));
+    for (linux_reach_allowlist) |a| try std.testing.expect(a.reason.len > 20);
+}
+
 test "githeadSha: exactly one GITHEAD_<sha> name resolves to its sha" {
     const names = [_][]const u8{ "PATH", "GITHEAD_2593eee60c6a3310e69563567da50017a201b6c8", "HOME" };
     try testing.expectEqualStrings("2593eee60c6a3310e69563567da50017a201b6c8", githeadSha(&names).?);
@@ -189,4 +360,16 @@ test "touchesPrefix: exact directory prefix, not a substring of a sibling name" 
     // slash is what makes this exact rather than a bare substring match.
     const paths = [_][]const u8{"srcfoo/x.zig"};
     try testing.expect(!touchesPrefix(&paths, "src/"));
+}
+
+test "CRLF input (a Windows checkout with core.autocrlf) is read the same as LF: trailers, test lines and linux reach" {
+    try std.testing.expect(isEscaped("subject\r\n\r\nDoc-Exempt: mechanical\r\n"));
+    try std.testing.expect(!isEscaped("subject\r\n\r\nDoc-Exempt:\r\n"));
+    const src = "const a = 1;\r\n\\\\ std.os.linux in a string\r\ntest \"x\" {}\r\n_ = std.os.linux.getpid();\r\n";
+    try std.testing.expectEqual(@as(?usize, 3), firstTestLine(src));
+    const reach = try findLinuxReach(std.testing.allocator, src);
+    defer std.testing.allocator.free(reach);
+    try std.testing.expectEqual(@as(usize, 1), reach.len);
+    try std.testing.expectEqual(@as(usize, 4), reach[0].line);
+    try std.testing.expectEqualStrings("_ = std.os.linux.getpid();", reach[0].text);
 }

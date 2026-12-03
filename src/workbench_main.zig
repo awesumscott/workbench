@@ -15,6 +15,7 @@
 //! instruction; see this task's tracker note.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const mcp = @import("mcp");
 const registry = @import("registry.zig");
@@ -23,6 +24,7 @@ const selftest = @import("selftest.zig");
 const scratch_tools = @import("scratch_tools.zig");
 const server_tools = @import("server_tools.zig");
 const exe_tools = @import("exe_tools");
+const platform = @import("platform");
 const build_options = @import("build_options");
 
 /// This server's name: the MCP `serverInfo.name`, and the lead of every `scope-check` deny line
@@ -60,8 +62,20 @@ fn scopeCheck(arena: std.mem.Allocator, io: Io, in: *Io.Reader, err_out: *Io.Wri
     return mcp.emitDecision(err_out, server_name, decision);
 }
 
-fn defaultInstallPrefix(gpa: std.mem.Allocator, home: []const u8) []const u8 {
-    return Io.Dir.path.join(gpa, &.{ home, ".local", "share", "workbench" }) catch home;
+/// `<home>/.local/share/workbench` (docs/server.md "Registration, install and updates"), on both
+/// platforms: the documented layout is `~`-relative, and `home` is the resolved, absolute one.
+fn defaultInstallPrefix(gpa: std.mem.Allocator, home: []const u8) ![]const u8 {
+    return Io.Dir.path.join(gpa, &.{ home, ".local", "share", "workbench" });
+}
+
+/// Resolve the home directory once (`platform.homeDir`) and hand it to every module that locates a
+/// per-user file under it. Null leaves each of them refusing by name, never guessing a cwd-relative
+/// path.
+fn setHome(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !void {
+    const home = platform.homeDir(env);
+    scratch_tools.home_dir = home;
+    exe_tools.home_dir = home;
+    server_tools.install_prefix = if (home) |h| try defaultInstallPrefix(gpa, h) else null;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -93,10 +107,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
-    const home = init.environ_map.get("HOME") orelse "";
-    scratch_tools.home_dir = home;
-    exe_tools.home_dir = home;
-    server_tools.install_prefix = defaultInstallPrefix(arena, home);
+    try setHome(arena, init.environ_map);
 
     const mode = argv[1];
 
@@ -142,6 +153,11 @@ pub fn main(init: std.process.Init) !void {
                 try err_out.print("install FAILED: {s}\n", .{server_tools.bad_source_detail});
                 try err_out.flush();
                 std.process.exit(2);
+            },
+            .no_install_prefix => {
+                try err_out.print("install FAILED: {s}\n", .{server_tools.no_install_prefix_detail});
+                try err_out.flush();
+                std.process.exit(1);
             },
             .done => |o| o,
         };
@@ -241,8 +257,8 @@ test "serve: tools/list includes every registered family, and an edt tool call a
     defer srv.deinit();
 
     const apply_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}\n" ++
-        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":\"{s}\",\"file\":\"f.txt\",\"find\":\"beta\",\"to\":\"gamma\",\"count\":1}}}}}}\n" ++
-        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":\"{s}\",\"file\":\"f.txt\",\"find\":\"nonexistent\",\"to\":\"x\",\"count\":1}}}}}}\n", .{ root, root });
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":{f},\"file\":\"f.txt\",\"find\":\"beta\",\"to\":\"gamma\",\"count\":1}}}}}}\n" ++
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":{f},\"file\":\"f.txt\",\"find\":\"nonexistent\",\"to\":\"x\",\"count\":1}}}}}}\n", .{ std.json.fmt(root, .{}), std.json.fmt(root, .{}) });
     defer gpa.free(apply_req);
 
     var reader: Io.Reader = .fixed(apply_req);
@@ -343,6 +359,87 @@ test "serve: a relative root reaching the real registry (edt_replace \"main\", g
     }
     try testing.expectEqual(@as(usize, 3), refused);
     try testing.expectEqual(@as(usize, 1), answered);
+}
+
+const abs_home = if (builtin.os.tag == .windows) "C:\\Users\\u" else "/home/u";
+
+test "setHome: an absolute home feeds every consumer and the install prefix is <home>/.local/share/workbench" {
+    const gpa = testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME", abs_home);
+    const saved = .{ scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix };
+    defer {
+        scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix = saved;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    try setHome(arena_state.allocator(), &env);
+    try testing.expectEqualStrings(abs_home, scratch_tools.home_dir.?);
+    try testing.expectEqualStrings(abs_home, exe_tools.home_dir.?);
+    const want = try Io.Dir.path.join(gpa, &.{ abs_home, ".local", "share", "workbench" });
+    defer gpa.free(want);
+    try testing.expectEqualStrings(want, server_tools.install_prefix.?);
+    // The installed file is named the way the OS finds a program.
+    try testing.expect(std.mem.endsWith(u8, server_tools.binary_name, if (builtin.os.tag == .windows) ".exe" else "workbench"));
+}
+
+test "no home in the environment: exe_run, fs_* and server_install refuse naming the variables, server_info still answers, and the server keeps serving (not a panic)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "x");
+    // A relative value is no home either.
+    try env.put("HOME", "rel");
+    if (builtin.os.tag == .windows) try env.put("USERPROFILE", "");
+    const saved = .{ scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix };
+    defer {
+        scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix = saved;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    try setHome(arena_state.allocator(), &env);
+    try testing.expect(scratch_tools.home_dir == null and exe_tools.home_dir == null and server_tools.install_prefix == null);
+
+    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "test");
+    defer srv.deinit();
+    const exe_path = if (builtin.os.tag == .windows) "C:\\x\\a.exe" else "/x/a.exe";
+    const dir_path = if (builtin.os.tag == .windows) "C:\\x\\d" else "/x/d";
+    const src_path = if (builtin.os.tag == .windows) "C:\\x\\src" else "/x/src";
+    const req = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"exe_run\",\"arguments\":{{\"exe\":{f},\"timeout_s\":1}}}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"fs_mkdir\",\"arguments\":{{\"path\":{f}}}}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"server_install\",\"arguments\":{{\"source\":{f}}}}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"server_info\",\"arguments\":{{}}}}}}\n",
+        .{ std.json.fmt(exe_path, .{}), std.json.fmt(dir_path, .{}), std.json.fmt(src_path, .{}) },
+    );
+    defer gpa.free(req);
+    var reader: Io.Reader = .fixed(req);
+    var writer: Io.Writer.Allocating = .init(gpa);
+    defer writer.deinit();
+    try srv.serve(&reader, &writer.writer);
+
+    var n: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, writer.written(), '\n');
+    while (lines.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        const text = result.get("content").?.array.items[0].object.get("text").?.string;
+        n += 1;
+        if (n < 4) {
+            try testing.expect(result.get("isError").?.bool);
+            try testing.expect(std.mem.find(u8, text, "no absolute home directory") != null);
+            try testing.expect(std.mem.find(u8, text, "HOME") != null);
+            if (builtin.os.tag == .windows) try testing.expect(std.mem.find(u8, text, "USERPROFILE") != null);
+        } else {
+            try testing.expect(!result.get("isError").?.bool);
+            try testing.expect(std.mem.find(u8, text, "install_unavailable") != null);
+            try testing.expect(std.mem.find(u8, text, "\"installed\":null") != null);
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), n);
 }
 
 // Pulls every new module's own `test` blocks into `zig build test` (edt.zig's own doc comment on

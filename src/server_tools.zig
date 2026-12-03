@@ -13,6 +13,7 @@
 //! and describes THIS running binary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -72,15 +73,21 @@ const jsonOk = mcp.jsonOk;
 
 /// Overridable in tests (`Prefix` seam) so `server_info`/`server_install` never resolve against the
 /// real `~/.local/share/workbench`.
-pub var install_prefix: []const u8 = "";
+/// Null when the environment names no absolute home directory: nothing is then installed anywhere
+/// this process can name, `server_info` says so and `server_install` refuses.
+pub var install_prefix: ?[]const u8 = null;
 
-pub const binary_name = "workbench";
+/// The installed file's name: `workbench.exe` on Windows, where a program is found by its suffix.
+pub const binary_name = "workbench" ++ (if (builtin.os.tag == .windows) ".exe" else "");
+
+/// What `server_info`/`server_install` say when `install_prefix` is null.
+pub const no_install_prefix_detail = "the install prefix ~/.local/share/workbench cannot be located: " ++ platform.no_home_detail;
 
 /// The install build, run in the source checkout; `install` appends the stage prefix.
 pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=safe", "--prefix" };
 
-fn installTarget() install.Target {
-    return .{ .prefix = install_prefix, .binary_name = binary_name };
+fn installTarget() ?install.Target {
+    return .{ .prefix = install_prefix orelse return null, .binary_name = binary_name };
 }
 
 /// `install`'s self-test hook: this build's `selftest` against the candidate binary.
@@ -93,6 +100,8 @@ pub const InstallCall = union(enum) {
     done: install.Outcome,
     /// `source` is neither an absolute checkout path nor "prev".
     bad_source,
+    /// `install_prefix` is null: there is nowhere to install to.
+    no_install_prefix,
 };
 
 pub const bad_source_detail = "server_install: source must be an absolute checkout path, or \"prev\"";
@@ -106,7 +115,8 @@ pub fn installFromSource(arena: Allocator, io: Io, source: []const u8) !InstallC
         .{ .build = .{ .argv = &build_argv, .cwd = source } }
     else
         return .bad_source;
-    return .{ .done = try install.installOrSwap(arena, io, installTarget(), request, .{ .run = selftestCandidate }) };
+    const target = installTarget() orelse return .no_install_prefix;
+    return .{ .done = try install.installOrSwap(arena, io, target, request, .{ .run = selftestCandidate }) };
 }
 
 pub const ServerInfoArgs = struct {
@@ -122,8 +132,10 @@ pub const ServerInfoResult = struct {
     running: install.RunningInfo,
     /// The commit this running binary was compiled from.
     source_commit: []const u8,
-    installed: install.BinaryInfo,
-    prev: install.BinaryInfo,
+    /// Null, with `install_unavailable` saying why, when no install prefix can be located.
+    installed: ?install.BinaryInfo,
+    prev: ?install.BinaryInfo,
+    install_unavailable: ?[]const u8 = null,
     running_is_installed: bool,
     running_is_prev: bool,
     /// Config files the last call against `args.root` read (empty when `root` is omitted, unknown,
@@ -149,7 +161,20 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
     // The path the running image is read through: `/proc/self/exe` on Linux, which reads the running
     // build even after the file it started from has been replaced; the executable path elsewhere.
     const running_path = platform.selfExePath(arena, io) catch return mcp.Outcome.err("oom");
-    const bins = install.binaries(arena, io, installTarget(), self_exe, running_path) catch return mcp.Outcome.err("oom");
+    const target = installTarget() orelse {
+        const running = install.runningInfo(arena, io, self_exe, running_path) catch return mcp.Outcome.err("oom");
+        return jsonOk(arena, ServerInfoResult{
+            .running = running,
+            .source_commit = source_commit,
+            .installed = null,
+            .prev = null,
+            .install_unavailable = no_install_prefix_detail,
+            .running_is_installed = false,
+            .running_is_prev = false,
+            .config_files_read = config_files_read,
+        });
+    };
+    const bins = install.binaries(arena, io, target, self_exe, running_path) catch return mcp.Outcome.err("oom");
     return jsonOk(arena, ServerInfoResult{
         .running = bins.running,
         .source_commit = source_commit,
@@ -175,6 +200,7 @@ fn serverInstallHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args:
         return mcp.Outcome.err(arena.print("server_install: {s}", .{@errorName(err)}) catch "server_install: error");
     const outcome = switch (call) {
         .bad_source => return mcp.Outcome.err(bad_source_detail),
+        .no_install_prefix => return mcp.Outcome.err("server_install: " ++ no_install_prefix_detail),
         .done => |o| o,
     };
     const text = installText(arena, outcome) catch return mcp.Outcome.err("oom");
@@ -249,6 +275,7 @@ pub const tool_table = [_]mcp.Tool(void){
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 test "server_tools: server_info reports the running binary's SHA-256 and compiled-in commit, nothing installed under an empty prefix, and an installed binary's hash once one is there" {
     const gpa = testing.allocator;
@@ -261,26 +288,28 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     const saved = install_prefix;
     install_prefix = buf[0..n];
     defer install_prefix = saved;
+    const prefix = buf[0..n];
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const self_id = try install.hashFile(io, "/proc/self/exe");
+    const self_exe = try platform.selfExePath(arena, io);
+    const self_id = try install.hashFile(io, self_exe);
 
     const out = serverInfoHandler({}, gpa, io, arena, .{}, undefined);
     try testing.expect(!out.is_error);
     const empty = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, out.text, .{});
     try testing.expectEqualStrings(&self_id, empty.running.build_id.?);
     try testing.expectEqualStrings(source_commit, empty.source_commit);
-    try testing.expect(!empty.installed.present and empty.installed.build_id == null);
+    try testing.expect(!empty.installed.?.present and empty.installed.?.build_id == null);
     try testing.expect(!empty.running_is_installed);
 
     // This very test binary, installed: server_info says the running server IS the installed build.
-    const bin_dir = try Io.Dir.path.join(arena, &.{ install_prefix, "bin" });
+    const bin_dir = try Io.Dir.path.join(arena, &.{ prefix, "bin" });
     try Io.Dir.cwd().createDirPath(io, bin_dir);
-    try Io.Dir.copyFileAbsolute("/proc/self/exe", try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
+    try Io.Dir.copyFileAbsolute(self_exe, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
     const after = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, serverInfoHandler({}, gpa, io, arena, .{}, undefined).text, .{});
-    try testing.expectEqualStrings(&self_id, after.installed.build_id.?);
+    try testing.expectEqualStrings(&self_id, after.installed.?.build_id.?);
     try testing.expect(after.running_is_installed);
     try testing.expect(!after.running_is_prev);
 }
@@ -296,11 +325,14 @@ test "server_tools: server_install refuses a relative source and a prev with not
     const saved = install_prefix;
     install_prefix = buf[0..n];
     defer install_prefix = saved;
+    const prefix = buf[0..n];
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    // The install lock (`tryLock`) hits NOT_IMPLEMENTED on a `\\wsl.localhost` share (passes on a drive letter).
+    try ts.skipIfUnc(io, tmp.dir);
     const relative = serverInstallHandler({}, gpa, io, arena, .{ .source = "src" }, undefined);
     try testing.expect(relative.is_error);
     try testing.expectEqualStrings(bad_source_detail, relative.text);
@@ -313,10 +345,17 @@ test "server_tools: server_install refuses a relative source and a prev with not
     if (build_options.workbench_test_bin_path.len == 0) return error.SkipZigTest;
     // The build hands the path relative to the build root, the test's cwd.
     const real_bin = try Io.Dir.cwd().realPathFileAlloc(io, build_options.workbench_test_bin_path, arena);
-    const bin_dir = try Io.Dir.path.join(arena, &.{ install_prefix, "bin" });
+    const bin_dir = try Io.Dir.path.join(arena, &.{ prefix, "bin" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), .data = "BROKEN" });
     try Io.Dir.copyFileAbsolute(real_bin, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name ++ ".prev" }), io, .{});
     const swapped = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    if (ts.is_windows) {
+        // Windows has no atomic exchange of two paths, so the swap is refused as `exchange_unsupported`
+        // after the prev passed its selftest (docs/server.md "Platforms"); the refusals above hold on both.
+        try testing.expect(swapped.is_error);
+        try testing.expect(std.mem.find(u8, swapped.text, "exchange_unsupported") != null);
+        return;
+    }
     if (swapped.is_error) std.debug.print("server_install prev: {s}\n", .{swapped.text});
     try testing.expect(!swapped.is_error);
     try testing.expect(std.mem.find(u8, swapped.text, "\"swapped\"") != null);
@@ -391,6 +430,7 @@ test "server_tools: cwdWorkTreeTop names the work tree enclosing the process cwd
 }
 
 fn runGitForTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
     const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);
