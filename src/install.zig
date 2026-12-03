@@ -240,7 +240,7 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
     deleteIfExists(io, p.prev_new);
     if (fileExists(io, p.current)) {
         const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch null;
-        try Io.Dir.hardLink(Io.Dir.cwd(), p.current, Io.Dir.cwd(), p.prev_new, io, .{});
+        try platform.hardLink(p.current, p.prev_new);
         try fault.at(1);
         try Io.Dir.renameAbsolute(p.prev_new, p.prev, io);
         // rename(2) is a successful no-op when both names link one inode -- the state a retry after a
@@ -596,7 +596,7 @@ const ts = @import("test_support");
 /// sidecar naming its content's hash -- stand-in binaries, since `promote`/`swapPrev` only rename and
 /// link them.
 fn fixturePaths(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) !Paths {
-    // `promote` hard-links, which a `\\wsl.localhost` share refuses (OperationUnsupported); a drive letter works.
+    // `promote` hard-links, which a `\\wsl.localhost` share refuses (`HardLinksUnsupported`); a drive letter works.
     try ts.skipIfUnc(io, tmp.dir);
     try tmp.dir.createDirPath(io, name);
     const root = try tmp.dir.realPathFileAlloc(io, name, gpa);
@@ -651,10 +651,6 @@ test "Paths: every name derives from the binary name and the prefix" {
 }
 
 test "promote: a crash after ANY step leaves a binary, and re-running completes the install with binaries and sidecars paired" {
-    // Gap: promote hard-links the current name to prev (docs/server.md install section) and Zig
-    // 0.17.1's std has no Windows `hardLink` (OperationUnsupported), so promote, and with it
-    // every install, cannot run on Windows yet.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -693,10 +689,6 @@ test "promote: a crash after ANY step leaves a binary, and re-running completes 
 }
 
 test "promote: an uninterrupted install makes staging current and the old current prev, with no leftovers; a first install creates no prev" {
-    // Gap: promote hard-links the current name to prev (docs/server.md install section) and Zig
-    // 0.17.1's std has no Windows `hardLink` (OperationUnsupported), so promote, and with it
-    // every install, cannot run on Windows yet.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();

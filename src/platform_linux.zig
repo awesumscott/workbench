@@ -606,6 +606,26 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
     };
 }
 
+/// `linkat(2)`: `new_abs` becomes a second name for `existing_abs`'s file (a symlink is linked itself,
+/// not followed).
+pub fn hardLink(existing_abs: []const u8, new_abs: []const u8) P.HardLinkError!void {
+    var old_buf = std.posix.toPosixPath(existing_abs) catch return error.NameTooLong;
+    var new_buf = std.posix.toPosixPath(new_abs) catch return error.NameTooLong;
+    const rc = linux.linkat(linux.AT.FDCWD, &old_buf, linux.AT.FDCWD, &new_buf, 0);
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        .EXIST => error.PathAlreadyExists,
+        .NOENT => error.SourceNotFound,
+        .XDEV => error.LinkAcrossMountPoints,
+        .NAMETOOLONG => error.NameTooLong,
+        .ACCES => error.AccessDenied,
+        // EPERM is also how a filesystem without hard links answers.
+        .PERM, .MLINK, .OPNOTSUPP => error.HardLinksUnsupported,
+        .ROFS => error.ReadOnlyFileSystem,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
 const StatFs = extern struct {
     f_type: i64,
     f_bsize: i64,

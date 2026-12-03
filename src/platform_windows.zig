@@ -64,10 +64,13 @@ const ERROR_PATH_NOT_FOUND: DWORD = 3;
 const ERROR_ACCESS_DENIED: DWORD = 5;
 const ERROR_NOT_SAME_DEVICE: DWORD = 17;
 const ERROR_WRITE_PROTECT: DWORD = 19;
+const ERROR_INVALID_FUNCTION: DWORD = 1;
+const ERROR_NOT_SUPPORTED: DWORD = 50;
 const ERROR_FILE_EXISTS: DWORD = 80;
 const ERROR_INVALID_PARAMETER: DWORD = 87;
 const ERROR_DIR_NOT_EMPTY: DWORD = 145;
 const ERROR_ALREADY_EXISTS: DWORD = 183;
+const ERROR_TOO_MANY_LINKS: DWORD = 1142;
 
 const FileTime = extern struct { low: DWORD, high: DWORD };
 
@@ -135,6 +138,7 @@ extern "kernel32" fn Process32NextW(snapshot: Handle, entry: *ProcessEntry) call
 extern "kernel32" fn QueryFullProcessImageNameW(h: Handle, flags: DWORD, name: [*]u16, size: *DWORD) callconv(.winapi) BOOL;
 extern "kernel32" fn K32GetProcessMemoryInfo(h: Handle, counters: *ProcessMemoryCounters, cb: DWORD) callconv(.winapi) BOOL;
 extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: DWORD) callconv(.winapi) BOOL;
+extern "kernel32" fn CreateHardLinkW(new: [*:0]const u16, existing: [*:0]const u16, attrs: ?*anyopaque) callconv(.winapi) BOOL;
 extern "kernel32" fn GetDiskFreeSpaceExW(dir: [*:0]const u16, available: *u64, total: *u64, free: *u64) callconv(.winapi) BOOL;
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn GlobalMemoryStatusEx(status: *MemoryStatusEx) callconv(.winapi) BOOL;
@@ -771,6 +775,28 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
         ERROR_DIR_NOT_EMPTY => error.DirNotEmpty,
         ERROR_ACCESS_DENIED => error.AccessDenied,
         ERROR_WRITE_PROTECT => error.ReadOnlyFileSystem,
+        else => error.Unexpected,
+    };
+}
+
+/// `CreateHardLinkW`. A filesystem with no hard links (a `\\wsl.localhost` share answers
+/// `ERROR_INVALID_FUNCTION`, FAT `ERROR_NOT_SUPPORTED`) is refused as `HardLinksUnsupported`.
+pub fn hardLink(existing_abs: []const u8, new_abs: []const u8) P.HardLinkError!void {
+    if (existing_abs.len > max_wide or new_abs.len > max_wide) return error.NameTooLong;
+    var old_buf: [max_wide + 1]u16 = undefined;
+    var new_buf: [max_wide + 1]u16 = undefined;
+    const ol = std.unicode.utf8ToUtf16Le(old_buf[0..max_wide], existing_abs) catch return error.Unexpected;
+    old_buf[ol] = 0;
+    const nl = std.unicode.utf8ToUtf16Le(new_buf[0..max_wide], new_abs) catch return error.Unexpected;
+    new_buf[nl] = 0;
+    if (CreateHardLinkW(new_buf[0..nl :0].ptr, old_buf[0..ol :0].ptr, null) != 0) return;
+    return switch (GetLastError()) {
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND => error.SourceNotFound,
+        ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS => error.PathAlreadyExists,
+        ERROR_NOT_SAME_DEVICE => error.LinkAcrossMountPoints,
+        ERROR_ACCESS_DENIED => error.AccessDenied,
+        ERROR_WRITE_PROTECT => error.ReadOnlyFileSystem,
+        ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_TOO_MANY_LINKS => error.HardLinksUnsupported,
         else => error.Unexpected,
     };
 }
