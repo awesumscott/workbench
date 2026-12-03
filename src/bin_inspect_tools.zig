@@ -254,7 +254,7 @@ fn runBinutils(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: f64,
     var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
     mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer mr.deinit();
+    defer proc.deinitReads(io, &mr);
     const out_r = mr.reader(0);
     const err_r = mr.reader(1);
 
