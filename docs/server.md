@@ -116,21 +116,28 @@ new ones.
   - *Renames go through `platform.rename`* (`MoveFileExW`): std's rename opens its source with delete
     access and answered `FileBusy` for the running image's link, the first failure of a reinstall over a live server.
   - *A `prev` that is itself running* (a session started before the last install, or the server after a
-    rollback) cannot be replaced by the next install: it is renamed to `workbench.exe.retired.<n>` and the new `prev` takes
-    its name, so `prev` is absent for the one rename between them. Each install and swap first deletes the
-    retired images whose processes have exited; one still running waits for the next.
+    rollback) cannot be replaced by the next install while it has one name. The install gives it a second
+    (`workbench.exe.retired.<n>`, a hard link) and renames the new `prev` over the first, so `prev` is never absent
+    and a crash between the two leaves both names (a retry completes it). Only a refused replace
+    (`ERROR_ACCESS_DENIED`) is met this way, and a replace that the second name does not unblock (a read-only
+    `prev`) removes the retired name again and fails as it is; a sharing violation (`ERROR_SHARING_VIOLATION`, an open handle or a
+    scanner) is reported as `FileBusy` and not retried. Each install and swap first deletes the retired names whose
+    processes have exited; one still running waits for the next.
   - *The exchange is three renames, not one*: `a` is hard-linked to `b.exchange`, `b` is renamed over `a`, `b.exchange`
     is renamed to `b`. Each step is atomic and none loses a file; `workbench.exe` exists throughout. What is not atomic is the whole:
     between the second and third step `workbench.exe.prev` (or its sidecar) is absent, its content parked at
     `<name>.exchange`. A crash there is finished by the next install or swap (`platform.recoverExchange`, under the
-    install lock, before either name is read) rolling the exchange forward. A filesystem without hard links
+    install lock, before either name is read) rolling the exchange forward. Recovery rolls forward only while the name is
+    absent; when it exists, a leftover `<name>.exchange` is just a second name of the other file and is deleted, so
+    an old leftover is never taken for a parked build later. A parked file recovery can neither move nor delete stops the install
+    as `recovery_failed`, naming it, and changes nothing. A filesystem without hard links
     (`\\wsl.localhost`, FAT) refuses the exchange as on Linux, changing nothing.
 - **The build id is the binary's SHA-256.** `server_info` exists to answer whether the running server is
   the installed build, and only a value both sides compute the same way answers it: the running server
   hashes `/proc/self/exe` (the inode it started from, even after an install renamed a new file over its
   name; on Windows a handle opened by file id when `main` starts, `platform.pinSelfImage`, because the loader's
   own mapped-file name goes stale once its link is replaced, and a handle opened by NAME would make that name
-  unreplaceable; an image on a share that cannot be opened by id is unpinned and `running.build_id` is null, never another file's hash) and hashes the installed and previous files on disk. A compiled-in id and an install-time id are
+  unreplaceable; an image on a share that cannot be opened by id, or whose startup pin failed, is unpinned and `running.build_id` is null: `openSelfImage` never pins late, since the name may by then be another build, so never another file's hash) and hashes the installed and previous files on disk. A compiled-in id and an install-time id are
   two different numbers for one build. The `.build.json` sidecar beside each binary carries what a hash
   cannot, the build's source (commit, tree, whether tracked files were dirty), plus the id it describes,
   and is reported only when that id matches the file's hash. So the binary compiles in no build id:
@@ -243,6 +250,13 @@ needs and nothing it would re-serve:
 The git, fs, wait, host-read and bin_inspect tool implementations, the config schema and the scope table
 are workbench's own and not exported: a second server re-serving `git_commit` would be the second surface
 the arc exists to prevent.
+
+**Migrating to 1.0.0 (the `install` API).** `binaries` and `runningInfo` took the path to hash the running binary from
+(`self_exe_open`, `/proc/self/exe` in real use); they now take `install.RunningImage`. `binaries(gpa, io, target, self_exe, self_exe_open)`
+becomes `binaries(gpa, io, target, self_exe, .process)`, and a test that passed a stand-in file for both becomes `.{ .file = path }`.
+`.process` hashes the file the process is running from: `/proc/self/exe` on Linux, and on Windows the handle `install.pinSelfImage()`
+kept, so a Windows consumer calls `install.pinSelfImage()` first thing in `main` (a consumer that does not reports `running.build_id` null,
+never a wrong id). `install.Outcome` also gains `recovery_failed`, and `installOrSwap`'s `prev` request no longer refuses on Windows.
 
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an

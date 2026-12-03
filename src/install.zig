@@ -26,8 +26,8 @@
 //! deleted there, only renamed, or unlinked while it has another name, and there is no atomic
 //! exchange. `promote` is unchanged in shape because its hard link already gives current a second
 //! name before staging is renamed over it. A `prev` that is itself a running image (a session
-//! started before the last install) is renamed aside to `<name>.retired.<n>` instead of replaced, and
-//! deleted by a later install once that process has exited. `platform.renameExchange` is three
+//! started before the last install) gets a second name `<name>.retired.<n>` and is then replaced, so
+//! `prev` is never absent; the retired name is deleted by a later install once that process has exited. `platform.renameExchange` is three
 //! renames there (`a` exists throughout, `b` is absent for one step), so `swapPrev` starts by
 //! finishing one a crash interrupted (`platform.recoverExchange`).
 //!
@@ -57,6 +57,11 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const proc = @import("proc");
 const platform = @import("platform");
+
+/// Holds the running image's file open (`platform.pinSelfImage`). A server built on this package calls it
+/// first thing in `main`, so that `binaries` can name the build it is running after an install has
+/// replaced its file's name. Nothing on Linux.
+pub const pinSelfImage = platform.pinSelfImage;
 
 /// The default build bound. 600 s leaves the self-test inside the 900 s a stdio call measurably
 /// survives (Enix 01M2GTT47). An implementation choice, not a measured build time: raise it by
@@ -194,10 +199,17 @@ fn sweepRetired(gpa: Allocator, io: Io, p: Paths) void {
     for (names.items) |n| dir.deleteFile(io, n) catch {};
 }
 
-/// `from` becomes `to`, replacing it. Where the file at `to` is a running image the platform refuses to
-/// replace (`AccessDenied`: Windows), `to` is renamed to a retired name first -- allowed for a running
-/// image -- and `from` takes the free name: `to` is absent between the two renames.
-fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []const u8) !void {
+/// Where `renameOverRetiring` stops for the crash-injection test: after `to` has its second name.
+const retire_fault_step: u8 = 5;
+
+/// `from` becomes `to`, replacing it. Where the platform refuses to replace the file at `to`
+/// (`AccessDenied`: on Windows, a running image), `to` is first hard-linked to a retired name
+/// `<name>.retired.<n>` -- its file then has a second name, which a running image's name may be replaced
+/// over -- and `from` is renamed over `to` directly, so `to` is never absent. If the replace is
+/// refused again (a read-only file, say), the retired name is removed and the error returned: only an
+/// image the second name makes replaceable is retired. A sharing violation (`FileBusy`: an open
+/// handle, antivirus) is not retired either, and is returned as it is.
+fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []const u8, fault: Fault) !void {
     platform.rename(from, to, false) catch |e| switch (e) {
         error.AccessDenied => {
             var n: u32 = 0;
@@ -205,8 +217,12 @@ fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []
                 const candidate = try gpa.print("{s}{s}{d}", .{ p.current, retired_marker, n });
                 if (!fileExists(io, candidate)) break candidate;
             };
-            try platform.rename(to, retired, true);
-            try platform.rename(from, to, true);
+            try platform.hardLink(to, retired);
+            try fault.at(retire_fault_step);
+            platform.rename(from, to, false) catch |e2| {
+                deleteIfExists(io, retired);
+                return e2;
+            };
         },
         else => return e,
     };
@@ -282,7 +298,7 @@ fn exchange(gpa: Allocator, a: []const u8, b: []const u8) !void {
 }
 
 /// Test-only crash injection: `promote`/`swapPrev` return `error.InjectedCrash` right after step
-/// `crash_after` (1-based), leaving the filesystem as a process death at that instant would. 0, every
+/// `crash_after` (1-based; 5 is inside a Windows replace of a running `prev`), leaving the filesystem as a process death at that instant would. 0, every
 /// production call, never fires.
 const Fault = struct {
     crash_after: u8 = 0,
@@ -304,7 +320,7 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
         const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch null;
         try platform.hardLink(p.current, p.prev_new);
         try fault.at(1);
-        try renameOverRetiring(gpa, io, p, p.prev_new, p.prev);
+        try renameOverRetiring(gpa, io, p, p.prev_new, p.prev, fault);
         // rename(2) is a successful no-op when both names link one inode -- the state a retry after a
         // crash past this step starts from -- so the extra name can survive and is removed here.
         deleteIfExists(io, p.prev_new);
@@ -503,6 +519,9 @@ pub const Outcome = union(enum) {
     exchange_unsupported,
     /// Another install holds `<prefix>/install.lock`.
     install_in_progress,
+    /// A crashed exchange left a parked file that could not be finished or removed (the text names it);
+    /// nothing was changed.
+    recovery_failed: []const u8,
 
     /// True for the two outcomes that changed the installed binary.
     pub fn succeeded(self: Outcome) bool {
@@ -527,8 +546,12 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
 
     // Held under the lock, so nothing else is mid-install: an exchange a crash interrupted is finished
     // before either name is read, and retired images of exited processes go.
-    try platform.recoverExchange(gpa, p.current, p.prev);
-    try platform.recoverExchange(gpa, p.cur_meta, p.prev_meta);
+    for ([_][2][]const u8{ .{ p.current, p.prev }, .{ p.cur_meta, p.prev_meta } }) |pair| {
+        platform.recoverExchange(gpa, pair[0], pair[1]) catch |e| switch (e) {
+            error.ExchangeNotRecovered => return .{ .recovery_failed = try gpa.print("an interrupted exchange left {s}{s} and it can be neither renamed to {s} nor deleted; move or delete it by hand", .{ pair[1], platform.exchange_parked_suffix, pair[1] }) },
+            else => return e,
+        };
+    }
     sweepRetired(gpa, io, p);
 
     const build = switch (request) {
@@ -936,6 +959,38 @@ test "promote with the current AND the previous binary running: the install comp
     // Still running: the sweep removes nothing it cannot. Once it exits, it removes the image.
     sweepRetired(gpa, io, p);
     try testing.expectEqual(@as(usize, if (ts.is_windows) 1 else 0), try retiredCount(io, p));
+    prev_child.kill(io);
+    sweepRetired(gpa, io, p);
+    try testing.expectEqual(@as(usize, 0), try retiredCount(io, p));
+}
+
+test "promote over a running prev: a crash after prev gains its retired name leaves prev present, and re-running completes the install" {
+    // Windows only: Linux replaces a running prev outright, so there is no such window.
+    if (!ts.is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "retirecrash");
+    var prev_child = try runImage(io, p.prev, "P");
+    defer prev_child.kill(io);
+    const prev_id = try hashFile(io, p.prev);
+    const new_meta = try sidecarFor(gpa, io, p.staging, "new");
+
+    try testing.expectError(error.InjectedCrash, promote(gpa, io, p, new_meta, .{ .crash_after = retire_fault_step }));
+    // The rollback target is still there under its own name, and under the retired one.
+    try testing.expectEqualStrings(&prev_id, &(try hashFile(io, p.prev)));
+    try testing.expectEqual(@as(usize, 1), try retiredCount(io, p));
+    try expectContent(gpa, io, p.current, "OLD");
+
+    try promote(gpa, io, p, new_meta, .{});
+    try expectContent(gpa, io, p.current, "NEW");
+    try expectContent(gpa, io, p.prev, "OLD");
+    // The first retired name holds the running image; the retry's own went to a fresh one or was not needed.
+    try testing.expect(try retiredCount(io, p) >= 1);
     prev_child.kill(io);
     sweepRetired(gpa, io, p);
     try testing.expectEqual(@as(usize, 0), try retiredCount(io, p));

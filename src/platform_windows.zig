@@ -62,6 +62,7 @@ const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 const ERROR_FILE_NOT_FOUND: DWORD = 2;
 const ERROR_PATH_NOT_FOUND: DWORD = 3;
 const ERROR_ACCESS_DENIED: DWORD = 5;
+const ERROR_SHARING_VIOLATION: DWORD = 32;
 const ERROR_MORE_DATA: DWORD = 234;
 const ERROR_NOT_SAME_DEVICE: DWORD = 17;
 const ERROR_WRITE_PROTECT: DWORD = 19;
@@ -209,46 +210,58 @@ pub fn selfExePath(gpa: Allocator, io: Io) ![]u8 {
 }
 
 var self_image: std.atomic.Value(usize) = .init(0);
+var pin_attempted: std.atomic.Value(bool) = .init(false);
 
-/// Opens the running image's file, share-all (read, write, delete: an install must still rename it
-/// aside), and keeps the handle for the life of the process. Idempotent. Call it first thing in `main`:
-/// the handle names the FILE, so it keeps naming this build after an install has replaced or renamed
-/// every name the image started from, which no path can (the mapped section's own name goes stale
-/// once its link is replaced -- measured). A first call after such an install pins the wrong file,
-/// so `openSelfImage` pins lazily only as a last resort.
-///
-/// The handle is opened BY FILE ID, not by name: a handle opened through a link name makes that link
-/// impossible to replace (`MoveFileExW` over it answers `ERROR_ACCESS_DENIED`, measured), and the
-/// install replaces exactly the name the image started from. An image on a filesystem that cannot be
-/// opened by file id (a `\\wsl.localhost` or SMB share) is left unpinned, and `openSelfImage` then says
-/// `FileNotFound`: the running build is reported as unknown rather than as whatever file now has its name.
+/// Opens `path`'s file BY FILE ID, share-all (read, write, delete), and returns the handle; null when the
+/// file cannot be opened that way. The handle names the FILE, so it keeps naming it after every name it
+/// had is replaced or renamed. By id, not by name: a handle opened through a link name makes that link
+/// impossible to replace (`MoveFileExW` over it answers `ERROR_ACCESS_DENIED`, measured).
+pub fn openByFileId(path: []const u16) ?Handle {
+    var wide: [max_wide + 1]u16 = undefined;
+    if (path.len > max_wide) return null;
+    @memcpy(wide[0..path.len], path);
+    wide[path.len] = 0;
+    const named = CreateFileW(wide[0..path.len :0].ptr, GENERIC_READ, FILE_SHARE_ALL, null, OPEN_EXISTING, 0, null);
+    if (named == windows.INVALID_HANDLE_VALUE) return null;
+    defer _ = CloseHandle(named);
+    var id: FileIdInfo = undefined;
+    if (GetFileInformationByHandleEx(named, FileIdInfoClass, &id, @sizeOf(FileIdInfo)) == 0) return null;
+    var desc: FileIdDescriptor = .{ .size = @sizeOf(FileIdDescriptor), .kind = ExtendedFileIdType, .id = id.file_id };
+    const h = OpenFileById(named, &desc, GENERIC_READ, FILE_SHARE_ALL, null, 0);
+    if (h == windows.INVALID_HANDLE_VALUE) return null;
+    return h;
+}
+
+/// A fresh read-only handle on the file `pinned` names (`ReOpenFile`: its own file position). The caller closes it.
+pub fn reopen(pinned: Handle) !Io.File {
+    const h = ReOpenFile(pinned, GENERIC_READ, FILE_SHARE_ALL, 0);
+    if (h == windows.INVALID_HANDLE_VALUE) return error.AccessDenied;
+    return .{ .handle = h, .flags = .{ .nonblocking = false } };
+}
+
+/// Keeps the running image's file open for the life of the process (`openByFileId`). Call it first thing
+/// in `main`, before an install can have replaced the image's name: the mapped section's own name goes
+/// stale once its link is replaced (measured), so no path names this build afterwards. It tries ONCE.
+/// An image on a filesystem that cannot be opened by file id (a `\\wsl.localhost` or SMB share) stays
+/// unpinned, and `openSelfImage` then says `FileNotFound` -- the running build is reported unknown, and
+/// is never re-pinned later, when whatever has the name may be another build.
 pub fn pinSelfImage() void {
-    if (self_image.load(.acquire) != 0) return;
+    if (pin_attempted.swap(true, .acq_rel)) return;
     var path: [max_wide + 1]u16 = undefined;
     const n = GetModuleFileNameW(null, &path, max_wide);
     if (n == 0 or n >= max_wide) return;
-    path[n] = 0;
-    const named = CreateFileW(path[0..n :0].ptr, GENERIC_READ, FILE_SHARE_ALL, null, OPEN_EXISTING, 0, null);
-    if (named == windows.INVALID_HANDLE_VALUE) return;
-    defer _ = CloseHandle(named);
-    var id: FileIdInfo = undefined;
-    if (GetFileInformationByHandleEx(named, FileIdInfoClass, &id, @sizeOf(FileIdInfo)) == 0) return;
-    var desc: FileIdDescriptor = .{ .size = @sizeOf(FileIdDescriptor), .kind = ExtendedFileIdType, .id = id.file_id };
-    const h = OpenFileById(named, &desc, GENERIC_READ, FILE_SHARE_ALL, null, 0);
-    if (h == windows.INVALID_HANDLE_VALUE) return;
-    if (self_image.cmpxchgStrong(0, @intFromPtr(h), .acq_rel, .acquire) != null) _ = CloseHandle(h);
+    const h = openByFileId(path[0..n]) orelse return;
+    self_image.store(@intFromPtr(h), .release);
 }
 
-/// A fresh read-only handle on the file the running image was loaded from (`ReOpenFile` of the pinned
-/// handle: its own file position, the same file whatever its names are now). The caller closes it.
+/// A fresh read-only handle on the file the running image was loaded from, from the handle
+/// `pinSelfImage` kept. It never pins: a first call after an install would pin the wrong file. The
+/// caller closes it.
 pub fn openSelfImage(io: Io) !Io.File {
     _ = io;
-    pinSelfImage();
     const pinned = self_image.load(.acquire);
     if (pinned == 0) return error.FileNotFound;
-    const h = ReOpenFile(@ptrFromInt(pinned), GENERIC_READ, FILE_SHARE_ALL, 0);
-    if (h == windows.INVALID_HANDLE_VALUE) return error.AccessDenied;
-    return .{ .handle = h, .flags = .{ .nonblocking = false } };
+    return reopen(@ptrFromInt(pinned));
 }
 
 /// The environment as a NUL-separated `KEY=VALUE` block. The per-drive working-directory entries
@@ -1006,15 +1019,22 @@ pub fn exchangeSteps(gpa: Allocator, a: []const u8, b: []const u8, last_step: u8
 }
 
 /// Finishes an exchange of `a` and `b` that a crash left between steps 2 and 3: `b` absent and its
-/// content parked at `b ++ ".exchange"`. Nothing to do (and nothing changed) when `b` exists or no
-/// parked file does.
+/// content parked at `b ++ ".exchange"`, which is renamed to `b`. When `b` exists the parked name is only
+/// an extra name for `a`'s file (a crash after step 1, or one finished since), and is deleted, so an old
+/// leftover is never taken for a parked build later when `b` is absent for another reason. Nothing to do
+/// when no parked file exists. A parked file that cannot be moved or deleted is `ExchangeNotRecovered`,
+/// which the caller reports with the parked name.
 pub fn recoverExchange(gpa: Allocator, a: []const u8, b: []const u8) P.ExchangeError!void {
     _ = a;
     const tmp = try exchangeTempPath(gpa, b);
     defer gpa.free(tmp);
     rename(tmp, b, true) catch |e| switch (e) {
-        error.PathAlreadyExists, error.SourceNotFound => {},
-        else => return error.Unexpected,
+        error.SourceNotFound => {},
+        error.PathAlreadyExists => {
+            deleteName(tmp);
+            if (pathExists(tmp)) return error.ExchangeNotRecovered;
+        },
+        else => return error.ExchangeNotRecovered,
     };
 }
 
@@ -1066,6 +1086,7 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
         ERROR_NOT_SAME_DEVICE => error.RenameAcrossMountPoints,
         ERROR_DIR_NOT_EMPTY => error.DirNotEmpty,
         ERROR_ACCESS_DENIED => error.AccessDenied,
+        ERROR_SHARING_VIOLATION => error.FileBusy,
         ERROR_WRITE_PROTECT => error.ReadOnlyFileSystem,
         else => error.Unexpected,
     };
