@@ -51,6 +51,7 @@
 //! itself -- a wildcard entry parses and passes through unchanged either way.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const paths = @import("roots");
@@ -99,7 +100,7 @@ pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const 
 fn validProjectScratchEntry(entry: []const u8) bool {
     if (Io.Dir.path.isAbsolute(entry)) return false;
     var named_segments: usize = 0;
-    var it = std.mem.splitScalar(u8, entry, '/');
+    var it = std.mem.splitAny(u8, entry, paths.path_seps);
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return false;
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
@@ -795,11 +796,21 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
     std.debug.assert(Io.Dir.path.isAbsolute(config_dir_abs));
     std.debug.assert(Io.Dir.path.isAbsolute(call_root_abs));
 
-    const rel_root = blk: {
+    // The config's entries are always `/`-separated (docs/server.md "Config"); a Windows call root is
+    // `\`-separated, so its tail is re-spelled with `/` to compare against them.
+    var rel_owned: ?[]u8 = null;
+    defer if (rel_owned) |r| gpa.free(r);
+    const rel_root: ?[]const u8 = blk: {
         if (std.mem.eql(u8, config_dir_abs, call_root_abs)) break :blk ""; // same directory: no rebase needed
-        const prefix = try gpa.print("{s}/", .{config_dir_abs});
-        defer gpa.free(prefix);
-        if (std.mem.startsWith(u8, call_root_abs, prefix)) break :blk call_root_abs[prefix.len..];
+        if (call_root_abs.len > config_dir_abs.len and
+            std.mem.startsWith(u8, call_root_abs, config_dir_abs) and
+            Io.Dir.path.isSep(call_root_abs[config_dir_abs.len]))
+        {
+            const tail = try gpa.dupe(u8, call_root_abs[config_dir_abs.len + 1 ..]);
+            if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, tail, '\\', '/');
+            rel_owned = tail;
+            break :blk tail;
+        }
         break :blk null; // call_root_abs is not config_dir_abs or a subdirectory of it: never rebase
     };
 
@@ -812,7 +823,7 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
     // holding a duped entry it has not stored.
     try out.ensureTotalCapacity(gpa, entries.len);
     for (entries) |e| {
-        if (std.mem.findScalar(u8, e, '/') == null) {
+        if (std.mem.findAny(u8, e, paths.path_seps) == null) {
             // Bare (unanchored) entry: unaffected by root.
             out.appendAssumeCapacity(try gpa.dupe(u8, e));
             continue;
@@ -968,6 +979,7 @@ pub fn loadProjectConfigForRoot(io: Io, gpa: Allocator, root_real: []const u8) !
 // ---- tests --------------------------------------------------------------------------------------
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 test "configFilesFor: the returned list is the caller's own copy -- a later record for the same root frees the stored one without touching it (review A33)" {
     const io = testing.io;
@@ -1157,7 +1169,7 @@ test "loadProjectScratchRoots: a `./`-prefixed or doubled-slash entry that still
         // Never the tree top itself: the resolved root lies strictly inside it.
         const resolved = try paths.resolveRoot(io, gpa, roots[0]);
         defer gpa.free(resolved);
-        try testing.expect(resolved.len > root_real.len and std.mem.startsWith(u8, resolved, root_real) and resolved[root_real.len] == '/');
+        try testing.expect(resolved.len > root_real.len and std.mem.startsWith(u8, resolved, root_real) and Io.Dir.path.isSep(resolved[root_real.len]));
     }
 }
 
@@ -1248,6 +1260,10 @@ fn makeDirOutsideEveryWorkTree(io: Io, gpa: Allocator) ![]const u8 {
 }
 
 test "scratchRootsFor: a target outside every work tree gets host roots only" {
+    // POSIX-only: builds its premise under /var/tmp, the system temp directory outside any
+    // checkout; a Windows temp directory comes from the environment, which this fixture does
+    // not read.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1266,7 +1282,7 @@ test "scratchRootsFor: a target outside every work tree gets host roots only" {
     const host_root = try Io.Dir.path.join(gpa, &.{ outside, "hostcache" });
     defer gpa.free(host_root);
     try Io.Dir.createDirAbsolute(io, host_root, .default_dir);
-    const cfg = try gpa.print("{{\"scratch\": [\"{s}\"]}}", .{host_root});
+    const cfg = try std.json.Stringify.valueAlloc(gpa, .{ .scratch = &[_][]const u8{host_root} }, .{});
     defer gpa.free(cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = cfg });
 
@@ -1296,12 +1312,12 @@ test "scratchRootsFor: a target inside a work tree gets host roots UNION that tr
         .data = "{\"scratch\": [\".claude/tmp-agent\"]}",
     });
 
-    const target = try Io.Dir.path.join(gpa, &.{ home_real, ".claude/tmp-agent/x" });
+    const target = try Io.Dir.path.join(gpa, &.{ home_real, ".claude", "tmp-agent", "x" });
     defer gpa.free(target);
     const roots = try scratchRootsFor(io, gpa, target, home_real);
     defer freeScratchRoots(gpa, roots);
     try testing.expectEqual(@as(usize, 1), roots.len);
-    const expected = try Io.Dir.path.join(gpa, &.{ home_real, ".claude/tmp-agent" });
+    const expected = try Io.Dir.path.join(gpa, &.{ home_real, ".claude", "tmp-agent" });
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, roots[0]);
 }
@@ -1704,7 +1720,11 @@ test "scratchRootsFor: an allocation failure at ANY point frees everything and s
     try tmp.dir.createDirPath(io, "p2");
 
     // Host roots (real directories, so they resolve) UNION two project roots.
-    const host_cfg = try testing.allocator.print("{{\"scratch\": [\"{s}/p1\", \"{s}/p2\"]}}", .{ home, home });
+    const p1 = try testing.allocator.print("{s}/p1", .{home});
+    defer testing.allocator.free(p1);
+    const p2 = try testing.allocator.print("{s}/p2", .{home});
+    defer testing.allocator.free(p2);
+    const host_cfg = try std.json.Stringify.valueAlloc(testing.allocator, .{ .scratch = &[_][]const u8{ p1, p2 } }, .{});
     defer testing.allocator.free(host_cfg);
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/workbench/config.json", .data = host_cfg });
     try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{\"scratch\": [\"p1\", \"p2\"]}" });

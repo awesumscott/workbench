@@ -27,6 +27,7 @@
 //! enters a symlinked directory, so a symlink is never a glob match.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -391,6 +392,7 @@ pub const tool_table = [_]mcp.Tool(void){
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 // ---- verb/tool parity (docs/server.md "edt": "a new verb cannot ship without its tool") ----------
 //
@@ -763,13 +765,13 @@ test "edt_tools: a final-component symlink leaving root is refused and its targe
     defer gpa.free(victim);
     const out_link = try Io.Dir.path.join(gpa, &.{ root, "docs", "x.md" });
     defer gpa.free(out_link);
-    try Io.Dir.symLinkAbsolute(io, victim, out_link, .{});
+    try ts.symLinkAbsolute(io, victim, out_link, .{});
     const in_link = try Io.Dir.path.join(gpa, &.{ root, "docs", "in.md" });
     defer gpa.free(in_link);
-    try Io.Dir.cwd().symLink(io, "../real.md", in_link, .{});
+    try ts.symLink(io, "../real.md", in_link, .{});
     const dangling = try Io.Dir.path.join(gpa, &.{ root, "docs", "dangling.md" });
     defer gpa.free(dangling);
-    try Io.Dir.cwd().symLink(io, "../../outside/not-yet.md", dangling, .{});
+    try ts.symLink(io, "../../outside/not-yet.md", dangling, .{});
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -911,6 +913,9 @@ test "edt_tools: edt_conflict_list/resolve round-trip on a real conflicted file"
 }
 
 test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file name are lossy JSON strings; UTF-8 ones are not; a preview never ends in half a character" {
+    // POSIX-only: needs a glob-expanded file name that is not valid Unicode, which NTFS
+    // refuses.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

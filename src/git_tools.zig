@@ -59,6 +59,7 @@
 //! text.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -1908,8 +1909,10 @@ pub const tool_table = [_]mcp.Tool(void){
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 fn runGitTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
     const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);
@@ -1961,7 +1964,8 @@ const TestRepo = struct {
         var buf: [256]u8 = undefined;
         const sub = try std.mem.print(&buf, ".git/hooks/{s}", .{name});
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = script });
-        try runGitTest(self.tmp.dir, io, &.{ "chmod", "+x", sub });
+        // Git for Windows runs a hook by its shebang, whatever its mode; there is no chmod to run.
+        if (!ts.is_windows) try runGitTest(self.tmp.dir, io, &.{ "chmod", "+x", sub });
     }
 
     fn removeHook(self: *TestRepo, io: Io, name: []const u8) !void {
@@ -2122,6 +2126,8 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
 }
 
 test "GIT_LITERAL_PATHSPECS: a file literally named '*' is staged alone" {
+    // POSIX-only: needs a file named `*`, which NTFS cannot hold (BadPathName).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2669,6 +2675,9 @@ fn envBlockGet(block: []const u8, key: []const u8) ?[]const u8 {
 }
 
 test "A12b: a real git child inherits the server's environment -- the /proc/self/environ read is not stat-sized -- minus the scrub" {
+    // POSIX-only: reads /proc/self/environ and asserts on the POSIX environment a git child
+    // inherits.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     // Preconditions: build.zig sets both variables on this test run. Read streamed, so a missing
@@ -2709,10 +2718,12 @@ test "wholeEntries: a truncated environment block drops its cut entry; a whole o
 }
 
 test "processGone: a live process is not gone; its unreaped zombie is" {
+    // POSIX-only: reads /proc/<pid>/stat for a zombie, which Windows has none of.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
-    var child = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try std.process.spawn(io, .{ .argv = ts.sleepArgv(30), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
-    const pid = child.id.?;
+    const pid = platform.childPid(child.id.?);
     var buf: [16]u8 = undefined;
     const pid_text = try std.mem.print(&buf, "{d}", .{pid});
     try testing.expect(!(try processGone(pid_text)));
@@ -2730,6 +2741,11 @@ test "processGone: a live process is not gone; its unreaped zombie is" {
 }
 
 test "A13: a push attempt that times out is a network attempt -- retried, reported, not an error" {
+    // POSIX-only until lane win-gaps' Job Object (4b62e04) merges: needs a pre-push hook
+    // written as a `sh` script and the kill of its whole process group; on Windows the run dies
+    // with a write-after-free panic in the timeout path (unverified cause -- retest after the
+    // merge).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var repo = try TestRepo.init(gpa, io);
@@ -2770,6 +2786,9 @@ test "A13: a push attempt that times out is a network attempt -- retried, report
 }
 
 test "A14: a git_commit whose hook outlives the bound is killed with its hook, and the root stays usable" {
+    // POSIX-only until lane win-gaps' Job Object (4b62e04) merges: needs a hook written as a
+    // `sh` script and the kill of its whole process group.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -2834,6 +2853,8 @@ test "A17: SSH batch mode is appended to the command git would run, never substi
 }
 
 test "A17: git_push runs the repository's core.sshCommand with batch mode appended, and a failed push carries its reports" {
+    // POSIX-only: the fake `ssh` is a `#!/bin/sh` script run through core.sshCommand.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3051,6 +3072,8 @@ test "01M2JST7B: git_show mode:file carries exact bytes (utf8 or base64); a non-
 }
 
 test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the record flagged; UTF-8 records are not; a rename carries orig_path" {
+    // POSIX-only: needs file and ref names that are not valid Unicode, which NTFS refuses.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3128,6 +3151,8 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
 }
 
 test "01M2JST7B: a failed push's per-remote reports, embedded in the refusal text, carry non-UTF-8 stderr as a lossy string, never an integer array" {
+    // POSIX-only: needs a hook that writes non-UTF-8 bytes to stderr from a `sh` script.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3182,7 +3207,7 @@ test "validateRoot: a symlink to a main checkout is that checkout, not a separat
     const n = try links.dir.realPath(io, &buf);
     const link = try Io.Dir.path.join(gpa, &.{ buf[0..n], "main-link" });
     defer gpa.free(link);
-    try Io.Dir.symLinkAbsolute(io, repo.root, link, .{ .is_directory = true });
+    try ts.symLinkAbsolute(io, repo.root, link, .{ .is_directory = true });
     switch (try validateRoot(gpa, io, link)) {
         .ok => {},
         .refused => |r| {

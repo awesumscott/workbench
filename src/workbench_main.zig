@@ -15,6 +15,7 @@
 //! instruction; see this task's tracker note.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const mcp = @import("mcp");
 const registry = @import("registry.zig");
@@ -241,8 +242,8 @@ test "serve: tools/list includes every registered family, and an edt tool call a
     defer srv.deinit();
 
     const apply_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}\n" ++
-        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":\"{s}\",\"file\":\"f.txt\",\"find\":\"beta\",\"to\":\"gamma\",\"count\":1}}}}}}\n" ++
-        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":\"{s}\",\"file\":\"f.txt\",\"find\":\"nonexistent\",\"to\":\"x\",\"count\":1}}}}}}\n", .{ root, root });
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":{f},\"file\":\"f.txt\",\"find\":\"beta\",\"to\":\"gamma\",\"count\":1}}}}}}\n" ++
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edt_replace\",\"arguments\":{{\"root\":{f},\"file\":\"f.txt\",\"find\":\"nonexistent\",\"to\":\"x\",\"count\":1}}}}}}\n", .{ std.json.fmt(root, .{}), std.json.fmt(root, .{}) });
     defer gpa.free(apply_req);
 
     var reader: Io.Reader = .fixed(apply_req);

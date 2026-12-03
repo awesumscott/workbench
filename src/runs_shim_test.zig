@@ -7,14 +7,21 @@
 //! depends on, which is the whole point (`runs_record.zig`, `runs_shim.zig`, `runs_feed.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const build_options = @import("build_options");
 const runs = @import("runs.zig");
+const platform = @import("platform");
+const ts = @import("test_support");
 
 const io = std.testing.io;
 const gpa = std.testing.allocator;
 
+/// The absolute path of a test's temp directory; every test starts here, so this is also where a
+/// UNC checkout skips them: the run lock (`LockFileEx`) fails with NOT_IMPLEMENTED on the
+/// `\\wsl.localhost` share.
 fn absPathOf(dir: Io.Dir) ![]u8 {
+    try ts.skipIfUnc(io, dir);
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try dir.realPath(io, &buf);
     return gpa.dupe(u8, buf[0..n]);
@@ -33,6 +40,13 @@ fn waitForState(root: []const u8, repo_key: []const u8, run_id: []const u8, want
     }
 }
 
+/// Kills the shim outright (SIGKILL; `TerminateProcess` on Windows) so its run is left crashed.
+fn killShim(pid: platform.Pid) !void {
+    const h = try platform.openHandle(pid);
+    defer platform.closeHandle(h);
+    if (platform.signal(h, .kill)) |_| return error.KillFailed;
+}
+
 fn startTest(root: []const u8, argv: []const []const u8) !runs.StartResult {
     return runs.start(gpa, io, .{
         .root = root,
@@ -49,7 +63,7 @@ test "a run that exits 0 produces exit.json and a terminal event" {
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const result = try startTest(root, &.{"true"});
+    const result = try startTest(root, ts.true_argv);
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
 
@@ -80,7 +94,7 @@ test "start: StartResult.shim_start_time is the shim's own /proc start_time as o
     defer gpa.free(root);
 
     // Long enough that the pid is certainly still the shim when this test re-reads it below.
-    const result = try startTest(root, &.{ "sleep", "0.3" });
+    const result = try startTest(root, ts.sleepArgv(1));
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
 
@@ -100,7 +114,7 @@ test "a run that exits non-zero records its exit code" {
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const result = try startTest(root, &.{ "sh", "-c", "exit 7" });
+    const result = try startTest(root, ts.exitArgv(7));
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
 
@@ -120,12 +134,12 @@ test "a killed shim leaves the lock free; status reports crashed with no exit.js
 
     // Short-lived command: if the shim is killed while this is still running, the orphaned child
     // exits on its own within milliseconds -- nothing lingers that this test would need to reap.
-    const result = try startTest(root, &.{ "sleep", "0.05" });
+    const result = try startTest(root, ts.brief_argv);
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
 
     try waitForState(root, "t", result.run_id, .running, 5000);
-    try std.posix.kill(result.pid, std.posix.SIG.KILL);
+    try killShim(result.pid);
 
     try waitForState(root, "t", result.run_id, .crashed, 5000);
 
@@ -141,7 +155,7 @@ test "run_wait returns only events past the cursor, and times out with nothing n
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const result = try startTest(root, &.{"true"});
+    const result = try startTest(root, ts.true_argv);
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
     try waitForState(root, "t", result.run_id, .exited, 5000);
@@ -165,14 +179,14 @@ test "run_log tails a run's stdout by byte offset" {
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const result = try startTest(root, &.{ "sh", "-c", "printf hello" });
+    const result = try startTest(root, if (ts.is_windows) &.{ "cmd", "/c", "echo hello" } else &.{ "sh", "-c", "printf hello" });
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
     try waitForState(root, "t", result.run_id, .exited, 5000);
 
     const chunk = try runs.log(gpa, io, root, "t", result.run_id, .stdout, 0, 4096);
     defer gpa.free(chunk.data);
-    try std.testing.expectEqualStrings("hello", chunk.data);
+    try std.testing.expectEqualStrings(if (ts.is_windows) "hello\r\n" else "hello", chunk.data);
     try std.testing.expect(chunk.eof);
 
     const chunk2 = try runs.log(gpa, io, root, "t", result.run_id, .stdout, chunk.next_offset, 4096);
@@ -190,7 +204,7 @@ test "feed replay: after=0 gets everything, a cursor past the terminal closes at
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const result = try startTest(root, &.{"true"});
+    const result = try startTest(root, ts.true_argv);
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
     try waitForState(root, "t", result.run_id, .exited, 5000);
@@ -281,6 +295,10 @@ fn fileExists(run_dir: []const u8, name: []const u8) !bool {
 }
 
 test "cancel: a live run's whole process group gets SIGTERM, and the shim records cancelled" {
+    // POSIX-only: needs a process group that a group SIGTERM reaches (a backgrounded `sleep`
+    // member) and `sh`; the Windows process group is lane win-gaps' Job Object (4b62e04) -- un-
+    // skip once it merges.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try absPathOf(tmp.dir);
@@ -351,6 +369,9 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
 }
 
 test "cancel: a group that ignores SIGTERM gets SIGKILL from the shim once the grace ends" {
+    // POSIX-only: needs `trap '' TERM` in `sh` and SIGTERM-then-SIGKILL escalation; a Windows
+    // termination is TerminateProcess either way.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try absPathOf(tmp.dir);
@@ -377,7 +398,7 @@ test "cancel: a recorded identity that no longer matches is refused, and nothing
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const result = try startTest(root, &.{ "sleep", "30" });
+    const result = try startTest(root, ts.sleepArgv(30));
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
     try waitForState(root, "t", result.run_id, .running, 5000);
@@ -391,8 +412,8 @@ test "cancel: a recorded identity that no longer matches is refused, and nothing
     try std.testing.expect(!try fileExists(result.dir, "cancel.json"));
 
     // A pid that has exited and been reaped: a stale record.
-    var dead = try std.process.spawn(io, .{ .argv = &.{"true"} });
-    const dead_pid = dead.id.?;
+    var dead = try std.process.spawn(io, .{ .argv = ts.true_argv });
+    const dead_pid = platform.childPid(dead.id.?);
     _ = try dead.wait(io);
     var stale = real;
     stale.pgid = dead_pid;
@@ -418,7 +439,7 @@ test "cancel: an exited run is a no-op reported as already_terminal; a crashed r
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const done = try startTest(root, &.{ "sh", "-c", "exit 3" });
+    const done = try startTest(root, ts.exitArgv(3));
     defer gpa.free(done.run_id);
     defer gpa.free(done.dir);
     try waitForState(root, "t", done.run_id, .exited, 5000);
@@ -433,11 +454,11 @@ test "cancel: an exited run is a no-op reported as already_terminal; a crashed r
         try std.testing.expectEqual(runs.RunState.exited, st.state);
     }
 
-    const killed = try startTest(root, &.{ "sleep", "0.05" });
+    const killed = try startTest(root, ts.brief_argv);
     defer gpa.free(killed.run_id);
     defer gpa.free(killed.dir);
     try waitForState(root, "t", killed.run_id, .running, 5000);
-    try std.posix.kill(killed.pid, std.posix.SIG.KILL);
+    try killShim(killed.pid);
     try waitForState(root, "t", killed.run_id, .crashed, 5000);
     try std.testing.expect((try runs.cancel(gpa, io, root, "t", killed.run_id, .{})) == .crashed);
 }

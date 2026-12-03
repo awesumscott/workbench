@@ -22,6 +22,7 @@
 //! `registry.tool_table`/`scope.decide` directly, in this process, instead of spawning anything.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -248,6 +249,7 @@ pub fn runWith(gpa: Allocator, io: Io, binary_path: ?[]const u8, opts: Options) 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 const build_options = @import("build_options");
 
 test "selftest: in-process fallback passes against this build's own registry" {
@@ -296,6 +298,9 @@ const good_scope =
 ;
 
 test "selftest: a staged binary that crashes, prints a non-object line, or hangs FAILS the selftest instead of panicking or blocking the installer; a well-behaved one passes (review A3)" {
+    // POSIX-only: every stand-in binary is a `#!/bin/sh` script (`cat`, `printf`, `sleep`),
+    // which Windows cannot execute.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -334,6 +339,9 @@ test "selftest: a staged binary that crashes, prints a non-object line, or hangs
 }
 
 test "selftest: a staged build whose scope-check denies everything FAILS; one whose prefix stripping regressed FAILS; the correct one passes (review A22)" {
+    // POSIX-only: every stand-in binary is a `#!/bin/sh` script (`cat`, `printf`, `sleep`),
+    // which Windows cannot execute.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

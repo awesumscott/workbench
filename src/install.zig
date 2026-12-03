@@ -43,6 +43,7 @@
 //! name.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const proc = @import("proc");
@@ -183,7 +184,9 @@ pub fn hashOrNull(gpa: Allocator, io: Io, path: []const u8) ?[]const u8 {
 }
 
 fn syncPath(io: Io, path: []const u8) !void {
-    var f = try Io.Dir.cwd().openFile(io, path, .{});
+    // Write access, though nothing is written: `FlushFileBuffers` on Windows refuses a handle opened
+    // read-only (AccessDenied), which failed every promote there; `fsync(2)` takes either.
+    var f = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
     defer f.close(io);
     try f.sync(io);
 }
@@ -587,11 +590,14 @@ pub fn binaries(gpa: Allocator, io: Io, target: Target, self_exe: ?[]const u8, s
 // ── tests: every one inside a tmpDir prefix ──────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 /// A fresh `<tmp>/<name>/bin` holding current ("OLD"), prev ("OLDER") and a staged "NEW", each with a
 /// sidecar naming its content's hash -- stand-in binaries, since `promote`/`swapPrev` only rename and
 /// link them.
 fn fixturePaths(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) !Paths {
+    // `promote` hard-links, which a `\\wsl.localhost` share refuses (OperationUnsupported); a drive letter works.
+    try ts.skipIfUnc(io, tmp.dir);
     try tmp.dir.createDirPath(io, name);
     const root = try tmp.dir.realPathFileAlloc(io, name, gpa);
     const p = try Paths.init(gpa, .{ .prefix = root, .binary_name = "srv" });
@@ -622,21 +628,33 @@ fn expectPair(gpa: Allocator, io: Io, bin: []const u8, meta: []const u8, commit:
     try testing.expectEqualStrings(commit, info.source.?.commit.?);
 }
 
+/// A literal `/p/...` path as `Paths` spells it on this platform: the `/p` prefix verbatim, the joined
+/// rest with `\` separators on Windows.
+fn posixToNative(gpa: Allocator, path: []const u8) ![]u8 {
+    const out = try gpa.dupe(u8, path);
+    if (ts.is_windows) std.mem.replaceScalar(u8, out[2..], '/', '\\'); // the "/p" prefix is kept as given
+    return out;
+}
+
 test "Paths: every name derives from the binary name and the prefix" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const p = try Paths.init(arena_state.allocator(), .{ .prefix = "/p", .binary_name = "enixdev" });
-    try testing.expectEqualStrings("/p/bin/enixdev", p.current);
-    try testing.expectEqualStrings("/p/bin/enixdev.prev", p.prev);
-    try testing.expectEqualStrings("/p/bin/enixdev.staging", p.staging);
-    try testing.expectEqualStrings("/p/bin/enixdev.prev.new", p.prev_new);
-    try testing.expectEqualStrings("/p/bin/enixdev.build.json", p.cur_meta);
-    try testing.expectEqualStrings("/p/bin/enixdev.prev.build.json", p.prev_meta);
-    try testing.expectEqualStrings("/p/stage", p.stage_prefix);
-    try testing.expectEqualStrings("/p/install.lock", p.lock);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev"), p.current);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.prev"), p.prev);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.staging"), p.staging);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.prev.new"), p.prev_new);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.build.json"), p.cur_meta);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/bin/enixdev.prev.build.json"), p.prev_meta);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/stage"), p.stage_prefix);
+    try testing.expectEqualStrings(try posixToNative(arena_state.allocator(), "/p/install.lock"), p.lock);
 }
 
 test "promote: a crash after ANY step leaves a binary, and re-running completes the install with binaries and sidecars paired" {
+    // Gap: promote hard-links the current name to prev (docs/server.md install section) and Zig
+    // 0.17.1's std has no Windows `hardLink` (OperationUnsupported), so promote, and with it
+    // every install, cannot run on Windows yet.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -675,6 +693,10 @@ test "promote: a crash after ANY step leaves a binary, and re-running completes 
 }
 
 test "promote: an uninterrupted install makes staging current and the old current prev, with no leftovers; a first install creates no prev" {
+    // Gap: promote hard-links the current name to prev (docs/server.md install section) and Zig
+    // 0.17.1's std has no Windows `hardLink` (OperationUnsupported), so promote, and with it
+    // every install, cannot run on Windows yet.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -699,6 +721,9 @@ test "promote: an uninterrupted install makes staging current and the old curren
 }
 
 test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an uninterrupted swap exchanges binaries and sidecars and inverts itself" {
+    // POSIX-only: swapPrev needs an atomic exchange of two paths, which Windows lacks (refused
+    // as ExchangeUnsupported, docs/server.md "Platforms").
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -733,6 +758,9 @@ test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an
 }
 
 test "swapPrev: the sidecars are exchanged whole, so fields beyond the build id travel with their binary" {
+    // POSIX-only: swapPrev needs an atomic exchange of two paths, which Windows lacks (refused
+    // as ExchangeUnsupported, docs/server.md "Platforms").
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -749,6 +777,8 @@ test "swapPrev: the sidecars are exchanged whole, so fields beyond the build id 
 }
 
 test "runBounded: a child writing far more than the tail to stderr is drained to completion, keeping only the tail" {
+    // POSIX-only: drives `dd if=/dev/zero of=/dev/stderr`.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -766,6 +796,8 @@ test "runBounded: a child writing far more than the tail to stderr is drained to
 }
 
 test "01M2JST7B: runBounded's tail, cut inside a UTF-8 character, starts past the orphaned bytes and counts them dropped; an uncut tail is whole" {
+    // POSIX-only: drives `sh -c printf` for exact stderr bytes.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -788,6 +820,10 @@ test "01M2JST7B: runBounded's tail, cut inside a UTF-8 character, starts past th
 }
 
 test "runBounded: a child outliving the bound is reported timed_out promptly, and the grandchild it spawned dies with its process group" {
+    // POSIX-only: spawns the child and a grandchild through `sh`, counts on the process group
+    // to kill both, and reads /proc/<pid>/stat; the Windows group is lane win-gaps' Job Object
+    // (4b62e04) -- port it once it merges.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -855,6 +891,8 @@ fn procStat(gpa: Allocator, io: Io, pid: std.posix.pid_t) ![]const u8 {
 }
 
 test "procStat: a live process's stat names its state (the grandchild check depends on it)" {
+    // POSIX-only: reads /proc/<pid>/stat.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const stat = try procStat(arena_state.allocator(), testing.io, std.os.linux.getpid());
@@ -915,6 +953,8 @@ const Probe = struct {
 };
 
 test "installOrSwap build: runs the build with the caller's environment and cwd, self-tests the STAGED binary, promotes it with its hash and source; a second install keeps the first as prev" {
+    // POSIX-only: the fake builder and fixture checkout are `#!/bin/sh` scripts.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -957,6 +997,8 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
 }
 
 test "installOrSwap build: a failed build, an unstartable build, a build that stages nothing and a staged binary that fails its self-test all leave the installed binary untouched" {
+    // POSIX-only: the fake builders are `#!/bin/sh` scripts and `sh -c`.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();
@@ -997,6 +1039,9 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
 }
 
 test "installOrSwap prev: no prev refuses; a held install lock refuses a concurrent install and changes nothing; a self-tested prev swaps back; a prev that fails its self-test does not" {
+    // POSIX-only: swapping to prev needs an atomic exchange of two paths, which Windows lacks
+    // (refused as ExchangeUnsupported, docs/server.md "Platforms").
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = arena_state.allocator();

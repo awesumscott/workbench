@@ -86,12 +86,17 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .target = target,
         .optimize = optimize,
     });
+    // Test-only helpers the modules' inline tests share so one test body runs on both platforms
+    // (`src/test_support.zig`); imported by name into each module that has such a test, named at the
+    // end of this graph once every module exists.
+    const test_support = b.createModule(.{
+        .root_source_file = b.path("src/test_support.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const platform_test = b.addTest(.{ .root_module = platform });
     const platform_run = b.addRunArtifact(platform_test);
     test_step.dependOn(&platform_run.step);
-    // The platform layer's tests alone: the other modules' tests are POSIX programs (`sleep`, `/proc`)
-    // that compile only on a POSIX host, so this is the step a Windows host runs.
-    if (kind == .host) b.step("test-platform", "Run the platform layer's behaviour tests (what a Windows host runs)").dependOn(&platform_run.step);
 
     // `roots` also carries the explicit-root confinement primitives (docs/server.md "Paths"; moved
     // here from the scratch-fs lane's own scratch_paths.zig, 01M2JCA4H), whose glob-segment root
@@ -501,6 +506,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     workbench_test_mod.addAnonymousImport("server_md", .{ .root_source_file = b.path("docs/server.md") });
     // `workbench_main.zig`'s serverInfo.version test parses the manifest itself (01M2K2W12).
     workbench_test_mod.addAnonymousImport("build_zon", .{ .root_source_file = b.path("build.zig.zon") });
+    for ([_]*std.Build.Module{ proc, install, scratch, host_tools, wait_tools, git_tools, roots, config, exe_tools, main_test_mod, runs_test_mod, workbench_test_mod, doclint_main_mod, procfs_guard }) |m| m.addImport("test_support", test_support);
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
     test_step.dependOn(&b.addRunArtifact(workbench_test).step);
 }

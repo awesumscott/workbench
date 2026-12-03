@@ -275,13 +275,18 @@ reachable from an executable stops compiling for Windows, and its host half fail
 neither arm can pass for the other. `zig build windows-check` is the Windows half alone, and a bare
 `zig build -Dtarget=x86_64-windows-gnu` builds the host graph for that target.
 
-**Tests.** Each primitive has a behaviour test in `platform.zig` that runs on the host OS and pairs the arm that
-must succeed with the arm that must refuse (an existing `noreplace` target, a pid that names nothing, a signal
-after the process is reaped). The Linux implementation's longer tests stay beside the policy that uses it, in
-`proc`, `install`, `scratch`, `host_tools` and `wait_tools`; those are POSIX programs (`sleep`, `/proc`,
-`/bin/sh`) and compile only for the host they run on. The Windows runtime proof is `zig build test-platform` on a
-Windows host: that step runs `platform.zig`'s tests alone, since `zig build test` as a whole cannot compile
-there.
+**Tests.** Each primitive has a behaviour test in `platform.zig` that pairs the arm that must succeed with the arm
+that must refuse (an existing `noreplace` target, a pid that names nothing, a signal after the process is reaped).
+Every other module's inline tests run on both targets: `zig build test` runs the host's, and
+`zig build test -Dtarget=x86_64-windows-gnu` compiles every module's tests for Windows and runs them there (through
+WSL interop from Linux). A test that exercises a POSIX-only thing (`/bin/sh` scripts, `/proc`, an ELF binutils run,
+`chmod`, an atomic path exchange, a non-UTF-8 file name) skips with `error.SkipZigTest` behind an explicit
+`builtin.os.tag` check whose comment names that thing; the rest are ported (`cmd.exe`, `ping`, Windows paths,
+`src/test_support.zig`). Tests that need what the Windows gaps above lack (process groups, a file watcher, argv and
+cwd in the process table, hard links for `promote`) skip until the primitive exists. The runtime proof needs a
+drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file locks, hard-link or delete open files,
+so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
+copied to a drive letter.
 
 **Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** `zig build
 test-platform -Dtarget=x86_64-windows-gnu` ran 9/9. The cross-built `workbench.exe serve` answered `initialize`,
@@ -318,6 +323,9 @@ What a root must be, per family:
 | `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
 | `bin_inspect` | none | each `tool` variant's own `path`, an absolute Linux path to the ELF to inspect | a relative `path` |
 | `fs_*` | none; confinement comes from the allowlist, not the caller | absolute paths | any written, removed or moved path outside an allowlisted scratch root (below) |
+
+On Windows both `/` and `\` separate segments everywhere a path is split: the `..` check, the root and scratch
+confinement checks, and the glob and scratch entry rules, so a `\`-spelled `..` is refused like a `/`-spelled one.
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
 `edt` and git, and to the configured scratch roots for fs. Confinement is checked on real paths: the

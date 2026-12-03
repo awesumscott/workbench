@@ -30,6 +30,7 @@
 //! usually just conflict resolution, not new work, and would otherwise force every such sync merge
 //! to carry a doc hunk of its own for no reason. A stated, accepted simplification, not an oversight.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Child = std.process.Child;
 const doclint = @import("doclint");
@@ -212,8 +213,10 @@ pub fn main(init: std.process.Init) !void {
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 fn runGitTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
     const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);

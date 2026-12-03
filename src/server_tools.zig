@@ -13,6 +13,7 @@
 //! and describes THIS running binary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
@@ -249,6 +250,7 @@ pub const tool_table = [_]mcp.Tool(void){
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
 
 test "server_tools: server_info reports the running binary's SHA-256 and compiled-in commit, nothing installed under an empty prefix, and an installed binary's hash once one is there" {
     const gpa = testing.allocator;
@@ -265,7 +267,8 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const self_id = try install.hashFile(io, "/proc/self/exe");
+    const self_exe = try platform.selfExePath(arena, io);
+    const self_id = try install.hashFile(io, self_exe);
 
     const out = serverInfoHandler({}, gpa, io, arena, .{}, undefined);
     try testing.expect(!out.is_error);
@@ -278,7 +281,7 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     // This very test binary, installed: server_info says the running server IS the installed build.
     const bin_dir = try Io.Dir.path.join(arena, &.{ install_prefix, "bin" });
     try Io.Dir.cwd().createDirPath(io, bin_dir);
-    try Io.Dir.copyFileAbsolute("/proc/self/exe", try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
+    try Io.Dir.copyFileAbsolute(self_exe, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
     const after = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, serverInfoHandler({}, gpa, io, arena, .{}, undefined).text, .{});
     try testing.expectEqualStrings(&self_id, after.installed.build_id.?);
     try testing.expect(after.running_is_installed);
@@ -301,6 +304,8 @@ test "server_tools: server_install refuses a relative source and a prev with not
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    // The install lock (`tryLock`) hits NOT_IMPLEMENTED on a `\\wsl.localhost` share (passes on a drive letter).
+    try ts.skipIfUnc(io, tmp.dir);
     const relative = serverInstallHandler({}, gpa, io, arena, .{ .source = "src" }, undefined);
     try testing.expect(relative.is_error);
     try testing.expectEqualStrings(bad_source_detail, relative.text);
@@ -317,6 +322,13 @@ test "server_tools: server_install refuses a relative source and a prev with not
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), .data = "BROKEN" });
     try Io.Dir.copyFileAbsolute(real_bin, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name ++ ".prev" }), io, .{});
     const swapped = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    if (ts.is_windows) {
+        // Windows has no atomic exchange of two paths, so the swap is refused as `exchange_unsupported`
+        // after the prev passed its selftest (docs/server.md "Platforms"); the refusals above hold on both.
+        try testing.expect(swapped.is_error);
+        try testing.expect(std.mem.find(u8, swapped.text, "exchange_unsupported") != null);
+        return;
+    }
     if (swapped.is_error) std.debug.print("server_install prev: {s}\n", .{swapped.text});
     try testing.expect(!swapped.is_error);
     try testing.expect(std.mem.find(u8, swapped.text, "\"swapped\"") != null);
@@ -391,6 +403,7 @@ test "server_tools: cwdWorkTreeTop names the work tree enclosing the process cwd
 }
 
 fn runGitForTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
     const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);
