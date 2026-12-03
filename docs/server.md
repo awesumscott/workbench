@@ -307,16 +307,16 @@ drive-letter checkout: a `\\wsl.localhost` checkout cannot run git, take file lo
 so the tests that need those skip there (`test_support.skipIfUnc`), and the full Windows run is the test binaries
 copied to a drive letter.
 
-**Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** `zig build
-test-platform -Dtarget=x86_64-windows-gnu` ran 9/9. The cross-built `workbench.exe serve` answered `initialize`,
-`tools/list`, `server_info`, `system_status` (`load` null, `C:\` sizes real), `process_list` (its own `workbench.exe`:
-argv empty, cwd null, state `R`), `disk_usage` on a `\\wsl.localhost\...` path and `wait` `file_exists`; `workbench.exe
-selftest` passed and `edt.exe` printed its usage. `git_status` and `git_rev_parse` on that UNC worktree reported
-git's "dubious ownership" refusal (git.exe distrusts a `\\wsl.localhost` owner; a `safe.directory` entry is the
-user's to add), which is the host's policy, not a platform-layer fault. `windows-check` goes red for a raw
-`std.posix.kill` reachable from `main`, while the host build still passes; a raw `std.os.linux.getpid()` does
-**not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target. `windows-check`
-catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
+**Measured 2026-12-03 (Zig 0.17.1, the owner's Windows host driven through WSL interop).** The cross-built
+`workbench.exe serve` answered `initialize`, `tools/list`, `server_info`, `system_status` (`load` null, `C:\` sizes
+real), `process_list` (its own `workbench.exe`: state `R`; its `argv` and `cwd` were measured empty and null before the
+PEB read described in the process-table row, and `proc`'s Windows test asserts the real values now), `disk_usage` on a
+`\\wsl.localhost\...` path and `wait` `file_exists`; `workbench.exe selftest` passed and `edt.exe` printed its usage.
+`git_status` and `git_rev_parse` on that UNC worktree reported git's "dubious ownership" refusal (git.exe distrusts a
+`\\wsl.localhost` owner; a `safe.directory` entry is the user's to add), which is the host's policy, not a platform-layer
+fault. `windows-check` goes red for a raw `std.posix.kill` reachable from `main`, while the host build still passes; a raw
+`std.os.linux.getpid()` does **not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target.
+`windows-check` catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
 
 ### Paths: every path is absolute or relative to an explicit root
 
