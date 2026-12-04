@@ -99,17 +99,45 @@ new ones.
   `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
   every session in every project starts. So no step removes the current name: current is hard-linked
   (`platform.hardLink`: `linkat`, or `CreateHardLinkW` on Windows) to a temporary name that is renamed over `workbench.prev`, then the staged build is renamed over
-  current (both atomic replaces), and `source: "prev"` is a single `renameat2(RENAME_EXCHANGE)` of the
-  binaries and another of their sidecars -- a filesystem without it refuses the swap and changes
-  nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them (the staged
+  current (both atomic replaces), and `source: "prev"` is `platform.renameExchange` of the
+  binaries and another of their sidecars: one `renameat2(RENAME_EXCHANGE)` on Linux, a filesystem
+  without it refusing the swap and changing nothing. The staged binary and the sidecars are fsync'd before the rename that publishes them (the staged
   file is opened read-only on Linux, where `fsync` needs no write access and a read-only or running file must still
   sync; Windows opens it read-write because `FlushFileBuffers` refuses a read-only handle), and
   each sidecar is written by temp file and rename. A crash can leave a sidecar describing another
   binary, never a missing binary, and `server_info` reports that as a mismatch (below).
+- **On Windows the same promises are kept by other means, and one is weaker.** Windows will not replace
+  or delete the file of a running image, only rename it or unlink one of its several names, and NTFS has
+  no exchange. Measured on the owner's host (a server running from `workbench.exe`): `MoveFileExW` with
+  `REPLACE_EXISTING` over the running name, `DeleteFileW`, `FILE_RENAME_POSIX_SEMANTICS` and `ReplaceFileW`
+  each failed (`ERROR_ACCESS_DENIED`, and `ERROR_SHARING_VIOLATION` for `ReplaceFileW`); renaming the running image aside succeeded, and so
+  did replacing its name once the image had a second hard link. That is what the install's link already
+  provides, so `promote` is unchanged in shape. Three things differ.
+  - *Renames go through `platform.rename`* (`MoveFileExW`): std's rename opens its source with delete
+    access and answered `FileBusy` for the running image's link, the first failure of a reinstall over a live server.
+  - *A `prev` that is itself running* (a session started before the last install, or the server after a
+    rollback) cannot be replaced by the next install while it has one name. The install gives it a second
+    (`workbench.exe.retired.<n>`, a hard link) and renames the new `prev` over the first, so `prev` is never absent
+    and a crash between the two leaves both names (a retry completes it). Only a refused replace
+    (`ERROR_ACCESS_DENIED`) is met this way, and a replace that the second name does not unblock (a read-only
+    `prev`) removes the retired name again and fails as it is; a sharing violation (`ERROR_SHARING_VIOLATION`, an open handle or a
+    scanner) is reported as `FileBusy` and not retried. Each install and swap first deletes the retired names whose
+    processes have exited; one still running waits for the next.
+  - *The exchange is three renames, not one*: `a` is hard-linked to `b.exchange`, `b` is renamed over `a`, `b.exchange`
+    is renamed to `b`. Each step is atomic and none loses a file; `workbench.exe` exists throughout. What is not atomic is the whole:
+    between the second and third step `workbench.exe.prev` (or its sidecar) is absent, its content parked at
+    `<name>.exchange`. A crash there is finished by the next install or swap (`platform.recoverExchange`, under the
+    install lock, before either name is read) rolling the exchange forward. Recovery rolls forward only while the name is
+    absent; when it exists, a leftover `<name>.exchange` is just a second name of the other file and is deleted, so
+    an old leftover is never taken for a parked build later. A parked file recovery can neither move nor delete stops the install
+    as `recovery_failed`, naming it, and changes nothing. A filesystem without hard links
+    (`\\wsl.localhost`, FAT) refuses the exchange as on Linux, changing nothing.
 - **The build id is the binary's SHA-256.** `server_info` exists to answer whether the running server is
   the installed build, and only a value both sides compute the same way answers it: the running server
   hashes `/proc/self/exe` (the inode it started from, even after an install renamed a new file over its
-  name) and hashes the installed and previous files on disk. A compiled-in id and an install-time id are
+  name; on Windows a handle opened by file id when `main` starts, `platform.pinSelfImage`, because the loader's
+  own mapped-file name goes stale once its link is replaced, and a handle opened by NAME would make that name
+  unreplaceable; an image on a share that cannot be opened by id, or whose startup pin failed, is unpinned and `running.build_id` is null: `openSelfImage` never pins late, since the name may by then be another build, so never another file's hash) and hashes the installed and previous files on disk. A compiled-in id and an install-time id are
   two different numbers for one build. The `.build.json` sidecar beside each binary carries what a hash
   cannot, the build's source (commit, tree, whether tracked files were dirty), plus the id it describes,
   and is reported only when that id matches the file's hash. So the binary compiles in no build id:
@@ -223,6 +251,13 @@ The git, fs, wait, host-read and bin_inspect tool implementations, the config sc
 are workbench's own and not exported: a second server re-serving `git_commit` would be the second surface
 the arc exists to prevent.
 
+**Migrating to 1.0.0 (the `install` API).** `binaries` and `runningInfo` took the path to hash the running binary from
+(`self_exe_open`, `/proc/self/exe` in real use); they now take `install.RunningImage`. `binaries(gpa, io, target, self_exe, self_exe_open)`
+becomes `binaries(gpa, io, target, self_exe, .process)`, and a test that passed a stand-in file for both becomes `.{ .file = path }`.
+`.process` hashes the file the process is running from: `/proc/self/exe` on Linux, and on Windows the handle `install.pinSelfImage()`
+kept, so a Windows consumer calls `install.pinSelfImage()` first thing in `main` (a consumer that does not reports `running.build_id` null,
+never a wrong id). `install.Outcome` also gains `recovery_failed`, and `installOrSwap`'s `prev` request no longer refuses on Windows.
+
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
 immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
@@ -249,11 +284,11 @@ because one source file may belong to only one module.
 | Supervise a spawned child | `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `groupMembers`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)`; `groupMembers` answers null (no group listing) | the child's own handle, and a Job Object formed after the spawn by the first `childPid`/`openChildHandle` (`own_group` stays null: Windows has no group spawn option). `killGroup`/`terminateGroup` are `TerminateJobObject` (there is no polite stop), `groupAlive` is the job's `ActiveProcesses > 0`, `ownGroupIs` is `IsProcessInJob` on this process. The job handle lives in a 64-slot registry keyed by the leader's pid AND creation time (Windows reuses a pid as soon as its last handle closes): a lookup that can see the process now holding the pid (the caller's handle, else one opened by pid) accepts only that process's own entry, confirmed by `IsProcessInJob`, so a reused pid never reaches an earlier group's job; a by-pid lookup whose current holder owns no entry (the leader is reaped, the pid free or reused by a stranger) reaches the newest entry for the pid, so the group is askable after the leader is reaped; `killGroup`/`terminateGroup` never kill a pid by itself (it may be a stranger), only `killGroupOfChild`, called before the reap, falls back to the leader alone. Entries whose job has emptied are dropped whenever a group is formed; the job is also named by the leader's pid and creation time, so another process (the server cancelling a run the shim started) reaches it from a handle to the leader. A name that already exists (`ERROR_ALREADY_EXISTS` from `CreateJobObjectW`) is someone else's job, never adopted: the child then leads no group. `groupMembers` is the job's `JobObjectBasicProcessIdList`: its live processes and no others. No kill-on-close: a group outlives the process that formed it, as a Linux group does |
 | File leases | none: `Io.File.lock`/`tryLock`/`unlock` | `flock` | `LockFileEx` |
 | The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; uid always 0, state `R`, `start_time` the creation time. `argv` and `cwd` come from the target's own memory: `NtQueryInformationProcess(ProcessBasicInformation)` gives the PEB, `ReadProcessMemory` fetches `ProcessParameters`, and `std.process.Args.Iterator.Windows` splits the command line (post-2008 C runtime rules, not `CommandLineToArgvW`'s). The open needs `PROCESS_QUERY_INFORMATION \| PROCESS_VM_READ`: a process that refuses it (another user's, protected, System, elevated when we are not), one that exits mid-read, and a 32-bit WOW64 process (x86_64 PEB only) read as empty `argv` and null `cwd`, which is the platform saying "unreadable", never an invented value; `cwd` loses its trailing separator except at a drive root |
-| Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `hardLink`, `syncDir` | `renameat2`, `linkat`, `fsync` on the directory | `MoveFileExW` with write-through, `CreateHardLinkW` (std 0.17.1 has no Windows `Dir.hardLink`: it answers `OperationUnsupported`); **no exchange**, so `renameExchange` is refused as `ExchangeUnsupported` and `server_install` reports `exchange_unsupported`. A filesystem with no hard links (a `\\wsl.localhost` share, FAT) is refused as `HardLinksUnsupported`, changing nothing |
+| Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `recoverExchange`, `hardLink`, `syncDir` | `renameat2` (the exchange is `RENAME_EXCHANGE`: atomic, so `recoverExchange` has nothing to do), `linkat`, `fsync` on the directory | `MoveFileExW` with write-through, `CreateHardLinkW` (std 0.17.1 has no Windows `Dir.hardLink`: it answers `OperationUnsupported`). **No atomic exchange**: `renameExchange` is three renames through a hard link (`a` exists throughout, `b` is absent between the second and third, its content parked at `b.exchange`) and `recoverExchange` finishes a crash there; a running image can be renamed or have one of several names replaced, never replaced or deleted whole (see "Registration, install and updates"). A filesystem with no hard links (a `\\wsl.localhost` share, FAT) is refused as `HardLinksUnsupported`, and the exchange as `ExchangeUnsupported`, changing nothing |
 | Host status | `loadAverage`, `uptimeSeconds`, `memInfo`, `fsStats` | `/proc`, `statfs` | `GetTickCount64`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`; **no load average**, so `system_status.load` is null |
 | Waiting on a file | `Watcher` | inotify | `ReadDirectoryChangesW`, one overlapped request per watched directory (up to 32) completing into one manual-reset event that `Watcher.handle()` returns, so `waitHandles` waits on it as on the inotify fd. Like inotify it watches the file's parent directory and shares one watch per directory. `.appears` also wakes on a delete or rename-away (the filter cannot tell), and the directory is not watched recursively. Stopping, widening or tearing down a watch cancels its request and then polls its own `OVERLAPPED` until the kernel has completed it (`GetOverlappedResult` without wait answering other than `ERROR_IO_INCOMPLETE`), because the event the requests share can already be set by another watch and a waiting `GetOverlappedResult` would return with the cancel still pending. A directory that cannot be watched is refused (-1) and the condition polls: one that does not exist, past 32 directories, or on a filesystem with no change notification (a `\\wsl.localhost` share answers `ERROR_INVALID_FUNCTION`; the twin of the Linux `/mnt/` refusal) |
 | Reading a socket with a bound | `socketReadTimeout` | `poll`, `read` | `IOCTL_AFD_POLL` with the kernel's own timeout, then a stream `net_read`. std's `Socket.receiveTimeout` is a timed batch operation, and its Windows backend refuses a timed `net_receive` as `ConcurrencyUnavailable` (it never starts the read), so a bounded read through std never delivers; `SO_RCVTIMEO` is not involved, and `ws2_32` calls fail with `WSAENOTSOCK` because std's socket is a bare `\\Device\\Afd` endpoint |
-| This process | `selfPid`, `selfUid`, `selfExePath`, `environBlock`, `seedUserEnvironment` | `getpid`, `/proc/self/exe`, `/proc/self/environ`; `seedUserEnvironment` does nothing (interop supplies the Windows default environment) | `GetCurrentProcessId`, the executable path, `GetEnvironmentStringsW`; `seedUserEnvironment` is `CreateEnvironmentBlock` for the process token |
+| This process | `selfPid`, `selfUid`, `selfExePath`, `pinSelfImage`, `openSelfImage`, `environBlock`, `seedUserEnvironment` | `getpid`, `/proc/self/exe` (so `openSelfImage` follows the inode and `pinSelfImage` does nothing), `/proc/self/environ`; `seedUserEnvironment` does nothing (interop supplies the Windows default environment) | `GetCurrentProcessId`, the executable path (the name it STARTED from), `GetEnvironmentStringsW`; `pinSelfImage` keeps a handle to the image's file, opened by file id at startup, and `openSelfImage` is `ReOpenFile` of it; `seedUserEnvironment` is `CreateEnvironmentBlock` for the process token |
 | Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
 
 A platform that lacks a primitive says so by name or by an optional result in this interface, never by a silent
@@ -271,16 +306,22 @@ spawn anything (milliseconds); `platform.zig`'s group-kill test (`cmd.exe /c pin
 groups, or the child is already in a job that forbids nesting, i.e. Windows 7) leaves the child leading nothing:
 group operations then reach the leader alone.
 
-**A stopped `exe_run` ends its child before it tears down the pipe readers.** `std.Io.Batch.cancel` on Windows
-sleeps alertably until some APC arrives before it cancels the pending pipe reads, and a read pending on a child that is
-still running completes only when the child writes or exits. A cancelled `exe_run` whose child had a quiet pipe (`ping`'s
-stderr) therefore waited out the child's whole life (29 s against `ping -n 30`). On a timeout, a cancel or a byte limit
-`runWindowsExe` now kills the child's group first (`settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows) and only then reaps it, which closes its pipe ends and completes the reads at once, and never signals a group id whose leader is already reaped; the cancelled
-call returns within the first 100 ms tick. The same rule holds for every bounded child whose output is read through a
-`MultiReader` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`): on an early stop `proc.settleReads`
-ends the child's whole group and cancels the pending reads BEFORE the output slices are taken, because the kernel owns a
-pending read's buffer and `toOwnedSlice` frees it; a descendant that outlives its leader and holds the pipes would otherwise
-write into freed memory.
+**A stopped `exe_run` ends its child, and no pipe reader teardown waits for one.** std issues each Windows pipe read as
+`NtReadFile` with an APC completion routine, and `std.Io.Batch.cancel` opens (Threaded.zig `batchCancel`) with an
+alertable sleep that has no timeout (`waitForApcOrAlert`): only an APC on the cancelling thread ends it, and a read pending
+on a quiet pipe posts its APC only when data arrives or every writer closes. A cancel while a child or descendant still held
+the pipe therefore waited out its whole life (20 s against a 20 s `ping`; 29 s for `exe_run`, 30 s for a git hook's
+`sleep 30`), and it was not the `NtCancelIoFileEx` that is slow: issued on the same pending read it completes it as
+`CANCELLED` in under a millisecond. `MultiReader.deinit` cancels the same way, so every early return from a read loop
+had the stall. `proc.cancelReads` queues a no-op APC on the thread first (`platform.wakeBatchCancel`, only when the batch has a
+pending read) so the sleep returns at once, and every `MultiReader` user (`runWindowsExe`, `git_tools`, `install`'s bounded
+build, `bin_inspect`, `selftest`) tears down through `proc.deinitReads`. This holds with no group to kill (a full 64-slot
+registry leaves the child leading nothing, so `killGroup` by pid is a no-op). A timeout, a cancel or a byte limit also ends the
+child's group first (`proc.settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows), because the
+stop must end the child anyway, and cancels the pending reads BEFORE the output slices are taken: the kernel owns a pending
+read's buffer and `toOwnedSlice` frees it, so a descendant that outlives its leader and holds the pipes would otherwise write
+into freed memory. A group id whose leader is already reaped is never signalled; a cancelled `exe_run` returns within the
+first 100 ms tick.
 
 **The home directory is resolved once, through the platform layer.** `platform.homeDir` takes the first of
 `home_env_vars` that is set to an absolute path: `HOME` on Linux; `HOME`, then `USERPROFILE`, on Windows, where a
@@ -311,7 +352,7 @@ that must refuse (an existing `noreplace` target, a pid that names nothing, a si
 Every other module's inline tests run on both targets: `zig build test` runs the host's, and
 `zig build test -Dtarget=x86_64-windows-gnu` compiles every module's tests for Windows and runs them there (through
 WSL interop from Linux). A test that exercises a POSIX-only thing (`/bin/sh` scripts, `/proc`, an ELF binutils run,
-`chmod`, an atomic path exchange, a non-UTF-8 file name) skips with `error.SkipZigTest` behind an explicit
+`chmod`, a non-UTF-8 file name) skips with `error.SkipZigTest` behind an explicit
 `builtin.os.tag` check whose comment names that thing; the rest are ported (`cmd.exe`, `ping`, Windows paths,
 `src/test_support.zig`). A test that needs a change notification or a git child runs in `test_support.ScratchDir`,
 a directory under `%TEMP%` on Windows, because the watcher refuses a `\\wsl.localhost` tree. The runtime proof needs a
@@ -333,6 +374,16 @@ PEB read described in the process-table row, and `proc`'s Windows test asserts t
 fault. `windows-check` goes red for a raw `std.posix.kill` reachable from `main`, while the host build still passes; a raw
 `std.os.linux.getpid()` does **not** turn it red, because `std.os.linux` syscall wrappers compile for any x86_64 target.
 `windows-check` catches `std.posix` and libc reach; `doclint linux-reach` (in `check`) catches the `std.os.linux` reach.
+
+**Measured 2026-12-03, `server_install` end to end on native Windows (Zig 0.17.1, a faithful `C:\` layout, a server running from
+`%USERPROFILE%\.local\share\workbench\bin\workbench.exe`, the build step a stand-in `zig.exe` that stages a prebuilt binary).**
+Before: a first install from a server running elsewhere passed; a reinstall over the running server failed at once as
+`server_install: FileBusy` (std's rename of the image's new hard link), leaving `workbench.exe.prev.new` and the staged file behind;
+`source: "prev"` answered `exchange_unsupported`. After: install, reinstall over the running server, rollback and rollback again all
+succeed and `server_info` is right after each: running B / installed C / prev B (`running_is_prev`), then after the rollback running B =
+installed B, then installed C again; a third install while the old server's image sat at `prev` retired it to `workbench.exe.retired.0`
+(running neither), and the next install, run after that server exited, removed it. A handle opened on the image by NAME made the install
+fail with `AccessDenied` (the name could not be replaced), which is why `pinSelfImage` opens by file id.
 
 ### Paths: every path is absolute or relative to an explicit root
 

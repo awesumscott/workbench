@@ -62,6 +62,7 @@ const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 const ERROR_FILE_NOT_FOUND: DWORD = 2;
 const ERROR_PATH_NOT_FOUND: DWORD = 3;
 const ERROR_ACCESS_DENIED: DWORD = 5;
+const ERROR_SHARING_VIOLATION: DWORD = 32;
 const ERROR_MORE_DATA: DWORD = 234;
 const ERROR_NOT_SAME_DEVICE: DWORD = 17;
 const ERROR_WRITE_PROTECT: DWORD = 19;
@@ -206,6 +207,61 @@ pub fn selfExePath(gpa: Allocator, io: Io) ![]u8 {
     const z = try std.process.executablePathAlloc(io, gpa);
     defer gpa.free(z);
     return gpa.dupe(u8, z);
+}
+
+var self_image: std.atomic.Value(usize) = .init(0);
+var pin_attempted: std.atomic.Value(bool) = .init(false);
+
+/// Opens `path`'s file BY FILE ID, share-all (read, write, delete), and returns the handle; null when the
+/// file cannot be opened that way. The handle names the FILE, so it keeps naming it after every name it
+/// had is replaced or renamed. By id, not by name: a handle opened through a link name makes that link
+/// impossible to replace (`MoveFileExW` over it answers `ERROR_ACCESS_DENIED`, measured).
+pub fn openByFileId(path: []const u16) ?Handle {
+    var wide: [max_wide + 1]u16 = undefined;
+    if (path.len > max_wide) return null;
+    @memcpy(wide[0..path.len], path);
+    wide[path.len] = 0;
+    const named = CreateFileW(wide[0..path.len :0].ptr, GENERIC_READ, FILE_SHARE_ALL, null, OPEN_EXISTING, 0, null);
+    if (named == windows.INVALID_HANDLE_VALUE) return null;
+    defer _ = CloseHandle(named);
+    var id: FileIdInfo = undefined;
+    if (GetFileInformationByHandleEx(named, FileIdInfoClass, &id, @sizeOf(FileIdInfo)) == 0) return null;
+    var desc: FileIdDescriptor = .{ .size = @sizeOf(FileIdDescriptor), .kind = ExtendedFileIdType, .id = id.file_id };
+    const h = OpenFileById(named, &desc, GENERIC_READ, FILE_SHARE_ALL, null, 0);
+    if (h == windows.INVALID_HANDLE_VALUE) return null;
+    return h;
+}
+
+/// A fresh read-only handle on the file `pinned` names (`ReOpenFile`: its own file position). The caller closes it.
+pub fn reopen(pinned: Handle) !Io.File {
+    const h = ReOpenFile(pinned, GENERIC_READ, FILE_SHARE_ALL, 0);
+    if (h == windows.INVALID_HANDLE_VALUE) return error.AccessDenied;
+    return .{ .handle = h, .flags = .{ .nonblocking = false } };
+}
+
+/// Keeps the running image's file open for the life of the process (`openByFileId`). Call it first thing
+/// in `main`, before an install can have replaced the image's name: the mapped section's own name goes
+/// stale once its link is replaced (measured), so no path names this build afterwards. It tries ONCE.
+/// An image on a filesystem that cannot be opened by file id (a `\\wsl.localhost` or SMB share) stays
+/// unpinned, and `openSelfImage` then says `FileNotFound` -- the running build is reported unknown, and
+/// is never re-pinned later, when whatever has the name may be another build.
+pub fn pinSelfImage() void {
+    if (pin_attempted.swap(true, .acq_rel)) return;
+    var path: [max_wide + 1]u16 = undefined;
+    const n = GetModuleFileNameW(null, &path, max_wide);
+    if (n == 0 or n >= max_wide) return;
+    const h = openByFileId(path[0..n]) orelse return;
+    self_image.store(@intFromPtr(h), .release);
+}
+
+/// A fresh read-only handle on the file the running image was loaded from, from the handle
+/// `pinSelfImage` kept. It never pins: a first call after an install would pin the wrong file. The
+/// caller closes it.
+pub fn openSelfImage(io: Io) !Io.File {
+    _ = io;
+    const pinned = self_image.load(.acquire);
+    if (pinned == 0) return error.FileNotFound;
+    return reopen(@ptrFromInt(pinned));
 }
 
 /// The environment as a NUL-separated `KEY=VALUE` block. The per-drive working-directory entries
@@ -840,6 +896,16 @@ pub fn killGroup(pgid: Pid) void {
     _ = withJob(pgid, null, bool, {}, terminateJob);
 }
 
+fn noopApc(_: ?*anyopaque, _: *windows.IO_STATUS_BLOCK, _: windows.ULONG) callconv(.winapi) void {}
+
+/// `std.Io.Batch.cancel` opens with an alertable sleep with no timeout (Threaded.zig `batchCancel`,
+/// `waitForApcOrAlert`) that only an APC ends, and a pending pipe read posts its APC only when data
+/// arrives or every writer closes. An APC queued to this thread first is delivered by that very sleep, so
+/// the cancel proceeds at once. Call only with a pending operation in the batch.
+pub fn wakeBatchCancel() void {
+    _ = windows.ntdll.NtQueueApcThread(windows.GetCurrentThread(), &noopApc, null, null, null);
+}
+
 /// Windows has no polite stop for a process, so the group is terminated: `killGroup`.
 pub fn terminateGroup(pgid: Pid) void {
     killGroup(pgid);
@@ -910,16 +976,107 @@ pub fn syncDir(io: Io, dir_path: []const u8) void {
     _ = dir_path;
 }
 
-/// Windows has no atomic exchange of two paths; the caller reports `exchange_unsupported` and
-/// nothing is changed.
+/// The name an exchange parks `a`'s file under while `b`'s file takes `a`'s name.
+fn exchangeTempPath(gpa: Allocator, b: []const u8) Allocator.Error![]u8 {
+    return std.mem.concat(gpa, u8, &.{ b, P.exchange_parked_suffix });
+}
+
+/// Windows has no atomic exchange of two paths (NTFS has no `RENAME_EXCHANGE`), and it cannot replace
+/// or delete the file of a running image, only rename it or unlink one of several names. So the
+/// exchange is the strongest sequence those allow, three renames:
+///
+///   1. `a` is hard-linked to `b ++ ".exchange"` (`a`'s file now has two names);
+///   2. `b` is renamed over `a` -- allowed even when `a`'s file is a running image, because that file
+///      keeps its other name; `b`'s file is allowed to be one too (a running image can be renamed);
+///   3. `b ++ ".exchange"` is renamed to `b`.
+///
+/// What is atomic: each step. What is not: the whole. `a` exists at every instant, so a name every
+/// caller starts a program through never vanishes, and no file is ever lost; but between steps 2 and
+/// 3 `b` is ABSENT and its former content is held under `b ++ ".exchange"`. A crash there is finished
+/// by `recoverExchange`. `ExchangeUnsupported` when the filesystem has no hard links (a
+/// `\\wsl.localhost` share, FAT): nothing was changed.
 pub fn renameExchange(gpa: Allocator, a: []const u8, b: []const u8) P.ExchangeError!void {
-    _ = gpa;
+    return exchangeSteps(gpa, a, b, 3);
+}
+
+/// `renameExchange` stopped after `last_step` (1 to 3): the file system exactly as a crash after that
+/// step leaves it. Production passes 3.
+pub fn exchangeSteps(gpa: Allocator, a: []const u8, b: []const u8, last_step: u8) P.ExchangeError!void {
+    const tmp = try exchangeTempPath(gpa, b);
+    defer gpa.free(tmp);
+    // `b` missing is the state an earlier exchange crashed in (`recoverExchange` finishes it); a
+    // second exchange on top would lose nothing but would not mean what the caller asked.
+    if (!pathExists(b)) return error.FileNotFound;
+    // Left by a crash after step 1: a second name of `a`'s file, so removing it loses nothing.
+    deleteName(tmp);
+    hardLink(a, tmp) catch |e| return switch (e) {
+        error.HardLinksUnsupported => error.ExchangeUnsupported,
+        error.SourceNotFound => error.FileNotFound,
+        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        else => error.Unexpected,
+    };
+    if (last_step == 1) return;
+    rename(b, a, false) catch |e| {
+        deleteName(tmp);
+        return switch (e) {
+            error.SourceNotFound => error.FileNotFound,
+            error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+            else => error.Unexpected,
+        };
+    };
+    if (last_step == 2) return;
+    rename(tmp, b, true) catch return error.Unexpected;
+}
+
+/// Finishes an exchange of `a` and `b` that a crash left between steps 2 and 3: `b` absent and its
+/// content parked at `b ++ ".exchange"`, which is renamed to `b`. When `b` exists the parked name is only
+/// an extra name for `a`'s file (a crash after step 1, or one finished since), and is deleted, so an old
+/// leftover is never taken for a parked build later when `b` is absent for another reason. Nothing to do
+/// when no parked file exists. A parked file that cannot be moved or deleted is `ExchangeNotRecovered`,
+/// which the caller reports with the parked name.
+pub fn recoverExchange(gpa: Allocator, a: []const u8, b: []const u8) P.ExchangeError!void {
     _ = a;
-    _ = b;
-    return error.ExchangeUnsupported;
+    const tmp = try exchangeTempPath(gpa, b);
+    defer gpa.free(tmp);
+    rename(tmp, b, true) catch |e| switch (e) {
+        error.SourceNotFound => {},
+        error.PathAlreadyExists => {
+            deleteName(tmp);
+            if (pathExists(tmp)) return error.ExchangeNotRecovered;
+        },
+        else => return error.ExchangeNotRecovered,
+    };
 }
 
 const max_wide = 32767;
+
+const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFFFFFF;
+extern "kernel32" fn GetFileAttributesW(name: [*:0]const u16) callconv(.winapi) DWORD;
+extern "kernel32" fn GetModuleFileNameW(module: ?*anyopaque, buf: [*]u16, size: DWORD) callconv(.winapi) DWORD;
+extern "kernel32" fn ReOpenFile(original: Handle, access: DWORD, share: DWORD, flags: DWORD) callconv(.winapi) Handle;
+const GENERIC_READ: DWORD = 0x80000000;
+const FileIdInfoClass: c_int = 18;
+const ExtendedFileIdType: DWORD = 2;
+const FileIdInfo = extern struct { volume_serial: u64, file_id: [16]u8 };
+const FileIdDescriptor = extern struct { size: DWORD, kind: DWORD, id: [16]u8 };
+extern "kernel32" fn GetFileInformationByHandleEx(h: Handle, class: c_int, info: *anyopaque, size: DWORD) callconv(.winapi) BOOL;
+extern "kernel32" fn OpenFileById(hint: Handle, desc: *const FileIdDescriptor, access: DWORD, share: DWORD, attrs: ?*anyopaque, flags: DWORD) callconv(.winapi) Handle;
+extern "kernel32" fn DeleteFileW(name: [*:0]const u16) callconv(.winapi) BOOL;
+
+fn pathExists(path: []const u8) bool {
+    var buf: [max_wide + 1]u16 = undefined;
+    const n = std.unicode.utf8ToUtf16Le(buf[0..max_wide], path) catch return false;
+    buf[n] = 0;
+    return GetFileAttributesW(buf[0..n :0].ptr) != INVALID_FILE_ATTRIBUTES;
+}
+
+/// Unlinks one name; a failure (an absent name, the last name of a running image) is not reported.
+fn deleteName(path: []const u8) void {
+    var buf: [max_wide + 1]u16 = undefined;
+    const n = std.unicode.utf8ToUtf16Le(buf[0..max_wide], path) catch return;
+    buf[n] = 0;
+    _ = DeleteFileW(buf[0..n :0].ptr);
+}
 
 /// `MoveFileExW`. Without `MOVEFILE_REPLACE_EXISTING` it fails when `to_abs` exists, which is the
 /// atomic no-replace the caller asked for (`noreplace`); with it, an existing FILE is replaced.
@@ -939,6 +1096,7 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
         ERROR_NOT_SAME_DEVICE => error.RenameAcrossMountPoints,
         ERROR_DIR_NOT_EMPTY => error.DirNotEmpty,
         ERROR_ACCESS_DENIED => error.AccessDenied,
+        ERROR_SHARING_VIOLATION => error.FileBusy,
         ERROR_WRITE_PROTECT => error.ReadOnlyFileSystem,
         else => error.Unexpected,
     };

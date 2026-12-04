@@ -657,19 +657,39 @@ fn isAllowlisted(real_exe: []const u8, allowlist: []const []const u8) bool {
 /// git can release its locks), `.kill` is `platform.killGroup`.
 pub const GroupEnd = enum { terminate, kill };
 
+/// Cancels the pending reads of `mr` and returns once the kernel has let go of their buffers. On Windows
+/// `std.Io.Batch.cancel` first sleeps alertably until SOME APC arrives, and a pending pipe read posts
+/// its APC only when data arrives or every writer closes, so a cancel while a child or a descendant
+/// still holds the pipe quiet waited out its whole life (30 s against `sleep 30`; "Platforms").
+/// `platform.wakeBatchCancel` queues that APC first, so the cancel needs no help from the child's end.
+/// A no-op on a batch with nothing pending.
+pub fn cancelReads(io: Io, mr: *Io.File.MultiReader) void {
+    if (mr.batch.pending.head != .none) platform.wakeBatchCancel();
+    mr.batch.cancel(io);
+}
+
+/// `mr.deinit` for every exit path of a read loop: `MultiReader.deinit` cancels the batch itself, which
+/// on Windows blocks behind a child that still holds a quiet pipe (`cancelReads`), so the reads are
+/// cancelled here first and `deinit` then finds nothing pending. `defer deinitReads(io, &mr)`.
+pub fn deinitReads(io: Io, mr: *Io.File.MultiReader) void {
+    cancelReads(io, mr);
+    mr.deinit();
+}
+
 /// Ends the pipe reads of an early-stopped child (timeout, cancel, byte limit) before the output is
 /// taken. On Windows a read left pending on a pipe is the kernel's, aimed at the reader's buffer;
 /// `MultiReader.toOwnedSlice` reallocates (frees) that buffer, so bytes the child or a descendant writes
-/// next land in freed memory. The group `pgid` leads dies FIRST, which closes the pipe ends and
-/// completes the reads (cancelling alone waited out a descendant's whole life), then the batch is
-/// cancelled. `pgid` is `platform.childPid` taken right after the spawn (on Windows that call forms the
-/// group). A no-op on a read that is not pending, so every path may call it.
+/// next land in freed memory. The group `pgid` leads is ended first (the stop must end the child anyway,
+/// and a leader reaped with a live descendant is the case a bare cancel cannot see), then the reads are
+/// cancelled (`cancelReads`, which no longer depends on the group dying). `pgid` is `platform.childPid`
+/// taken right after the spawn (on Windows that call forms the group). A no-op on a read that is not
+/// pending, so every path may call it.
 pub fn settleReads(io: Io, mr: *Io.File.MultiReader, pgid: platform.Pid, end: GroupEnd) void {
     switch (end) {
         .terminate => platform.terminateGroup(pgid),
         .kill => platform.killGroup(pgid),
     }
-    mr.batch.cancel(io);
+    cancelReads(io, mr);
 }
 
 /// Runs a Windows PE directly (WSL's own interop, never a shell): refuses a relative `exe`, anything
@@ -783,7 +803,7 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
     var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
     mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer mr.deinit();
+    defer deinitReads(io, &mr);
     const stdout_reader = mr.reader(0);
     const stderr_reader = mr.reader(1);
 
@@ -842,14 +862,10 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         };
     }
 
-    // An early stop (timeout, cancel, byte limit) ends the child's whole group BEFORE `mr.deinit`
-    // runs. On Windows `Batch.cancel` (Threaded.zig `batchCancel`) first sleeps alertably until SOME
-    // APC arrives, and only then cancels the pending pipe reads; a read that is pending on a child
-    // still running completes only when the child writes or exits, so a quiet pipe (ping's stderr)
-    // held a cancelled call for the child's whole life (29 s against a 30-ping run). Killing the group
-    // (the leader alone when none could be formed) closes the pipe ends, which completes every
-    // pending read at once, and a descendant's too: and the reads are cancelled before `toOwnedSlice`
-    // frees the buffers they aim at (`settleReads`). The leader is still unreaped here, so on Linux
+    // An early stop (timeout, cancel, byte limit) ends the child's whole group and cancels the pending
+    // reads BEFORE the output slices are taken: the kernel owns a pending read's buffer and
+    // `toOwnedSlice` frees it, and a descendant that outlives its leader and holds the pipes would
+    // otherwise write into freed memory (`settleReads`). The leader is still unreaped here, so on Linux
     // `kill(-pgid)` names its group and no other; the `child.kill` after it only reaps. A no-op once
     // reaped, so the deferred `child.kill` above stays the cleanup for every other path.
     if (timed_out or truncated or cancelled) {
@@ -2390,6 +2406,31 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
     // AND the old code returned `stdout: &.{}` on ANY timeout, discarding real data the ping
     // process had already printed well within the 2-second bound.
     try testing.expect(res.stdout.len > 0);
+}
+
+test "deinitReads: a live child holding quiet pipes never holds the teardown (std's Batch.cancel waits for an APC on Windows)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = ts.sleepArgv(30),
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = platform.own_group,
+    });
+    defer child.kill(io);
+    var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: Io.File.MultiReader = undefined;
+    mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    // A read is now pending on each pipe and nothing will ever complete it; the child is NOT ended.
+    mr.fill(1, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch |e| switch (e) {
+        error.Timeout => {},
+        else => return e,
+    };
+    const start = Io.Timestamp.now(io, .awake);
+    deinitReads(io, &mr);
+    const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(elapsed_ms < 5_000); // the child lives 30 s: waiting on it would be ~30000
 }
 
 test "runWindowsExe: a timeout with a descendant holding the pipes open returns promptly, the group ended before the output is taken" {

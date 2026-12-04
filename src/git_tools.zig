@@ -454,7 +454,7 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
     var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
     mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer mr.deinit();
+    defer proc.deinitReads(io, &mr);
     const out_r = mr.reader(0);
     const err_r = mr.reader(1);
 
@@ -482,7 +482,7 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
     }
     if (!timed_out) try mr.checkAnyError();
     // A timeout leaves a read pending on each pipe; `proc.settleReads` finishes them before
-    // `toOwnedSlice` below frees the buffers they aim at (`deinit` cancels too, but only after).
+    // `toOwnedSlice` below frees the buffers they aim at (`deinitReads` cancels too, but only after).
     if (timed_out) proc.settleReads(io, &mr, pgid, .terminate);
 
     const exit_code: i32 = if (timed_out) -1 else termExitCode(try child.wait(io));

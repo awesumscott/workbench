@@ -521,6 +521,8 @@ pub fn killGroup(pgid: Pid) void {
     _ = linux.kill(-pgid, .KILL);
 }
 
+pub fn wakeBatchCancel() void {}
+
 pub fn terminateGroup(pgid: Pid) void {
     _ = linux.kill(-pgid, .TERM);
     _ = linux.kill(-pgid, .CONT);
@@ -552,6 +554,14 @@ pub fn ownGroupIs(pgid: Pid) bool {
 pub fn selfExePath(gpa: Allocator, io: Io) ![]u8 {
     _ = io;
     return gpa.dupe(u8, "/proc/self/exe");
+}
+
+/// `/proc/self/exe` is the running image's inode whatever its names are now: nothing to pin.
+pub fn pinSelfImage() void {}
+
+/// A fresh read-only handle on the file this process is running from. The caller closes it.
+pub fn openSelfImage(io: Io) !Io.File {
+    return Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
 }
 
 /// The environment, STREAMED from `/proc/self/environ` -- never `readFileAlloc` (procfs reports
@@ -599,6 +609,13 @@ pub fn renameExchange(gpa: Allocator, a: []const u8, b: []const u8) P.ExchangeEr
         .ACCES, .PERM => error.AccessDenied,
         else => |e| std.posix.unexpectedErrno(e),
     };
+}
+
+/// `renameat2(RENAME_EXCHANGE)` is atomic: there is no interrupted exchange to finish.
+pub fn recoverExchange(gpa: Allocator, a: []const u8, b: []const u8) P.ExchangeError!void {
+    _ = gpa;
+    _ = a;
+    _ = b;
 }
 
 /// `renameat2(2)` by argv-free syscall, translating the errnos the scratch mv paths care about.

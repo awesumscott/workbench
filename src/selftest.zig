@@ -158,7 +158,7 @@ fn serveLeg(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !?Se
     var mr_buffer: Io.File.MultiReader.Buffer(1) = undefined;
     var mr: Io.File.MultiReader = undefined;
     mr.init(gpa, io, mr_buffer.toStreams(), &.{child.stdout.?});
-    defer mr.deinit();
+    defer proc.deinitReads(io, &mr);
     const stdout_r = mr.reader(0);
     while (true) {
         if (std.mem.count(u8, stdout_r.buffered(), "\n") >= 2) break;

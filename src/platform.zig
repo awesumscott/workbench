@@ -69,13 +69,13 @@ pub const Meminfo = struct { mem_total: u64, mem_available: u64, swap_total: u64
 /// Filesystem totals in BYTES for the mount holding a path.
 pub const FsStats = struct { total: u64, free: u64, available: u64 };
 
-pub const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, AccessDenied, PermissionDenied, ReadOnlyFileSystem, InputOutput, NameTooLong, Unexpected };
+pub const RenameError = error{ PathAlreadyExists, RenameAcrossMountPoints, SourceNotFound, DirNotEmpty, IsDir, NotDir, AccessDenied, PermissionDenied, ReadOnlyFileSystem, InputOutput, NameTooLong, FileBusy, Unexpected };
 
 /// What `hardLink` can refuse. `HardLinksUnsupported` names a filesystem that has none (a `\\wsl.localhost`
 /// share, FAT, some network mounts); nothing was linked.
 pub const HardLinkError = error{ PathAlreadyExists, SourceNotFound, LinkAcrossMountPoints, HardLinksUnsupported, AccessDenied, PermissionDenied, ReadOnlyFileSystem, NameTooLong, Unexpected };
 
-pub const ExchangeError = error{ ExchangeUnsupported, FileNotFound, AccessDenied, Unexpected, OutOfMemory };
+pub const ExchangeError = error{ ExchangeUnsupported, FileNotFound, AccessDenied, ExchangeNotRecovered, Unexpected, OutOfMemory };
 
 /// What a read of a process-table pseudo-file can do other than succeed (`readProcFileBounded`).
 pub const ProcReadError = error{
@@ -304,6 +304,13 @@ pub const selfPid = impl.selfPid;
 pub const selfUid = impl.selfUid;
 /// The path of the running executable, caller-owned; null when the platform cannot say.
 pub const selfExePath = impl.selfExePath;
+/// Holds the running image's file open from here on (Windows; Linux needs nothing). Call it first thing
+/// in `main`, before an install can have replaced the image's name.
+pub const pinSelfImage = impl.pinSelfImage;
+/// A fresh read-only handle on the file THIS BUILD is running from, which is not necessarily the file now
+/// at `selfExePath`: an install renames or replaces the name a running server started from. Linux opens
+/// `/proc/self/exe`, Windows reopens the handle `pinSelfImage` kept. The caller closes it.
+pub const openSelfImage = impl.openSelfImage;
 /// This process's environment as one NUL-separated `KEY=VALUE` block, caller-owned; null when it
 /// could not be read.
 pub const environBlock = impl.environBlock;
@@ -366,6 +373,10 @@ pub const groupMembers = impl.groupMembers;
 /// The polite stop for a leader's group: SIGTERM, then SIGCONT so a stopped member can act on it.
 /// Windows has no polite stop: the group is terminated.
 pub const terminateGroup = impl.terminateGroup;
+/// Queues a no-op APC on the calling thread so the alertable wait that opens `std.Io.Batch.cancel` on
+/// Windows returns at once instead of sleeping until a pending read completes ("Platforms"). Call it
+/// only when the batch has a pending operation (the APC is otherwise left queued). A no-op on Linux.
+pub const wakeBatchCancel = impl.wakeBatchCancel;
 /// Whether any process is left in the group `pgid` names (Windows: the job has an active process).
 pub const groupAlive = impl.groupAlive;
 /// SIGKILL to the group of this process's own unreaped child.
@@ -380,7 +391,16 @@ pub const socketReadTimeout = impl.socketReadTimeout;
 
 // Files.
 pub const syncDir = impl.syncDir;
+/// What a non-atomic `renameExchange` appends to `b` for the name it parks `a`'s file under (Windows).
+pub const exchange_parked_suffix = ".exchange";
+/// Makes `a` name `b`'s former file and `b` `a`'s. Linux: ONE atomic `renameat2(RENAME_EXCHANGE)`. Windows
+/// has none: three renames through a hard link (`a` exists at every instant, `b` is absent for one
+/// step, a crash there is finished by `recoverExchange`). `ExchangeUnsupported`, nothing changed, where
+/// the filesystem offers neither.
 pub const renameExchange = impl.renameExchange;
+/// Finishes an exchange of `a` and `b` that a crash interrupted, leaving both names present. A no-op
+/// where `renameExchange` is atomic, and where nothing was interrupted. Call it before reading either name.
+pub const recoverExchange = impl.recoverExchange;
 pub const rename = impl.rename;
 /// Makes `new_abs` a second name for the file `existing_abs`; refused as `PathAlreadyExists` when `new_abs`
 /// exists. The kernel call std 0.17.1 lacks on Windows (`Io.Dir.hardLink` answers OperationUnsupported).
@@ -506,14 +526,130 @@ test "renameExchange: swaps two files where supported, and is refused by name --
         error.ExchangeUnsupported => false,
         else => return e,
     };
-    // Windows has no atomic exchange, so the refusal arm is the expected one there.
-    if (builtin.target.os.tag == .windows) try testing.expect(!swapped);
+    // Linux's exchange is atomic and Windows' is three renames through a hard link; a filesystem with
+    // neither (a `\\wsl.localhost` share) refuses, and the files are then untouched (below).
     const a_now = try tmp.dir.readFileAlloc(io, "a", gpa, .limited(16));
     defer gpa.free(a_now);
     const b_now = try tmp.dir.readFileAlloc(io, "b", gpa, .limited(16));
     defer gpa.free(b_now);
     try testing.expectEqualStrings(if (swapped) "B" else "A", a_now);
     try testing.expectEqualStrings(if (swapped) "A" else "B", b_now);
+}
+
+test "renameExchange without an atomic exchange: a crash after each step leaves `a` and every file, and recoverExchange finishes it" {
+    // The three-rename exchange is the Windows implementation; Linux's is one atomic call.
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var step: u8 = 1;
+    while (step <= 3) : (step += 1) {
+        const name_a = try std.fmt.allocPrint(gpa, "a{d}", .{step});
+        defer gpa.free(name_a);
+        const name_b = try std.fmt.allocPrint(gpa, "b{d}", .{step});
+        defer gpa.free(name_b);
+        try tmp.dir.writeFile(io, .{ .sub_path = name_a, .data = "A" });
+        try tmp.dir.writeFile(io, .{ .sub_path = name_b, .data = "B" });
+        const a = try tmpPath(gpa, io, &tmp, name_a);
+        defer gpa.free(a);
+        const b = try tmpPath(gpa, io, &tmp, name_b);
+        defer gpa.free(b);
+        const parked_name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ name_b, exchange_parked_suffix });
+        defer gpa.free(parked_name);
+
+        impl.exchangeSteps(gpa, a, b, step) catch |e| switch (e) {
+            error.ExchangeUnsupported => return error.SkipZigTest, // a share with no hard links
+            else => return e,
+        };
+        // `a` exists after every step; step 2 is the one window in which `b` does not.
+        const a_now = try tmp.dir.readFileAlloc(io, name_a, gpa, .limited(16));
+        defer gpa.free(a_now);
+        try testing.expectEqualStrings(if (step == 1) "A" else "B", a_now);
+        if (step == 2) {
+            try testing.expectError(error.FileNotFound, tmp.dir.access(io, name_b, .{}));
+            // A second exchange now would not mean what its caller asked: refused, nothing changed.
+            try testing.expectError(error.FileNotFound, renameExchange(gpa, a, b));
+            const parked = try tmp.dir.readFileAlloc(io, parked_name, gpa, .limited(16));
+            defer gpa.free(parked);
+            try testing.expectEqualStrings("A", parked);
+        }
+
+        try recoverExchange(gpa, a, b);
+        if (step == 1) {
+            // Nothing was interrupted past step 1 (b is still there): the parked name is only a second name
+            // of `a`'s file, so recovery deletes it -- it must not be taken for a parked build later, when
+            // `b` is absent for another reason -- and leaves both files alone.
+            try testing.expectError(error.FileNotFound, tmp.dir.access(io, parked_name, .{}));
+            const a_kept = try tmp.dir.readFileAlloc(io, name_a, gpa, .limited(16));
+            defer gpa.free(a_kept);
+            try testing.expectEqualStrings("A", a_kept);
+            try renameExchange(gpa, a, b);
+        }
+        const a_end = try tmp.dir.readFileAlloc(io, name_a, gpa, .limited(16));
+        defer gpa.free(a_end);
+        const b_end = try tmp.dir.readFileAlloc(io, name_b, gpa, .limited(16));
+        defer gpa.free(b_end);
+        try testing.expectEqualStrings("B", a_end);
+        try testing.expectEqualStrings("A", b_end);
+        if (step != 1) try testing.expectError(error.FileNotFound, tmp.dir.access(io, parked_name, .{}));
+    }
+}
+
+test "recoverExchange: a stale parked file is not resurrected when b later goes missing for another reason" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b", .data = "B" });
+    const a = try tmpPath(gpa, io, &tmp, "a");
+    defer gpa.free(a);
+    const b = try tmpPath(gpa, io, &tmp, "b");
+    defer gpa.free(b);
+    impl.exchangeSteps(gpa, a, b, 1) catch |e| switch (e) {
+        error.ExchangeUnsupported => return error.SkipZigTest,
+        else => return e,
+    };
+    // The next install's recovery runs while `b` exists: the leftover goes.
+    try recoverExchange(gpa, a, b);
+    // Later `b` is removed by something else; a second recovery finds nothing to roll forward.
+    try tmp.dir.deleteFile(io, "b");
+    try recoverExchange(gpa, a, b);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "b", .{}));
+}
+
+test "pinning by file id: the pinned handle names the running image's file after its name is moved aside and another file put there" {
+    // Windows' mechanism (Linux reads /proc/self/exe, which follows the inode by construction). Runs on a
+    // COPY of a system executable, running as a child, never on the test binary itself.
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = try tmpPath(gpa, io, &tmp, "image.exe");
+    defer gpa.free(image);
+    const aside = try tmpPath(gpa, io, &tmp, "image.aside");
+    defer gpa.free(aside);
+    try Io.Dir.copyFileAbsolute("C:\\Windows\\System32\\PING.EXE", image, io, .{});
+    const original = (try tmp.dir.statFile(io, "image.exe", .{})).size;
+    var child = try std.process.spawn(io, .{ .argv = &.{ image, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+
+    const wide = try std.unicode.utf8ToUtf16LeAlloc(gpa, image);
+    defer gpa.free(wide);
+    const pinned = impl.openByFileId(wide) orelse return error.SkipZigTest; // a share that cannot open by id
+    defer impl.closeHandle(pinned);
+    rename(image, aside, true) catch return error.SkipZigTest;
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.exe", .data = "decoy" });
+
+    var f = try impl.reopen(pinned);
+    defer f.close(io);
+    try testing.expectEqual(original, (try f.stat(io)).size);
+    // The name itself is the decoy: a path-based answer would have been wrong.
+    try testing.expectEqual(@as(u64, 5), (try tmp.dir.statFile(io, "image.exe", .{})).size);
 }
 
 test "fsStats / memInfo / uptimeSeconds / loadAverage: real values that agree with each other" {

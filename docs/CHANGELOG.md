@@ -2,6 +2,29 @@
 
 ## 2026-12-03
 
+- **workbench 1.0.0: `server_install` works on native Windows** (trk `01M8YTDC9`; docs/server.md "Registration,
+  install and updates", "Migrating to 1.0.0").
+  - *Measured on Windows first.* A running image can't be overwritten or deleted (`MoveFileExW` replace and
+    `DeleteFileW` give 5, `ReplaceFileW` gives 32), so reinstalling over the running server failed (`FileBusy`), and
+    `source:"prev"` answered `exchange_unsupported`.
+  - *Now:*
+    - Every install rename goes through `platform.rename`.
+    - A running `prev` is hard-linked to `<name>.retired.<n>` and then replaced, so `prev` is never missing.
+      Retired images are deleted at the start of a later install once their process has exited.
+    - On Windows, the `prev` swap is three renames through a hard link. It is not atomic as a whole, but
+      `workbench.exe` exists throughout, and an interrupted swap is finished under the install lock.
+    - The running image is pinned by file id at startup, so `server_info` hashes the file actually running even
+      after its name has been replaced.
+  - *Breaking (hence 1.0.0).* `install.binaries` and `runningInfo` take a `RunningImage` (`.process` or
+    `.{ .file = path }`) instead of the path to hash. A Windows consumer calls `install.pinSelfImage()` first in
+    `main`. Enix's `enixdev` (`binaries(..., self_exe, self_exe_open)`) needs this change when it re-pins.
+- **A `MultiReader` teardown no longer blocks on a quiet child on Windows** (trk `01M8YTDCA`). std 0.17.1's
+  Windows `Batch.cancel` waits for an APC before it cancels anything, so cancelling reads that a live, silent
+  writer still holds took the writer's whole life (20 s measured). `proc.deinitReads` and `cancelReads` queue a
+  no-op APC first, and every `MultiReader` goes through them.
+- **docs/upstream/zig-0.17.1-windows-std.md**: five std bugs found on Windows, with their upstream status and
+  ready-to-file reports with minimal reproductions.
+
 - **The Windows port is complete and proven on the owner's Windows host** (trk `01M8X1RY2`, `01M8X1S36`,
   `01M8XD3A9`, `01M8XD3AB`; docs/server.md "Platforms").
   - *Gaps closed.* A Job Object is a child's process group: kill, terminate and alive by group, reachable from
