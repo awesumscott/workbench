@@ -99,6 +99,10 @@ pub const ExitInfo = struct {
     exit_code: ?u8 = null,
     signal: ?u32 = null,
     finished_ms: i64,
+    /// An `events.jsonl` append failed part way and the file could not be cut back to its last
+    /// whole line, so the shim stopped appending: the log ends before the run does and holds no
+    /// terminal event.
+    events_incomplete: bool = false,
 };
 
 /// The processes a run consists of, as `process.json` records them. Not part of `RunRecord`:

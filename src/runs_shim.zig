@@ -70,8 +70,8 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         var f = try dir.createFile(io, "events.jsonl", .{});
         f.close(io);
     }
-    var next_seq: u64 = 1;
-    try appendEvent(allocator, io, dir, &next_seq, .{ .kind = .started });
+    var log: EventLog = .{};
+    try appendEvent(allocator, io, dir, &log, .{ .kind = .started });
 
     var stdout_f = try dir.createFile(io, "logs/stdout.log", .{});
     defer stdout_f.close(io);
@@ -90,8 +90,9 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", record.ExitInfo{
             .kind = .spawn_failed,
             .finished_ms = finished_ms,
+            .events_incomplete = log.broken,
         });
-        try appendEvent(allocator, io, dir, &next_seq, .{ .kind = .spawn_failed, .terminal = true });
+        try appendEvent(allocator, io, dir, &log, .{ .kind = .spawn_failed, .terminal = true });
         return err;
     };
 
@@ -110,9 +111,10 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         .unknown => |code| .{ .kind = .unknown, .exit_code = @truncate(code), .finished_ms = finished_ms },
     };
     if (waited.cancelled) exit_info.kind = .cancelled;
+    exit_info.events_incomplete = log.broken;
     try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", exit_info);
 
-    try appendEvent(allocator, io, dir, &next_seq, .{
+    try appendEvent(allocator, io, dir, &log, .{
         .kind = exit_info.kind,
         .terminal = true,
         .exit_code = exit_info.exit_code,
@@ -206,11 +208,28 @@ const AppendArgs = struct {
     signal: ?u32 = null,
 };
 
-fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, next_seq: *u64, args: AppendArgs) !void {
-    const seq = next_seq.*;
-    next_seq.* += 1;
+/// The shim's event writer state. `broken` is set when an append failed part way AND the file could
+/// not be cut back to its last whole line: the tail is then unknowable, so no further event is
+/// written (`exit.json` says so, `ExitInfo.events_incomplete`). The `inject_*` fields are for tests
+/// to drive those failures; production leaves them null/false.
+const EventLog = struct {
+    next_seq: u64 = 1,
+    broken: bool = false,
+    /// Write only this many bytes of the next append, then fail it.
+    inject_fail_after: ?usize = null,
+    /// Make the next cut-back fail.
+    inject_truncate_fail: bool = false,
+};
+
+/// Appends one event at the file's current end. An append that fails part way is cut back to the
+/// offset it started at before the error is returned, so the next append overwrites the torn bytes
+/// and `events.jsonl` only ever holds whole lines plus, momentarily, an unterminated tail (which
+/// readers ignore: `runs_read.readAllEvents`). Nothing a reader sees is ever skipped: a garbled
+/// line in the middle of the file would still be an error.
+fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, log: *EventLog, args: AppendArgs) !void {
+    if (log.broken) return;
     const ev: record.Event = .{
-        .seq = seq,
+        .seq = log.next_seq,
         .ts_ms = record.nowMs(io),
         .kind = args.kind,
         .terminal = args.terminal,
@@ -231,5 +250,71 @@ fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, next_seq: *u64, args: 
     var f = try dir.openFile(io, "events.jsonl", .{ .mode = .read_write });
     defer f.close(io);
     const st = try f.stat(io);
-    try f.writePositionalAll(io, with_nl, st.size);
+
+    const write_err: ?anyerror = if (log.inject_fail_after) |k| blk: {
+        log.inject_fail_after = null;
+        f.writePositionalAll(io, with_nl[0..@min(k, with_nl.len - 1)], st.size) catch {};
+        break :blk error.InjectedPartialWrite;
+    } else if (f.writePositionalAll(io, with_nl, st.size)) |_| null else |e| e;
+
+    if (write_err) |err| {
+        const cut: anyerror!void = if (log.inject_truncate_fail) blk: {
+            log.inject_truncate_fail = false;
+            break :blk error.InjectedTruncateFailure;
+        } else f.setLength(io, st.size);
+        cut catch {
+            log.broken = true;
+            return; // the run goes on without a trustworthy log; exit.json records that
+        };
+        return err;
+    }
+    log.next_seq += 1;
+}
+
+test "appendEvent: a partial write is cut back, the next append lands whole, and readers see every complete event" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var f = try tmp.dir.createFile(io, "events.jsonl", .{});
+        f.close(io);
+    }
+    var log: EventLog = .{};
+    try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .started });
+
+    log.inject_fail_after = 20;
+    try std.testing.expectError(error.InjectedPartialWrite, appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .exited, .terminal = true }));
+    try std.testing.expect(!log.broken);
+    try std.testing.expectEqual(@as(u64, 2), log.next_seq); // the failed append consumed no seq
+
+    try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .exited, .terminal = true });
+    const events = try @import("runs_read.zig").readAllEvents(gpa, io, tmp.dir);
+    defer gpa.free(events);
+    try std.testing.expectEqual(@as(usize, 2), events.len);
+    try std.testing.expectEqual(@as(u64, 1), events[0].seq);
+    try std.testing.expectEqual(@as(u64, 2), events[1].seq);
+    try std.testing.expect(events[1].terminal);
+}
+
+test "appendEvent: when the cut-back itself fails, the log stops growing and says so" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var f = try tmp.dir.createFile(io, "events.jsonl", .{});
+        f.close(io);
+    }
+    var log: EventLog = .{};
+    try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .started });
+    log.inject_fail_after = 20;
+    log.inject_truncate_fail = true;
+    try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .exited, .terminal = true });
+    try std.testing.expect(log.broken);
+    // Later appends are no-ops, so the torn bytes stay the unterminated tail and nothing is garbled.
+    try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .exited, .terminal = true });
+    const events = try @import("runs_read.zig").readAllEvents(gpa, io, tmp.dir);
+    defer gpa.free(events);
+    try std.testing.expectEqual(@as(usize, 1), events.len);
 }

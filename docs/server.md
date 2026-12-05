@@ -940,7 +940,11 @@ repository key are parameters on every call.
   exit_code, signal}`, `kind` a Zig enum (`runs.Kind`) rather than a string, which sidesteps the
   string-lifetime hazard of the JSON parser's default `.alloc_if_needed` (a short-lived read buffer
   freed out from under an unparsed string reference) rather than requiring every caller to remember
-  `.alloc_always`.
+  `.alloc_always`. An append that fails part way (ENOSPC) is cut back to the offset it started at
+  (`setLength`) and consumes no `seq`, so the next append overwrites the torn bytes and the file holds
+  whole lines plus at most an unterminated tail; a cut-back that itself fails stops further appends and
+  sets `exit.json`'s `events_incomplete`. A garbled line in the middle of the file is never skipped:
+  readers still fail on it.
 - **`runs_read.zig`** -- `list(allocator, io, root, repo_key)`, `status(...)`, `log(...,
   stream: .stdout|.stderr, from, max_bytes)`, `wait(..., after_seq, wait_s)`. State is derived, never
   stored: `exit.json` present -> `.cancelled` when its kind is `cancelled`, else `.exited`; absent
