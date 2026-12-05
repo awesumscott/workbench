@@ -40,4 +40,5 @@ pub const conflictResolve = edit.conflictResolve;
 // verb-logic and regex test with no dependency on how main.zig is shaped.
 test {
     std.testing.refAllDecls(edit);
+    std.testing.refAllDecls(rx);
 }
