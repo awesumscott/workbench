@@ -8,48 +8,88 @@
 //!   exit.json present, kind `cancelled` -> `.cancelled` (`runs_cancel.zig`)
 //!   exit.json present, any other kind   -> `.exited` (its `ExitInfo.kind` says how)
 //!   exit.json absent, lock held         -> `.running`
-//!   exit.json absent, lock free         -> `.crashed` (the shim died before it could write exit.json)
+//!   exit.json absent, lock free or missing, `spawned.json`'s shim still alive -> `.starting`
+//!   exit.json absent, lock free or missing, no such shim                       -> `.crashed`
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const proc = @import("proc");
 const record = @import("runs_record.zig");
 
-pub const RunState = enum { running, exited, cancelled, crashed };
+pub const RunState = enum {
+    /// `start` returned and the shim is alive, but it has not taken its lock yet (an exec plus
+    /// runtime start-up: milliseconds, more on Windows). Not crashed, and not yet cancellable.
+    starting,
+    running,
+    exited,
+    cancelled,
+    crashed,
+};
 
 pub const RunStatus = struct {
     run_id: []const u8,
-    state: RunState,
+    /// `.exited` and `.cancelled` carry the run's terminal record.
+    state: State,
     record: std.json.Parsed(record.RunRecord),
-    exit: ?std.json.Parsed(record.ExitInfo),
     last_seq: u64,
     /// `cancel.json` exists: true for a run still inside its cancel grace, and for every cancelled
     /// run after it.
     cancel_requested: bool,
 
+    pub const State = union(RunState) {
+        starting,
+        running,
+        exited: record.ExitInfo,
+        cancelled: record.ExitInfo,
+        crashed,
+    };
+
     pub fn deinit(self: *RunStatus, allocator: Allocator) void {
         self.record.deinit();
-        if (self.exit) |*e| e.deinit();
         allocator.free(self.run_id);
     }
 };
 
-fn runDir(allocator: Allocator, root: []const u8, repo_key: []const u8, run_id: []const u8) ![]u8 {
-    return Io.Dir.path.join(allocator, &.{ root, repo_key, run_id });
+/// The run in `dir`'s state, derived from its files (`State derivation` above). Reads `exit.json`
+/// first and again after a lock probe that found no holder: a shim that finishes between the two
+/// reads releases its lock after writing `exit.json`, and must not be reported as crashed for it.
+pub fn deriveState(allocator: Allocator, io: Io, dir: Io.Dir) !RunStatus.State {
+    if (try record.readExitInfo(allocator, io, dir)) |e| return terminal(e);
+    if (lockHeld(io, dir)) return .running;
+    if (try record.readExitInfo(allocator, io, dir)) |e| return terminal(e);
+    return if (try shimAlive(allocator, io, dir)) .starting else .crashed;
 }
 
-fn probeState(io: Io, dir: Io.Dir, exit_kind: ?record.Kind) RunState {
-    if (exit_kind) |k| return if (k == .cancelled) .cancelled else .exited;
-    var lock_file = dir.openFile(io, "lock", .{ .mode = .write_only }) catch return .crashed;
+fn terminal(e: record.ExitInfo) RunStatus.State {
+    return if (e.kind == .cancelled) .{ .cancelled = e } else .{ .exited = e };
+}
+
+/// Whether the shim holds the run's lock. A lock that cannot be tried reads as held (ambiguous ->
+/// assume alive); a lock file that does not exist yet is not held.
+fn lockHeld(io: Io, dir: Io.Dir) bool {
+    var lock_file = dir.openFile(io, "lock", .{ .mode = .write_only }) catch return false;
     defer lock_file.close(io);
-    const got = lock_file.tryLock(io, .exclusive) catch return .running; // ambiguous -> assume alive
-    if (!got) return .running;
+    const got = lock_file.tryLock(io, .exclusive) catch return true;
+    if (!got) return true;
     lock_file.unlock(io);
-    return .crashed;
+    return false;
 }
 
-/// Reads every event in `events.jsonl`, caller-owned. Events are returned in file order, which is
-/// seq order since this module is the sole writer.
+/// Whether the shim `start` recorded in `spawned.json` is still the process with that pid, by
+/// start time: a pid that has been reused is not it, and a start time `start` could not read
+/// matches nothing.
+fn shimAlive(allocator: Allocator, io: Io, dir: Io.Dir) !bool {
+    const spawned = (try record.readSpawnedShim(allocator, io, dir)) orelse return false;
+    const want = spawned.shim_start_time orelse return false;
+    const now = (try proc.startTime(allocator, io, spawned.shim_pid)) orelse return false;
+    return now == want;
+}
+
+/// Reads every `\n`-terminated event in `events.jsonl`, caller-owned. Events are returned in file
+/// order, which is seq order since the shim is the sole writer. A last line with no terminating
+/// newline is an append still in flight or one that failed part way (ENOSPC): it is not an event
+/// yet, and is left out rather than failing every reader of the run for good.
 pub fn readAllEvents(allocator: Allocator, io: Io, dir: Io.Dir) ![]record.Event {
     const text = dir.readFileAlloc(io, "events.jsonl", allocator, .limited(64 << 20)) catch |err| switch (err) {
         error.FileNotFound => return &.{},
@@ -57,9 +97,10 @@ pub fn readAllEvents(allocator: Allocator, io: Io, dir: Io.Dir) ![]record.Event 
     };
     defer allocator.free(text);
 
+    const complete = text[0 .. (std.mem.findScalarLast(u8, text, '\n') orelse return &.{}) + 1];
     var out: std.ArrayList(record.Event) = .empty;
     errdefer out.deinit(allocator);
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = std.mem.splitScalar(u8, complete, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const parsed = try std.json.parseFromSlice(record.Event, allocator, line, .{});
@@ -70,14 +111,15 @@ pub fn readAllEvents(allocator: Allocator, io: Io, dir: Io.Dir) ![]record.Event 
 }
 
 pub fn status(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8, run_id: []const u8) !RunStatus {
-    const dir_path = try runDir(allocator, root, repo_key, run_id);
+    try record.checkRunId(run_id);
+    const dir_path = try record.runDirPath(allocator, root, repo_key, run_id);
     defer allocator.free(dir_path);
     var dir = try Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
 
     const rec = try record.readRunRecord(allocator, io, dir);
-    const exit = try record.readExitInfo(allocator, io, dir);
-    const state = probeState(io, dir, if (exit) |e| e.value.kind else null);
+    errdefer rec.deinit();
+    const state = try deriveState(allocator, io, dir);
 
     const events = try readAllEvents(allocator, io, dir);
     defer allocator.free(events);
@@ -89,7 +131,6 @@ pub fn status(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
         .run_id = try allocator.dupe(u8, run_id),
         .state = state,
         .record = rec,
-        .exit = exit,
         .last_seq = last_seq,
         .cancel_requested = cancel_requested,
     };
@@ -122,12 +163,10 @@ pub fn list(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8
         defer run_dir.close(io);
         const rec = record.readRunRecord(allocator, io, run_dir) catch continue;
         defer rec.deinit();
-        const exit = record.readExitInfo(allocator, io, run_dir) catch null;
-        defer if (exit) |e| e.deinit();
-        const state = probeState(io, run_dir, if (exit) |e| e.value.kind else null);
+        const state = deriveState(allocator, io, run_dir) catch continue;
         try out.append(allocator, .{
             .run_id = try allocator.dupe(u8, entry.name),
-            .state = state,
+            .state = std.meta.activeTag(state),
             .created_ms = rec.value.created_ms,
         });
     }
@@ -155,7 +194,8 @@ pub fn log(
     from: u64,
     max_bytes: usize,
 ) !LogChunk {
-    const dir_path = try runDir(allocator, root, repo_key, run_id);
+    try record.checkRunId(run_id);
+    const dir_path = try record.runDirPath(allocator, root, repo_key, run_id);
     defer allocator.free(dir_path);
     var dir = try Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
@@ -201,7 +241,8 @@ pub fn wait(
     after_seq: u64,
     wait_s: u32,
 ) !WaitResult {
-    const dir_path = try runDir(allocator, root, repo_key, run_id);
+    try record.checkRunId(run_id);
+    const dir_path = try record.runDirPath(allocator, root, repo_key, run_id);
     defer allocator.free(dir_path);
 
     const start_ns = Io.Timestamp.now(io, .awake).nanoseconds;

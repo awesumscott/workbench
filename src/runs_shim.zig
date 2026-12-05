@@ -11,20 +11,21 @@
 //! (`Io.File.lock`'s own doc comment), so "is this run alive" reduces to "can I take this lock right
 //! now" with no pid, no `/proc` start-time comparison, and no reuse hazard -- see `runs_read.zig`.
 //!
-//! There is a small, inherent window between `runs_record.start` spawning this process and this
-//! process reaching its own `lock` call, during which the run is neither provably running nor
-//! provably crashed (the design this module implements -- `enixdev.md`'s run supervisor section --
-//! has the shim self-lock after spawn rather than a pre-locked handle passed down through exec, so
-//! the window is native to the design, not introduced here). It is microseconds wide and closes
-//! itself; nothing in this module depends on distinguishing "not yet locked" from "crashed before
-//! locking" within it.
+//! There is an inherent window between `runs_record.start` spawning this process and this process
+//! reaching its own `lock` call (an exec plus runtime start-up: milliseconds, longer on Windows),
+//! during which the run is neither provably running nor provably crashed (the design this module
+//! implements -- `enixdev.md`'s run supervisor section -- has the shim self-lock after spawn rather
+//! than a pre-locked handle passed down through exec, so the window is native to the design). `start`
+//! closes the question from outside: it records this process's pid and start time in `spawned.json`,
+//! and `runs_read` reports a run whose lock is not yet held but whose shim is alive as `.starting`.
+//! Nothing in this module depends on the distinction.
 //!
 //! The run's command is spawned with its stdout/stderr redirected directly to `logs/stdout.log` /
 //! `logs/stderr.log` by the OS at spawn time (`SpawnOptions.StdIo.file`) -- no manual pipe-and-pump
 //! loop, so there is nothing here that can fall behind or drop a line under backpressure.
 //!
 //! **Cancellation: the canceller sends SIGTERM; the shim owns everything after it.** The command
-//! runs in its own process group (`.pgid = 0`), so the group is everything the command started (a
+//! runs in its own process group (`.pgid = platform.own_group`), so the group is everything the command started (a
 //! make and the QEMU under it) and never this shim. Right after spawning, the shim records
 //! `process.json` -- its own pid and the command's, each with its `/proc` start time -- so
 //! `runs_cancel.cancel` can verify what it is about to signal. The shim then waits on a pidfd
@@ -85,7 +86,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         .stderr = .{ .file = stderr_f },
         .pgid = platform.own_group,
     }) catch |err| {
-        const finished_ms = nowMs(io);
+        const finished_ms = record.nowMs(io);
         try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", record.ExitInfo{
             .kind = .spawn_failed,
             .finished_ms = finished_ms,
@@ -100,7 +101,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
     const identity_result = writeProcessIdentity(allocator, io, dir, platform.childPid(child.id.?));
 
     const waited = try waitWithCancel(allocator, io, dir, &child);
-    const finished_ms = nowMs(io);
+    const finished_ms = record.nowMs(io);
 
     var exit_info: record.ExitInfo = switch (waited.term) {
         .exited => |code| .{ .kind = .exited, .exit_code = code, .finished_ms = finished_ms },
@@ -152,27 +153,38 @@ const CancelProbe = struct {
 /// With one, the group gets `grace_ms`, counted from when this process first saw the request, to
 /// exit on the canceller's SIGTERM; then whatever remains of the group gets SIGKILL. The wait runs
 /// past the leader's exit until the rest of the group is gone or the grace ends, because a make
-/// that exits on SIGTERM does not wait for the QEMU it started.
+/// that exits on SIGTERM does not wait for the QEMU it started. That holds for a leader that dies
+/// of the canceller's SIGTERM before this process sees the request as much as for one that is
+/// still running when it does.
 fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process.Child) !Waited {
+    // Before the wait: a reaped child's id is gone, and the group is named by the leader's pid.
+    const pgid = platform.childPid(child.id.?);
     var probe: CancelProbe = .{ .io = io, .dir = dir };
-    switch (try proc.waitDeadlineCancelable(child, io, .none, .{ .ctx = &probe, .isRequested = CancelProbe.isRequested })) {
-        // A request that lands between the command's exit and this read still counts: the
-        // canceller verified a live run and signalled it, and a caller asked for `cancelled`.
-        .term => |t| return .{ .term = t, .cancelled = cancelRequested(io, dir) },
+    const first = try proc.waitDeadlineCancelable(child, io, .none, .{ .ctx = &probe, .isRequested = CancelProbe.isRequested });
+    // A request that lands between the command's exit and this read still counts: the canceller
+    // verified a live run and signalled it, and a caller asked for `cancelled`. The leader dying of
+    // that very SIGTERM is the usual way to get here, and its group is not necessarily gone.
+    switch (first) {
+        .term => |t| if (!cancelRequested(io, dir)) return .{ .term = t, .cancelled = false },
         .timed_out => unreachable, // `.none` never times out
         .cancelled => {},
     }
 
-    const pgid = platform.childPid(child.id.?);
     const grace_ms: u32 = if (record.readCancelRequest(allocator, io, dir) catch null) |req| req.grace_ms else default_grace_ms;
     const deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
 
-    const grace: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(grace_ms), .clock = .awake } };
-    const term = switch (try proc.waitDeadline(child, io, grace)) {
-        .term => |t| t,
-        .timed_out => blk: {
-            platform.killGroupOfChild(pgid);
-            break :blk try child.wait(io);
+    const term = switch (first) {
+        .term => |t| t, // already reaped; the grace below is what is left for the rest of the group
+        .timed_out => unreachable,
+        .cancelled => blk: {
+            const grace: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(grace_ms), .clock = .awake } };
+            break :blk switch (try proc.waitDeadline(child, io, grace)) {
+                .term => |t| t,
+                .timed_out => b: {
+                    platform.killGroupOfChild(pgid);
+                    break :b try child.wait(io);
+                },
+            };
         },
     };
     // The leader is reaped now. A process group id stays allocated while any member of the group
@@ -187,10 +199,6 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
     return .{ .term = term, .cancelled = true };
 }
 
-fn nowMs(io: Io) i64 {
-    return Io.Timestamp.now(io, .real).toMilliseconds();
-}
-
 const AppendArgs = struct {
     kind: record.Kind,
     terminal: bool = false,
@@ -203,7 +211,7 @@ fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, next_seq: *u64, args: 
     next_seq.* += 1;
     const ev: record.Event = .{
         .seq = seq,
-        .ts_ms = nowMs(io),
+        .ts_ms = record.nowMs(io),
         .kind = args.kind,
         .terminal = args.terminal,
         .exit_code = args.exit_code,
