@@ -22,11 +22,11 @@ pub fn build(b: *std.Build) void {
     // `check` is the one row that says whether both supported platforms still build (docs/server.md
     // "Platforms"): the host graph's install step (the Linux build when run on Linux) and the same
     // source graph cross-compiled for x86_64-windows-gnu. `windows-check` alone is the Windows half;
-    // it fails the build the moment any module reachable from an executable stops compiling for
-    // Windows, which a raw `std.posix` call in a module outside `platform` does. A raw `std.os.linux`
+    // it fails the build the moment any module reachable from an executable or a test artifact stops
+    // compiling for Windows, which a raw `std.posix` call in a module outside `platform` does. A raw `std.os.linux`
     // syscall wrapper still compiles for Windows (inline asm), so this step does not see it: `doclint
     // linux-reach` scans for it, and `check` depends on that too (below, beside the doclint executable).
-    const windows_check = b.step("windows-check", "Cross-compile every executable for x86_64-windows-gnu (fails when the Windows build breaks)");
+    const windows_check = b.step("windows-check", "Cross-compile every executable and test artifact for x86_64-windows-gnu (fails when the Windows build breaks)");
     const check = b.step("check", "The host build and the x86_64-windows-gnu cross-build both pass");
     check.dependOn(b.getInstallStep());
     check.dependOn(windows_check);
@@ -524,7 +524,6 @@ fn addMod(b: *std.Build, kind: Kind, name: []const u8, options: std.Build.Module
     };
 }
 
-/// Installs an executable for the host graph; for the cross graph, requires it to compile.
 /// The `workbench` root module: one import list for the executable and its test build, which differ
 /// only in `build_options` (the test one carries the built exe's own path).
 fn workbenchRoot(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, shared: []const std.Build.Module.Import, build_options: *std.Build.Module) *std.Build.Module {
@@ -547,6 +546,7 @@ fn addTestRun(b: *std.Build, test_step: ?*std.Build.Step, cross_step: *std.Build
     return run;
 }
 
+/// Installs an executable for the host graph; for the cross graph, requires it to compile.
 fn finish(b: *std.Build, kind: Kind, cross_step: *std.Build.Step, exe: *std.Build.Step.Compile) void {
     switch (kind) {
         .host => b.installArtifact(exe),
