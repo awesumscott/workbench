@@ -96,14 +96,12 @@ pub fn countOccurrences(hay: []const u8, needle: []const u8) usize {
 /// How many times this edit's anchor matches `src`. `.append` has no anchor, so its count is
 /// definitionally 1. `.replace_between`'s count is the number of (start, end) REGIONS `regionsOf`
 /// finds, not a byte-anchor count.
-pub fn matchCount(gpa: Allocator, src: []const u8, e: Edit) !usize {
+/// `re` is the edit's compiled pattern, required (and used) only for `.regex`: `validate` compiles
+/// each regex once and hands it to both this and `applyToBuf`.
+fn matchCount(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) !usize {
     return switch (e.op) {
         .append => 1,
-        .regex => blk: {
-            var re = try rx.compile(gpa, e.find);
-            defer re.deinit(gpa);
-            break :blk rx.count(re, src);
-        },
+        .regex => try rx.count(re.?, src),
         .replace_between => blk: {
             var regions = try regionsOf(gpa, src, e.find, e.until);
             defer regions.deinit(gpa);
@@ -115,7 +113,7 @@ pub fn matchCount(gpa: Allocator, src: []const u8, e: Edit) !usize {
 
 // ---- replace_between: paired-anchor regions ------------------------------------------------------
 
-pub const Region = struct { start: usize, s_end: usize, e_start: usize, e_end: usize };
+const Region = struct { start: usize, s_end: usize, e_start: usize, e_end: usize };
 
 /// Every (start, end) region of `find .. until` in `src`, RULED nesting-naive: scan left to right,
 /// pair each `find` match with the NEAREST following `until` match, then resume scanning immediately
@@ -132,7 +130,7 @@ pub const Region = struct { start: usize, s_end: usize, e_start: usize, e_end: u
 /// A `find` match with no `until` anywhere after it is simply not counted -- that surfaces as an
 /// ordinary `count` mismatch (a REFUSAL) rather than a distinct error, the same policy as every other
 /// anchor in this file. An empty `find` or `until` matches nothing, same policy as `countOccurrences`.
-pub fn regionsOf(gpa: Allocator, src: []const u8, find: []const u8, until: []const u8) !std.ArrayList(Region) {
+fn regionsOf(gpa: Allocator, src: []const u8, find: []const u8, until: []const u8) !std.ArrayList(Region) {
     var out: std.ArrayList(Region) = .empty;
     errdefer out.deinit(gpa);
     if (find.len == 0 or until.len == 0) return out;
@@ -153,7 +151,7 @@ pub fn regionsOf(gpa: Allocator, src: []const u8, find: []const u8, until: []con
 /// buffer feeds ever reaches disk until the whole plan has validated (a failed run leaves the tree
 /// byte-identical) -- see `validate`'s doc comment for how N edits on the SAME file chain through
 /// this function in sequence rather than each reading a stale on-disk snapshot.
-pub fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit) ![]u8 {
+fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
@@ -177,11 +175,10 @@ pub fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit) ![]u8 {
         return out.toOwnedSlice(gpa);
     }
     if (e.op == .regex) {
-        var re = try rx.compile(gpa, e.find);
-        defer re.deinit(gpa);
+        var budget: rx.Budget = .{};
         var i: usize = 0;
         while (i <= src.len) {
-            const m = rx.find(re, src, i) orelse break;
+            const m = (try rx.findWithin(re.?, src, i, &budget)) orelse break;
             try out.appendSlice(gpa, src[i..m.start]);
             try out.appendSlice(gpa, e.replace);
             if (m.end > m.start) {
@@ -229,6 +226,17 @@ pub const ValidateResult = struct {
     files: std.ArrayList(FileResult),
 };
 
+/// The refusal note for a pattern-level failure, or null for anything else (OutOfMemory, I/O), which
+/// must propagate rather than be dressed up as a bad pattern.
+fn patternNote(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UnsupportedPattern => "pattern uses groups/alternation/{m,n}/backreferences/unknown escapes -- unsupported, refused not guessed",
+        error.BadPattern => "malformed pattern",
+        error.TooComplex => "pattern too complex for this input (search step budget exhausted) -- refused",
+        else => null,
+    };
+}
+
 /// Validate EVERY edit's anchor count, folding each into a PER-FILE in-memory buffer chained in
 /// plan order, before any file is written. This is the whole safety story, now including N edits
 /// against the SAME file: a plan wrong in its sixth edit never half-applies its first five, AND a
@@ -248,10 +256,11 @@ pub const ValidateResult = struct {
 /// insert a marker in one edit and act relative to it in the next, within one atomic plan, and a
 /// count that is only correct against the STALE original (the concrete 01M125V5V failure) is now a
 /// clean whole-plan refusal instead of a half-apply.
-pub fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !ValidateResult {
+fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !ValidateResult {
     std.debug.assert(out.len >= plan.edits.len);
     var bufs: std.array_hash_map.String([]u8) = .empty;
     defer bufs.deinit(gpa);
+    errdefer for (bufs.values()) |v| gpa.free(v);
     var all_ok = true;
 
     for (plan.edits, 0..) |e, idx| {
@@ -267,17 +276,22 @@ pub fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome)
             try bufs.put(gpa, e.file, loaded);
             break :got loaded;
         };
-        const n = matchCount(gpa, cur, e) catch |err| {
-            out[idx] = .{
-                .file = e.file,
-                .matches = 0,
-                .required = e.count,
-                .ok = false,
-                .note = if (err == rx.Error.UnsupportedPattern)
-                    "pattern uses groups/alternation/{m,n} -- unsupported, refused not guessed"
-                else
-                    "malformed pattern",
-            };
+        // A regex is compiled once per edit and shared by the count and the rewrite below.
+        var re: ?rx.Regex = null;
+        defer if (re) |*r| r.deinit(gpa);
+        const refusal: ?[]const u8 = refuse: {
+            if (e.op == .regex) {
+                re = rx.compile(gpa, e.find) catch |err| break :refuse patternNote(err) orelse return err;
+            }
+            break :refuse null;
+        };
+        if (refusal) |note| {
+            out[idx] = .{ .file = e.file, .matches = 0, .required = e.count, .ok = false, .note = note };
+            all_ok = false;
+            continue;
+        }
+        const n = matchCount(gpa, cur, e, re) catch |err| {
+            out[idx] = .{ .file = e.file, .matches = 0, .required = e.count, .ok = false, .note = patternNote(err) orelse return err };
             all_ok = false;
             continue;
         };
@@ -287,7 +301,7 @@ pub fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome)
             all_ok = false;
             continue; // a non-matching edit never folds in; this file's buffer is left as-is
         }
-        const next = try applyToBuf(gpa, cur, e);
+        const next = try applyToBuf(gpa, cur, e, re);
         gpa.free(cur);
         try bufs.put(gpa, e.file, next);
     }
@@ -508,6 +522,9 @@ pub const Hunk = struct {
     end: usize,
     head_from: usize,
     head_to: usize,
+    /// Start of the diff3/zdiff3 `|||||||` base marker line, when the conflict carries one. The base
+    /// section runs from the line after it to `mid`; no verb ever writes it (`head_to` ends at it).
+    base: ?usize,
     inc_from: usize,
     inc_to: usize,
 };
@@ -519,25 +536,45 @@ fn lineEnd(s: []const u8, from: usize) usize {
     return nl + 1;
 }
 
+/// The line starting at `at`, without its `\n` (and a `\r` before it).
+fn lineAt(s: []const u8, at: usize) []const u8 {
+    var l = s[at..lineEnd(s, at)];
+    if (l.len > 0 and l[l.len - 1] == '\n') l = l[0 .. l.len - 1];
+    if (l.len > 0 and l[l.len - 1] == '\r') l = l[0 .. l.len - 1];
+    return l;
+}
+
+/// A conflict marker: exactly seven `ch`, then end of line or a space and a label. `=======` carries
+/// no label, so for it the line must be the seven bytes alone. A longer run (a setext underline
+/// `=========`) is content, not a marker.
+fn isMarker(line: []const u8, ch: u8) bool {
+    if (line.len < 7) return false;
+    for (line[0..7]) |c| if (c != ch) return false;
+    if (line.len == 7) return true;
+    return ch != '=' and line[7] == ' ';
+}
+
 /// Parse every conflict hunk. REFUSES on unbalanced or nested markers rather than guessing: a
-/// malformed conflict is exactly where a resolver must stop, not improvise.
-pub fn hunksOf(gpa: Allocator, src: []const u8) !std.ArrayList(Hunk) {
+/// malformed conflict is exactly where a resolver must stop, not improvise. A diff3/zdiff3 base
+/// section (`|||||||`) is recognized and excluded from both sides, so no resolution writes it.
+fn hunksOf(gpa: Allocator, src: []const u8) !std.ArrayList(Hunk) {
     var out: std.ArrayList(Hunk) = .empty;
     errdefer out.deinit(gpa);
     var i: usize = 0;
     while (i < src.len) {
-        const at_line_start = (i == 0) or (src[i - 1] == '\n');
-        if (at_line_start and std.mem.startsWith(u8, src[i..], "<<<<<<<")) {
+        if (isMarker(lineAt(src, i), '<')) {
             const start = i;
             const head_from = lineEnd(src, i);
             var j = head_from;
+            var base: ?usize = null;
             var mid: ?usize = null;
             var tail: ?usize = null;
             while (j < src.len) {
-                const ls = (j == 0) or (src[j - 1] == '\n');
-                if (ls and std.mem.startsWith(u8, src[j..], "<<<<<<<")) return ConflictError.Nested;
-                if (ls and mid == null and std.mem.startsWith(u8, src[j..], "=======")) mid = j;
-                if (ls and std.mem.startsWith(u8, src[j..], ">>>>>>>")) {
+                const line = lineAt(src, j);
+                if (isMarker(line, '<')) return ConflictError.Nested;
+                if (mid == null and base == null and isMarker(line, '|')) base = j;
+                if (mid == null and isMarker(line, '=')) mid = j;
+                if (isMarker(line, '>')) {
                     tail = j;
                     break;
                 }
@@ -552,7 +589,8 @@ pub fn hunksOf(gpa: Allocator, src: []const u8) !std.ArrayList(Hunk) {
                 .tail = t,
                 .end = lineEnd(src, t),
                 .head_from = head_from,
-                .head_to = m,
+                .head_to = base orelse m,
+                .base = base,
                 .inc_from = lineEnd(src, m),
                 .inc_to = t,
             });
@@ -569,7 +607,7 @@ pub const Keep = enum { head, incoming, both };
 /// Rewrite ONE hunk, leaving every other hunk and the rest of the file untouched. One-at-a-time is
 /// the safety property: every hand-written resolver found in this repo's history dropped one side
 /// across the WHOLE file, which is silently wrong the moment two hunks need different answers.
-pub fn resolveHunk(gpa: Allocator, src: []const u8, h: Hunk, keep: Keep, flip: bool) ![]u8 {
+fn resolveHunk(gpa: Allocator, src: []const u8, h: Hunk, keep: Keep, flip: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, src[0..h.start]);
@@ -919,7 +957,7 @@ fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
 /// also fixes the secondary "walks the whole `.zig-cache` on every glob-edit" slowness. Sorted so a
 /// glob-edit's expansion order -- and therefore its reported outcomes -- is deterministic across runs,
 /// since the walker's own order is documented undefined.
-pub fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8, extra_excludes: []const []const u8) ![]const []const u8 {
+fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8, extra_excludes: []const []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
     const pat_segs = try splitSegs(gpa, pattern);
@@ -1245,19 +1283,19 @@ test "countOccurrences: non-overlapping, and an EMPTY needle matches nothing" {
 test "applyToBuf: each op transforms the anchor as named" {
     const gpa = testing.allocator;
     const src = "hello WORLD end";
-    const a = try applyToBuf(gpa, src, .{ .file = "x", .op = .replace, .find = "WORLD", .replace = "zig" });
+    const a = try applyToBuf(gpa, src, .{ .file = "x", .op = .replace, .find = "WORLD", .replace = "zig" }, null);
     defer gpa.free(a);
     try testing.expectEqualStrings("hello zig end", a);
-    const b = try applyToBuf(gpa, src, .{ .file = "x", .op = .delete, .find = "WORLD " });
+    const b = try applyToBuf(gpa, src, .{ .file = "x", .op = .delete, .find = "WORLD " }, null);
     defer gpa.free(b);
     try testing.expectEqualStrings("hello end", b);
-    const c = try applyToBuf(gpa, src, .{ .file = "x", .op = .insert_after, .find = "WORLD", .replace = "!" });
+    const c = try applyToBuf(gpa, src, .{ .file = "x", .op = .insert_after, .find = "WORLD", .replace = "!" }, null);
     defer gpa.free(c);
     try testing.expectEqualStrings("hello WORLD! end", c);
-    const d = try applyToBuf(gpa, src, .{ .file = "x", .op = .insert_before, .find = "WORLD", .replace = ">" });
+    const d = try applyToBuf(gpa, src, .{ .file = "x", .op = .insert_before, .find = "WORLD", .replace = ">" }, null);
     defer gpa.free(d);
     try testing.expectEqualStrings("hello >WORLD end", d);
-    const e = try applyToBuf(gpa, src, .{ .file = "x", .op = .append, .replace = "!!" });
+    const e = try applyToBuf(gpa, src, .{ .file = "x", .op = .append, .replace = "!!" }, null);
     defer gpa.free(e);
     try testing.expectEqualStrings("hello WORLD end!!", e);
 }
@@ -1265,8 +1303,10 @@ test "applyToBuf: each op transforms the anchor as named" {
 test "regex op replaces every match and counts them" {
     const gpa = testing.allocator;
     const e: Edit = .{ .file = "x", .op = .regex, .find = "f[0-9]+", .replace = "N", .count = 2 };
-    try testing.expectEqual(@as(usize, 2), try matchCount(gpa, "f1 and f22 and g3", e));
-    const got = try applyToBuf(gpa, "f1 and f22 and g3", e);
+    var re = try rx.compile(gpa, e.find);
+    defer re.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), try matchCount(gpa, "f1 and f22 and g3", e, re));
+    const got = try applyToBuf(gpa, "f1 and f22 and g3", e, re);
     defer gpa.free(got);
     try testing.expectEqualStrings("N and N and g3", got);
 }
@@ -1456,8 +1496,8 @@ test "applyToBuf .replace_between: both regions rewritten independently; anchors
     const gpa = testing.allocator;
     const src = "pre\nSTART\none\nEND\nmid\nSTART\ntwo\nEND\npost\n";
     const e: Edit = .{ .file = "x", .op = .replace_between, .find = "START", .until = "END", .replace = "X", .count = 2 };
-    try testing.expectEqual(@as(usize, 2), try matchCount(gpa, src, e));
-    const got = try applyToBuf(gpa, src, e);
+    try testing.expectEqual(@as(usize, 2), try matchCount(gpa, src, e, null));
+    const got = try applyToBuf(gpa, src, e, null);
     defer gpa.free(got);
     // "mid" -- the gap BETWEEN the two regions -- is untouched. The wrong "first..last" algorithm
     // would have collapsed everything from the first START through the last END into a single "X".
@@ -1902,4 +1942,110 @@ test "conflictResolve: resolves the named hunk, refuses a count/hunk mismatch as
     const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(1024));
     defer gpa.free(got);
     try testing.expectEqualStrings("top\nyours\nmine\nbottom\n", got);
+}
+
+test "hunksOf: a diff3 base section is excluded from head, so keep:head writes no base lines" {
+    const gpa = testing.allocator;
+    const src = "top\n<<<<<<< HEAD\nmine\n||||||| base\norig\n=======\nyours\n>>>>>>> branch\nbottom\n";
+    var hs = try hunksOf(gpa, src);
+    defer hs.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), hs.items.len);
+    try testing.expect(hs.items[0].base != null);
+    try testing.expectEqualStrings("mine\n", src[hs.items[0].head_from..hs.items[0].head_to]);
+    try testing.expectEqualStrings("yours\n", src[hs.items[0].inc_from..hs.items[0].inc_to]);
+    const head = try resolveHunk(gpa, src, hs.items[0], .head, false);
+    defer gpa.free(head);
+    try testing.expectEqualStrings("top\nmine\nbottom\n", head);
+    const both = try resolveHunk(gpa, src, hs.items[0], .both, false);
+    defer gpa.free(both);
+    try testing.expectEqualStrings("top\nmine\nyours\nbottom\n", both);
+}
+
+test "conflictList: a diff3 head_preview does not show the base" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "<<<<<<< HEAD\nmine\n||||||| base\norig\n=======\nyours\n>>>>>>> b\n" });
+    const res = try conflictList(io, gpa, tmp.dir, "c.txt");
+    defer {
+        for (res.hunks) |h| {
+            gpa.free(h.head_preview);
+            gpa.free(h.incoming_preview);
+        }
+        gpa.free(res.hunks);
+    }
+    try testing.expectEqualStrings("mine ", res.hunks[0].head_preview);
+}
+
+test "hunksOf: markers are whole tokens -- a `=========` line on the head side is content, not the separator" {
+    const gpa = testing.allocator;
+    const src = "<<<<<<< HEAD\nTitle\n=========\nmore\n=======\nyours\n>>>>>>> b\n";
+    var hs = try hunksOf(gpa, src);
+    defer hs.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), hs.items.len);
+    try testing.expectEqualStrings("Title\n=========\nmore\n", src[hs.items[0].head_from..hs.items[0].head_to]);
+    // Lookalikes of the opening/closing markers are content too.
+    try testing.expectEqual(@as(usize, 0), (try hunksOf(gpa, "<<<<<<<<<< x\n")).items.len);
+    // CRLF files: the separator may carry a `\r`.
+    var crlf = try hunksOf(gpa, "<<<<<<< H\r\na\r\n=======\r\nb\r\n>>>>>>> B\r\n");
+    defer crlf.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), crlf.items.len);
+}
+
+test "conflictResolve: dry_run leaves the file byte-identical" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = CONFLICT });
+    const r = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .head, .dry_run = true });
+    try testing.expect(r == .resolved and r.resolved.dry_run);
+    const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(1024));
+    defer gpa.free(got);
+    try testing.expectEqualStrings(CONFLICT, got);
+}
+
+test "validate: a regex that cannot be trusted is a refusal, one that is fine is compiled once and applied" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
+    var out: [3]Outcome = undefined;
+    var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .file = "a.txt", .op = .regex, .find = "\\1", .replace = "x" },
+        .{ .file = "a.txt", .op = .regex, .find = "[z-a]", .replace = "x" },
+        .{ .file = "a.txt", .op = .regex, .find = "[^\\n]+", .replace = "L", .count = 2 },
+    } }, &out);
+    defer {
+        for (res.files.items) |f| gpa.free(f.data);
+        res.files.deinit(gpa);
+    }
+    try testing.expect(!res.ok);
+    try testing.expect(!out[0].ok and std.mem.indexOf(u8, out[0].note, "unsupported") != null);
+    try testing.expectEqualStrings("malformed pattern", out[1].note);
+    try testing.expect(out[2].ok);
+    try testing.expectEqualStrings("L\nL\n", res.files.items[0].data);
+}
+
+test "validate: a pattern that exhausts the step budget is refused, not hung on" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big });
+    var out: [1]Outcome = undefined;
+    var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .file = "big.txt", .op = .regex, .find = "[^;]*NOPE", .replace = "x", .count = 0 },
+    } }, &out);
+    defer {
+        for (res.files.items) |f| gpa.free(f.data);
+        res.files.deinit(gpa);
+    }
+    try testing.expect(!res.ok);
+    try testing.expect(std.mem.indexOf(u8, out[0].note, "too complex") != null);
 }
