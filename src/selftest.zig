@@ -26,6 +26,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const registry = @import("registry.zig");
 const scope = @import("scope.zig");
@@ -220,7 +221,7 @@ fn runAgainstBinary(gpa: Allocator, io: Io, binary_path: []const u8, opts: Optio
 fn runInProcess(gpa: Allocator, io: Io) !SelftestResult {
     if (checkScopeDecisions(gpa, io)) |failure| return failure;
 
-    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "in-process-selftest");
+    var srv = mcp.Server(Ctx).init(gpa, io, .{}, registry.tool_table, "workbench", "in-process-selftest");
     defer srv.deinit();
     const input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";

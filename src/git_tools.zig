@@ -63,6 +63,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const roots = @import("roots");
 const config = @import("config");
 const proc = @import("proc");
@@ -1898,19 +1899,19 @@ fn gitPushHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: PushA
 
 // ── tool table ─────────────────────────────────────────────────────────────────────────────────────
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", .{ .read_only = true }, gitStatusHandler),
-    mcp.def(void, LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", .{ .read_only = true }, gitLogHandler),
-    mcp.def(void, DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", .{ .read_only = true }, gitDiffHandler),
-    mcp.def(void, ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", .{ .read_only = true }, gitShowHandler),
-    mcp.def(void, RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", .{ .read_only = true }, gitRevParseHandler),
-    mcp.def(void, BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", .{ .read_only = true }, gitBranchListHandler),
-    mcp.def(void, WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", .{ .read_only = true }, gitWorktreeListHandler),
-    mcp.def(void, MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", .{ .read_only = true }, gitMergeBaseHandler),
-    mcp.def(void, AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", .{ .destructive = false, .is_write = true }, gitAddHandler),
-    mcp.def(void, UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", .{ .destructive = false, .is_write = true }, gitUnstageHandler),
-    mcp.def(void, CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits over stdin with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", .{ .destructive = false, .is_write = true }, gitCommitHandler),
-    mcp.def(void, PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", .{ .destructive = true }, gitPushHandler),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", .{ .read_only = true }, gitStatusHandler),
+    mcp.def(Ctx, LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", .{ .read_only = true }, gitLogHandler),
+    mcp.def(Ctx, DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", .{ .read_only = true }, gitDiffHandler),
+    mcp.def(Ctx, ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", .{ .read_only = true }, gitShowHandler),
+    mcp.def(Ctx, RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", .{ .read_only = true }, gitRevParseHandler),
+    mcp.def(Ctx, BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", .{ .read_only = true }, gitBranchListHandler),
+    mcp.def(Ctx, WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", .{ .read_only = true }, gitWorktreeListHandler),
+    mcp.def(Ctx, MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", .{ .read_only = true }, gitMergeBaseHandler),
+    mcp.def(Ctx, AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root }, gitAddHandler),
+    mcp.def(Ctx, UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root }, gitUnstageHandler),
+    mcp.def(Ctx, CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits over stdin with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root }, gitCommitHandler),
+    mcp.def(Ctx, PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", .{ .destructive = true }, gitPushHandler),
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────────

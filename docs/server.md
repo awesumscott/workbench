@@ -177,16 +177,24 @@ in-flight calls are tracked in one group. What this server adds:
 
 - **Every call gets its own arena**, freed when its response is written. `edt`'s module leaves every
   allocation reachable from a result to the caller and names this choice as the server's.
-- **Mutations of one root serialize.** An in-process lock keyed by the root's real path serializes
-  `edt_*` writes and index-changing git verbs on the same root, so two agents' validate-then-write
-  sequences on one tree cannot interleave inside this server. Different roots run in parallel. Across
+- **Mutations of one root serialize.** An in-process lock keyed by the root's real path (the same
+  resolution every tool confines against, so `/r`, `/r/`, `/r/./` and a symlink to it share one lock)
+  serializes `edt_*` writes and index-changing git verbs on the same root, so two agents'
+  validate-then-write sequences on one tree cannot interleave inside this server. A tool declares this
+  as `lock = .root`, and its argument struct must then carry a required string `root`: `mcp.def`
+  refuses to compile otherwise, and a registry test checks every registered tool's schema the same way.
+  The fs verbs name no `root`, so they take no lock. Different roots run in parallel. Across
   sessions (separate server processes) git's own `index.lock` is the arbiter, and `git_commit` holds it
   from staging through the commit (below); two sessions' `edt` writes
   to one file race exactly as two `Edit` calls do.
 - **`notifications/cancelled` ends waiting, never a write.** A cancelled `wait` returns nothing and stops
-  watching; a cancelled `exe_run` or read terminates its child; a git write, an `edt` apply or an fs verb
-  runs to completion or refusal, because an interrupted write is the half-applied state those tools exist
-  to prevent. The response is dropped.
+  watching; a cancelled `exe_run` or read terminates its child; a git write, an `edt` apply, an fs verb or
+  `server_install` runs to completion or refusal, because an interrupted write is the half-applied state
+  those tools exist to prevent, and a cancel that landed after an install had happened would drop the only
+  report of it. A tool declares this as `cancel = .runs_to_completion`, independent of whether it locks;
+  the response of a cancelable call that was cancelled is dropped. The cancellation is applied as the
+  line is read, so a request that carries an `id` and the method `notifications/cancelled` is not one:
+  it is answered -32601 like any other unknown method.
 - **End of input ends the process.** At stdin EOF the server cancels in-flight waits, terminates `exe_run`
   children, lets in-flight writes finish, and exits. A server whose session died never lingers, which is
   the orphan class that ballooned an orphaned session-rag server to 25.5 GB (finding-20260718054545).
@@ -195,11 +203,15 @@ in-flight calls are tracked in one group. What this server adds:
   once, because a reader that waited for a free slot would leave the cancellations and the end of input
   that could free one unread. A non-absolute `root` is refused (below, "Paths") by the loop, for every
   tool, before any handler or resolver runs. An id names at most one in-flight call: a cancelable call
-  reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled.
+  reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled. Each line is
+  parsed once, into the call's own arena, and every later stage reads that value. A refusal that echoes a
+  received string or number cuts it at 64 bytes. An out-of-memory failure is never reported as a parse
+  error, and a notification is never answered, whatever fails.
 - **The tool table is the schema.** Each workbench tool declares an argument struct; `tools/list` derives
   its JSON Schema from that type at comptime (a field without a default is required), and a call parses
   into it with unknown fields refused, so validation and schema cannot disagree. The schema also states
-  what the parser enforces beyond kind: an integer's range, and that an optional takes `null`. A
+  what the parser enforces beyond kind: an integer's range (a `u64` field accepts the whole advertised
+  range, 2^63 to 2^64-1 included), and that an optional takes `null`. A
   `union(enum)` is a `oneOf` written externally tagged, `{"<tag>": payload}` with exactly one key, as
   `std.json` writes one; a payload-less variant is its bare tag string, and a union may name one variant
   whose payload is written bare (exe_run's verbatim string beside `{path: ...}`), provided that payload

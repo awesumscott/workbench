@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const edt_tools = @import("edt_tools.zig");
 const host_tools = @import("host_tools");
 const wait_tools = @import("wait_tools");
@@ -22,7 +23,7 @@ const git_tools = @import("git_tools");
 const exe_tools = @import("exe_tools");
 const bin_inspect_tools = @import("bin_inspect_tools.zig");
 
-pub const tool_table: []const mcp.Tool(void) =
+pub const tool_table: []const mcp.Tool(Ctx) =
     &(edt_tools.tool_table ++ host_tools.tool_table ++ wait_tools.tool_table ++ scratch_tools.tool_table ++ server_tools.tool_table ++ git_tools.tool_table ++ exe_tools.tool_table ++ bin_inspect_tools.tool_table);
 
 // ---- the scope table (docs/server.md "Scope and destructive refusals") -------------------------
@@ -113,6 +114,42 @@ test "registry: every git_* tool from docs/server.md's git tables is registered"
         "git_rev_parse", "git_branch_list", "git_worktree_list", "git_merge_base",
         "git_add",       "git_unstage",     "git_commit",        "git_push",
     }) |name| try testing.expect(hasToolNamed(name));
+}
+
+test "registry: a lock = .root tool's schema requires a string `root`, so the loop's per-root lock can never silently not apply" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var locked: usize = 0;
+    for (tool_table) |t| {
+        if (t.annotations.lock != .root) continue;
+        locked += 1;
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, t.schema, .{});
+        const root = schema.object.get("properties").?.object.get("root") orelse {
+            std.debug.print("tool '{s}' locks on root but its schema has no `root` property\n", .{t.name});
+            return error.LockWithoutRoot;
+        };
+        try testing.expectEqualStrings("string", root.object.get("type").?.string);
+        var required = false;
+        for (schema.object.get("required").?.array.items) |r| {
+            if (std.mem.eql(u8, r.string, "root")) required = true;
+        }
+        if (!required) {
+            std.debug.print("tool '{s}' locks on root but `root` is not required\n", .{t.name});
+            return error.LockWithoutRequiredRoot;
+        }
+    }
+    try testing.expect(locked != 0);
+}
+
+test "registry: every runs_to_completion tool is a mutation or an install -- and server_install is one, with no lock" {
+    for (tool_table) |t| {
+        if (!std.mem.eql(u8, t.name, "server_install")) continue;
+        try testing.expectEqual(mcp.Annotations.Cancelability.runs_to_completion, t.annotations.cancel);
+        try testing.expectEqual(mcp.Annotations.Locking.none, t.annotations.lock);
+        return;
+    }
+    return error.NoServerInstall;
 }
 
 test "registry: exe_run is registered" {

@@ -26,28 +26,13 @@ const selftest = @import("selftest.zig");
 const config = @import("config");
 const git_tools = @import("git_tools");
 
-// ---- the per-root config-files-read record (docs/server.md "Server": server_info reports "the
-// config files the last call on a given root read") ------------------------------------------------
-//
-// The record itself, and the ONE seam that writes it (`config.loadProjectConfigForRoot`), now live
-// in `config.zig` -- not here, where the record was first written for the `edt_*` family alone.
-// Reason: `git_tools.zig` is its OWN separate build module (`build.zig`'s `git_tools =
-// b.createModule(...)`), so a relative `@import("server_tools.zig")` from it would compile a SECOND,
-// independent copy of this file -- and of the record's module-level state -- rather than share the
-// one this file's own `serverInfoHandler` reads from. `config` is the one module every
-// project-config reader already imports (`edt_tools.zig`, `git_tools.zig`, `scope.zig`, and this
-// file), so the record moved there. These three just forward, so `edt_tools.zig`'s existing call
-// site (`loadExcludesOrRefuse`) keeps compiling and behaving exactly as before -- and `git_tools.zig`'s
-// own config reads (`git.push.remotes`/`retry`, `git.commit.refuse_trailers`) now route through
-// `config.loadProjectConfigForRoot` too, so `server_info(root)` reports them as well.
-
-pub fn recordConfigFilesRead(io: Io, root_real: []const u8, files: []const []const u8) void {
-    config.recordConfigFilesRead(io, root_real, files);
-}
-
-fn configFilesFor(io: Io, arena: Allocator, root_real: []const u8) Allocator.Error![]const []const u8 {
-    return config.configFilesFor(io, arena, root_real);
-}
+// The per-root config-files-read record (docs/server.md "Server": server_info reports "the config
+// files the last call on a given root read") lives in `config.zig`, with the ONE seam that writes it
+// (`config.loadProjectConfigForRoot`): `git_tools.zig` is its OWN separate build module, so a
+// relative `@import("server_tools.zig")` from it would compile a SECOND, independent copy of this
+// file -- and of the record's module-level state. `config` is the one module every project-config
+// reader already imports, so each reader (`edt_tools.zig`, `git_tools.zig`, `scope.zig`) writes it
+// there directly and `serverInfoHandler` reads it from there.
 
 /// `mcp.Server.root_hint` for the workbench server (docs/server.md "Paths": a refusal of `"main"` or
 /// a relative root names "the enclosing work tree of the server's cwd"). Null when the cwd cannot be
@@ -61,33 +46,34 @@ pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
     return config.findWorkTreeTop(io, arena, cwd_real) catch null;
 }
 
-/// Test-only: clears the record so one test's writes cannot leak into another's assertions. Never
-/// called outside a test.
-fn resetConfigFilesRecordForTest(io: Io) void {
-    config.resetConfigFilesRecordForTest(io);
+/// `mcp.Server.root_key` for the workbench server: the lock key of a `lock = .root` call is its
+/// `root` resolved the way every tool confines against it (`roots.resolveRoot`), so `/r`, `/r/`,
+/// `/r/./` and a symlink to `/r` share one lock. A root that cannot be resolved keys as its raw text.
+pub fn rootLockKey(arena: Allocator, io: Io, raw_root: []const u8) Allocator.Error![]const u8 {
+    return roots.resolveRoot(io, arena, raw_root) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => raw_root,
+    };
 }
 
 // Paths (the running executable's, a config file's) are the filesystem's bytes, and a failed build's
 // or self-test's text is a child's output, so results go through `mcp.jsonText`.
 const jsonOk = mcp.jsonOk;
 
-/// Overridable in tests (`Prefix` seam) so `server_info`/`server_install` never resolve against the
-/// real `~/.local/share/workbench`.
-/// Null when the environment names no absolute home directory: nothing is then installed anywhere
-/// this process can name, `server_info` says so and `server_install` refuses.
-pub var install_prefix: ?[]const u8 = null;
+const Ctx = @import("ctx").Ctx;
 
 /// The installed file's name: `workbench.exe` on Windows, where a program is found by its suffix.
 pub const binary_name = "workbench" ++ (if (builtin.os.tag == .windows) ".exe" else "");
 
-/// What `server_info`/`server_install` say when `install_prefix` is null.
+/// What `server_info`/`server_install` say when `Ctx.install_prefix` is null (the environment names no
+/// absolute home directory: nothing is installed anywhere this process can name).
 pub const no_install_prefix_detail = "the install prefix ~/.local/share/workbench cannot be located: " ++ platform.no_home_detail;
 
 /// The install build, run in the source checkout; `install` appends the stage prefix.
 pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=safe", "--prefix" };
 
-fn installTarget() ?install.Target {
-    return .{ .prefix = install_prefix orelse return null, .binary_name = binary_name };
+fn installTarget(ctx: Ctx) ?install.Target {
+    return .{ .prefix = ctx.install_prefix orelse return null, .binary_name = binary_name };
 }
 
 /// `install`'s self-test hook: this build's `selftest` against the candidate binary.
@@ -100,7 +86,7 @@ pub const InstallCall = union(enum) {
     done: install.Outcome,
     /// `source` is neither an absolute checkout path nor "prev".
     bad_source,
-    /// `install_prefix` is null: there is nowhere to install to.
+    /// `Ctx.install_prefix` is null: there is nowhere to install to.
     no_install_prefix,
 };
 
@@ -108,14 +94,14 @@ pub const bad_source_detail = "server_install: source must be an absolute checko
 
 /// What `server_install` and the `install` mode both run: build `source` (an absolute checkout path)
 /// and promote it, or swap back to `.prev`. `arena` owns everything the outcome names.
-pub fn installFromSource(arena: Allocator, io: Io, source: []const u8) !InstallCall {
+pub fn installFromSource(arena: Allocator, io: Io, ctx: Ctx, source: []const u8) !InstallCall {
     const request: install.Request = if (std.mem.eql(u8, source, "prev"))
         .prev
     else if (Io.Dir.path.isAbsolute(source))
         .{ .build = .{ .argv = &build_argv, .cwd = source } }
     else
         return .bad_source;
-    const target = installTarget() orelse return .no_install_prefix;
+    const target = installTarget(ctx) orelse return .no_install_prefix;
     return .{ .done = try install.installOrSwap(arena, io, target, request, .{ .run = selftestCandidate }) };
 }
 
@@ -139,14 +125,14 @@ pub const ServerInfoResult = struct {
     running_is_installed: bool,
     running_is_prev: bool,
     /// Config files the last call against `args.root` read (empty when `root` is omitted, unknown,
-    /// or unresolvable) -- see `recordConfigFilesRead` above for who writes this.
+    /// or unresolvable) -- see the note at the top of this file for who writes this.
     config_files_read: []const []const u8 = &.{},
     /// A path in this result (the running executable's, an installed binary's, a config file's) was
     /// not valid UTF-8 and has U+FFFD in place of each invalid sequence.
     lossy: bool = false,
 };
 
-fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ServerInfoArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn serverInfoHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ServerInfoArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     const config_files_read: []const []const u8 = if (args.root) |r| blk: {
         // `roots.resolveRoot` asserts an absolute path. The protocol loop already refuses a
@@ -154,11 +140,11 @@ fn serverInfoHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Se
         // called directly.
         if (!Io.Dir.path.isAbsolute(r)) return mcp.Outcome.err("server_info: root must be an absolute path");
         const resolved = roots.resolveRoot(io, arena, r) catch break :blk &[_][]const u8{};
-        break :blk configFilesFor(io, arena, resolved) catch return mcp.Outcome.err("oom");
+        break :blk config.configFilesFor(io, arena, resolved) catch return mcp.Outcome.err("oom");
     } else &.{};
 
     const self_exe: ?[]const u8 = std.process.executablePathAlloc(io, arena) catch null;
-    const target = installTarget() orelse {
+    const target = installTarget(ctx) orelse {
         const running = install.runningInfo(arena, io, self_exe, .process) catch return mcp.Outcome.err("oom");
         return jsonOk(arena, ServerInfoResult{
             .running = running,
@@ -189,11 +175,11 @@ pub const ServerInstallArgs = struct {
     source: []const u8,
 };
 
-fn serverInstallHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ServerInstallArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn serverInstallHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ServerInstallArgs, _: *const mcp.Cancel) mcp.Outcome {
     // `arena`, not `gpa`: every string the install returns is used only to build this call's JSON
     // text; `gpa` (the server's persistent allocator) would otherwise leak per call.
     _ = gpa;
-    const call = installFromSource(arena, io, args.source) catch |err|
+    const call = installFromSource(arena, io, ctx, args.source) catch |err|
         return mcp.Outcome.err(arena.print("server_install: {s}", .{@errorName(err)}) catch "server_install: error");
     const outcome = switch (call) {
         .bad_source => return mcp.Outcome.err(bad_source_detail),
@@ -266,9 +252,11 @@ test "01M2JST7B: a failed install's non-UTF-8 text is a lossy JSON string under 
     try testing.expect(no_prev.object.get("no_prev") != null);
 }
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, ServerInfoArgs, "server_info", "Reports this running server's build id (its SHA-256) and source commit, the installed and previous binaries' build ids and verified sources, whether the running server is either, and config files read.", .{ .read_only = true }, serverInfoHandler),
-    mcp.def(void, ServerInstallArgs, "server_install", "Builds workbench from a named source checkout (or swaps back with source: \"prev\"), self-tests it, then promotes it -- never touching a running server's own file.", .{ .destructive = true }, serverInstallHandler),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, ServerInfoArgs, "server_info", "Reports this running server's build id (its SHA-256) and source commit, the installed and previous binaries' build ids and verified sources, whether the running server is either, and config files read.", .{ .read_only = true }, serverInfoHandler),
+    // Not cancelable: a cancel that landed after the promote would drop the response of an install
+    // that happened. No lock: it names no `root`.
+    mcp.def(Ctx, ServerInstallArgs, "server_install", "Builds workbench from a named source checkout (or swaps back with source: \"prev\"), self-tests it, then promotes it -- never touching a running server's own file.", .{ .destructive = true, .cancel = .runs_to_completion }, serverInstallHandler),
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -284,10 +272,8 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
 
-    const saved = install_prefix;
-    install_prefix = buf[0..n];
-    defer install_prefix = saved;
     const prefix = buf[0..n];
+    const ctx: Ctx = .{ .install_prefix = prefix };
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -296,7 +282,7 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     const self_exe = try platform.selfExePath(arena, io);
     const self_id = try install.hashFile(io, self_exe);
 
-    const out = serverInfoHandler({}, gpa, io, arena, .{}, undefined);
+    const out = serverInfoHandler(ctx, gpa, io, arena, .{}, undefined);
     try testing.expect(!out.is_error);
     const empty = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, out.text, .{});
     // An image on a share that cannot be opened by file id (`\\wsl.localhost`) is not pinned, and the running
@@ -311,7 +297,7 @@ test "server_tools: server_info reports the running binary's SHA-256 and compile
     const bin_dir = try Io.Dir.path.join(arena, &.{ prefix, "bin" });
     try Io.Dir.cwd().createDirPath(io, bin_dir);
     try Io.Dir.copyFileAbsolute(self_exe, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), io, .{});
-    const after = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, serverInfoHandler({}, gpa, io, arena, .{}, undefined).text, .{});
+    const after = try std.json.parseFromSliceLeaky(ServerInfoResult, arena, serverInfoHandler(ctx, gpa, io, arena, .{}, undefined).text, .{});
     try testing.expectEqualStrings(&self_id, after.installed.?.build_id.?);
     try testing.expect(after.running_is_installed);
     try testing.expect(!after.running_is_prev);
@@ -325,10 +311,8 @@ test "server_tools: server_install refuses a relative source and a prev with not
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
 
-    const saved = install_prefix;
-    install_prefix = buf[0..n];
-    defer install_prefix = saved;
     const prefix = buf[0..n];
+    const ctx: Ctx = .{ .install_prefix = prefix };
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -336,11 +320,11 @@ test "server_tools: server_install refuses a relative source and a prev with not
 
     // The install lock (`tryLock`) hits NOT_IMPLEMENTED on a `\\wsl.localhost` share (passes on a drive letter).
     try ts.skipIfUnc(io, tmp.dir);
-    const relative = serverInstallHandler({}, gpa, io, arena, .{ .source = "src" }, undefined);
+    const relative = serverInstallHandler(ctx, gpa, io, arena, .{ .source = "src" }, undefined);
     try testing.expect(relative.is_error);
     try testing.expectEqualStrings(bad_source_detail, relative.text);
 
-    const none = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    const none = serverInstallHandler(ctx, gpa, io, arena, .{ .source = "prev" }, undefined);
     try testing.expect(none.is_error);
     try testing.expect(std.mem.find(u8, none.text, "no_prev") != null);
 
@@ -351,13 +335,13 @@ test "server_tools: server_install refuses a relative source and a prev with not
     const bin_dir = try Io.Dir.path.join(arena, &.{ prefix, "bin" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ bin_dir, binary_name }), .data = "BROKEN" });
     try Io.Dir.copyFileAbsolute(real_bin, try Io.Dir.path.join(arena, &.{ bin_dir, binary_name ++ ".prev" }), io, .{});
-    const swapped = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    const swapped = serverInstallHandler(ctx, gpa, io, arena, .{ .source = "prev" }, undefined);
     if (swapped.is_error) std.debug.print("server_install prev: {s}\n", .{swapped.text});
     try testing.expect(!swapped.is_error);
     try testing.expect(std.mem.find(u8, swapped.text, "\"swapped\"") != null);
 
     // Now current is the real build and prev the stand-in, which fails its selftest: refused.
-    const refused = serverInstallHandler({}, gpa, io, arena, .{ .source = "prev" }, undefined);
+    const refused = serverInstallHandler(ctx, gpa, io, arena, .{ .source = "prev" }, undefined);
     try testing.expect(refused.is_error);
     try testing.expect(std.mem.find(u8, refused.text, "selftest_failed") != null);
 }
@@ -371,14 +355,14 @@ test "server_tools: server_info(root) lists the config file(s) the last call aga
     const n = try tmp.dir.realPath(io, &buf);
     const root = buf[0..n];
 
-    defer resetConfigFilesRecordForTest(io);
+    defer config.resetConfigFilesRecordForTest(io);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     // Untouched root: empty.
-    const before = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
+    const before = serverInfoHandler(.{}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!before.is_error);
     try testing.expect(std.mem.find(u8, before.text, "\"config_files_read\":[]") != null);
 
@@ -386,9 +370,9 @@ test "server_tools: server_info(root) lists the config file(s) the last call aga
     // confirm server_info reports it for that root -- and ONLY that root.
     const cfg_path = try Io.Dir.path.join(gpa, &.{ root, ".workbench.json" });
     defer gpa.free(cfg_path);
-    recordConfigFilesRead(io, root, &.{cfg_path});
+    config.recordConfigFilesRead(io, root, &.{cfg_path});
 
-    const after = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
+    const after = serverInfoHandler(.{}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!after.is_error);
     try testing.expect(std.mem.find(u8, after.text, ".workbench.json") != null);
 
@@ -396,7 +380,7 @@ test "server_tools: server_info(root) lists the config file(s) the last call aga
     try tmp.dir.createDir(io, "other", .default_dir);
     const other = try Io.Dir.path.join(gpa, &.{ root, "other" });
     defer gpa.free(other);
-    const other_info = serverInfoHandler({}, gpa, io, arena, .{ .root = other }, undefined);
+    const other_info = serverInfoHandler(.{}, gpa, io, arena, .{ .root = other }, undefined);
     try testing.expect(std.mem.find(u8, other_info.text, "\"config_files_read\":[]") != null);
 }
 
@@ -407,12 +391,40 @@ test "server_tools: server_info refuses a relative or empty root (isError) inste
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_][]const u8{ "src", "", "main" }) |r| {
-        const out = serverInfoHandler({}, gpa, io, arena, .{ .root = r }, undefined);
+        const out = serverInfoHandler(.{}, gpa, io, arena, .{ .root = r }, undefined);
         try testing.expect(out.is_error);
         try testing.expect(std.mem.find(u8, out.text, "absolute") != null);
     }
-    const ok = serverInfoHandler({}, gpa, io, arena, .{ .root = "/" }, undefined);
+    const ok = serverInfoHandler(.{}, gpa, io, arena, .{ .root = "/" }, undefined);
     try testing.expect(!ok.is_error);
+}
+
+test "server_tools: rootLockKey gives every spelling of one root the same key, and two roots two keys" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "other", .default_dir);
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sep = Io.Dir.path.sep_str;
+    const plain = try rootLockKey(arena, io, root);
+    try testing.expectEqualStrings(plain, try rootLockKey(arena, io, try arena.print("{s}{s}", .{ root, sep })));
+    try testing.expectEqualStrings(plain, try rootLockKey(arena, io, try arena.print("{s}{s}.{s}", .{ root, sep, sep })));
+    try testing.expectEqualStrings(plain, try rootLockKey(arena, io, try arena.print("{s}{s}other{s}..", .{ root, sep, sep })));
+    try testing.expect(!std.mem.eql(u8, plain, try rootLockKey(arena, io, try arena.print("{s}{s}other", .{ root, sep }))));
+}
+
+test "server_tools: server_install is not cancelable and takes no lock" {
+    for (tool_table) |t| {
+        if (std.mem.eql(u8, t.name, "server_install")) {
+            try testing.expectEqual(mcp.Annotations.Cancelability.runs_to_completion, t.annotations.cancel);
+            try testing.expectEqual(mcp.Annotations.Locking.none, t.annotations.lock);
+        }
+    }
 }
 
 test "server_tools: cwdWorkTreeTop names the work tree enclosing the process cwd (this test runs inside the workbench checkout)" {
@@ -463,14 +475,14 @@ test "server_tools + git_tools: server_info(root) lists the .workbench.json a gi
     const root = try gpa.dupe(u8, buf[0..n]);
     defer gpa.free(root);
 
-    defer resetConfigFilesRecordForTest(io);
+    defer config.resetConfigFilesRecordForTest(io);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     // No `.workbench.json` yet: server_info(root) reports none.
-    const before = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
+    const before = serverInfoHandler(.{}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!before.is_error);
     try testing.expect(std.mem.find(u8, before.text, "\"config_files_read\":[]") != null);
 
@@ -483,7 +495,7 @@ test "server_tools + git_tools: server_info(root) lists the .workbench.json a gi
     });
     try testing.expect(commit == .ok);
 
-    const after = serverInfoHandler({}, gpa, io, arena, .{ .root = root }, undefined);
+    const after = serverInfoHandler(.{}, gpa, io, arena, .{ .root = root }, undefined);
     try testing.expect(!after.is_error);
     try testing.expect(std.mem.find(u8, after.text, config.project_config_filename) != null);
 }

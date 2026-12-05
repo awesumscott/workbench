@@ -41,6 +41,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const platform = @import("platform");
 
@@ -337,9 +338,9 @@ fn binInspectHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Bi
     return mcp.Outcome.ok(text);
 }
 
-pub const tool_table = [_]mcp.Tool(void){
+pub const tool_table = [_]mcp.Tool(Ctx){
     mcp.def(
-        void,
+        Ctx,
         BinInspectArgs,
         "bin_inspect",
         "Inspects an ELF binary through one of four fixed, typed system tools -- never a chosen " ++
@@ -483,7 +484,7 @@ fn callHandler(arena: Allocator, gpa: Allocator, io: Io, args: BinInspectArgs) !
     defer out.deinit(gpa);
     const argjson = try mcp.jsonText(arena, args);
     const argv = try parseObj(arena, argjson);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, argv, &out, &cancel);
+    const is_error = try tool_table[0].call(.{}, gpa, io, arena, argv, &out, &cancel);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.items, .{});
     return .{ .is_error = is_error, .json = parsed };
 }

@@ -34,7 +34,7 @@ const mcp = @import("mcp");
 const edt = @import("edt");
 const roots = @import("roots");
 const config = @import("config");
-const server_tools = @import("server_tools.zig");
+const Ctx = @import("ctx").Ctx;
 
 // ---- the exclude-config seam (docs/server.md "Config": `edt.exclude`) --------------------------
 //
@@ -57,7 +57,7 @@ const server_tools = @import("server_tools.zig");
 pub const ExcludeSet = struct {
     excludes: []const []const u8,
     /// The config file(s) THIS load actually read (present, whether or not it parsed) -- fed to
-    /// `server_tools.recordConfigFilesRead` so `server_info` can report it. Empty when no config
+    /// `config.recordConfigFilesRead` so `server_info` can report it. Empty when no config
     /// file exists at all (a plain "no project facts" case, `docs/server.md`'s own wording).
     files_read: []const []const u8,
 };
@@ -162,7 +162,7 @@ fn openRootDir(io: Io, root_real: []const u8) !Io.Dir {
 }
 
 /// Loads the exclude set for `dir` (a root already opened by the caller) and records which config
-/// file(s) it read against `root_real` (`server_tools.recordConfigFilesRead`, its own fixed
+/// file(s) it read against `root_real` (`config.recordConfigFilesRead`, its own fixed
 /// allocator -- this record outlives any one call, so it is never `arena`- or `gpa`-owned by a
 /// particular handler invocation). A config PROBLEM (a `.workbench.json` present but malformed)
 /// comes back as `.refused`, a ready-to-return tool refusal naming the file and key (docs/server.md
@@ -170,7 +170,7 @@ fn openRootDir(io: Io, root_real: []const u8) !Io.Dir {
 fn loadExcludesOrRefuse(io: Io, arena: Allocator, root_real: []const u8, dir: Io.Dir) union(enum) { ok: []const []const u8, refused: mcp.Outcome } {
     return switch (extra_excludes_loader(io, arena, dir)) {
         .ok => |set| blk: {
-            server_tools.recordConfigFilesRead(io, root_real, set.files_read);
+            config.recordConfigFilesRead(io, root_real, set.files_read);
             break :blk .{ .ok = set.excludes };
         },
         .invalid => |p| .{ .refused = errFmt(arena, "config {s} (key '{s}'): {s}", .{ p.file, p.key, p.detail }) },
@@ -379,14 +379,14 @@ fn edtConflictResolveHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, 
 
 // ---- the tool table -------------------------------------------------------------------------
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, ApplyArgs, "edt_apply", edt.helpFor("apply").?, .{ .is_write = true }, edtApplyHandler),
-    mcp.def(void, SimpleArgs, "edt_replace", edt.helpFor("replace").?, .{ .is_write = true }, simpleHandler(.replace)),
-    mcp.def(void, SimpleArgs, "edt_regex", edt.helpFor("regex").?, .{ .is_write = true }, simpleHandler(.regex)),
-    mcp.def(void, ReplaceBetweenArgs, "edt_replace_between", edt.helpFor("replace_between").?, .{ .is_write = true }, edtReplaceBetweenHandler),
-    mcp.def(void, AppendArgs, "edt_append", edt.helpFor("append").?, .{ .is_write = true }, edtAppendHandler),
-    mcp.def(void, ConflictListArgs, "edt_conflict_list", edt.helpFor("conflict").?, .{ .read_only = true }, edtConflictListHandler),
-    mcp.def(void, ConflictResolveArgs, "edt_conflict_resolve", edt.helpFor("conflict").?, .{ .is_write = true }, edtConflictResolveHandler),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, ApplyArgs, "edt_apply", edt.helpFor("apply").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtApplyHandler),
+    mcp.def(Ctx, SimpleArgs, "edt_replace", edt.helpFor("replace").?, .{ .cancel = .runs_to_completion, .lock = .root }, simpleHandler(.replace)),
+    mcp.def(Ctx, SimpleArgs, "edt_regex", edt.helpFor("regex").?, .{ .cancel = .runs_to_completion, .lock = .root }, simpleHandler(.regex)),
+    mcp.def(Ctx, ReplaceBetweenArgs, "edt_replace_between", edt.helpFor("replace_between").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtReplaceBetweenHandler),
+    mcp.def(Ctx, AppendArgs, "edt_append", edt.helpFor("append").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtAppendHandler),
+    mcp.def(Ctx, ConflictListArgs, "edt_conflict_list", edt.helpFor("conflict").?, .{ .read_only = true }, edtConflictListHandler),
+    mcp.def(Ctx, ConflictResolveArgs, "edt_conflict_resolve", edt.helpFor("conflict").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtConflictResolveHandler),
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────

@@ -26,30 +26,33 @@
 //! caused it (`"condition.kind: expected one of ..., got 3"`), not just an `@errorName`.
 //!
 //! **Cancellation, EOF, and the per-root mutation lock** (docs/server.md "The protocol loop, and the
-//! package it ships in", 01M2JCA4H). Every `Annotations` carries `is_write`, the loop's only
-//! distinction between a wait-class call and a write-class one:
+//! package it ships in", 01M2JCA4H). Every `Annotations` carries two independent choices, `cancel`
+//! and `lock`:
 //!
-//!   * `notifications/cancelled` ends waiting, never a write. A non-write call's handler receives a
-//!     `*const Cancel` it is expected to poll; once the matching `requestId` arrives on that
+//!   * `notifications/cancelled` ends waiting, never a write. A `cancelable` call's handler receives
+//!     a `*const Cancel` it is expected to poll; once the matching `requestId` arrives on that
 //!     notification, `Cancel.isRequested` turns true (so a handler polling it returns promptly) AND
 //!     the call's response is dropped (never written) regardless of what the handler returns --
-//!     JSON-RPC's own rule that a cancelled request gets no answer. A write-class call ignores the
-//!     notification entirely -- `is_write` tools receive a `Cancel` that is never armed -- and always
+//!     JSON-RPC's own rule that a cancelled request gets no answer. A `runs_to_completion` call
+//!     ignores the notification entirely -- it receives a `Cancel` that is never armed -- and always
 //!     gets its response written, because an interrupted write is the half-applied state these tools
 //!     exist to prevent.
-//!   * End of input arms `Cancel.isRequested` (never the response-drop) on every in-flight non-write
-//!     call, so a real wait-class handler's polling loop ends promptly instead of holding `serve`
-//!     open until its own deadline -- but unlike an explicit `notifications/cancelled`, EOF does NOT
-//!     by itself suppress a response: a non-write call that finishes on its own right around EOF (an
-//!     ordinary fast read, or two concurrent calls dispatched as the last input) still gets answered.
-//!     `serve` still blocks on `Io.Group.await` exactly as it always did, which is what lets an
-//!     in-flight WRITE finish before `serve` returns, since nothing above ever interrupts it.
-//!   * A write-class call's `root` argument (read directly off the untyped JSON `arguments`, so this
-//!     loop-level mechanism has no dependency on any particular tool's typed `Args`) is resolved to
-//!     its real path and used as the key of an in-process `Io.Mutex`, serializing write-class calls
-//!     that share a root while calls on different roots run fully in parallel. A lock is
-//!     reference-counted and removed from the table once no call holds or waits on it, so the table
-//!     never grows with the number of distinct root strings a session has named.
+//!   * End of input arms `Cancel.isRequested` (never the response-drop) on every in-flight
+//!     `cancelable` call, so a real wait-class handler's polling loop ends promptly instead of
+//!     holding `serve` open until its own deadline -- but unlike an explicit `notifications/cancelled`,
+//!     EOF does NOT by itself suppress a response: a call that finishes on its own right around EOF
+//!     (an ordinary fast read, or two concurrent calls dispatched as the last input) still gets
+//!     answered. `serve` still blocks on `Io.Group.await` exactly as it always did, which is what
+//!     lets an in-flight `runs_to_completion` call finish before `serve` returns, since nothing above
+//!     ever interrupts it.
+//!   * A `lock = .root` call's `root` argument (read directly off the untyped JSON `arguments`, so
+//!     this loop-level mechanism has no dependency on any particular tool's typed `Args`; `def`
+//!     refuses at compile time a `.root` tool whose `Args` has no required string `root`) is turned
+//!     into a lock key by the server's `root_key` (the real path, when the caller supplies one) and
+//!     used as the key of an in-process `Io.Mutex`, serializing locked calls that share a key while
+//!     calls on different keys run fully in parallel. A lock is reference-counted and removed from
+//!     the table once no call holds or waits on it, so the table never grows with the number of
+//!     distinct root strings a session has named.
 //!
 //! **The loop's own refusals, applied before any handler runs** (docs/server.md "Paths" and "The
 //! protocol loop"):
@@ -87,13 +90,13 @@ pub const protocol_versions = [_][]const u8{ "2025-06-18", "2025-03-26", "2024-1
 /// The whole-line, `comptime`-known JSON-RPC response `DispatchTask.run` writes when `handleOne`
 /// itself fails with `OutOfMemory` (review finding 15, 01M2JCA4H) -- never built through an
 /// allocator, since the allocator that just failed may be the very one a normal response would
-/// need.
+/// need. (No trailing newline: `writeLine` adds it.)
 const oom_response_line = oom_response_prefix ++ "null" ++ oom_response_suffix;
 /// The same line split around its id, so `DispatchTask.run` can splice in the id bytes it copied
 /// into the task before the allocation failed (a client's pending id then resolves) -- still with no
 /// allocation.
 const oom_response_prefix = "{\"jsonrpc\":\"2.0\",\"id\":";
-const oom_response_suffix = ",\"error\":{\"code\":-32603,\"message\":\"Internal error: out of memory\"}}\n";
+const oom_response_suffix = ",\"error\":{\"code\":-32603,\"message\":\"Internal error: out of memory\"}}";
 
 /// The largest request line the loop accepts, and the largest PreToolUse hook input `scope-check`
 /// reads: one bound, so a call the server would accept is never denied by the hook for its size.
@@ -102,17 +105,23 @@ pub const max_request_bytes: usize = 16 * 1024 * 1024;
 pub const Annotations = struct {
     read_only: bool = false,
     destructive: bool = false,
-    /// This tool mutates a root it names in a `root` argument (an `edt_*` write or an index-changing
-    /// `git_*` verb). Drives two loop behaviours (docs/server.md "The protocol loop"): the call
-    /// ignores `notifications/cancelled` and always gets its response written (a cancelled WAIT
-    /// returns nothing and drops its response; a cancelled WRITE runs to completion or refusal), and
-    /// the loop serializes it against every other `is_write` call sharing the same root's real path.
-    is_write: bool = false,
+    /// Whether `notifications/cancelled` (and EOF) can interrupt the call. `runs_to_completion`: the
+    /// call ignores the notification and always gets its response written (a cancelled WAIT returns
+    /// nothing and drops its response; a call that mutates state, or whose effect has happened by
+    /// the time a cancel could land, runs to completion or refusal). Unrelated to `lock`.
+    cancel: Cancelability = .cancelable,
+    /// Whether the loop serializes the call against every other `.root` call sharing its `root`
+    /// argument's lock key (docs/server.md "The protocol loop"). `.root` requires `Args` to carry a
+    /// non-optional `root: []const u8` with no default -- `def` refuses to compile otherwise.
+    lock: Locking = .none,
+
+    pub const Cancelability = enum { cancelable, runs_to_completion };
+    pub const Locking = enum { none, root };
 };
 
-/// Cooperative cancellation for one in-flight `tools/call`. A non-write handler is expected to poll
+/// Cooperative cancellation for one in-flight `tools/call`. A `cancelable` handler is expected to poll
 /// `isRequested` at points where waiting further is pointless and return promptly when it turns
-/// true; a write-class handler is free to ignore it; it is never armed for `is_write` tools at all
+/// true; a `runs_to_completion` handler is free to ignore it; it is never armed for one at all
 /// (docs/server.md: "ends waiting, never a write").
 pub const Cancel = struct {
     /// One atomic word, not two: `stop` and `drop` are set together, so a reader that observes
@@ -209,8 +218,7 @@ pub fn utf8Lossy(arena: Allocator, bytes: []const u8) Allocator.Error!?[]u8 {
 }
 
 /// Truncates `bytes` to at most `max` bytes without splitting a UTF-8 sequence: a cut that lands
-/// inside a multi-byte character backs off to that character's lead byte. `bytes` should extend at
-/// least 3 bytes past `max` when it is longer, so the character the cut lands in can be seen whole.
+/// inside a multi-byte character backs off to that character's lead byte.
 pub fn utf8Prefix(bytes: []const u8, max: usize) []const u8 {
     if (bytes.len <= max) return bytes;
     var cut = max;
@@ -397,14 +405,25 @@ pub fn Tool(comptime Ctx: type) type {
 /// supported type, another such struct, or a `union(enum)` of supported payloads (wire forms:
 /// `unionSchema`). Anything else is a compile error naming the offending type, since a schema this
 /// module cannot express for a type it also cannot parse would silently disagree with itself.
+///
+/// The handler's first parameter is the server's `Ctx` when the tool needs server state, or `void`
+/// when it needs none (it is then called with `{}`). `annotations.lock == .root` is a compile error
+/// unless `Args` has a non-optional `root: []const u8` with no default: the loop locks on that
+/// argument before the handler runs, so a tool without one would silently take no lock.
 pub fn def(
     comptime Ctx: type,
     comptime Args: type,
-    name: []const u8,
+    comptime name: []const u8,
     description: []const u8,
-    annotations: Annotations,
-    comptime handler: fn (ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: Args, cancel: *const Cancel) Outcome,
+    comptime annotations: Annotations,
+    comptime handler: anytype,
 ) Tool(Ctx) {
+    const HandlerCtx = @typeInfo(@TypeOf(handler)).@"fn".param_types[0].?;
+    comptime {
+        if (HandlerCtx != Ctx and HandlerCtx != void)
+            @compileError("mcp.def: handler `" ++ name ++ "` takes " ++ @typeName(HandlerCtx) ++ " as its first parameter; expected " ++ @typeName(Ctx) ++ " or void");
+        if (annotations.lock == .root) requireRootArg(Args, name);
+    }
     const Wrap = struct {
         fn call(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: Value, out: *std.ArrayList(u8), cancel: *const Cancel) Allocator.Error!bool {
             const parsed = switch (try parseArgsStrict(Args, arena, args)) {
@@ -414,7 +433,7 @@ pub fn def(
                     return true;
                 },
             };
-            const outcome = handler(ctx, gpa, io, arena, parsed, cancel);
+            const outcome = handler(if (HandlerCtx == void) {} else ctx, gpa, io, arena, parsed, cancel);
             try out.appendSlice(gpa, outcome.text);
             return outcome.is_error;
         }
@@ -426,6 +445,19 @@ pub fn def(
         .schema = comptime schemaFor(Args),
         .call = Wrap.call,
     };
+}
+
+/// Compile error unless `Args` has a required (no default), non-optional string field `root` -- what
+/// a `lock = .root` tool's lock key is read from.
+fn requireRootArg(comptime Args: type, comptime tool: []const u8) void {
+    const info = @typeInfo(Args).@"struct";
+    for (info.field_names, info.field_types, info.field_attrs) |field, F, attrs| {
+        if (!std.mem.eql(u8, field, "root")) continue;
+        if (F != []const u8 or attrs.default_value_ptr != null)
+            @compileError("mcp.def: `" ++ tool ++ "` locks on `root`, which must be a required `[]const u8` (no default, not optional); it is " ++ @typeName(F));
+        return;
+    }
+    @compileError("mcp.def: `" ++ tool ++ "` has lock = .root but its Args has no `root` field");
 }
 
 /// The JSON Schema `def` derives for `Args`. Exported so a caller can assert its own schema
@@ -652,16 +684,25 @@ fn objectSchema(comptime T: type) []const u8 {
 
 /// Renders one JSON value's kind and (for scalars) its content, for an error message naming what
 /// was actually received -- `"null"`, `"true"`, `3`, `"foo"`, `"an array"`, `"an object"`. Never
-/// the full contents of an array/object: only the kind, since a value large enough to misparse is
-/// also too large to usefully echo back whole.
+/// the full contents of an array/object, and a string or number is cut at `describe_max_bytes`:
+/// a value large enough to misparse is also too large to usefully echo back whole.
+const describe_max_bytes: usize = 64;
+
+/// `s` cut at `describe_max_bytes` (never inside a UTF-8 sequence), with `...` marking a cut.
+fn capped(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    const head = utf8Prefix(s, describe_max_bytes);
+    if (head.len == s.len) return s;
+    return arena.print("{s}...", .{head});
+}
+
 fn describeValue(arena: Allocator, v: Value) Allocator.Error![]const u8 {
     return switch (v) {
         .null => "null",
         .bool => |b| if (b) "true" else "false",
         .integer => |n| try arena.print("{d}", .{n}),
         .float => |f| try arena.print("{d}", .{f}),
-        .number_string => |s| s,
-        .string => |s| try arena.print("\"{s}\"", .{s}),
+        .number_string => |s| try capped(arena, s),
+        .string => |s| try arena.print("\"{s}\"", .{try capped(arena, s)}),
         .array => "an array",
         .object => "an object",
     };
@@ -721,8 +762,16 @@ fn parseValue(comptime T: type, arena: Allocator, path: []const u8, value: Value
             return .{ .ok = value.bool };
         },
         .int => {
-            if (value != .integer) return .{ .err = try errAt(arena, path, "expected an integer, got {s}", .{try describeValue(arena, value)}) };
-            const n: i128 = value.integer;
+            // std.json keeps an integer literal outside i64 as a `number_string` (a `u64` field's
+            // top half, 2^63..2^64-1, arrives that way), so parse it at the field's own width.
+            const n: i128 = switch (value) {
+                .integer => |n| n,
+                .number_string => |digits| std.fmt.parseInt(i128, digits, 10) catch |e| switch (e) {
+                    error.Overflow => return .{ .err = try errAt(arena, path, "out of range for {s}: got {s}", .{ @typeName(T), try capped(arena, digits) }) },
+                    error.InvalidCharacter => return .{ .err = try errAt(arena, path, "expected an integer, got {s}", .{try describeValue(arena, value)}) },
+                },
+                else => return .{ .err = try errAt(arena, path, "expected an integer, got {s}", .{try describeValue(arena, value)}) },
+            };
             if (n < std.math.minInt(T) or n > std.math.maxInt(T)) {
                 return .{ .err = try errAt(arena, path, "out of range for {s}: got {d}", .{ @typeName(T), n }) };
             }
@@ -781,7 +830,7 @@ fn parseValue(comptime T: type, arena: Allocator, path: []const u8, value: Value
 fn kindMatches(comptime T: type, value: Value) bool {
     return switch (@typeInfo(T)) {
         .bool => value == .bool,
-        .int => value == .integer,
+        .int => value == .integer or value == .number_string,
         .float => value == .integer or value == .float,
         .@"enum" => value == .string,
         .pointer => |p| if (p.child == u8) value == .string else value == .array,
@@ -888,7 +937,7 @@ pub fn parseArgsStrict(comptime Args: type, arena: Allocator, value: Value) Allo
 }
 
 /// One root's mutation lock (docs/server.md: "Mutations of one root serialize"). Held for the
-/// duration of an `is_write` call; a distinct `RootLock` per real path is what lets different roots
+/// duration of a `lock = .root` call; a distinct `RootLock` per lock key is what lets different roots
 /// run in parallel.
 const RootLock = struct {
     mutex: Io.Mutex = .init,
@@ -984,7 +1033,7 @@ pub fn Server(comptime Ctx: type) type {
         server_version: []const u8,
         write_lock: Io.Mutex = .init,
         group: Io.Group = .init,
-        /// In-flight non-`is_write` calls, keyed by a formatted JSON-RPC request id, so
+        /// In-flight `cancelable` calls, keyed by a formatted JSON-RPC request id, so
         /// `notifications/cancelled` and end-of-input can find and arm the right `Cancel`. Entries
         /// point at a `Cancel` living on the owning `DispatchTask`'s own call stack (never heap
         /// allocated: the entry is removed before that stack frame returns).
@@ -1005,6 +1054,13 @@ pub fn Server(comptime Ctx: type) type {
         /// passes the enclosing work tree of the server's cwd, docs/server.md "Paths"). Text in the
         /// refusal only, never used to run the call.
         root_hint: ?*const fn (arena: Allocator, io: Io) ?[]const u8 = null,
+        /// Optional: the lock key for an absolute `root` argument (`lock = .root` tools). Two
+        /// spellings of one directory (`/r`, `/r/`, `/r/./`, a symlink to it) must key alike or
+        /// they get different locks and stop serializing; workbench passes the root's real path
+        /// (`roots.resolveRoot`, the same one every tool confines against). Without it the raw
+        /// string is the key. Runs on the call's own task, after the loop's absolute-path check, so
+        /// it may assume an absolute path.
+        root_key: ?*const fn (arena: Allocator, io: Io, raw_root: []const u8) Allocator.Error![]const u8 = null,
 
         pub const default_max_inflight: usize = 256;
         /// The request-line size cap `serve` enforces via `streamDelimiterLimit` (review finding 14).
@@ -1057,21 +1113,17 @@ pub fn Server(comptime Ctx: type) type {
             self.gpa.destroy(rl);
         }
 
-        /// The real path of `raw_root` for lock-key purposes, or `raw_root` itself (arena-owned
-        /// copy) if it cannot be resolved (e.g. a test root that does not exist on disk) -- a
-        /// generic loop-level fallback, never the confinement check itself (that is `roots`'s job,
-        /// applied by the real server before the write ever reaches this loop).
-        fn realRootOrRaw(self: *Self, arena: Allocator, raw_root: []const u8) []const u8 {
-            var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-            const n = Io.Dir.realPathFileAbsolute(self.io, raw_root, &buf) catch
-                return arena.dupe(u8, raw_root) catch raw_root;
-            return arena.dupe(u8, buf[0..n]) catch raw_root;
-        }
-
         const DispatchTask = struct {
             server: *Self,
-            msg: []const u8,
-            /// Storage for this call's `Cancel`, heap-owned (via `gpa.create(DispatchTask)`) so its
+            /// Owns every allocation this call makes -- the parsed `request` and `handleOne`'s own
+            /// scratch -- and goes with the task. A task is parsed once, by `serve`, and every later
+            /// stage (cancellation, capacity, pre-registration, `handleOne`) reads that one `Value`.
+            arena: std.heap.ArenaAllocator,
+            /// The line, parsed. Null when it was not valid JSON.
+            request: ?Value = null,
+            /// The line is a JSON object with no `id` key: never answered, whatever happens.
+            is_notification: bool = false,
+            /// Storage for this call's `Cancel`, heap-owned (the task is `gpa.create`d) so its
             /// address is stable across the task's whole concurrent lifetime -- unlike a stack local
             /// in `handleOne`, it can be armed from the READ LOOP itself (see `preRegisterIfCancelable`)
             /// before this task has even been scheduled to run, closing the race where a
@@ -1083,136 +1135,164 @@ pub fn Server(comptime Ctx: type) type {
             /// Set by `preRegisterIfCancelable` when this call's id is already registered by another
             /// in-flight call; `handleOne` then refuses it.
             duplicate_id: bool = false,
-            /// The request id's JSON bytes, copied here by `handleOne` as soon as the id is
-            /// validated, so an out-of-memory answer can carry it without allocating. `id_len == 0`
-            /// means unknown (the OOM line then says `null`).
-            id_buf: [128]u8 = undefined,
+            /// The request id's JSON bytes, copied here by `parse` as soon as the id is validated,
+            /// so an out-of-memory answer can carry it without allocating. `id_len == 0` means
+            /// unknown (the OOM line then says `null`).
+            id_buf: [id_buf_bytes]u8 = undefined,
             id_len: usize = 0,
+
+            const id_buf_bytes = 128;
+
+            /// A task for `line`, parsed. The only failure is `OutOfMemory`: a line that is not JSON
+            /// is a task whose `request` is null, answered -32700 when it runs.
+            fn create(server: *Self, line: []const u8) Allocator.Error!*DispatchTask {
+                const task = try server.gpa.create(DispatchTask);
+                task.* = .{ .server = server, .arena = .init(server.gpa) };
+                errdefer task.destroy();
+                try task.parse(line);
+                return task;
+            }
+
+            fn destroy(task: *DispatchTask) void {
+                const gpa = task.server.gpa;
+                task.arena.deinit();
+                gpa.destroy(task);
+            }
+
+            /// Parses `line` into the task's arena and classifies it, once. `OutOfMemory` is
+            /// propagated, never reported as a parse error: the line may be perfectly good.
+            fn parse(task: *DispatchTask, line: []const u8) Allocator.Error!void {
+                task.request = std.json.parseFromSliceLeaky(Value, task.arena.allocator(), line, .{}) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
+                const obj = task.object() orelse return;
+                const id = obj.get("id") orelse {
+                    task.is_notification = true;
+                    return;
+                };
+                if (!validId(id)) return;
+                // Copied now, while nothing but the parse has allocated, for `run`'s OOM answer.
+                var w: Io.Writer = .fixed(&task.id_buf);
+                if (writeIdTo(&w, id)) |_| task.id_len = w.end else |_| task.id_len = 0;
+            }
+
+            fn object(task: *const DispatchTask) ?std.json.ObjectMap {
+                return switch (task.request orelse return null) {
+                    .object => |o| o,
+                    else => null,
+                };
+            }
+
+            /// The `method` string of a request or notification, or null.
+            fn method(task: *const DispatchTask) ?[]const u8 {
+                const obj = task.object() orelse return null;
+                return switch (obj.get("method") orelse return null) {
+                    .string => |s| s,
+                    else => null,
+                };
+            }
 
             fn run(task: *DispatchTask, out: *Io.Writer) void {
                 const self = task.server;
-                // Defers run LIFO: destroy(task) is declared first so it runs LAST, after
-                // free(task.msg) has read `task.msg` -- reversed, that free would read a
-                // just-destroyed `task` (measured: a segfault on every dispatched call).
-                defer self.gpa.destroy(task);
-                defer self.gpa.free(task.msg);
+                // Defers run LIFO: destroy(task) is declared first so it runs LAST, after the
+                // inflight count is released.
+                defer task.destroy();
                 defer _ = self.inflight.fetchSub(1, .monotonic);
-
-                var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-                defer arena_state.deinit();
-                const arena = arena_state.allocator();
 
                 var resp: std.ArrayList(u8) = .empty;
                 defer resp.deinit(self.gpa);
 
-                self.handleOne(arena, task, &resp) catch {
+                self.handleOne(task, &resp) catch {
+                    // A notification is never answered, not even to say the server ran out of memory.
+                    if (task.is_notification) return;
                     // OOM (review finding 15, 01M2JCA4H): NOT dropped silently -- a client waiting
                     // on this id would otherwise wait forever, since a dropped response is
-                    // indistinguishable from a slow one. PREFORMATTED as a `comptime`-known string
-                    // literal, deliberately never routed through `resp`/`self.gpa`/an allocating
-                    // JSON builder: whatever exhausted the arena may have exhausted `self.gpa` too
-                    // (they are typically the same underlying allocator), so building even a tiny
-                    // fallback response the normal way could itself fail. The id is not re-parsed
-                    // out of `task.msg` here (a second allocation-heavy parse is its own hazard
-                    // under the same low-memory condition): `handleOne` copied the validated id's
-                    // bytes into `task.id_buf` right after parsing, so they are spliced in from
-                    // there, and the line says `null` only when the failure came before the id was
-                    // known.
-                    self.write_lock.lockUncancelable(self.io);
-                    defer self.write_lock.unlock(self.io);
+                    // indistinguishable from a slow one. PREFORMATTED into a stack buffer, deliberately
+                    // never routed through `resp`/`self.gpa`/an allocating JSON builder: whatever
+                    // exhausted the arena may have exhausted `self.gpa` too (they are typically the
+                    // same underlying allocator), so building even a tiny fallback response the
+                    // normal way could itself fail. The id is not re-read out of the request:
+                    // `parse` copied the validated id's bytes into `task.id_buf`, so they are spliced
+                    // in from there, and the line says `null` only when the id was never valid.
+                    var buf: [oom_response_prefix.len + id_buf_bytes + oom_response_suffix.len]u8 = undefined;
+                    var w: Io.Writer = .fixed(&buf);
                     const id_text: []const u8 = if (task.id_len != 0) task.id_buf[0..task.id_len] else "null";
-                    out.writeAll(oom_response_prefix) catch return;
-                    out.writeAll(id_text) catch return;
-                    out.writeAll(oom_response_suffix) catch return;
-                    out.flush() catch return;
+                    w.writeAll(oom_response_prefix) catch unreachable;
+                    w.writeAll(id_text) catch unreachable;
+                    w.writeAll(oom_response_suffix) catch unreachable;
+                    self.writeLine(out, w.buffered());
                     return;
                 };
                 if (resp.items.len == 0) return; // a notification, or a dropped cancellation: never answered
-
-                self.write_lock.lockUncancelable(self.io);
-                defer self.write_lock.unlock(self.io);
-                out.writeAll(resp.items) catch return;
-                out.writeAll("\n") catch return;
-                out.flush() catch return;
+                self.writeLine(out, resp.items);
             }
         };
 
-        /// Best-effort, synchronous: if `task.msg` is a `tools/call` naming a non-`is_write` tool,
-        /// registers its `Cancel` in `self.cancels` RIGHT NOW, before the caller (the read loop)
-        /// dispatches the task -- so a `notifications/cancelled` line read immediately afterward is
-        /// guaranteed to find the entry no matter how the two tasks are later scheduled. Any failure
-        /// (malformed JSON, an unknown tool, OOM) is swallowed: `handleOne`'s own
-        /// `ensureCancelRegistered` still registers it lazily -- correctly, just without the
-        /// ordering guarantee -- when this pre-parse could not classify the message.
-        /// If `msg` is a well-formed `notifications/cancelled`, arms the matching in-flight call's
-        /// `Cancel` RIGHT NOW, synchronously in the read loop, and returns `true` (the caller never
-        /// dispatches it as a task at all -- a notification never produces a response, so there is
-        /// nothing a task would do here that this has not already done). Processing it synchronously
-        /// rather than as its own concurrent task (the norm for every other message) closes a real
-        /// race: end-of-input's own `requestStop` sweep (below, in `serve`) and an ASYNC
-        /// notification task's `requestStopAndDrop` would otherwise be two independently-scheduled
-        /// writers to the same `Cancel`, and a target call's handler could observe the WEAKER `stop`
-        /// (from EOF) and finish -- with `handleOne`'s response-drop check running before the
-        /// notification task got a chance to upgrade it to `stop_and_drop` -- a response that should
-        /// have been dropped is delivered instead. Measured as a rare flake in exactly that shape:
-        /// a two-line input (a wait call immediately followed by its own cancellation) that also
-        /// happens to be the whole input, so EOF and the notification raced. Handling the
-        /// notification synchronously, in read-loop order, means it always lands before EOF's own
-        /// sweep can run at all. Returns `false` for anything else (including a malformed attempt at
-        /// this same method), leaving it to the normal dispatch path and `handleOne`'s own fallback
-        /// handling.
-        fn tryHandleCancelNotificationSync(self: *Self, msg: []const u8) bool {
-            var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            const parsed = std.json.parseFromSliceLeaky(Value, arena, msg, .{}) catch return false;
-            const obj = switch (parsed) {
-                .object => |o| o,
-                else => return false,
-            };
-            if (obj.get("id") != null) return false; // a request, not a notification
-            const method = switch (obj.get("method") orelse Value.null) {
-                .string => |s| s,
-                else => return false,
-            };
+        /// One whole response line, written and flushed under `write_lock` so no two lines interleave.
+        fn writeLine(self: *Self, out: *Io.Writer, line: []const u8) void {
+            self.write_lock.lockUncancelable(self.io);
+            defer self.write_lock.unlock(self.io);
+            out.writeAll(line) catch return;
+            out.writeByte('\n') catch return;
+            out.flush() catch return;
+        }
+
+        /// If `task` is a well-formed `notifications/cancelled` (an object with a `method` and no
+        /// `id`), arms the matching in-flight call's `Cancel` RIGHT NOW, synchronously in the read
+        /// loop, and returns `true` (the caller never dispatches it as a task at all -- a
+        /// notification never produces a response, so there is nothing a task would do here that
+        /// this has not already done). Processing it synchronously rather than as its own concurrent
+        /// task (the norm for every other message) closes a real race: end-of-input's own
+        /// `requestStop` sweep (below, in `serve`) and an ASYNC notification task's
+        /// `requestStopAndDrop` would otherwise be two independently-scheduled writers to the same
+        /// `Cancel`, and a target call's handler could observe the WEAKER `stop` (from EOF) and
+        /// finish -- with `handleOne`'s response-drop check running before the notification task got
+        /// a chance to upgrade it to `stop_and_drop` -- a response that should have been dropped is
+        /// delivered instead. Measured as a rare flake in exactly that shape: a two-line input (a
+        /// wait call immediately followed by its own cancellation) that also happens to be the whole
+        /// input, so EOF and the notification raced. Handling the notification synchronously, in
+        /// read-loop order, means it always lands before EOF's own sweep can run at all. A request
+        /// that carries an id and this method is not a notification: it reaches `handleOne` and is
+        /// answered -32601 like any other method that is not a request.
+        fn consumeCancelNotification(self: *Self, task: *DispatchTask) bool {
+            if (!task.is_notification) return false;
+            const method = task.method() orelse return false;
             if (!std.mem.eql(u8, method, "notifications/cancelled")) return false;
-            if (obj.get("params")) |p| if (p == .object) if (p.object.get("requestId")) |rid| {
-                const maybe_key = idKey(arena, rid) catch null;
-                if (maybe_key) |key| {
-                    self.cancels_guard.lockUncancelable(self.io);
-                    defer self.cancels_guard.unlock(self.io);
-                    if (self.cancels.get(key)) |c| c.requestStopAndDrop();
-                }
-            };
+            const params = task.object().?.get("params") orelse return true;
+            if (params != .object) return true;
+            const rid = params.object.get("requestId") orelse return true;
+            const key = (idKey(task.arena.allocator(), rid) catch return true) orelse return true;
+            self.cancels_guard.lockUncancelable(self.io);
+            defer self.cancels_guard.unlock(self.io);
+            if (self.cancels.get(key)) |c| c.requestStopAndDrop();
             return true;
         }
 
+        /// Best-effort, synchronous: if `task` is a `tools/call` naming a `cancelable` tool,
+        /// registers its `Cancel` in `self.cancels` RIGHT NOW, before the caller (the read loop)
+        /// dispatches the task -- so a `notifications/cancelled` line read immediately afterward is
+        /// guaranteed to find the entry no matter how the two tasks are later scheduled. Any failure
+        /// (an unknown tool, a malformed shape, OOM) is swallowed: `handleOne`'s own
+        /// `ensureCancelRegistered` still registers it lazily -- correctly, just without the
+        /// ordering guarantee -- when this could not classify the message.
         fn preRegisterIfCancelable(self: *Self, task: *DispatchTask) void {
-            var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            const parsed = std.json.parseFromSliceLeaky(Value, arena, task.msg, .{}) catch return;
-            const obj = switch (parsed) {
-                .object => |o| o,
-                else => return,
-            };
-            const id = obj.get("id") orelse return; // a notification: nothing to register
-            const method = switch (obj.get("method") orelse Value.null) {
-                .string => |s| s,
-                else => return,
-            };
+            if (task.is_notification) return; // nothing to register
+            const obj = task.object() orelse return;
+            const id = obj.get("id") orelse return;
+            const method = task.method() orelse return;
             if (!std.mem.eql(u8, method, "tools/call")) return;
-            const params = switch (obj.get("params") orelse Value.null) {
+            const params = switch (obj.get("params") orelse return) {
                 .object => |o| o,
                 else => return,
             };
-            const name = switch (params.get("name") orelse Value.null) {
+            const name = switch (params.get("name") orelse return) {
                 .string => |s| s,
                 else => return,
             };
             const found = self.findTool(name) orelse return;
-            if (found.annotations.is_write) return; // never registered
-            const registered = self.ensureCancelRegistered(arena, task, id) catch return;
+            if (found.annotations.cancel == .runs_to_completion) return; // never registered
+            const registered = self.ensureCancelRegistered(task.arena.allocator(), task, id) catch return;
             if (!registered) task.duplicate_id = true;
         }
 
@@ -1260,10 +1340,10 @@ pub fn Server(comptime Ctx: type) type {
             //
             // Doubles as end-of-input's own cancellation sweep (docs/server.md: "the server cancels
             // in-flight waits, ... lets in-flight writes finish, and exits"): arms `stop` (never
-            // `drop`) on every still-registered `Cancel` -- `is_write` calls were never registered,
+            // `drop`) on every still-registered `Cancel` -- `runs_to_completion` calls were never registered,
             // so this touches only wait-class calls, and only ends their WAITING (so `serve` is not
             // held open by a call sitting on its own long deadline); it does not itself suppress a
-            // response the way an explicit `notifications/cancelled` does, so a non-write call that
+            // response the way an explicit `notifications/cancelled` does, so a `cancelable` call that
             // finishes on its own right around EOF (as an ordinary fast read may) still gets
             // answered. `group.await` is what lets an in-flight WRITE (and any other call already
             // past its last cancellation check) run to completion before `serve` returns, on THIS
@@ -1295,39 +1375,38 @@ pub fn Server(comptime Ctx: type) type {
                 const at_eof = in.bufferedLen() == 0;
                 if (!at_eof) in.toss(1); // the delimiter
                 const msg = std.mem.trim(u8, line.written(), " \t\r");
-                if (msg.len == 0 or self.tryHandleCancelNotificationSync(msg)) {
-                    // nothing to dispatch
-                } else if (self.inflight.load(.monotonic) >= self.max_inflight) {
-                    // Bounds concurrent dispatch (review finding 14) WITHOUT stalling the reader: a
-                    // reader that slept here until a slot freed left `notifications/cancelled` and
-                    // end of input unread for as long as the slowest in-flight call ran (up to a
-                    // wait's whole deadline), so the calls a cancellation would have freed could
-                    // not be cancelled.
-                    self.answerOverCapacity(out, msg);
-                } else {
-                    const task = try self.gpa.create(DispatchTask);
-                    _ = self.inflight.fetchAdd(1, .monotonic);
-                    task.* = .{ .server = self, .msg = self.gpa.dupe(u8, msg) catch |e| {
-                        self.gpa.destroy(task);
-                        _ = self.inflight.fetchSub(1, .monotonic);
-                        return e;
-                    } };
-                    // Synchronous, in read-loop-order: closes the race where a
-                    // `notifications/cancelled` line read immediately after this one could be
-                    // dispatched and looked up before this call's own task ever runs.
-                    self.preRegisterIfCancelable(task);
-                    self.group.concurrent(self.io, DispatchTask.run, .{ task, out }) catch {
-                        // Concurrency unavailable (resource exhaustion, or a single-threaded Io):
-                        // answer inline rather than drop the request.
-                        task.run(out);
-                    };
-                }
+                if (msg.len != 0) self.route(try DispatchTask.create(self, msg), out);
                 if (at_eof) {
                     // `streamDelimiterEnding` leaves the buffer empty only at end of stream;
                     // confirm there is truly nothing more coming.
                     _ = in.peekByte() catch break;
                 }
             }
+        }
+
+        /// Decides what becomes of one parsed line: a cancellation is applied here and now, a request
+        /// past `max_inflight` is refused at once, anything else is dispatched as its own task.
+        fn route(self: *Self, task: *DispatchTask, out: *Io.Writer) void {
+            if (self.consumeCancelNotification(task)) return task.destroy();
+            if (self.inflight.load(.monotonic) >= self.max_inflight) {
+                // Bounds concurrent dispatch (review finding 14) WITHOUT stalling the reader: a
+                // reader that slept here until a slot freed left `notifications/cancelled` and end
+                // of input unread for as long as the slowest in-flight call ran (up to a wait's
+                // whole deadline), so the calls a cancellation would have freed could not be
+                // cancelled.
+                self.answerOverCapacity(out, task);
+                return task.destroy();
+            }
+            _ = self.inflight.fetchAdd(1, .monotonic);
+            // Synchronous, in read-loop-order: closes the race where a `notifications/cancelled`
+            // line read immediately after this one could be dispatched and looked up before this
+            // call's own task ever runs.
+            self.preRegisterIfCancelable(task);
+            self.group.concurrent(self.io, DispatchTask.run, .{ task, out }) catch {
+                // Concurrency unavailable (resource exhaustion, or a single-threaded Io): answer
+                // inline rather than drop the request.
+                task.run(out);
+            };
         }
 
         /// A synchronous, immediate JSON-RPC error response (`id: null`), for a malformed line the
@@ -1337,38 +1416,28 @@ pub fn Server(comptime Ctx: type) type {
         fn answerProtocolError(self: *Self, out: *Io.Writer, code: i32, message: []const u8) void {
             var resp: std.ArrayList(u8) = .empty;
             defer resp.deinit(self.gpa);
-            self.rpcError(self.gpa, &resp, null, code, message) catch return;
-            self.write_lock.lockUncancelable(self.io);
-            defer self.write_lock.unlock(self.io);
-            out.writeAll(resp.items) catch return;
-            out.writeAll("\n") catch return;
-            out.flush() catch return;
+            self.rpcError(&resp, null, code, message) catch return;
+            self.writeLine(out, resp.items);
         }
 
         /// Answers a request read while `max_inflight` calls are running with -32000 (a JSON-RPC
         /// server error), carrying its id when one can be read; a notification gets nothing, as
         /// every notification but a cancellation (handled before this) is ignored anyway.
-        fn answerOverCapacity(self: *Self, out: *Io.Writer, msg: []const u8) void {
-            var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
+        fn answerOverCapacity(self: *Self, out: *Io.Writer, task: *DispatchTask) void {
+            if (task.is_notification) return;
+            const arena = task.arena.allocator();
             var id: ?Value = null;
-            if (std.json.parseFromSliceLeaky(Value, arena, msg, .{})) |parsed| {
-                if (parsed == .object) {
-                    const raw = parsed.object.get("id") orelse return; // a notification: never answered
-                    if (validId(raw)) id = raw;
-                }
-            } else |_| {}
+            if (task.object()) |obj| {
+                if (obj.get("id")) |raw| if (validId(raw)) {
+                    id = raw;
+                };
+            }
             var resp: std.ArrayList(u8) = .empty;
             defer resp.deinit(self.gpa);
             const m = arena.print("Server busy: {d} calls already in flight; retry once one finishes", .{self.max_inflight}) catch
                 "Server busy: too many calls in flight";
-            self.rpcError(arena, &resp, id, -32000, m) catch return;
-            self.write_lock.lockUncancelable(self.io);
-            defer self.write_lock.unlock(self.io);
-            out.writeAll(resp.items) catch return;
-            out.writeAll("\n") catch return;
-            out.flush() catch return;
+            self.rpcError(&resp, id, -32000, m) catch return;
+            self.writeLine(out, resp.items);
         }
 
         /// The tool refusal for a `root` that is not an absolute path (docs/server.md "Paths"),
@@ -1383,19 +1452,18 @@ pub fn Server(comptime Ctx: type) type {
         /// Answers one JSON-RPC message into `resp` (left empty for a notification). Never returns
         /// an error except `OutOfMemory`; every other failure is encoded as a JSON-RPC error or an
         /// `isError` tool result.
-        fn handleOne(self: *Self, arena: Allocator, task: *DispatchTask, resp: *std.ArrayList(u8)) Allocator.Error!void {
+        fn handleOne(self: *Self, task: *DispatchTask, resp: *std.ArrayList(u8)) Allocator.Error!void {
             // FIRST, so it covers every return below (review A20): `preRegisterIfCancelable` may
             // already have put `&task.cancel` in `self.cancels` before this ran, and `task` is
             // freed when `run` returns -- a registration left behind by an early refusal (a
             // non-object `arguments`, a malformed id) was a dangling pointer that end of input's
             // sweep, or a later `notifications/cancelled` for that id, wrote through.
             defer self.unregisterCancel(task);
-            const msg = task.msg;
-            const parsed = std.json.parseFromSliceLeaky(Value, arena, msg, .{}) catch
-                return self.rpcError(arena, resp, null, -32700, "Parse error");
+            const arena = task.arena.allocator();
+            const parsed = task.request orelse return self.rpcError(resp, null, -32700, "Parse error");
             const obj = switch (parsed) {
                 .object => |o| o,
-                else => return self.rpcError(arena, resp, null, -32600, "Invalid Request: expected one JSON object"),
+                else => return self.rpcError(resp, null, -32600, "Invalid Request: expected one JSON object"),
             };
             const id = obj.get("id");
             // A JSON-RPC id must be a string, a number, or null (review finding 21, 01M2JCA4H) --
@@ -1407,16 +1475,13 @@ pub fn Server(comptime Ctx: type) type {
             // `f64`, `1e400`, never becomes a float: std.json keeps it as a `number_string`, which
             // is echoed byte for byte.)
             if (id) |v| {
-                if (!validId(v)) return self.rpcError(arena, resp, null, -32600, "Invalid Request: id must be a string, a number, or null");
-                // Copied now, while nothing but the parse has allocated, for `run`'s OOM answer.
-                var w: Io.Writer = .fixed(&task.id_buf);
-                if (writeIdTo(&w, v)) |_| task.id_len = w.end else |_| task.id_len = 0;
+                if (!validId(v)) return self.rpcError(resp, null, -32600, "Invalid Request: id must be a string, a number, or null");
             }
             const method = switch (obj.get("method") orelse Value.null) {
                 .string => |s| s,
                 else => {
                     if (id == null) return; // malformed notification: never answered
-                    return self.rpcError(arena, resp, id, -32600, "Invalid Request: no method");
+                    return self.rpcError(resp, id, -32600, "Invalid Request: no method");
                 },
             };
 
@@ -1425,22 +1490,9 @@ pub fn Server(comptime Ctx: type) type {
                 else => null,
             } else null;
 
-            // A notification (no "id"), handled BEFORE the `id orelse return` below drops every
-            // other notification unanswered: arms BOTH `stop` and `drop` on the matching in-flight
-            // call's `Cancel`, if any is still registered (docs/server.md: "ends waiting, never a
-            // write. ... The response is dropped") -- an explicit client cancellation, unlike EOF,
-            // always suppresses the response, matching JSON-RPC's own "must not answer a cancelled
-            // request" rule.
-            if (std.mem.eql(u8, method, "notifications/cancelled")) {
-                if (params) |p| if (p.get("requestId")) |rid| {
-                    const key = (try idKey(arena, rid)) orelse return;
-                    self.cancels_guard.lockUncancelable(self.io);
-                    defer self.cancels_guard.unlock(self.io);
-                    if (self.cancels.get(key)) |c| c.requestStopAndDrop();
-                };
-                return;
-            }
-
+            // A notification (no "id") is never answered. `notifications/cancelled` was already
+            // applied by `serve` (`consumeCancelNotification`), so a request that reaches here with
+            // that method carries an id and is simply an unknown method.
             const req_id = id orelse return; // a notification (no "id"): never answered
 
             if (std.mem.eql(u8, method, "initialize")) {
@@ -1466,32 +1518,32 @@ pub fn Server(comptime Ctx: type) type {
                 try self.writeToolList(resp);
                 try resp.append(self.gpa, '}');
             } else if (std.mem.eql(u8, method, "tools/call")) {
-                const p = params orelse return self.rpcError(arena, resp, req_id, -32602, "tools/call needs params");
+                const p = params orelse return self.rpcError(resp, req_id, -32602, "tools/call needs params");
                 const name = switch (p.get("name") orelse Value.null) {
                     .string => |s| s,
-                    else => return self.rpcError(arena, resp, req_id, -32602, "tools/call needs a string name"),
+                    else => return self.rpcError(resp, req_id, -32602, "tools/call needs a string name"),
                 };
                 const found = self.findTool(name) orelse {
                     const m = try arena.print("Unknown tool: {s}", .{name});
-                    return self.rpcError(arena, resp, req_id, -32602, m);
+                    return self.rpcError(resp, req_id, -32602, m);
                 };
                 const args: Value = switch (p.get("arguments") orelse Value.null) {
                     .object => |o| .{ .object = o },
                     .null => .{ .object = std.json.ObjectMap{} },
-                    else => return self.rpcError(arena, resp, req_id, -32602, "tools/call arguments must be an object"),
+                    else => return self.rpcError(resp, req_id, -32602, "tools/call arguments must be an object"),
                 };
 
-                // Cancellation registration (docs/server.md: only a non-write call is interruptible;
-                // an `is_write` call's `Cancel` is created but never armed). Usually already done by
+                // Cancellation registration (docs/server.md: only a `cancelable` call is interruptible;
+                // a `runs_to_completion` call's `Cancel` is created but never armed). Usually already done by
                 // `preRegisterIfCancelable` before this task was even dispatched; `ensureCancelRegistered`
                 // is idempotent, so this is a no-op in that case and a lazy fallback otherwise.
                 // `task.cancel` is heap-owned (via `gpa.create(DispatchTask)`), so the pointer stays
                 // valid for exactly as long as it can be found in `self.cancels`; the `defer` at the
                 // top of this function removes it.
-                const cancelable = !found.annotations.is_write;
+                const cancelable = found.annotations.cancel == .cancelable;
                 if (cancelable) {
                     if (task.duplicate_id or !try self.ensureCancelRegistered(arena, task, req_id))
-                        return self.rpcError(arena, resp, req_id, -32600, "Invalid Request: this id is already in use by an in-flight call");
+                        return self.rpcError(resp, req_id, -32600, "Invalid Request: this id is already in use by an in-flight call");
                 }
 
                 // The root rule (docs/server.md "Paths"), for every tool and before any handler or
@@ -1505,14 +1557,15 @@ pub fn Server(comptime Ctx: type) type {
                 };
 
                 // The per-root mutation lock (docs/server.md: "Mutations of one root serialize").
-                // Only `is_write` calls take it, keyed on the `root` argument's real path -- read
-                // directly off the untyped JSON here so this loop-level mechanism has no dependency
-                // on any particular tool's typed `Args`.
+                // Only `lock = .root` calls take it, keyed on `root_key` of the `root` argument --
+                // read directly off the untyped JSON here so this loop-level mechanism has no
+                // dependency on any particular tool's typed `Args` (`def` guarantees a `.root` tool
+                // has a required string `root`; a call that omits it is refused by its own parse).
                 var root_lock: ?*RootLock = null;
-                if (found.annotations.is_write) {
+                if (found.annotations.lock == .root) {
                     if (args.object.get("root")) |rv| if (rv == .string) {
-                        const real = self.realRootOrRaw(arena, rv.string);
-                        root_lock = try self.acquireRootLock(real);
+                        const key = if (self.root_key) |f| try f(arena, self.io, rv.string) else rv.string;
+                        root_lock = try self.acquireRootLock(key);
                     };
                 }
                 if (root_lock) |rl| rl.mutex.lockUncancelable(self.io);
@@ -1529,7 +1582,7 @@ pub fn Server(comptime Ctx: type) type {
                 try resp.append(self.gpa, '}');
             } else {
                 const m = try arena.print("Method not found: {s}", .{method});
-                return self.rpcError(arena, resp, req_id, -32601, m);
+                return self.rpcError(resp, req_id, -32601, m);
             }
         }
 
@@ -1544,8 +1597,7 @@ pub fn Server(comptime Ctx: type) type {
             try resp.appendSlice(self.gpa, ",\"result\":");
         }
 
-        fn rpcError(self: *Self, arena: Allocator, resp: *std.ArrayList(u8), id: ?Value, code: i32, message: []const u8) Allocator.Error!void {
-            _ = arena;
+        fn rpcError(self: *Self, resp: *std.ArrayList(u8), id: ?Value, code: i32, message: []const u8) Allocator.Error!void {
             try resp.appendSlice(self.gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
             try writeId(resp, self.gpa, id orelse .null);
             try resp.print(self.gpa, ",\"error\":{{\"code\":{d},\"message\":", .{code});
@@ -2075,6 +2127,16 @@ const UnionArgs = struct {
     from: ?UnionFrom = null,
 };
 
+/// `v` as an integer, by the JSON Schema meaning of the word: a `.integer`, or the digits of a
+/// `.number_string` std.json kept because they overflow an i64.
+fn integerOf(v: Value) ?i128 {
+    return switch (v) {
+        .integer => |n| n,
+        .number_string => |digits| std.fmt.parseInt(i128, digits, 10) catch null,
+        else => null,
+    };
+}
+
 /// A JSON Schema validator for exactly the keywords `schemaFor` emits (`type`, `enum`, `minimum`,
 /// `maximum`, `properties`, `required`, `additionalProperties`, `items`, `oneOf`, `anyOf`) -- written
 /// against the JSON Schema meaning of each, never against `parseValue`, so the agreement tests below
@@ -2105,7 +2167,7 @@ fn schemaAccepts(schema: Value, v: Value) error{UnknownSchemaKeyword}!bool {
     }
     if (s.get("type")) |t| {
         const ty = t.string;
-        const ok = if (std.mem.eql(u8, ty, "object")) v == .object else if (std.mem.eql(u8, ty, "array")) v == .array else if (std.mem.eql(u8, ty, "string")) v == .string else if (std.mem.eql(u8, ty, "integer")) v == .integer else if (std.mem.eql(u8, ty, "number")) (v == .integer or v == .float) else if (std.mem.eql(u8, ty, "boolean")) v == .bool else if (std.mem.eql(u8, ty, "null")) v == .null else return error.UnknownSchemaKeyword;
+        const ok = if (std.mem.eql(u8, ty, "object")) v == .object else if (std.mem.eql(u8, ty, "array")) v == .array else if (std.mem.eql(u8, ty, "string")) v == .string else if (std.mem.eql(u8, ty, "integer")) integerOf(v) != null else if (std.mem.eql(u8, ty, "number")) (v == .integer or v == .float or v == .number_string) else if (std.mem.eql(u8, ty, "boolean")) v == .bool else if (std.mem.eql(u8, ty, "null")) v == .null else return error.UnknownSchemaKeyword;
         if (!ok) return false;
     }
     if (s.get("enum")) |e| {
@@ -2114,18 +2176,14 @@ fn schemaAccepts(schema: Value, v: Value) error{UnknownSchemaKeyword}!bool {
             if (std.mem.eql(u8, m.string, v.string)) break;
         } else return false;
     }
-    if (v == .integer) {
+    if (integerOf(v)) |n| {
         const bound = struct {
             fn of(b: Value) i128 {
-                return switch (b) {
-                    .integer => |n| n,
-                    .number_string => |ns| std.fmt.parseInt(i128, ns, 10) catch unreachable,
-                    else => unreachable,
-                };
+                return integerOf(b).?;
             }
         };
-        if (s.get("minimum")) |m| if (v.integer < bound.of(m)) return false;
-        if (s.get("maximum")) |m| if (v.integer > bound.of(m)) return false;
+        if (s.get("minimum")) |m| if (n < bound.of(m)) return false;
+        if (s.get("maximum")) |m| if (n > bound.of(m)) return false;
     }
     if (v == .object) {
         const props = if (s.get("properties")) |p| p.object else null;
@@ -2487,21 +2545,21 @@ test "DispatchTask.run: an OOM anywhere in handleOne answers the static preforma
     const gpa = testing.allocator;
     const io = testing.io;
     const tools = testTools();
-    // Fails EVERY allocation from the first, including handleOne's own internal "Parse error"
-    // fallback -- exactly the case a dynamically-built fallback response could not survive, which
+    // Fails EVERY allocation from the first, including the "Parse error" answer for a line that is
+    // not JSON -- exactly the case a dynamically-built fallback response could not survive, which
     // is why the real fix never routes through an allocator at all.
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
     defer srv.deinit();
 
     const task = try gpa.create(Server(void).DispatchTask);
-    task.* = .{ .server = &srv, .msg = try gpa.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\"}") };
+    task.* = .{ .server = &srv, .arena = .init(gpa) }; // `request` null: not JSON
 
     var writer: Io.Writer.Allocating = .init(gpa);
     defer writer.deinit();
     task.run(&writer.writer);
 
-    try testing.expectEqualStrings(oom_response_line, writer.written());
+    try testing.expectEqualStrings(oom_response_line ++ "\n", writer.written());
 }
 
 const SlowArgs = struct { marker: u8, ms: i64 };
@@ -2571,7 +2629,7 @@ test "mcp: two slow tools/call requests overlap, and their responses are never i
 const WaitArgs = struct { max_ms: i64, poll_ms: i64 = 10 };
 var wait_stopped_early: std.atomic.Value(bool) = .init(false);
 
-/// A wait-class ("read-only", default `is_write = false`) tool that polls `cancel` every
+/// A wait-class ("read-only", default `cancel = .cancelable`) tool that polls `cancel` every
 /// `poll_ms` -- the cooperative behaviour docs/server.md expects of a real `wait` tool.
 fn waitHandler(ctx: void, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: *const Cancel) Outcome {
     _ = ctx;
@@ -2598,7 +2656,7 @@ var write_inflight: std.atomic.Value(u32) = .init(0);
 var write_peak: std.atomic.Value(u32) = .init(0);
 var write_completed: std.atomic.Value(u32) = .init(0);
 
-/// A write-class (`is_write = true`) tool that never looks at `cancel` at all -- exactly what a
+/// A write-class (`runs_to_completion`, root-locked) tool that never looks at `cancel` at all -- exactly what a
 /// real `edt_*`/`git_*` write does (docs/server.md: "runs to completion or refusal").
 fn writeHandler(ctx: void, gpa: Allocator, io: Io, arena: Allocator, args: WriteArgs, cancel: *const Cancel) Outcome {
     _ = ctx;
@@ -2615,13 +2673,13 @@ fn writeHandler(ctx: void, gpa: Allocator, io: Io, arena: Allocator, args: Write
 }
 
 fn writeTools() [1]Tool(void) {
-    return .{def(void, WriteArgs, "write", "test write-class tool", .{ .is_write = true }, writeHandler)};
+    return .{def(void, WriteArgs, "write", "test write-class tool", .{ .cancel = .runs_to_completion, .lock = .root }, writeHandler)};
 }
 
 fn waitAndWriteTools() [2]Tool(void) {
     return .{
         def(void, WaitArgs, "wait", "test wait-class tool; polls Cancel", .{}, waitHandler),
-        def(void, WriteArgs, "write", "test write-class tool", .{ .is_write = true }, writeHandler),
+        def(void, WriteArgs, "write", "test write-class tool", .{ .cancel = .runs_to_completion, .lock = .root }, writeHandler),
     };
 }
 
@@ -2955,11 +3013,12 @@ test "DispatchTask.run: an OOM after the id was parsed answers -32603 carrying t
         var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
         defer srv.deinit();
         const task = try gpa.create(Server(void).DispatchTask);
-        task.* = .{ .server = &srv, .msg = try gpa.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":\"req-77\",\"method\":\"ping\"}") };
+        task.* = .{ .server = &srv, .arena = .init(gpa) };
+        try task.parse("{\"jsonrpc\":\"2.0\",\"id\":\"req-77\",\"method\":\"ping\"}");
         var writer: Io.Writer.Allocating = .init(gpa);
         defer writer.deinit();
-        // `run` frees `task` and `task.msg` through the server's (failing) allocator, which never
-        // fails a free -- the same pair `gpa.create`/`gpa.dupe` made them with underneath.
+        // `run` frees `task` through the server's (failing) allocator, which never fails a free --
+        // the same block `gpa.create` made underneath.
         task.run(&writer.writer);
         const line = std.mem.trim(u8, writer.written(), "\n");
         const parsed = try std.json.parseFromSlice(Value, gpa, line, .{}); // always one valid line
@@ -3010,6 +3069,188 @@ test "serve: at the in-flight cap a request is answered -32000 at once, and canc
         } else try testing.expectEqual(@as(i64, 91), id);
     }
     try testing.expect(saw_busy);
+}
+
+const NoRootArgs = struct { ms: i64 };
+
+/// What `server_install` is shaped like: no `root`, and an effect that has happened by the time a
+/// cancel could land, so it must not be cancelable.
+fn noRootHandler(_: void, _: Allocator, io: Io, _: Allocator, args: NoRootArgs, _: *const Cancel) Outcome {
+    Io.sleep(io, .fromMilliseconds(args.ms), .awake) catch {};
+    _ = write_completed.fetchAdd(1, .monotonic);
+    return Outcome.ok("done");
+}
+
+test "mcp: a runs_to_completion call with no lock (the shape of server_install) still answers when cancelled mid-flight" {
+    resetWriteCounters();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = [_]Tool(void){def(void, NoRootArgs, "install", "no root, not cancelable", .{ .destructive = true, .cancel = .runs_to_completion }, noRootHandler)};
+    const req =
+        "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"install\",\"arguments\":{\"ms\":60}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":41}}\n";
+    const out = try runOnce(gpa, io, &tools, req);
+    defer gpa.free(out);
+    try testing.expectEqual(@as(u32, 1), write_completed.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), countLines(out));
+    try testing.expect(std.mem.find(u8, out, "\"id\":41") != null);
+
+    // The same tool left cancelable loses its response: the annotation is what keeps it.
+    resetWriteCounters();
+    const droppable = [_]Tool(void){def(void, NoRootArgs, "install", "no root, cancelable", .{}, noRootHandler)};
+    const dropped = try runOnce(gpa, io, &droppable, req);
+    defer gpa.free(dropped);
+    try testing.expectEqual(@as(usize, 0), countLines(dropped));
+}
+
+test "mcp: a request that carries an id and the method notifications/cancelled is answered once, -32601, and cancels nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = waitTools();
+    const req =
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":6}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"wait\",\"arguments\":{\"max_ms\":60,\"poll_ms\":5}}}\n";
+    const out = try runOnce(gpa, io, &tools, req);
+    defer gpa.free(out);
+    try testing.expectEqual(@as(usize, 2), countLines(out));
+    var lines = std.mem.tokenizeScalar(u8, out, '\n');
+    var saw_refusal = false;
+    var saw_call = false;
+    while (lines.next()) |line| {
+        const parsed = try std.json.parseFromSlice(Value, gpa, line, .{});
+        defer parsed.deinit();
+        const id = parsed.value.object.get("id").?.integer;
+        if (id == 5) {
+            try testing.expectEqual(@as(i64, -32601), parsed.value.object.get("error").?.object.get("code").?.integer);
+            saw_refusal = true;
+        } else {
+            try testing.expect(parsed.value.object.get("result") != null); // not cancelled, so answered
+            saw_call = true;
+        }
+    }
+    try testing.expect(saw_refusal and saw_call);
+}
+
+test "mcp: a request id alone on a notifications/cancelled line (nothing to cancel) is answered exactly once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = testTools();
+    const out = try runOnce(gpa, io, &tools, "{\"id\":5,\"method\":\"notifications/cancelled\"}\n");
+    defer gpa.free(out);
+    try testing.expectEqual(@as(usize, 1), countLines(out));
+    try testing.expect(std.mem.find(u8, out, "-32601") != null);
+}
+
+test "serve: an allocation failure while taking a line is propagated, never answered as a -32700 parse error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = testTools();
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 24) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
+        defer srv.deinit();
+        var reader: Io.Reader = .fixed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        var writer: Io.Writer.Allocating = .init(gpa);
+        defer writer.deinit();
+        srv.serve(&reader, &writer.writer) catch |e| switch (e) {
+            error.OutOfMemory => saw_oom = true, // the task or its parse
+            error.WriteFailed => {}, // the line buffer itself
+            else => return e,
+        };
+        // A notification is never answered, by any means: not -32700, not the OOM line with a null id.
+        try testing.expectEqual(@as(usize, 0), writer.written().len);
+    }
+    try testing.expect(saw_oom);
+}
+
+test "DispatchTask.run: a notification is never answered, even when the allocator fails from the first call" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = testTools();
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
+    defer srv.deinit();
+    const task = try gpa.create(Server(void).DispatchTask);
+    task.* = .{ .server = &srv, .arena = .init(gpa) };
+    try task.parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    try testing.expect(task.is_notification);
+    var writer: Io.Writer.Allocating = .init(gpa);
+    defer writer.deinit();
+    task.run(&writer.writer);
+    try testing.expectEqual(@as(usize, 0), writer.written().len);
+}
+
+fn trimSlashKey(arena: Allocator, io: Io, raw_root: []const u8) Allocator.Error![]const u8 {
+    _ = io;
+    return arena.dupe(u8, std.mem.trimEnd(u8, raw_root, "/"));
+}
+
+test "serve: root_key makes two spellings of one root share a lock; without it they get two" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = writeTools();
+    const req =
+        "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"root\":\"/r\",\"ms\":60}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"root\":\"/r/\",\"ms\":10}}}\n";
+    for ([_]?*const fn (Allocator, Io, []const u8) Allocator.Error![]const u8{ trimSlashKey, null }, [_]u32{ 1, 2 }) |key_fn, want_peak| {
+        resetWriteCounters();
+        var srv = Server(void).init(gpa, io, {}, &tools, "s", "0");
+        defer srv.deinit();
+        srv.root_key = key_fn;
+        const out = try runChecked(gpa, &srv, req);
+        defer gpa.free(out);
+        try testing.expectEqual(@as(usize, 2), countLines(out));
+        try testing.expectEqual(want_peak, write_peak.load(.monotonic));
+    }
+}
+
+test "describeValue: a string or number echoed in a refusal is capped, never the whole received value" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = try arena.alloc(u8, 100_000);
+    @memset(long, 'x');
+    const s = try describeValue(arena, .{ .string = long });
+    try testing.expect(s.len < 100);
+    try testing.expect(std.mem.endsWith(u8, s, "...\""));
+    const n = try describeValue(arena, .{ .number_string = long });
+    try testing.expect(n.len < 100);
+    // A cut never lands inside a multi-byte character.
+    const wide = try arena.alloc(u8, 1000);
+    for (0..500) |i| @memcpy(wide[i * 2 ..][0..2], "\u{e9}");
+    try testing.expect(std.unicode.utf8ValidateSlice(try describeValue(arena, .{ .string = wide })));
+    try testing.expectEqualStrings("\"short\"", try describeValue(arena, .{ .string = "short" }));
+}
+
+const BigIntArgs = struct { offset: u64, count: usize = 0, signed: i64 = 0 };
+
+test "parseArgsStrict: a u64 above 2^63-1 (std.json's number_string) parses, and one above 2^64-1 is refused as out of range" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ok = try parseJsonStrict(BigIntArgs, arena, "{\"offset\":9223372036854775808}");
+    try testing.expectEqual(@as(u64, 9223372036854775808), ok.ok.offset);
+    const top = try parseJsonStrict(BigIntArgs, arena, "{\"offset\":18446744073709551615}");
+    try testing.expectEqual(std.math.maxInt(u64), top.ok.offset);
+    try expectStrictErr(BigIntArgs, "{\"offset\":18446744073709551616}", "offset: out of range for u64: got 18446744073709551616");
+    try expectStrictErr(BigIntArgs, "{\"offset\":1,\"signed\":9223372036854775808}", "signed: out of range for i64: got 9223372036854775808");
+    try expectStrictErr(BigIntArgs, "{\"offset\":1e400}", "offset: expected an integer, got 1e400");
+}
+
+test "schemaFor/parseArgsStrict agree on the top half of u64: 2^63 is advertised and accepted, 2^64 is neither" {
+    try expectAgreement(BigIntArgs, &.{
+        \\{"offset":9223372036854775808}
+        ,
+        \\{"offset":18446744073709551615,"count":9223372036854775808}
+    }, &.{
+        \\{"offset":18446744073709551616}
+        ,
+        \\{"offset":-1}
+        ,
+        \\{"offset":1,"signed":9223372036854775808}
+    });
 }
 
 // ── PreToolUse hook input parsing and decision output ──────────────────────────────────────────────

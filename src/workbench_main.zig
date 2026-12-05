@@ -21,9 +21,8 @@ const mcp = @import("mcp");
 const registry = @import("registry.zig");
 const scope = @import("scope.zig");
 const selftest = @import("selftest.zig");
-const scratch_tools = @import("scratch_tools.zig");
 const server_tools = @import("server_tools.zig");
-const exe_tools = @import("exe_tools");
+const Ctx = @import("ctx").Ctx;
 const platform = @import("platform");
 const build_options = @import("build_options");
 
@@ -68,14 +67,15 @@ fn defaultInstallPrefix(gpa: std.mem.Allocator, home: []const u8) ![]const u8 {
     return Io.Dir.path.join(gpa, &.{ home, ".local", "share", "workbench" });
 }
 
-/// Resolve the home directory once (`platform.homeDir`) and hand it to every module that locates a
-/// per-user file under it. Null leaves each of them refusing by name, never guessing a cwd-relative
-/// path.
-fn setHome(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !void {
+/// Resolve the home directory once (`platform.homeDir`) into the `Ctx` every tool handler receives.
+/// A null home leaves each tool that locates a per-user file under it refusing by name, never
+/// guessing a cwd-relative path.
+fn resolveCtx(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !Ctx {
     const home = platform.homeDir(env);
-    scratch_tools.home_dir = home;
-    exe_tools.home_dir = home;
-    server_tools.install_prefix = if (home) |h| try defaultInstallPrefix(gpa, h) else null;
+    return .{
+        .home = home,
+        .install_prefix = if (home) |h| try defaultInstallPrefix(gpa, h) else null,
+    };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -110,14 +110,15 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
-    try setHome(arena, init.environ_map);
+    const ctx = try resolveCtx(arena, init.environ_map);
 
     const mode = argv[1];
 
     if (std.mem.eql(u8, mode, "serve")) {
-        var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, server_name, server_version);
+        var srv = mcp.Server(Ctx).init(gpa, io, ctx, registry.tool_table, server_name, server_version);
         defer srv.deinit();
         srv.root_hint = server_tools.cwdWorkTreeTop;
+        srv.root_key = server_tools.rootLockKey;
         var in_buf: [65536]u8 = undefined;
         var in_r = Io.File.stdin().readerStreaming(io, &in_buf);
         try srv.serve(&in_r.interface, out);
@@ -151,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
             try err_out.flush();
             std.process.exit(2);
         }
-        const outcome = switch (try server_tools.installFromSource(arena, io, argv[2])) {
+        const outcome = switch (try server_tools.installFromSource(arena, io, ctx, argv[2])) {
             .bad_source => {
                 try err_out.print("install FAILED: {s}\n", .{server_tools.bad_source_detail});
                 try err_out.flush();
@@ -213,7 +214,7 @@ test "serve: initialize's serverInfo.version is build.zig.zon's .version, in-pro
     });
     _ = try std.SemanticVersion.parse(manifest.version);
 
-    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, server_name, server_version);
+    var srv = mcp.Server(Ctx).init(gpa, io, .{}, registry.tool_table, server_name, server_version);
     defer srv.deinit();
     var reader: Io.Reader = .fixed(initialize_request);
     var writer: Io.Writer.Allocating = .init(gpa);
@@ -256,7 +257,7 @@ test "serve: tools/list includes every registered family, and an edt tool call a
     const root = buf[0..n];
     try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "alpha beta" });
 
-    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "test");
+    var srv = mcp.Server(Ctx).init(gpa, io, .{}, registry.tool_table, "workbench", "test");
     defer srv.deinit();
 
     const apply_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}\n" ++
@@ -330,7 +331,7 @@ test "scope-check: a subagent's denied call names workbench in the deny line; an
 test "serve: a relative root reaching the real registry (edt_replace \"main\", git_add \"\", server_info \"src\") is refused as isError and the server keeps serving (review A2)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "test");
+    var srv = mcp.Server(Ctx).init(gpa, io, .{}, registry.tool_table, "workbench", "test");
     defer srv.deinit();
     srv.root_hint = server_tools.cwdWorkTreeTop;
     const req =
@@ -366,23 +367,18 @@ test "serve: a relative root reaching the real registry (edt_replace \"main\", g
 
 const abs_home = if (builtin.os.tag == .windows) "C:\\Users\\u" else "/home/u";
 
-test "setHome: an absolute home feeds every consumer and the install prefix is <home>/.local/share/workbench" {
+test "resolveCtx: an absolute home is the Ctx's home and the install prefix is <home>/.local/share/workbench" {
     const gpa = testing.allocator;
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
     try env.put(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME", abs_home);
-    const saved = .{ scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix };
-    defer {
-        scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix = saved;
-    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    try setHome(arena_state.allocator(), &env);
-    try testing.expectEqualStrings(abs_home, scratch_tools.home_dir.?);
-    try testing.expectEqualStrings(abs_home, exe_tools.home_dir.?);
+    const ctx = try resolveCtx(arena_state.allocator(), &env);
+    try testing.expectEqualStrings(abs_home, ctx.home.?);
     const want = try Io.Dir.path.join(gpa, &.{ abs_home, ".local", "share", "workbench" });
     defer gpa.free(want);
-    try testing.expectEqualStrings(want, server_tools.install_prefix.?);
+    try testing.expectEqualStrings(want, ctx.install_prefix.?);
     // The installed file is named the way the OS finds a program.
     try testing.expect(std.mem.endsWith(u8, server_tools.binary_name, if (builtin.os.tag == .windows) ".exe" else "workbench"));
 }
@@ -396,16 +392,12 @@ test "no home in the environment: exe_run, fs_* and server_install refuse naming
     // A relative value is no home either.
     try env.put("HOME", "rel");
     if (builtin.os.tag == .windows) try env.put("USERPROFILE", "");
-    const saved = .{ scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix };
-    defer {
-        scratch_tools.home_dir, exe_tools.home_dir, server_tools.install_prefix = saved;
-    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    try setHome(arena_state.allocator(), &env);
-    try testing.expect(scratch_tools.home_dir == null and exe_tools.home_dir == null and server_tools.install_prefix == null);
+    const ctx = try resolveCtx(arena_state.allocator(), &env);
+    try testing.expect(ctx.home == null and ctx.install_prefix == null);
 
-    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "test");
+    var srv = mcp.Server(Ctx).init(gpa, io, ctx, registry.tool_table, "workbench", "test");
     defer srv.deinit();
     const exe_path = if (builtin.os.tag == .windows) "C:\\x\\a.exe" else "/x/a.exe";
     const dir_path = if (builtin.os.tag == .windows) "C:\\x\\d" else "/x/d";
@@ -431,7 +423,8 @@ test "no home in the environment: exe_run, fs_* and server_install refuse naming
         const result = parsed.value.object.get("result").?.object;
         const text = result.get("content").?.array.items[0].object.get("text").?.string;
         n += 1;
-        if (n < 4) {
+        // Calls run concurrently, so lines arrive in any order: the id says which call this answers.
+        if (parsed.value.object.get("id").?.integer < 4) {
             try testing.expect(result.get("isError").?.bool);
             try testing.expect(std.mem.find(u8, text, "no absolute home directory") != null);
             try testing.expect(std.mem.find(u8, text, "HOME") != null);

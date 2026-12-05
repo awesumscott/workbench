@@ -78,6 +78,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const platform = @import("platform");
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const edt = @import("edt");
 const rx = edt.rx;
@@ -725,8 +726,8 @@ fn waitHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs
     };
 }
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, WaitArgs, "wait", "Blocks until a typed condition (process_exits, file_exists, file_line, or any_of them) holds or timeout_s passes. A timeout is a result (timed_out: true), never an error.", .{ .read_only = true }, waitHandler),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, WaitArgs, "wait", "Blocks until a typed condition (process_exits, file_exists, file_line, or any_of them) holds or timeout_s passes. A timeout is a result (timed_out: true), never an error.", .{ .read_only = true }, waitHandler),
 };
 
 // ---- tests -------------------------------------------------------------------------------------

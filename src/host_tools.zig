@@ -13,7 +13,7 @@
 //! `system_status`'s `mounts` are refused outright when not absolute; there is nothing to resolve
 //! them against.
 //!
-//! `tool_table` below is registered by `registry.zig`: one `mcp.Tool(void)` per verb, built with
+//! `tool_table` below is registered by `registry.zig`: one `mcp.Tool(Ctx)` per verb, built with
 //! `mcp.def`. `void` context: every verb here needs no per-server state (no config, no roots --
 //! everything is either a filter or an absolute path).
 //!
@@ -28,6 +28,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const platform = @import("platform");
 
@@ -528,11 +529,11 @@ fn diskUsageHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Dis
 
 // ---- tool table ------------------------------------------------------------------------------
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, ProcessListArgs, "process_list", "Lists live processes with optional filters (exact name, argv substring, ppid, descendants_of, uid).", .{ .read_only = true }, processListHandler),
-    mcp.def(void, ProcessKillArgs, "process_kill", "Signals a process by pid (with optional start_time check) or by exact executable name (with a required, asserted count). Refuses pid 1, the server itself and its ancestors, another uid's process, a start_time mismatch, and a name/count mismatch.", .{ .destructive = true }, processKillHandler),
-    mcp.def(void, SystemStatusArgs, "system_status", "Load average, uptime, memory/swap, and per-mount disk size/used/available for the given absolute mount paths.", .{ .read_only = true }, systemStatusHandler),
-    mcp.def(void, DiskUsageArgs, "disk_usage", "Recursive directory byte totals down to `depth` levels (like `du -d depth`), sorted descending.", .{ .read_only = true }, diskUsageHandler),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, ProcessListArgs, "process_list", "Lists live processes with optional filters (exact name, argv substring, ppid, descendants_of, uid).", .{ .read_only = true }, processListHandler),
+    mcp.def(Ctx, ProcessKillArgs, "process_kill", "Signals a process by pid (with optional start_time check) or by exact executable name (with a required, asserted count). Refuses pid 1, the server itself and its ancestors, another uid's process, a start_time mismatch, and a name/count mismatch.", .{ .destructive = true }, processKillHandler),
+    mcp.def(Ctx, SystemStatusArgs, "system_status", "Load average, uptime, memory/swap, and per-mount disk size/used/available for the given absolute mount paths.", .{ .read_only = true }, systemStatusHandler),
+    mcp.def(Ctx, DiskUsageArgs, "disk_usage", "Recursive directory byte totals down to `depth` levels (like `du -d depth`), sorted descending.", .{ .read_only = true }, diskUsageHandler),
 };
 
 // ---- tests -------------------------------------------------------------------------------------
