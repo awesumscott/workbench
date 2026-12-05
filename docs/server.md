@@ -522,7 +522,7 @@ substituted for it, and only when that program is `ssh`. Every git invocation is
 that outlives its bound has its whole process group killed, so a hook git started ends with it. The group is killed before the output
 is taken, and the pipe reads still pending are drained first: on Windows the kernel owns a read's buffer until it completes, and
 freeing it earlier made the bytes the dying git or hook wrote next a write after free. Output is read from porcelain and `-z` formats
-only.
+only. A failure that is not a refusal answers `git_<tool> failed: <error name>`; a `git_add`/`git_unstage` whose final `git status` fails is a refusal, never an empty staged list.
 
 **A rev is never an option.** Every rev, range, `from`/`to`, `a`/`b` and remote is refused when empty or
 starting with `-`, and every argv also puts `--end-of-options` before them: `from="--output=<file>"`
@@ -534,13 +534,13 @@ Reads:
 | Tool | Inputs | Result |
 |---|---|---|
 | `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path], lossy}`; `lossy` covers every path and branch name |
-| `git_log` | `root`, `rev` or `range`, `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]` |
+| `git_log` | `root`, `rev` or `range` (both is refused), `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]`; read with `-z` and NUL field separators, so no commit body can forge a field or an entry |
 | `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated, lossy}`; paths are verbatim (never git's C-quoting) and a rename is its `path` and `orig_path`; `lossy` covers the patch and every path |
-| `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | `{sha, author, author_date, subject, stat, patch, file, encoding, truncated, lossy}`: the stat, patch or file per `mode`; `file` is always a string and `encoding` (`utf8 \| base64`, null outside `mode: file`) says how it carries the bytes; `lossy` covers author, subject, stat and patch, never `file` |
+| `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | `{sha, author, author_date, subject, stat, patch, file, encoding, truncated, lossy}`: the stat (`[{path, orig_path, added, removed, binary}]`, as `git_diff`'s `files`, from `--numstat -z`), patch or file per `mode`; `file` is always a string and `encoding` (`utf8 \| base64`, null outside `mode: file`) says how it carries the bytes; `lossy` covers author, subject, stat and patch, never `file` |
 | `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call; an entry spelled as an option refuses the call |
 | `git_branch_list` | `root`, `remote` | `[{name, sha, upstream, ahead, behind, lossy}]` (git's ref-name rules admit non-UTF-8 bytes) |
 | `git_worktree_list` | `root` | `[{path, head, branch, locked, prunable, lossy}]` |
-| `git_merge_base` | `root`, `a`, `b` | `{merge_base, a_is_ancestor_of_b, b_is_ancestor_of_a}` |
+| `git_merge_base` | `root`, `a`, `b` | `{merge_base, a_is_ancestor_of_b, b_is_ancestor_of_a}`; only git's exit 1 means "none" / "not an ancestor" (unrelated histories give `null` and false), and a rev that does not resolve refuses with git's stderr |
 
 `max_bytes` bounds the RAW bytes git printed, and the cut happens before any encoding, so one `max_bytes`
 bounds the same repository content in every encoding. A patch past it is cut at the last whole UTF-8
@@ -574,8 +574,8 @@ Writes:
   process's `git add` during the hook would ride along. Hooks inherit the private index, so a hook that
   stages lands in the commit; after every commit the verb compares the commit's parent with the HEAD it
   asserted against and its change set with `paths`, and reports a mismatch with the landed sha, since the
-  commit cannot be taken back.
-- **The message goes over stdin** (`git commit -F -`), with `--cleanup=whitespace` so a Markdown `#` line
+  commit cannot be taken back. A failure of any read after `git commit` ran is likewise a refusal carrying HEAD before and after, with the private index published, so the real index never disagrees with a landed commit.
+- **The message goes in a private file** beside the private index (`git commit -F <file>`; never stdin, which git does not read until after the pre-commit hook, so a message and a hook's output past a pipe buffer would block all three processes with no deadline running), with `--cleanup=whitespace` so a Markdown `#` line
   survives. There is no `-m`, no `--no-verify`, no `--amend`; hooks run. `refuse_trailers` keys match as
   git matches trailer keys: case-insensitively, with whitespace allowed before the colon.
 - **`git_commit` is bounded at 900 s**, not the 60 s of other git invocations, because hooks may
