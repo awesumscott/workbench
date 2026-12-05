@@ -422,6 +422,36 @@ Rules for every member:
 
   </details>
 
+- [ ] `01M945SJD` (seq 12) Derive, don't declare: one home per limit, messages formatted from it, server.md parity test for every tool #review #derive #docs #tests
+
+  <details><summary>Files: src/bin_inspect_tools.zig, src/exe_tools.zig, src/wait_tools.zig,…</summary>
+
+  Files: src/bin_inspect_tools.zig, src/exe_tools.zig, src/wait_tools.zig, src/host_tools.zig, src/proc.zig, src/edt_tools.zig (the existing doc-parity test), src/registry.zig, src/workbench_main.zig, build.zig (the server_md module import, if a new test root needs it), docs/server.md.
+
+  1. One home per limit.
+     - The 900 s cap is declared separately at bin_inspect_tools.zig:62, exe_tools.zig:83 and wait_tools.zig:105 (all `max_timeout_s`), and host_tools.zig:190 `max_grace_s`. cancel_check_ms = 100 is in both proc.zig:569 and wait_tools.zig:115.
+     - Make one pub const per concept in one module (proc, or a small limits module if nothing fits; grep first, because a home may already exist).
+     - Keep separate consts only where the docs give the values separate meanings. If max_grace_s is the same cap by intent, alias it; if it is independent, document that in its doc comment.
+  2. Format every refusal and description from the constant, never a literal.
+     - Known sites: host_tools.zig:249, 508 ("256 directory levels"), 509; bin_inspect_tools.zig:175, 352; exe_tools.zig:222, 390 (also its "default 1 MiB"); wait_tools.zig:535, 551 ("16", "900s").
+     - Re-grep for others: `grep -nE '"[^"]*\b(900|256|16|1 MiB|16 MiB)\b' src/*.zig`.
+     - Descriptions are comptime strings; use std.fmt.comptimePrint.
+     - Tests that assert refusal text should format from the constant too, so a cap change cannot leave a test asserting the old number.
+  3. Extend doc parity beyond edt. edt_tools.zig:594-773 embeds docs/server.md and checks the edt verbs. Add a test, best placed in workbench_main's test block or registry, that checks for every entry in registry.tool_table:
+     - the tool name appears in docs/server.md;
+     - the documented limits (timeout cap, byte caps, any-of member count, depth caps) match the constants;
+     - the documented annotations (read-only, uncancelable or writes, root lock) match the tool's Annotations, after the is_write split from 01M945J2C.
+     Pick a machine-checkable shape for the facts in server.md, such as a per-tool limits table or a fixed sentence form, and convert the doc to it in the same commit. Include a drift test like the existing one at edt_tools.zig:772-773: a mutated copy of server.md must fail parity.
+  4. While here, generate the wait tool's description from its condition union so http_ok (missing today, wait_tools.zig:729) and any future condition are listed automatically, or have the parity test catch the omission.
+
+  Verify:
+  - Change one constant temporarily (e.g. 900 to 901). Both the server.md parity test and nothing else fail, and every message follows the constant. Revert.
+  - `zig build test` and `zig build check` are green.
+
+  A docs/server.md hunk is required (the format change).
+
+  </details>
+
 
 ## Arc-less
 
