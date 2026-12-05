@@ -14,7 +14,7 @@
 //! them against.
 //!
 //! `tool_table` below is registered by `registry.zig`: one `mcp.Tool(Ctx)` per verb, built with
-//! `mcp.def`. `void` context: every verb here needs no per-server state (no config, no roots --
+//! `mcp.def`. Every verb here ignores the `Ctx`: it needs no per-server state (no config, no roots --
 //! everything is either a filter or an absolute path).
 //!
 //! **Testing shape.** Each verb's logic is a plain function returning a real Zig value (`![]T` for
@@ -164,7 +164,7 @@ pub fn processList(gpa: Allocator, io: Io, arena: Allocator, args: ProcessListAr
     return out.items;
 }
 
-fn processListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ProcessListArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn processListHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ProcessListArgs, _: *const mcp.Cancel) mcp.Outcome {
     const entries = processList(gpa, io, arena, args) catch return mcp.Outcome.err("failed to read the process table");
     return jsonOk(arena, entries);
 }
@@ -317,7 +317,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
     }
 }
 
-fn processKillHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+fn processKillHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs, cancel: *const mcp.Cancel) mcp.Outcome {
     const result = processKill(gpa, io, arena, args, cancel) catch return mcp.Outcome.err("failed to read or signal the process table");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
@@ -376,7 +376,7 @@ pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatus
     } };
 }
 
-fn systemStatusHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: SystemStatusArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn systemStatusHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: SystemStatusArgs, _: *const mcp.Cancel) mcp.Outcome {
     const result = systemStatus(gpa, io, arena, args) catch return mcp.Outcome.err("failed to read system status");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
@@ -519,7 +519,7 @@ pub fn diskUsage(gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, 
     return .{ .ok = out.items };
 }
 
-fn diskUsageHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+fn diskUsageHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, cancel: *const mcp.Cancel) mcp.Outcome {
     const result = diskUsage(gpa, io, arena, args, cancel) catch return mcp.Outcome.err("failed to compute disk usage");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
@@ -664,7 +664,7 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
     var utf8 = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", "sleep 5; :", "wbenc-marker-caf\xc3\xa9" } });
     defer _ = utf8.kill(io);
 
-    const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena, processListHandler({}, gpa, io, arena, .{ .argv_contains = "wbenc-marker-caf", .ppid = proc.selfPid() }, &cancel).text, .{});
+    const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena, processListHandler(.{}, gpa, io, arena, .{ .argv_contains = "wbenc-marker-caf", .ppid = proc.selfPid() }, &cancel).text, .{});
     var saw_latin = false;
     var saw_utf8 = false;
     for (listed.array.items) |e| {
@@ -693,7 +693,7 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
     const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root_path);
 
-    const usage = try std.json.parseFromSliceLeaky(std.json.Value, arena, diskUsageHandler({}, gpa, io, arena, .{ .path = root_path, .depth = 1 }, &cancel).text, .{});
+    const usage = try std.json.parseFromSliceLeaky(std.json.Value, arena, diskUsageHandler(.{}, gpa, io, arena, .{ .path = root_path, .depth = 1 }, &cancel).text, .{});
     var lossy_dirs: usize = 0;
     var clean_utf8_dir = false;
     for (usage.array.items) |e| {
@@ -719,7 +719,7 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
     defer _ = plain.kill(io);
     const Kill = struct {
         fn signalled(a: Allocator, g: Allocator, i: Io, c: *mcp.Cancel, pid: i32) !std.json.Value {
-            const out = processKillHandler({}, g, i, a, .{ .pid = pid, .signal = .kill }, c);
+            const out = processKillHandler(.{}, g, i, a, .{ .pid = pid, .signal = .kill }, c);
             try testing.expect(!out.is_error);
             const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.text, .{});
             return v.object.get("signalled").?.array.items[0];

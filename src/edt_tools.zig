@@ -197,7 +197,7 @@ pub const ApplyArgs = struct {
     dry_run: bool = false,
 };
 
-fn edtApplyHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ApplyArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtApplyHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ApplyArgs, _: *const mcp.Cancel) mcp.Outcome {
     // Every allocation below uses `arena` (freed with the call, per `mcp.zig`'s per-call arena),
     // never `gpa` (the server's own persistent allocator) -- `edt.apply`'s result is used only to
     // build this call's JSON text and would otherwise leak one allocation per call for the life of
@@ -272,9 +272,9 @@ fn runSimple(io: Io, arena: Allocator, root: []const u8, file: ?[]const u8, glob
     return jsonOk(arena, res);
 }
 
-fn simpleHandler(comptime op: edt.SimpleOp) fn (void, Allocator, Io, Allocator, SimpleArgs, *const mcp.Cancel) mcp.Outcome {
+fn simpleHandler(comptime op: edt.SimpleOp) fn (Ctx, Allocator, Io, Allocator, SimpleArgs, *const mcp.Cancel) mcp.Outcome {
     return struct {
-        fn call(_: void, gpa: Allocator, io: Io, arena: Allocator, args: SimpleArgs, _: *const mcp.Cancel) mcp.Outcome {
+        fn call(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: SimpleArgs, _: *const mcp.Cancel) mcp.Outcome {
             _ = gpa;
             return runSimple(io, arena, args.root, args.file, args.glob, args.find, null, args.to, args.count, args.dry_run, op);
         }
@@ -294,7 +294,7 @@ pub const ReplaceBetweenArgs = struct {
     dry_run: bool = false,
 };
 
-fn edtReplaceBetweenHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ReplaceBetweenArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtReplaceBetweenHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ReplaceBetweenArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     return runSimple(io, arena, args.root, args.file, args.glob, args.find, args.until, args.to, args.count, args.dry_run, .replace_between);
 }
@@ -310,7 +310,7 @@ pub const AppendArgs = struct {
     dry_run: bool = false,
 };
 
-fn edtAppendHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: AppendArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtAppendHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: AppendArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     return runSimple(io, arena, args.root, args.file, args.glob, null, null, args.to, null, args.dry_run, .append);
 }
@@ -327,7 +327,7 @@ pub const ConflictListArgs = struct {
 
 const CountMismatchJson = struct { found: usize, wanted: usize };
 
-fn edtConflictListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ConflictListArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtConflictListHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ConflictListArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     const root_real = resolveEdtRoot(io, arena, args.root) catch |e| return errFmt(arena, "root: {s}", .{@errorName(e)});
     const msg = checkRelPath(arena, io, root_real, args.file, "file", true) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
@@ -353,7 +353,7 @@ pub const ConflictResolveArgs = struct {
     dry_run: bool = false,
 };
 
-fn edtConflictResolveHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ConflictResolveArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtConflictResolveHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ConflictResolveArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     const root_real = resolveEdtRoot(io, arena, args.root) catch |e| return errFmt(arena, "root: {s}", .{@errorName(e)});
     const msg = checkRelPath(arena, io, root_real, args.file, "file", true) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
@@ -812,10 +812,10 @@ test "edt_tools: a final-component symlink leaving root is refused and its targe
 
     // Every file-taking write tool refuses the escaping link before `edt` ever opens it.
     const outs = [_]mcp.Outcome{
-        edtApplyHandler({}, gpa, io, arena, .{ .root = root, .edits = &.{.{ .file = "docs/x.md", .find = "ours", .replace = "PWNED", .count = 1 }} }, undefined),
+        edtApplyHandler(.{}, gpa, io, arena, .{ .root = root, .edits = &.{.{ .file = "docs/x.md", .find = "ours", .replace = "PWNED", .count = 1 }} }, undefined),
         runSimple(io, arena, root, "docs/x.md", null, "ours", null, "PWNED", 1, false, .replace),
         runSimple(io, arena, root, "docs/x.md", null, null, null, "PWNED", null, false, .append),
-        edtConflictResolveHandler({}, gpa, io, arena, .{ .root = root, .file = "docs/x.md", .hunk = 0, .keep = .head }, undefined),
+        edtConflictResolveHandler(.{}, gpa, io, arena, .{ .root = root, .file = "docs/x.md", .hunk = 0, .keep = .head }, undefined),
     };
     for (outs) |out| {
         try testing.expect(out.is_error);
@@ -875,7 +875,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "/etc/passwd", .find = "x", .replace = "y", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "/etc/passwd", .find = "x", .replace = "y", .count = 1 }} }, undefined);
         try testing.expect(out.is_error);
         try testing.expect(std.mem.find(u8, out.text, "absolute") != null);
     }
@@ -883,7 +883,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "../escape.txt", .find = "x", .replace = "y", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "../escape.txt", .find = "x", .replace = "y", .count = 1 }} }, undefined);
         try testing.expect(out.is_error);
         try testing.expect(std.mem.find(u8, out.text, "..") != null);
     }
@@ -891,7 +891,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "world", .replace = "there", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "world", .replace = "there", .count = 1 }} }, undefined);
         try testing.expect(!out.is_error);
         const content = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(4096));
         defer gpa.free(content);
@@ -901,7 +901,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "nonexistent", .replace = "y", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "nonexistent", .replace = "y", .count = 1 }} }, undefined);
         try testing.expect(out.is_error);
         const content = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(4096));
         defer gpa.free(content);
@@ -930,15 +930,15 @@ test "edt_tools: edt_conflict_list/resolve round-trip on a real conflicted file"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const list_out = edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined);
+    const list_out = edtConflictListHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined);
     try testing.expect(!list_out.is_error);
     try testing.expect(std.mem.find(u8, list_out.text, "\"hunks\"") != null);
 
     // Wrong count assertion is refused.
-    const mismatch = edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt", .count = 2 }, undefined);
+    const mismatch = edtConflictListHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt", .count = 2 }, undefined);
     try testing.expect(mismatch.is_error);
 
-    const resolve_out = edtConflictResolveHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt", .hunk = 0, .keep = .head }, undefined);
+    const resolve_out = edtConflictResolveHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt", .hunk = 0, .keep = .head }, undefined);
     try testing.expect(!resolve_out.is_error);
     const content = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
     defer gpa.free(content);
@@ -964,7 +964,7 @@ test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file nam
     // cut landing inside a euro sign.
     const long_side = &(@as([67]u8, @splat('x')) ++ "\xe2\x82\xac".* ++ @as([10]u8, @splat('y')));
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "<<<<<<< HEAD\ncaf\xe9\n=======\ntheirs\n>>>>>>> b\nmid\n<<<<<<< HEAD\n" ++ long_side ++ "\n=======\ncaf\xc3\xa9\n>>>>>>> b\n" });
-    const list = try std.json.parseFromSliceLeaky(std.json.Value, arena, edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined).text, .{});
+    const list = try std.json.parseFromSliceLeaky(std.json.Value, arena, edtConflictListHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined).text, .{});
     const hunks = list.object.get("hunks").?.array.items;
     // (A preview collapses each newline run to one space, so a one-line side ends in a space.)
     try testing.expectEqualStrings("caf\u{FFFD} ", hunks[0].object.get("head_preview").?.string);
@@ -1070,7 +1070,7 @@ test "edt_tools: a malformed .workbench.json refuses the call, naming the file a
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "hello", .replace = "hi", .count = 1 }} }, undefined);
+    const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "hello", .replace = "hi", .count = 1 }} }, undefined);
     try testing.expect(out.is_error);
     try testing.expect(std.mem.find(u8, out.text, ".workbench.json") != null);
     try testing.expect(std.mem.find(u8, out.text, "edt.exclude") != null);

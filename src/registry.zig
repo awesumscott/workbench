@@ -142,14 +142,22 @@ test "registry: a lock = .root tool's schema requires a string `root`, so the lo
     try testing.expect(locked != 0);
 }
 
-test "registry: every runs_to_completion tool is a mutation or an install -- and server_install is one, with no lock" {
+test "registry: server_install and git_push run to completion with no lock, and so does every root-locked tool" {
+    var seen: usize = 0;
     for (tool_table) |t| {
-        if (!std.mem.eql(u8, t.name, "server_install")) continue;
-        try testing.expectEqual(mcp.Annotations.Cancelability.runs_to_completion, t.annotations.cancel);
-        try testing.expectEqual(mcp.Annotations.Locking.none, t.annotations.lock);
-        return;
+        const is_named = std.mem.eql(u8, t.name, "server_install") or std.mem.eql(u8, t.name, "git_push");
+        if (is_named) {
+            seen += 1;
+            try testing.expectEqual(mcp.Annotations.Locking.none, t.annotations.lock);
+        }
+        if (is_named or t.annotations.lock == .root) {
+            if (t.annotations.cancel != .runs_to_completion) {
+                std.debug.print("tool '{s}' must run to completion: a cancel would drop the only report of its effect\n", .{t.name});
+                return error.CancelableMutation;
+            }
+        }
     }
-    return error.NoServerInstall;
+    try testing.expectEqual(@as(usize, 2), seen);
 }
 
 test "registry: exe_run is registered" {

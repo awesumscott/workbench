@@ -319,7 +319,7 @@ fn resultText(arena: Allocator, run: RunOutcome, max_bytes: usize) Allocator.Err
     });
 }
 
-fn binInspectHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: BinInspectArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+fn binInspectHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: BinInspectArgs, cancel: *const mcp.Cancel) mcp.Outcome {
     _ = cancel; // no cooperative cancellation channel yet; timeout_s still bounds the call
     switch (validate(arena, args) catch return mcp.Outcome.err("oom")) {
         .refused => |msg| return mcp.Outcome.err(msg),

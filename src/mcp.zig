@@ -406,8 +406,8 @@ pub fn Tool(comptime Ctx: type) type {
 /// `unionSchema`). Anything else is a compile error naming the offending type, since a schema this
 /// module cannot express for a type it also cannot parse would silently disagree with itself.
 ///
-/// The handler's first parameter is the server's `Ctx` when the tool needs server state, or `void`
-/// when it needs none (it is then called with `{}`). `annotations.lock == .root` is a compile error
+/// The handler's first parameter is the server's `Ctx`, whether or not the tool reads it.
+/// `annotations.lock == .root` is a compile error
 /// unless `Args` has a non-optional `root: []const u8` with no default: the loop locks on that
 /// argument before the handler runs, so a tool without one would silently take no lock.
 pub fn def(
@@ -418,10 +418,10 @@ pub fn def(
     comptime annotations: Annotations,
     comptime handler: anytype,
 ) Tool(Ctx) {
-    const HandlerCtx = @typeInfo(@TypeOf(handler)).@"fn".param_types[0].?;
     comptime {
-        if (HandlerCtx != Ctx and HandlerCtx != void)
-            @compileError("mcp.def: handler `" ++ name ++ "` takes " ++ @typeName(HandlerCtx) ++ " as its first parameter; expected " ++ @typeName(Ctx) ++ " or void");
+        const HandlerCtx = @typeInfo(@TypeOf(handler)).@"fn".param_types[0].?;
+        if (HandlerCtx != Ctx)
+            @compileError("mcp.def: handler `" ++ name ++ "` takes " ++ @typeName(HandlerCtx) ++ " as its first parameter; expected " ++ @typeName(Ctx));
         if (annotations.lock == .root) requireRootArg(Args, name);
     }
     const Wrap = struct {
@@ -433,7 +433,7 @@ pub fn def(
                     return true;
                 },
             };
-            const outcome = handler(if (HandlerCtx == void) {} else ctx, gpa, io, arena, parsed, cancel);
+            const outcome = handler(ctx, gpa, io, arena, parsed, cancel);
             try out.appendSlice(gpa, outcome.text);
             return outcome.is_error;
         }
@@ -1204,8 +1204,6 @@ pub fn Server(comptime Ctx: type) type {
                 defer resp.deinit(self.gpa);
 
                 self.handleOne(task, &resp) catch {
-                    // A notification is never answered, not even to say the server ran out of memory.
-                    if (task.is_notification) return;
                     // OOM (review finding 15, 01M2JCA4H): NOT dropped silently -- a client waiting
                     // on this id would otherwise wait forever, since a dropped response is
                     // indistinguishable from a slow one. PREFORMATTED into a stack buffer, deliberately
@@ -1375,7 +1373,11 @@ pub fn Server(comptime Ctx: type) type {
                 const at_eof = in.bufferedLen() == 0;
                 if (!at_eof) in.toss(1); // the delimiter
                 const msg = std.mem.trim(u8, line.written(), " \t\r");
-                if (msg.len != 0) self.route(try DispatchTask.create(self, msg), out);
+                if (msg.len != 0) {
+                    if (DispatchTask.create(self, msg)) |task| {
+                        self.route(task, out);
+                    } else |_| self.answerCreateFailure(out, msg);
+                }
                 if (at_eof) {
                     // `streamDelimiterEnding` leaves the buffer empty only at end of stream;
                     // confirm there is truly nothing more coming.
@@ -1407,6 +1409,16 @@ pub fn Server(comptime Ctx: type) type {
                 // inline rather than drop the request.
                 task.run(out);
             };
+        }
+
+        /// A line whose task could not be created or parsed for lack of memory (the only way
+        /// `DispatchTask.create` fails) costs that line, not the server: the static -32603 line,
+        /// id null since the line could not be read, and nothing at all when the line has no `"id"`
+        /// anywhere, which is a notification (or a line no id could be read from, which JSON-RPC
+        /// does not answer either). Never allocates.
+        fn answerCreateFailure(self: *Self, out: *Io.Writer, msg: []const u8) void {
+            if (std.mem.find(u8, msg, "\"id\"") == null) return;
+            self.writeLine(out, oom_response_line);
         }
 
         /// A synchronous, immediate JSON-RPC error response (`id: null`), for a malformed line the
@@ -3141,45 +3153,40 @@ test "mcp: a request id alone on a notifications/cancelled line (nothing to canc
     try testing.expect(std.mem.find(u8, out, "-32601") != null);
 }
 
-test "serve: an allocation failure while taking a line is propagated, never answered as a -32700 parse error" {
+test "serve: running out of memory on one line costs that line, not the server: -32603 id null for a request, nothing for a notification" {
     const gpa = testing.allocator;
     const io = testing.io;
     const tools = testTools();
-    var saw_oom = false;
-    var fail_index: usize = 0;
-    while (fail_index < 24) : (fail_index += 1) {
-        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
-        var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
-        defer srv.deinit();
-        var reader: Io.Reader = .fixed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
-        var writer: Io.Writer.Allocating = .init(gpa);
-        defer writer.deinit();
-        srv.serve(&reader, &writer.writer) catch |e| switch (e) {
-            error.OutOfMemory => saw_oom = true, // the task or its parse
-            error.WriteFailed => {}, // the line buffer itself
-            else => return e,
-        };
-        // A notification is never answered, by any means: not -32700, not the OOM line with a null id.
-        try testing.expectEqual(@as(usize, 0), writer.written().len);
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+    const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+    var saw_static_line = false;
+    for ([_][]const u8{ request, notification }) |input| {
+        var fail_index: usize = 0;
+        while (fail_index < 24) : (fail_index += 1) {
+            var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+            var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
+            defer srv.deinit();
+            var reader: Io.Reader = .fixed(input);
+            var writer: Io.Writer.Allocating = .init(gpa);
+            defer writer.deinit();
+            srv.serve(&reader, &writer.writer) catch |e| switch (e) {
+                error.WriteFailed => {}, // the line buffer itself, before any task exists
+                else => return e, // never OutOfMemory: the server survives it
+            };
+            const out = writer.written();
+            if (input.ptr == notification.ptr) {
+                try testing.expectEqual(@as(usize, 0), out.len);
+            } else if (std.mem.eql(u8, out, oom_response_line ++ "\n")) {
+                saw_static_line = true;
+            } else if (out.len != 0) {
+                // Whatever else was written is the real answer or the in-task OOM line carrying id 1.
+                const parsed = try std.json.parseFromSlice(Value, gpa, std.mem.trim(u8, out, "\n"), .{});
+                defer parsed.deinit();
+                try testing.expectEqual(@as(i64, 1), parsed.value.object.get("id").?.integer);
+            }
+        }
     }
-    try testing.expect(saw_oom);
-}
-
-test "DispatchTask.run: a notification is never answered, even when the allocator fails from the first call" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const tools = testTools();
-    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
-    defer srv.deinit();
-    const task = try gpa.create(Server(void).DispatchTask);
-    task.* = .{ .server = &srv, .arena = .init(gpa) };
-    try task.parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
-    try testing.expect(task.is_notification);
-    var writer: Io.Writer.Allocating = .init(gpa);
-    defer writer.deinit();
-    task.run(&writer.writer);
-    try testing.expectEqual(@as(usize, 0), writer.written().len);
+    try testing.expect(saw_static_line);
 }
 
 fn trimSlashKey(arena: Allocator, io: Io, raw_root: []const u8) Allocator.Error![]const u8 {
@@ -3187,13 +3194,27 @@ fn trimSlashKey(arena: Allocator, io: Io, raw_root: []const u8) Allocator.Error!
     return arena.dupe(u8, std.mem.trimEnd(u8, raw_root, "/"));
 }
 
+/// Holds its call open until a second one is inside too (or `args.ms` passes), so whether two calls
+/// overlap is decided by the lock alone, never by how long a sleep happens to be.
+fn barrierHandler(_: void, _: Allocator, io: Io, _: Allocator, args: WriteArgs, _: *const Cancel) Outcome {
+    const n = write_inflight.fetchAdd(1, .monotonic) + 1;
+    var peak = write_peak.load(.monotonic);
+    while (n > peak) peak = write_peak.cmpxchgWeak(peak, n, .monotonic, .monotonic) orelse n;
+    const start = nowTs(io);
+    while (write_inflight.load(.monotonic) < 2 and elapsedMs(io, start) < args.ms)
+        Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    _ = write_inflight.fetchSub(1, .monotonic);
+    return Outcome.ok("done");
+}
+
 test "serve: root_key makes two spellings of one root share a lock; without it they get two" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const tools = writeTools();
+    const tools = [_]Tool(void){def(void, WriteArgs, "write", "waits for a second call", .{ .cancel = .runs_to_completion, .lock = .root }, barrierHandler)};
+    // `ms` is the longest a call waits for the other: only the lock decides whether it comes.
     const req =
-        "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"root\":\"/r\",\"ms\":60}}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"root\":\"/r/\",\"ms\":10}}}\n";
+        "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"root\":\"/r\",\"ms\":200}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"write\",\"arguments\":{\"root\":\"/r/\",\"ms\":200}}}\n";
     for ([_]?*const fn (Allocator, Io, []const u8) Allocator.Error![]const u8{ trimSlashKey, null }, [_]u32{ 1, 2 }) |key_fn, want_peak| {
         resetWriteCounters();
         var srv = Server(void).init(gpa, io, {}, &tools, "s", "0");

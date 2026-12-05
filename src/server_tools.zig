@@ -48,11 +48,12 @@ pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
 
 /// `mcp.Server.root_key` for the workbench server: the lock key of a `lock = .root` call is its
 /// `root` resolved the way every tool confines against it (`roots.resolveRoot`), so `/r`, `/r/`,
-/// `/r/./` and a symlink to `/r` share one lock. A root that cannot be resolved keys as its raw text.
+/// `/r/./` and a symlink to `/r` share one lock. A root that cannot be resolved keys as its lexical
+/// form (`/r`, `/r/`, `/r/./` still agree).
 pub fn rootLockKey(arena: Allocator, io: Io, raw_root: []const u8) Allocator.Error![]const u8 {
     return roots.resolveRoot(io, arena, raw_root) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => raw_root,
+        else => Io.Dir.path.resolveAlloc(arena, &.{raw_root}),
     };
 }
 

@@ -188,7 +188,7 @@ in-flight calls are tracked in one group. What this server adds:
   from staging through the commit (below); two sessions' `edt` writes
   to one file race exactly as two `Edit` calls do.
 - **`notifications/cancelled` ends waiting, never a write.** A cancelled `wait` returns nothing and stops
-  watching; a cancelled `exe_run` or read terminates its child; a git write, an `edt` apply, an fs verb or
+  watching; a cancelled `exe_run` or read terminates its child; a git write or `git_push`, an `edt` apply, an fs verb or
   `server_install` runs to completion or refusal, because an interrupted write is the half-applied state
   those tools exist to prevent, and a cancel that landed after an install had happened would drop the only
   report of it. A tool declares this as `cancel = .runs_to_completion`, independent of whether it locks;
@@ -205,8 +205,9 @@ in-flight calls are tracked in one group. What this server adds:
   tool, before any handler or resolver runs. An id names at most one in-flight call: a cancelable call
   reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled. Each line is
   parsed once, into the call's own arena, and every later stage reads that value. A refusal that echoes a
-  received string or number cuts it at 64 bytes. An out-of-memory failure is never reported as a parse
-  error, and a notification is never answered, whatever fails.
+  received string or number cuts it at 64 bytes. Running out of memory on one line costs that line,
+  never the server: a line carrying an `"id"` is answered -32603 with a null id, and a line without one (a
+  notification) is not answered, and reading continues. It is never reported as a parse error.
 - **The tool table is the schema.** Each workbench tool declares an argument struct; `tools/list` derives
   its JSON Schema from that type at comptime (a field without a default is required), and a call parses
   into it with unknown fields refused, so validation and schema cannot disagree. The schema also states

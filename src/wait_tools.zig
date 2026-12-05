@@ -70,7 +70,7 @@
 //! to the loop (which re-evaluates at once), so a huge backlog never outlasts the deadline or a
 //! cancellation. A line longer than `max_line_bytes` is matched against its first `max_line_bytes`.
 //!
-//! `tool_table` is registered by `registry.zig`. `void` context: no per-server state needed.
+//! `tool_table` is registered by `registry.zig`. Every verb ignores the `Ctx`: no per-server state needed.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -718,7 +718,7 @@ fn observedHitCopy(gpa: Allocator, arena: Allocator, obs: Observed) !Observed {
     return obs;
 }
 
-fn waitHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+fn waitHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: *const mcp.Cancel) mcp.Outcome {
     const result = wait(gpa, io, arena, args, cancel) catch return mcp.Outcome.err("wait failed");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
@@ -852,7 +852,7 @@ test "01M2JST7B: wait's observed file_line is a lossy JSON string for a Latin-1 
 
     const Observe = struct {
         fn line(a: Allocator, g: Allocator, i: Io, c: *mcp.Cancel, path: []const u8, contains: []const u8) !std.json.Value {
-            const out = waitHandler({}, g, i, a, .{ .condition = .{ .file_line = .{ .path = path, .contains = contains, .from = .start } }, .timeout_s = 2.0 }, c);
+            const out = waitHandler(.{}, g, i, a, .{ .condition = .{ .file_line = .{ .path = path, .contains = contains, .from = .start } }, .timeout_s = 2.0 }, c);
             try testing.expect(!out.is_error);
             const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.text, .{});
             return v.object.get("observed").?.object.get("file_line").?;
