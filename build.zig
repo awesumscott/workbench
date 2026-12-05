@@ -2,10 +2,15 @@
 // Copyright (C) 2026 Scott Lowe
 const std = @import("std");
 
+// The workbench build: the `workbench` MCP server, the `edt` bulk-edit CLI, `doclint`, the shared
+// library modules between them, and the unit tests of all of it (`zig build test`; `check` also
+// compiles every test artifact for Windows).
+//
 // `edt` -- the strict bulk-edit tool (extracted from Enix's `tools/enixedit/`, 01M2GMJN0: the edits
 // the harness's own single-site `Edit` tool structurally cannot express -- multi-file, regex-driven,
 // programmatic, and per-hunk merge-conflict repair). Std-only, no project-specific imports, so it
 // cross-compiles cleanly and is meant to be consumed from any project, not just Enix.
+
 /// Which of the two graphs `addGraph` is building: the host (the target the person asked for, with
 /// every step, test and install) or the Windows cross-compile (`windows-check`: compile only).
 const Kind = enum { host, cross };
@@ -17,11 +22,11 @@ pub fn build(b: *std.Build) void {
     // `check` is the one row that says whether both supported platforms still build (docs/server.md
     // "Platforms"): the host graph's install step (the Linux build when run on Linux) and the same
     // source graph cross-compiled for x86_64-windows-gnu. `windows-check` alone is the Windows half;
-    // it fails the build the moment any module reachable from an executable stops compiling for
-    // Windows, which a raw `std.posix` call in a module outside `platform` does. A raw `std.os.linux`
+    // it fails the build the moment any module reachable from an executable or a test artifact stops
+    // compiling for Windows, which a raw `std.posix` call in a module outside `platform` does. A raw `std.os.linux`
     // syscall wrapper still compiles for Windows (inline asm), so this step does not see it: `doclint
     // linux-reach` scans for it, and `check` depends on that too (below, beside the doclint executable).
-    const windows_check = b.step("windows-check", "Cross-compile every executable for x86_64-windows-gnu (fails when the Windows build breaks)");
+    const windows_check = b.step("windows-check", "Cross-compile every executable and test artifact for x86_64-windows-gnu (fails when the Windows build breaks)");
     const check = b.step("check", "The host build and the x86_64-windows-gnu cross-build both pass");
     check.dependOn(b.getInstallStep());
     check.dependOn(windows_check);
@@ -70,13 +75,14 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     // `refAllDecls` forcer -- see edt.zig's own comment for why a plain @import is not enough to pull
     // in an imported file's `test` blocks) plus main.zig's own small CLI-parsing test, and every
     // other module's own inline tests below.
-    const test_step: *std.Build.Step = switch (kind) {
-        .host => b.step("test", "Run edt's unit tests"),
-        // Never run: the cross graph builds test artifacts only because the shared body names them.
-        .cross => &b.addWriteFiles().step,
+    const test_step: ?*std.Build.Step = switch (kind) {
+        .host => b.step("test", "Run every module's unit tests"),
+        // No `test` step: `addTestRun` hangs each test artifact on `cross_step` instead, so
+        // `windows-check` and `check` compile every Windows test branch without running it.
+        .cross => null,
     };
     const unit = b.addTest(.{ .root_module = edt });
-    test_step.dependOn(&b.addRunArtifact(unit).step);
+    _ = addTestRun(b, test_step, cross_step, unit);
 
     // `platform` -- the one platform layer (docs/server.md "Platforms"): every OS primitive beyond
     // `std.Io`, with a Linux and a Windows implementation behind one interface. `b.createModule`: an
@@ -96,8 +102,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .optimize = optimize,
     });
     const platform_test = b.addTest(.{ .root_module = platform });
-    const platform_run = b.addRunArtifact(platform_test);
-    test_step.dependOn(&platform_run.step);
+    _ = addTestRun(b, test_step, cross_step, platform_test);
 
     // `roots` also carries the explicit-root confinement primitives (docs/server.md "Paths"; moved
     // here from the scratch-fs lane's own scratch_paths.zig, 01M2JCA4H), whose glob-segment root
@@ -111,7 +116,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{.{ .name = "edt", .module = edt }},
     });
     const roots_test = b.addTest(.{ .root_module = roots });
-    test_step.dependOn(&b.addRunArtifact(roots_test).step);
+    _ = addTestRun(b, test_step, cross_step, roots_test);
 
     // `config` -- docs/server.md's "Config: one file per project, found from the call's root": THE
     // ONE parser for `.workbench.json` and `~/.config/workbench/config.json` (Enix 01M2G69M9).
@@ -136,7 +141,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         },
     });
     const config_test = b.addTest(.{ .root_module = config });
-    test_step.dependOn(&b.addRunArtifact(config_test).step);
+    _ = addTestRun(b, test_step, cross_step, config_test);
 
     // The `edt` executable. main.zig is a thin shell over edit.zig's verb logic, reached through the
     // `edt` module (`@import("edt")`), plus `config` for the CLI's own `.workbench.json` `edt.exclude`
@@ -176,7 +181,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         },
     });
     const main_test = b.addTest(.{ .root_module = main_test_mod });
-    test_step.dependOn(&b.addRunArtifact(main_test).step);
+    _ = addTestRun(b, test_step, cross_step, main_test);
 
     // `runs` -- the generic run substrate (docs/server.md, "Long runs"): a process shim that is its
     // own run's parent, an on-disk run record with flock-based liveness, and a cursor-replayable
@@ -218,7 +223,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{.{ .name = "build_options", .module = runs_test_opts.createModule() }},
     });
     const runs_test = b.addTest(.{ .root_module = runs_test_mod });
-    test_step.dependOn(&b.addRunArtifact(runs_test).step);
+    _ = addTestRun(b, test_step, cross_step, runs_test);
 
     // `mcp`, `roots`, `proc` -- the package Enix's `enixdev` server depends on by URL+hash
     // (01M2HJBXC, docs/server.md "The protocol loop, and the package it ships in"): the stdio
@@ -235,7 +240,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .optimize = optimize,
     });
     const mcp_test = b.addTest(.{ .root_module = mcp });
-    test_step.dependOn(&b.addRunArtifact(mcp_test).step);
+    _ = addTestRun(b, test_step, cross_step, mcp_test);
 
     const proc = addMod(b, kind, "proc", .{
         .root_source_file = b.path("src/proc.zig"),
@@ -244,7 +249,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{.{ .name = "platform", .module = platform }},
     });
     const proc_test = b.addTest(.{ .root_module = proc });
-    test_step.dependOn(&b.addRunArtifact(proc_test).step);
+    _ = addTestRun(b, test_step, cross_step, proc_test);
 
     // `runs` is built on `proc` (docs/server.md "Long runs"): the shim's pidfd wait, the recorded
     // start-time identity and `runs_cancel`'s checked process-group signal use `proc`'s primitives
@@ -265,7 +270,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{ .{ .name = "proc", .module = proc }, .{ .name = "platform", .module = platform } },
     });
     const install_test = b.addTest(.{ .root_module = install });
-    test_step.dependOn(&b.addRunArtifact(install_test).step);
+    _ = addTestRun(b, test_step, cross_step, install_test);
 
     // `scratch` -- the scratch fs tool family (docs/server.md, "Scratch fs"; Enix 01M2GTVYS):
     // fs_mkdir/fs_rm/fs_cp/fs_mv, confined to an allowlist of scratch roots that config (never a
@@ -289,7 +294,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         },
     });
     const scratch_test = b.addTest(.{ .root_module = scratch });
-    test_step.dependOn(&b.addRunArtifact(scratch_test).step);
+    _ = addTestRun(b, test_step, cross_step, scratch_test);
 
     // `host_tools` -- the "Process and host reads" tool family (docs/server.md; Enix 01M2G69M9):
     // process_list/process_kill/system_status/disk_usage, built on `proc` for process discovery,
@@ -312,7 +317,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         },
     });
     const host_tools_test = b.addTest(.{ .root_module = host_tools });
-    test_step.dependOn(&b.addRunArtifact(host_tools_test).step);
+    _ = addTestRun(b, test_step, cross_step, host_tools_test);
 
     const wait_tools = b.createModule(.{
         .root_source_file = b.path("src/wait_tools.zig"),
@@ -326,7 +331,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         },
     });
     const wait_tools_test = b.addTest(.{ .root_module = wait_tools });
-    test_step.dependOn(&b.addRunArtifact(wait_tools_test).step);
+    _ = addTestRun(b, test_step, cross_step, wait_tools_test);
 
     // `git_tools` -- the `git` tool family (docs/server.md, "Tool families -> git"; Enix
     // 01M2G69M9): every read and write in that section's tables, run as `git` by argv with cwd at a
@@ -334,8 +339,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     // two-way check (reused for root validation) and `config` for `git.push.remotes`/`retry` and
     // `git.commit.refuse_trailers`. NOT `b.addModule`, for the same reason `scratch` is not: git
     // tool implementations are workbench's own per docs/server.md's package table, not exported to a
-    // second server. Not wired into an MCP server yet -- 01M2G69M9 tracks registering it once the
-    // server binary exists.
+    // second server. Wired into the `workbench` server through `src/registry.zig`.
     const git_tools = b.createModule(.{
         .root_source_file = b.path("src/git_tools.zig"),
         .target = target,
@@ -349,14 +353,13 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         },
     });
     const git_tools_test = b.addTest(.{ .root_module = git_tools });
-    const git_tools_run = b.addRunArtifact(git_tools_test);
+    const git_tools_run = addTestRun(b, test_step, cross_step, git_tools_test);
     // Inputs of the test that runs a real git child and dumps its environment (git_tools.zig, A12b):
     // a variable the child must INHERIT and one `scrubbed_git_env` must REMOVE, both set on this
     // process so neither assertion can pass vacuously. `GIT_CEILING_DIRECTORIES` at a nonexistent
     // path bounds nothing any test's own git discovery walks through.
     git_tools_run.setEnvironmentVariable("WORKBENCH_GIT_ENV_PROBE", "inherited-by-git");
     git_tools_run.setEnvironmentVariable("GIT_CEILING_DIRECTORIES", "/nonexistent/workbench-scrub-probe");
-    test_step.dependOn(&git_tools_run.step);
 
     // `exe_tools` -- the `exe_run` tool (docs/server.md, "Tool families -> exe_run"): runs a Windows
     // PE directly through WSL interop, built on `proc.runWindowsExe`. Built BY HAND rather than
@@ -376,7 +379,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         },
     });
     const exe_tools_test = b.addTest(.{ .root_module = exe_tools });
-    test_step.dependOn(&b.addRunArtifact(exe_tools_test).step);
+    _ = addTestRun(b, test_step, cross_step, exe_tools_test);
 
     // The procfs-read guard (Enix 01M2K666T): a test that walks `src/` and fails on a stat-sized
     // whole-file read of a `/proc` path, which procfs's st_size 0 turns into an empty slice. Enix
@@ -395,7 +398,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{.{ .name = "build_options", .module = procfs_guard_opts.createModule() }},
     });
     const procfs_guard_test = b.addTest(.{ .root_module = procfs_guard });
-    test_step.dependOn(&b.addRunArtifact(procfs_guard_test).step);
+    _ = addTestRun(b, test_step, cross_step, procfs_guard_test);
 
     // `doclint` -- the merge-time doc-landing lint (Enix decision `01M31EFPH`, ruled 2026-09-21;
     // built under Enix tracker task `01M31GS8R`; `docs/server.md` "Merge-time doc lint"). Refuses
@@ -412,7 +415,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .optimize = optimize,
     });
     const doclint_test = b.addTest(.{ .root_module = doclint });
-    test_step.dependOn(&b.addRunArtifact(doclint_test).step);
+    _ = addTestRun(b, test_step, cross_step, doclint_test);
 
     const doclint_main_mod = b.createModule(.{
         .root_source_file = b.path("src/doclint_main.zig"),
@@ -426,7 +429,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     // the same precondition using `edt`/`workbench` from this repo already carries.
     finish(b, kind, cross_step, doclint_exe);
     const doclint_main_test = b.addTest(.{ .root_module = doclint_main_mod });
-    test_step.dependOn(&b.addRunArtifact(doclint_main_test).step);
+    _ = addTestRun(b, test_step, cross_step, doclint_main_test);
 
     // `doclint linux-reach` is the half of the Windows guard `windows-check` cannot be: a raw
     // `std.os.linux` call in a module outside `platform_linux.zig` still compiles for Windows, so the
@@ -434,14 +437,19 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     // host-target copy of the lint), reads the tree every time (`has_side_effects`: no declared input
     // would otherwise re-run it after the first pass), and `check` depends on it.
     if (kind == .host) {
-        const lint_core = b.createModule(.{ .root_source_file = b.path("src/doclint.zig"), .target = b.graph.host, .optimize = .debug });
-        const lint_mod = b.createModule(.{
-            .root_source_file = b.path("src/doclint_main.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-            .imports = &.{.{ .name = "doclint", .module = lint_core }},
-        });
-        const lint_run = b.addRunArtifact(b.addExecutable(.{ .name = "doclint-linux-reach", .root_module = lint_mod }));
+        const lint_exe = if (target.query.isNative() and optimize == .debug)
+            doclint_exe
+        else exe: {
+            const lint_core = b.createModule(.{ .root_source_file = b.path("src/doclint.zig"), .target = b.graph.host, .optimize = .debug });
+            const lint_mod = b.createModule(.{
+                .root_source_file = b.path("src/doclint_main.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+                .imports = &.{.{ .name = "doclint", .module = lint_core }},
+            });
+            break :exe b.addExecutable(.{ .name = "doclint-linux-reach", .root_module = lint_mod });
+        };
+        const lint_run = b.addRunArtifact(lint_exe);
         lint_run.addArgs(&.{"linux-reach"});
         lint_run.setCwd(b.path("."));
         lint_run.has_side_effects = true;
@@ -486,15 +494,9 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .{ .name = "git_tools", .module = git_tools },
         .{ .name = "exe_tools", .module = exe_tools },
         .{ .name = "platform", .module = platform },
-        .{ .name = "build_options", .module = workbench_opts.createModule() },
         .{ .name = "source_commit", .module = source_commit_mod },
     };
-    const workbench_exe_mod = b.createModule(.{
-        .root_source_file = b.path("src/workbench_main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &workbench_imports,
-    });
+    const workbench_exe_mod = workbenchRoot(b, target, optimize, &workbench_imports, workbench_opts.createModule());
     const workbench_exe = b.addExecutable(.{ .name = "workbench", .root_module = workbench_exe_mod });
     finish(b, kind, cross_step, workbench_exe);
 
@@ -502,28 +504,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     workbench_test_opts.addOption([]const u8, "version", workbench_version);
     workbench_test_opts.addOptionPath("workbench_test_bin_path", workbench_exe.getEmittedBin());
 
-    const workbench_test_imports = [_]std.Build.Module.Import{
-        .{ .name = "edt", .module = edt },
-        .{ .name = "mcp", .module = mcp },
-        .{ .name = "roots", .module = roots },
-        .{ .name = "proc", .module = proc },
-        .{ .name = "install", .module = install },
-        .{ .name = "config", .module = config },
-        .{ .name = "host_tools", .module = host_tools },
-        .{ .name = "wait_tools", .module = wait_tools },
-        .{ .name = "scratch", .module = scratch },
-        .{ .name = "git_tools", .module = git_tools },
-        .{ .name = "exe_tools", .module = exe_tools },
-        .{ .name = "platform", .module = platform },
-        .{ .name = "build_options", .module = workbench_test_opts.createModule() },
-        .{ .name = "source_commit", .module = source_commit_mod },
-    };
-    const workbench_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/workbench_main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &workbench_test_imports,
-    });
+    const workbench_test_mod = workbenchRoot(b, target, optimize, &workbench_imports, workbench_test_opts.createModule());
     // `edt_tools.zig`'s doc-parity test reads the shipped docs/server.md (01M2JS5XC).
     workbench_test_mod.addAnonymousImport("server_md", .{ .root_source_file = b.path("docs/server.md") });
     // `workbench_main.zig`'s serverInfo.version test parses the manifest itself (01M2K2W12).
@@ -531,7 +512,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     for ([_]*std.Build.Module{ proc, install, scratch, host_tools, wait_tools, git_tools, roots, config, exe_tools, main_test_mod, runs_test_mod, workbench_test_mod, doclint_main_mod, procfs_guard }) |m| m.addImport("test_support", test_support);
     test_support.addImport("platform", platform);
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
-    test_step.dependOn(&b.addRunArtifact(workbench_test).step);
+    _ = addTestRun(b, test_step, cross_step, workbench_test);
 }
 
 /// `.host` modules are exported (`b.addModule`); `.cross` modules are internal, so building the same
@@ -541,6 +522,28 @@ fn addMod(b: *std.Build, kind: Kind, name: []const u8, options: std.Build.Module
         .host => b.addModule(name, options),
         .cross => b.createModule(options),
     };
+}
+
+/// The `workbench` root module: one import list for the executable and its test build, which differ
+/// only in `build_options` (the test one carries the built exe's own path).
+fn workbenchRoot(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, shared: []const std.Build.Module.Import, build_options: *std.Build.Module) *std.Build.Module {
+    const m = b.createModule(.{
+        .root_source_file = b.path("src/workbench_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = shared,
+    });
+    m.addImport("build_options", build_options);
+    return m;
+}
+
+/// Registers one test artifact: `.host` runs it under `zig build test`; `.cross` (`test_step` null)
+/// only compiles it, as a dependency of `cross_step`, so the Windows-only test code type-checks on
+/// every host. Returns the run step so a caller can set its environment.
+fn addTestRun(b: *std.Build, test_step: ?*std.Build.Step, cross_step: *std.Build.Step, t: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addRunArtifact(t);
+    if (test_step) |ts| ts.dependOn(&run.step) else cross_step.dependOn(&t.step);
+    return run;
 }
 
 /// Installs an executable for the host graph; for the cross graph, requires it to compile.

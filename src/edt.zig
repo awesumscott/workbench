@@ -32,7 +32,7 @@ pub const simpleEdit = edit.simpleEdit;
 pub const conflictList = edit.conflictList;
 pub const conflictResolve = edit.conflictResolve;
 
-// `edit`'s own `test` blocks (and, transitively via ITS test blocks referencing `rx`, `rx.zig`'s)
+// `edit`'s and `rx`'s own `test` blocks
 // are only collected into a test binary when something in a TEST-reachable path references the
 // file -- the flat re-exports above are values, not enough on their own (moved here, unchanged in
 // mechanism, from `tools/enixedit/main.zig`'s own forcer pre-extraction: 01M2GMJN0). This is now the
@@ -40,4 +40,5 @@ pub const conflictResolve = edit.conflictResolve;
 // verb-logic and regex test with no dependency on how main.zig is shaped.
 test {
     std.testing.refAllDecls(edit);
+    std.testing.refAllDecls(rx);
 }
