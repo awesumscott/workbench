@@ -1391,13 +1391,20 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
         // one plus the staging, plus exactly the new HEAD for `paths` when it did) is what the real
         // index must become: publish it, then report where HEAD is. A bare error here would leave the
         // index disagreeing with a landed commit and say nothing of its sha.
-        publishIndex(io, private_path, index_path) catch {};
+        const publish_failure: ?anyerror = if (publishIndex(io, private_path, index_path)) |_| null else |pe| pe;
         const head_after = revSha(gpa, io, arena, args.root, "HEAD") catch null;
         const landed = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
         return .{ .refused = try refusedFmt(
             arena,
-            "git commit ran but {s} followed; HEAD was {s} and is now {s} ({s})",
-            .{ @errorName(e), head_before orelse "(none)", head_after orelse "(unknown)", if (landed) "the commit LANDED" else "no commit landed" },
+            "git commit failed or was followed by {s}; HEAD was {s} and is now {s} ({s}){s}{s}",
+            .{
+                @errorName(e),
+                head_before orelse "(none)",
+                head_after orelse "(unknown)",
+                if (landed) "the commit LANDED" else "no commit landed",
+                if (publish_failure != null) "; publishing the index failed: " else "",
+                if (publish_failure) |pe| @errorName(pe) else "",
+            },
         ) };
     };
 }
@@ -1430,7 +1437,7 @@ const Landing = struct {
             .timeout_s = timeout_s,
         });
         defer commit_r.deinit(gpa);
-        if (self.opts.post_commit_fault) |e| return e;
+        if (builtin.is_test) if (self.opts.post_commit_fault) |e| return e;
         const head_after = try revSha(gpa, io, arena, args.root, "HEAD");
         const landed = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
 
@@ -3147,7 +3154,7 @@ test "a refused root does not leak its refusal text" {
     try testing.expect((try gitCommit(gpa, io, arena, .{ .root = buf[0..n], .message = "m", .paths = &.{"x"} })) == .refused);
 }
 
-test "git_commit: an 8 KiB message with a hook printing 64 KiB to stderr lands (the message is a file, not stdin)" {
+test "git_commit: a 128 KiB message with a hook printing 128 KiB to stderr lands (the message is a file, not stdin)" {
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -3158,9 +3165,11 @@ test "git_commit: an 8 KiB message with a hook printing 64 KiB to stderr lands (
     defer repo.deinit(gpa);
     // git runs pre-commit before it reads `-F -`: with the message on stdin, the unread message, the
     // hook blocked on a full stderr pipe and git waiting for the hook all stopped on each other.
-    try repo.writeHook(io, "pre-commit", "#!/bin/sh\nhead -c 65536 /dev/zero | tr '\\000' x >&2\nexit 0\n");
+    // Both sides are 128 KiB, past the 64 KiB Linux pipe buffer. A regression to `-F -` would hang
+    // the write forever BEFORE the call's deadline exists, so the suite would hang rather than fail.
+    try repo.writeHook(io, "pre-commit", "#!/bin/sh\nhead -c 131072 /dev/zero | tr '\\000' x >&2\nexit 0\n");
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
-    const message = try gpa.alloc(u8, 8192);
+    const message = try gpa.alloc(u8, 131072);
     defer gpa.free(message);
     @memset(message, 'm');
     message[message.len - 1] = '\n';
@@ -3176,7 +3185,8 @@ test "git_commit: an 8 KiB message with a hook printing 64 KiB to stderr lands (
     }
     const body = try repo.gitOut(gpa, io, &.{ "log", "-1", "--format=%B" });
     defer gpa.free(body);
-    try testing.expectEqual(@as(usize, 8191), body.len); // the message, trimmed of its final newline by gitOut
+    try testing.expectEqual(@as(usize, 131071), body.len); // the message, trimmed of its final newline by gitOut
+    try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.workbench-commit-msg", .{}));
 }
 
 test "git_commit: a failure after the commit landed is a refusal carrying the sha, and the real index matches HEAD" {
@@ -3202,6 +3212,7 @@ test "git_commit: a failure after the commit landed is a refusal carrying the sh
     defer gpa.free(staged);
     try testing.expectEqualStrings("", staged);
     try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.lock", .{}));
+    try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.workbench-commit-msg", .{}));
 }
 
 const FlakyPushRunner = struct {

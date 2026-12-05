@@ -574,7 +574,7 @@ Writes:
   process's `git add` during the hook would ride along. Hooks inherit the private index, so a hook that
   stages lands in the commit; after every commit the verb compares the commit's parent with the HEAD it
   asserted against and its change set with `paths`, and reports a mismatch with the landed sha, since the
-  commit cannot be taken back. A failure of any read after `git commit` ran is likewise a refusal carrying HEAD before and after, with the private index published, so the real index never disagrees with a landed commit.
+  commit cannot be taken back. A failure of any read after `git commit` ran is likewise a refusal carrying HEAD before and after, with the private index published, so the real index never disagrees with a landed commit; if that publish itself fails the refusal says so ("publishing the index failed") and the real index is stale.
 - **The message goes in a private file** beside the private index (`git commit -F <file>`; never stdin, which git does not read until after the pre-commit hook, so a message and a hook's output past a pipe buffer would block all three processes with no deadline running), with `--cleanup=whitespace` so a Markdown `#` line
   survives. There is no `-m`, no `--no-verify`, no `--amend`; hooks run. `refuse_trailers` keys match as
   git matches trailer keys: case-insensitively, with whitespace allowed before the colon.
