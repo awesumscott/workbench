@@ -869,7 +869,7 @@ repository key are parameters on every call.
 
 - **`runs_record.zig`** -- the on-disk run record's shape and `start`. A run lives at
   `<root>/<repo_key>/<run_id>/run.json` (immutable: argv, cwd, an env-name *summary* -- the NAMES of a
-  caller's `env` entries (`[]const struct{ name, value }`; a name that is empty or holds `=` is refused
+  caller's `env` entries (`[]const struct{ name, value }`; a name that is empty or holds `=` or NUL is refused
   with `InvalidEnvName` before anything is created), never values, since a run record is read back with no particular trust
   relationship to whatever secrets might be in an environment -- `created_ms`, `repo_key`,
   `format_version`), `events.jsonl`, `exit.json`, a reserved `result.json` slot for a consumer's own
@@ -940,7 +940,10 @@ repository key are parameters on every call.
   exit_code, signal}`, `kind` a Zig enum (`runs.Kind`) rather than a string, which sidesteps the
   string-lifetime hazard of the JSON parser's default `.alloc_if_needed` (a short-lived read buffer
   freed out from under an unparsed string reference) rather than requiring every caller to remember
-  `.alloc_always`. An append that fails part way (ENOSPC) is cut back to the offset it started at
+  `.alloc_always`. The terminal event is appended BEFORE `exit.json` is written, so once `exit.json` exists
+  nothing more will be written to the log: a feed that finds `exit.json` and still no terminal event
+  (the terminal append failed, `exit.json`'s `events_incomplete`) closes with 1011 instead of polling.
+  An append that fails part way (ENOSPC) is cut back to the offset it started at
   (`setLength`) and consumes no `seq`, so the next append overwrites the torn bytes and the file holds
   whole lines plus at most an unterminated tail; a cut-back that itself fails stops further appends and
   sets `exit.json`'s `events_incomplete`. A garbled line in the middle of the file is never skipped:
@@ -973,7 +976,7 @@ repository key are parameters on every call.
   cursor already covers one. A run whose shim died without recording an exit can never produce a
   terminal frame, so once a pass finds nothing new for a crashed run the socket closes with 1011 (not
   1000, which means finished); between passes the connection waits on the socket, so a client that
-  disconnects ends it and the run's own end is not needed to free it. `deinit` cancels the accept loop
+  disconnects ends it and the run's own end is not needed to free it (the wait is `platform.socketReadTimeout`, so this holds on Windows too; a client that sends anything ends the connection). `deinit` cancels the accept loop
   before the open connections, so a connection accepted in between cannot outlive the free. Any OTHER close carries no such meaning, and replay from any cursor is
   idempotent, so a re-arm after a lost socket (a `ws` watch's 30-minute lifetime, 01M2HJC49) loses
   nothing.

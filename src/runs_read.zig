@@ -58,7 +58,10 @@ pub fn deriveState(allocator: Allocator, io: Io, dir: Io.Dir) !RunStatus.State {
     if (try record.readExitInfo(allocator, io, dir)) |e| return terminal(e);
     if (lockHeld(io, dir)) return .running;
     if (try record.readExitInfo(allocator, io, dir)) |e| return terminal(e);
-    return if (try shimAlive(allocator, io, dir)) .starting else .crashed;
+    if (try shimAlive(allocator, io, dir)) return .starting;
+    // The shim may have finished, and gone, since the second read.
+    if (try record.readExitInfo(allocator, io, dir)) |e| return terminal(e);
+    return .crashed;
 }
 
 fn terminal(e: record.ExitInfo) RunStatus.State {
@@ -163,7 +166,10 @@ pub fn list(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8
         defer run_dir.close(io);
         const rec = record.readRunRecord(allocator, io, run_dir) catch continue;
         defer rec.deinit();
-        const state = deriveState(allocator, io, run_dir) catch continue;
+        const state = deriveState(allocator, io, run_dir) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => continue,
+        };
         try out.append(allocator, .{
             .run_id = try allocator.dupe(u8, entry.name),
             .state = std.meta.activeTag(state),

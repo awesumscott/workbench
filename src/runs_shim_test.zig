@@ -425,7 +425,9 @@ test "feed: a run whose shim died with no exit closes with 1011, and a URL namin
     try std.testing.expectEqual(runs.Kind.started, got.events[0].kind);
     try std.testing.expectEqual(@as(?u16, 1011), got.close_code);
 
-    // The run id is joined into a path: `../t/<id>` from another repo key would reach this run.
+    // The run id is joined into a path: `../t/<id>` from another repo key would reach this run, and
+    // `<root>/other` must exist for that path to resolve at all, or the test proves nothing.
+    try tmp.dir.createDirPath(io, "other");
     var other = try runs.FeedServer.start(gpa, io, root, "other");
     defer other.deinit();
     const via = try std.fmt.allocPrint(gpa, "../t/{s}", .{result.run_id});
@@ -471,7 +473,10 @@ test "feed: a client that disconnects from a live run ends its connection" {
     try waitForState(root, "t", result.run_id, .exited, 10_000);
 }
 
-test "feed: stop while clients are connecting frees everything and awaits every task" {
+// A SMOKE test, not a reproduction: the accept/cancel race it guards (a connection accepted between
+// the group's cancel and the free) has no hook to hold it open, so this only makes the interleaving
+// likely across 20 rounds. A regression shows as a crash or a leak report, not on every run.
+test "feed: smoke -- deinit while clients are connecting frees everything and awaits every task" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try absPathOf(tmp.dir);
@@ -500,6 +505,31 @@ test "feed: stop while clients are connecting frees everything and awaits every 
         stop.store(true, .release);
         t.join();
     }
+}
+
+test "feed: a run with exit.json and no terminal event closes with 1011 rather than polling for one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    try tmp.dir.createDirPath(io, "t/r1");
+    var dir = try tmp.dir.openDir(io, "t/r1", .{});
+    defer dir.close(io);
+    try runs.record.writeRunRecord(gpa, io, dir, .{ .repo_key = "t", .argv = &.{"x"}, .created_ms = 1 });
+    try dir.writeFile(io, .{ .sub_path = "events.jsonl", .data =
+        \\{"seq":1,"ts_ms":5,"kind":"started","terminal":false,"exit_code":null,"signal":null}
+        \\
+    });
+    // The shim's terminal append failed and was cut back: it says so and the run is over.
+    try runs.record.writeJsonFileAtomic(gpa, io, dir, "exit.json", runs.ExitInfo{ .kind = .exited, .exit_code = 0, .finished_ms = 6, .events_incomplete = true });
+
+    var fs = try runs.FeedServer.start(gpa, io, root, "t");
+    defer fs.deinit();
+    const got = try wsc.collectClose(gpa, io, fs.port(), "r1", 0);
+    defer wsc.free(gpa, got.events);
+    try std.testing.expectEqual(@as(usize, 1), got.events.len);
+    try std.testing.expectEqual(@as(?u16, 1011), got.close_code);
 }
 
 // ---- cancel -------------------------------------------------------------------------------------
@@ -803,24 +833,31 @@ test "cancel: already_requested, own_process_group and identity_unrecorded are r
     try std.testing.expectEqual(runs.CancelRefusal.identity_unrecorded, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
 
     if (builtin.os.tag == .linux) {
-        // The caller's own group: signalling it would signal the caller.
+        // The caller's own group: signalling it would signal the caller. Its id is field 5 of
+        // /proc/self/stat (after the parenthesised name, which may itself hold spaces).
+        // (procfs reports size 0, so `readFileAlloc` would return nothing.)
+        var stat_file = try Io.Dir.openFileAbsolute(io, "/proc/self/stat", .{});
+        defer stat_file.close(io);
+        var stat_buf: [1024]u8 = undefined;
+        const stat = stat_buf[0..try stat_file.readPositionalAll(io, &stat_buf, 0)];
+        var fields = std.mem.tokenizeScalar(u8, stat[std.mem.findScalarLast(u8, stat, ')').? + 1 ..], ' ');
+        _ = fields.next(); // state
+        _ = fields.next(); // ppid
         var own = real;
-        // The group id is its leader's pid; the leader is whichever live process `ownGroupIs` accepts.
-        const procs = try platform.listProcesses(gpa, io);
-        defer platform.freeProcesses(gpa, procs);
-        for (procs) |p| {
-            if (!platform.ownGroupIs(p.pid)) continue;
-            own.pgid = p.pid;
-            try rewriteIdentity(result.dir, own);
-            try std.testing.expectEqual(runs.CancelRefusal.own_process_group, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
-            break;
-        }
+        own.pgid = try std.fmt.parseInt(i32, fields.next().?, 10);
+        try std.testing.expect(platform.ownGroupIs(own.pgid));
+        try rewriteIdentity(result.dir, own);
+        try std.testing.expectEqual(runs.CancelRefusal.own_process_group, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
     }
     try std.testing.expect(!try fileExists(result.dir, "cancel.json"));
     try rewriteIdentity(result.dir, real);
 
     // A request already on disk wins over everything after the status read.
-    try runs.record.writeJsonFileAtomic(gpa, io, try Io.Dir.openDirAbsolute(io, result.dir, .{}), "cancel.json", runs.CancelRequest{ .requested_ms = 1, .grace_ms = 200 });
+    {
+        var run_dir = try Io.Dir.openDirAbsolute(io, result.dir, .{});
+        defer run_dir.close(io);
+        try runs.record.writeJsonFileAtomic(gpa, io, run_dir, "cancel.json", runs.CancelRequest{ .requested_ms = 1, .grace_ms = 200 });
+    }
     try std.testing.expect((try runs.cancel(gpa, io, root, "t", result.run_id, .{})) == .already_requested);
     // The shim saw the file and ends the run on its own account.
     try waitForState(root, "t", result.run_id, .cancelled, 10_000);

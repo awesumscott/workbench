@@ -37,6 +37,7 @@
 //! it is the command's parent and has not reaped it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const proc = @import("proc");
@@ -86,13 +87,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         .stderr = .{ .file = stderr_f },
         .pgid = platform.own_group,
     }) catch |err| {
-        const finished_ms = record.nowMs(io);
-        try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", record.ExitInfo{
-            .kind = .spawn_failed,
-            .finished_ms = finished_ms,
-            .events_incomplete = log.broken,
-        });
-        try appendEvent(allocator, io, dir, &log, .{ .kind = .spawn_failed, .terminal = true });
+        try finish(allocator, io, dir, &log, .{ .kind = .spawn_failed, .finished_ms = record.nowMs(io) });
         return err;
     };
 
@@ -111,16 +106,27 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         .unknown => |code| .{ .kind = .unknown, .exit_code = @truncate(code), .finished_ms = finished_ms },
     };
     if (waited.cancelled) exit_info.kind = .cancelled;
-    exit_info.events_incomplete = log.broken;
-    try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", exit_info);
-
-    try appendEvent(allocator, io, dir, &log, .{
-        .kind = exit_info.kind,
-        .terminal = true,
-        .exit_code = exit_info.exit_code,
-        .signal = exit_info.signal,
-    });
+    try finish(allocator, io, dir, &log, exit_info);
     return identity_result;
+}
+
+/// Ends the run's record: the terminal event first, then `exit.json`. In that order everything the
+/// shim will ever write is on disk once `exit.json` is, which is what lets the feed treat
+/// `exit.json` without a terminal event as a log that will never have one. A terminal append that
+/// fails (its torn bytes already cut back) leaves the log without one, which `exit.json` says
+/// (`events_incomplete`); the run's outcome is recorded either way.
+fn finish(allocator: Allocator, io: Io, dir: Io.Dir, log: *EventLog, exit: record.ExitInfo) !void {
+    appendEvent(allocator, io, dir, log, .{
+        .kind = exit.kind,
+        .terminal = true,
+        .exit_code = exit.exit_code,
+        .signal = exit.signal,
+    }) catch {
+        log.broken = true;
+    };
+    var final = exit;
+    final.events_incomplete = log.broken;
+    try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", final);
 }
 
 fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: platform.Pid) !void {
@@ -210,15 +216,19 @@ const AppendArgs = struct {
 
 /// The shim's event writer state. `broken` is set when an append failed part way AND the file could
 /// not be cut back to its last whole line: the tail is then unknowable, so no further event is
-/// written (`exit.json` says so, `ExitInfo.events_incomplete`). The `inject_*` fields are for tests
-/// to drive those failures; production leaves them null/false.
+/// written (`exit.json` says so, `ExitInfo.events_incomplete`). `inject` exists in test builds only:
+/// production carries neither the fields nor the branches that read them.
 const EventLog = struct {
     next_seq: u64 = 1,
     broken: bool = false,
-    /// Write only this many bytes of the next append, then fail it.
-    inject_fail_after: ?usize = null,
-    /// Make the next cut-back fail.
-    inject_truncate_fail: bool = false,
+    inject: Inject = .{},
+
+    const Inject = if (builtin.is_test) struct {
+        /// Write only this many bytes of the next append, then fail it.
+        fail_after: ?usize = null,
+        /// Make the next cut-back fail.
+        truncate_fail: bool = false,
+    } else struct {};
 };
 
 /// Appends one event at the file's current end. An append that fails part way is cut back to the
@@ -251,15 +261,17 @@ fn appendEvent(allocator: Allocator, io: Io, dir: Io.Dir, log: *EventLog, args: 
     defer f.close(io);
     const st = try f.stat(io);
 
-    const write_err: ?anyerror = if (log.inject_fail_after) |k| blk: {
-        log.inject_fail_after = null;
+    const injected_write: ?usize = if (comptime builtin.is_test) log.inject.fail_after else null;
+    const write_err: ?anyerror = if (injected_write) |k| blk: {
+        if (comptime builtin.is_test) log.inject.fail_after = null;
         f.writePositionalAll(io, with_nl[0..@min(k, with_nl.len - 1)], st.size) catch {};
         break :blk error.InjectedPartialWrite;
     } else if (f.writePositionalAll(io, with_nl, st.size)) |_| null else |e| e;
 
     if (write_err) |err| {
-        const cut: anyerror!void = if (log.inject_truncate_fail) blk: {
-            log.inject_truncate_fail = false;
+        const injected_cut: bool = if (comptime builtin.is_test) log.inject.truncate_fail else false;
+        const cut: anyerror!void = if (injected_cut) blk: {
+            if (comptime builtin.is_test) log.inject.truncate_fail = false;
             break :blk error.InjectedTruncateFailure;
         } else f.setLength(io, st.size);
         cut catch {
@@ -283,7 +295,7 @@ test "appendEvent: a partial write is cut back, the next append lands whole, and
     var log: EventLog = .{};
     try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .started });
 
-    log.inject_fail_after = 20;
+    log.inject.fail_after = 20;
     try std.testing.expectError(error.InjectedPartialWrite, appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .exited, .terminal = true }));
     try std.testing.expect(!log.broken);
     try std.testing.expectEqual(@as(u64, 2), log.next_seq); // the failed append consumed no seq
@@ -308,8 +320,8 @@ test "appendEvent: when the cut-back itself fails, the log stops growing and say
     }
     var log: EventLog = .{};
     try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .started });
-    log.inject_fail_after = 20;
-    log.inject_truncate_fail = true;
+    log.inject.fail_after = 20;
+    log.inject.truncate_fail = true;
     try appendEvent(gpa, io, tmp.dir, &log, .{ .kind = .exited, .terminal = true });
     try std.testing.expect(log.broken);
     // Later appends are no-ops, so the torn bytes stay the unterminated tail and nothing is garbled.

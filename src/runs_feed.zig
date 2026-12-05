@@ -28,6 +28,7 @@ const http = std.http;
 const Allocator = std.mem.Allocator;
 const record = @import("runs_record.zig");
 const reads = @import("runs_read.zig");
+const platform = @import("platform");
 
 pub const FeedServer = struct {
     allocator: Allocator,
@@ -155,7 +156,7 @@ fn handleConn(fs: *FeedServer, stream_in: net.Stream) void {
     var ws = request.respondWebSocket(.{ .key = key }) catch return;
     ws.flush() catch return;
 
-    serveEvents(fs, &ws, stream.socket.handle, target) catch {};
+    serveEvents(fs, &ws, &stream.socket, target) catch {};
 }
 
 /// Close codes (RFC 6455 s7.4.1): 1000 is the run finishing, 1011 is the server giving up on it.
@@ -172,25 +173,24 @@ const poll_ms = 50;
 
 /// Waits up to `poll_ms` for the client to say anything. True when it did, or went away: the
 /// connection is over either way, since a client of this feed has nothing to send but a close.
-fn clientDone(fs: *FeedServer, handle: net.Socket.Handle) bool {
+///
+/// `platform.socketReadTimeout` is the bounded read that works on both platforms (std's timed
+/// `net_read` answers `ConcurrencyUnavailable` on Windows). It reports a timeout, a closed peer and
+/// a failed read alike as null, and tells them apart here by how long it took: a timeout waits the
+/// whole bound, a closed or reset peer is readable at once. A closed peer that is slow to be seen
+/// (a loaded host) reads as a timeout once and is seen on the next pass. Nothing here swallows an
+/// `Io` cancellation, which is one-shot: the next `Io` call of `serveEvents` reports it.
+fn clientDone(fs: *FeedServer, socket: *const net.Socket) bool {
     var sink: [64]u8 = undefined;
-    var bufs: [1][]u8 = .{&sink};
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(poll_ms), .clock = .awake } };
-    const res = fs.io.operateTimeout(.{ .net_read = .{ .socket_handle = handle, .data = &bufs } }, timeout) catch |err| switch (err) {
-        error.Timeout => return false,
-        // No way to wait on the socket: fall back to a plain pause.
-        error.ConcurrencyUnavailable => {
-            Io.sleep(fs.io, .fromMilliseconds(poll_ms), .awake) catch {};
-            return false;
-        },
-        else => return true, // canceled: the server is stopping
-    };
-    _ = res.net_read catch return true;
-    return true;
+    const t0 = Io.Timestamp.now(fs.io, .awake);
+    if (platform.socketReadTimeout(fs.io, socket, &sink, timeout) != null) return true;
+    return t0.durationTo(Io.Timestamp.now(fs.io, .awake)).toMilliseconds() < poll_ms / 2;
 }
 
-fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, handle: net.Socket.Handle, target: Target) !void {
+fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, socket: *const net.Socket, target: Target) !void {
     var cursor = target.after;
+    var ended_seen = false;
     const dir_path = try record.runDirPath(fs.allocator, fs.root, fs.repo_key, target.run_id);
     defer fs.allocator.free(dir_path);
 
@@ -225,11 +225,26 @@ fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, handle: net.Socket.H
             sendClose(ws, close_finished);
             return;
         }
-        // A run whose shim is gone and which recorded no exit will never append another event.
-        if (try reads.deriveState(fs.allocator, fs.io, dir) == .crashed) {
-            sendClose(ws, close_server_error);
-            return;
+        switch (try reads.deriveState(fs.allocator, fs.io, dir)) {
+            // A run whose shim is gone and which recorded no exit will never append another event.
+            .crashed => {
+                sendClose(ws, close_server_error);
+                return;
+            },
+            // The shim appends the terminal event BEFORE it writes `exit.json`, so everything it
+            // will ever write is on disk once `exit.json` is: the pass after the one that first saw
+            // it is complete, and if that finds no terminal event there never will be one (the log
+            // is marked `events_incomplete`, or its last append failed).
+            .exited, .cancelled => {
+                if (ended_seen) {
+                    sendClose(ws, close_server_error);
+                    return;
+                }
+                ended_seen = true;
+                continue;
+            },
+            .starting, .running => {},
         }
-        if (clientDone(fs, handle)) return;
+        if (clientDone(fs, socket)) return;
     }
 }
