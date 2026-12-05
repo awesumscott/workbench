@@ -701,6 +701,7 @@ following wait passes that offset and never re-reads what it has seen; for `http
   file conditions, since instances are a per-uid limit (default 128) that a wide `any_of` or many
   concurrent waits would otherwise exhaust for every program on the host; `any_of` takes at most 16
   members.
+- **A `file_line` regex that exhausts the matcher's step budget on a line refuses the wait** (`file_line: pattern too complex`); it is never read as "no match".
 - **`file_line` reads only what it has not seen**, from its own offset onward, carrying an unterminated
   line forward until its newline arrives; there is no file-size cap. A file that shrank below that
   offset, or whose inode changed (truncated and rewritten, or replaced by rename), is rescanned from

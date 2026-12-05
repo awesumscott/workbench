@@ -428,16 +428,15 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
 
 const zero_timeout: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
 
-fn lineMatches(cond: *const Cond, line: []const u8) bool {
+/// `error.TooComplex` when the regex exhausts its step budget on `line`: the wait must refuse, never
+/// treat that as "no match" (a wait that silently never matches is the silent pass).
+fn lineMatches(cond: *const Cond, line: []const u8) rx.Error!bool {
     if (cond.contains) |c| return std.mem.find(u8, line, c) != null;
-    if (cond.regex) |r| {
-        // A line that exhausts the search budget counts as no match: a wait condition has no way
-        // to refuse mid-poll, and the pattern was already accepted at registration.
-        const m = rx.find(r, line, 0) catch return false;
-        return m != null;
-    }
+    if (cond.regex) |r| return (try rx.find(r, line, 0)) != null;
     return false;
 }
+
+const too_complex_refusal = "file_line: pattern too complex";
 
 /// Appends to the carried partial line, keeping at most `max_line_bytes` of it.
 fn appendPartial(gpa: Allocator, cond: *Cond, bytes: []const u8) !void {
@@ -486,7 +485,7 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
                         try appendPartial(gpa, cond, seg);
                         break :blk cond.partial.items;
                     };
-                    if (lineMatches(cond, line)) {
+                    if (try lineMatches(cond, line)) {
                         const whole = if (line.len >= max_line_bytes) mcp.utf8CutTail(line) else line;
                         return .{ .file_line = .{ .line = try gpa.dupe(u8, whole), .offset = cond.scan_pos + nl + 1 } };
                     }
@@ -594,7 +593,10 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     // tick actually had to fire).
     const pre_budget_ms = Io.Timestamp.now(io, .awake).durationTo(deadline_ts).toMilliseconds();
     for (owned) |*e| {
-        if (try evalOnce(gpa, io, &e.cond, pre_budget_ms)) |hit| {
+        if (evalOnce(gpa, io, &e.cond, pre_budget_ms) catch |err| switch (err) {
+            error.TooComplex => return .{ .refused = refused(too_complex_refusal) },
+            else => |other| return other,
+        }) |hit| {
             return .{ .ok = .{
                 .satisfied = true,
                 .which = e.name,
@@ -678,7 +680,10 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         }
 
         for (owned, 0..) |*e, i| {
-            if (try evalOnce(gpa, io, &e.cond, remaining_ms)) |hit| {
+            if (evalOnce(gpa, io, &e.cond, remaining_ms) catch |err| switch (err) {
+                error.TooComplex => return .{ .refused = refused(too_complex_refusal) },
+                else => |other| return other,
+            }) |hit| {
                 var mode: []const u8 = "poll";
                 switch (e.cond.kind) {
                     .process_exits => for (poll_entry[0..poll_len], 0..) |entry_idx, slot| {
@@ -1137,6 +1142,35 @@ test "wait: file_line with edt's regex subset matches, and an unsupported patter
         .timeout_s = 0.1,
     }, null);
     try testing.expect(bad_pattern == .refused);
+}
+
+test "wait: a file_line regex that exhausts the step budget is refused promptly, not timed out" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const line = try gpa.alloc(u8, 64 * 1024 + 1);
+    defer gpa.free(line);
+    @memset(line, 'a');
+    line[line.len - 1] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = line });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    const file_path = try Io.Dir.path.join(gpa, &.{ dir_path, "log.txt" });
+    defer gpa.free(file_path);
+
+    const start = Io.Timestamp.now(io, .awake);
+    const r = try wait(gpa, io, arena, .{
+        .condition = .{ .file_line = .{ .path = file_path, .regex = "[^;]*NOPE", .from = .start } },
+        .timeout_s = 30.0,
+    }, null);
+    try testing.expect(r == .refused);
+    try testing.expectEqualStrings("file_line: pattern too complex", r.refused.detail);
+    try testing.expect(elapsedSecs(start, io) < 20.0);
 }
 
 test "wait: any_of requires at least one member" {
