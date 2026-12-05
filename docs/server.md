@@ -493,7 +493,14 @@ raise one the same way, by measuring a real need for more.
 **The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
 a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
 CLI, and the tool calls `edt.apply`, `edt.simpleEdit`, `edt.conflictList` and `edt.conflictResolve`
-directly. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
+directly. `edt_regex`'s dialect is the `rx` subset: literals, `.`, classes (ranges, `^`), `* + ?`, the
+anchors, and `\d \D \w \W \s \S \n \t` (also inside a class, where `[^\n]` means "not a newline"); a
+punctuation escape is that literal byte, and any other alphanumeric escape (`\b`, `\1`) is refused, as are
+groups, alternation, `{m,n}` and a reversed range (`[z-a]`). A search has a fixed step budget, so a
+pathological pattern on a large file is a per-edit refusal ("too complex") rather than a hang. Conflict
+markers are whole tokens (`=======` is the entire line, `<<<<<<<`/`>>>>>>>`/`|||||||` are followed by a
+space or end of line, so a setext `=========` is content). A diff3/zdiff3 `|||||||` base section is
+recognized and never written: `head_preview` and every `keep` exclude it. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
 exception is `conflict`, whose `mode` becomes the identity of two tools, list and resolve. The two
 surfaces differ in exactly two declared ways, both removals of a shell-era affordance: `apply`'s plan is a
 file path on the CLI and an inline object over MCP, and an edit's `count` defaults to 1 on the CLI and is

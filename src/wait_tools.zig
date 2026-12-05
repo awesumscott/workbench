@@ -430,7 +430,12 @@ const zero_timeout: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake
 
 fn lineMatches(cond: *const Cond, line: []const u8) bool {
     if (cond.contains) |c| return std.mem.find(u8, line, c) != null;
-    if (cond.regex) |r| return rx.find(r, line, 0) != null;
+    if (cond.regex) |r| {
+        // A line that exhausts the search budget counts as no match: a wait condition has no way
+        // to refuse mid-poll, and the pattern was already accepted at registration.
+        const m = rx.find(r, line, 0) catch return false;
+        return m != null;
+    }
     return false;
 }
 
