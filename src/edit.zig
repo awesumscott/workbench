@@ -226,6 +226,17 @@ pub const ValidateResult = struct {
     files: std.ArrayList(FileResult),
 };
 
+/// The refusal note for a pattern-level failure, or null for anything else (OutOfMemory, I/O), which
+/// must propagate rather than be dressed up as a bad pattern.
+fn patternNote(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UnsupportedPattern => "pattern uses groups/alternation/{m,n}/backreferences/unknown escapes -- unsupported, refused not guessed",
+        error.BadPattern => "malformed pattern",
+        error.TooComplex => "pattern too complex for this input (search step budget exhausted) -- refused",
+        else => null,
+    };
+}
+
 /// Validate EVERY edit's anchor count, folding each into a PER-FILE in-memory buffer chained in
 /// plan order, before any file is written. This is the whole safety story, now including N edits
 /// against the SAME file: a plan wrong in its sixth edit never half-applies its first five, AND a
@@ -245,17 +256,6 @@ pub const ValidateResult = struct {
 /// insert a marker in one edit and act relative to it in the next, within one atomic plan, and a
 /// count that is only correct against the STALE original (the concrete 01M125V5V failure) is now a
 /// clean whole-plan refusal instead of a half-apply.
-/// The refusal note for a pattern-level failure, or null for anything else (OutOfMemory, I/O), which
-/// must propagate rather than be dressed up as a bad pattern.
-fn patternNote(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.UnsupportedPattern => "pattern uses groups/alternation/{m,n}/backreferences/unknown escapes -- unsupported, refused not guessed",
-        error.BadPattern => "malformed pattern",
-        error.TooComplex => "pattern too complex for this input (search step budget exhausted) -- refused",
-        else => null,
-    };
-}
-
 fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !ValidateResult {
     std.debug.assert(out.len >= plan.edits.len);
     var bufs: std.array_hash_map.String([]u8) = .empty;
