@@ -393,10 +393,12 @@ pub const SocketRead = union(enum) {
     timed_out,
     /// The peer closed the connection (a read of 0 bytes, a reset, a hangup or an abort).
     closed,
-    /// The wait or the read failed for any other reason.
+    /// The wait or the read failed for any other reason (never `Canceled`: that is the call's error).
     failed: anyerror,
 };
-/// Reads up to `buf.len` bytes from a connected stream socket, waiting at most `timeout`.
+/// Reads up to `buf.len` bytes from a connected stream socket, waiting at most `timeout`. `Canceled`
+/// is the one error it returns, because an `Io` cancellation is one-shot and a caller that folded it
+/// into a result would consume it.
 pub const socketReadTimeout = impl.socketReadTimeout;
 
 // Files.
@@ -777,7 +779,7 @@ test "socketReadTimeout: nothing to read is timed_out, data is data, a closed pe
     const long: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
     const t0 = Io.Timestamp.now(io, .awake);
-    try testing.expect(socketReadTimeout(io, &client.socket, &buf, short) == .timed_out);
+    try testing.expect((try socketReadTimeout(io, &client.socket, &buf, short)) == .timed_out);
     const waited = t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
     try testing.expect(waited >= 100 and waited < 3000);
 
@@ -785,14 +787,14 @@ test "socketReadTimeout: nothing to read is timed_out, data is data, a closed pe
     var w = peer.writer(io, &wbuf);
     try w.interface.writeAll("hi");
     try w.interface.flush();
-    const n = switch (socketReadTimeout(io, &client.socket, &buf, long)) {
+    const n = switch (try socketReadTimeout(io, &client.socket, &buf, long)) {
         .data => |n| n,
         else => return error.NoData,
     };
     try testing.expectEqualStrings("hi", buf[0..n]);
 
     peer.close(io);
-    try testing.expect(socketReadTimeout(io, &client.socket, &buf, long) == .closed);
+    try testing.expect((try socketReadTimeout(io, &client.socket, &buf, long)) == .closed);
 }
 
 test "process table: this process is listed with its stable start time; a pid that names nothing is absent" {
