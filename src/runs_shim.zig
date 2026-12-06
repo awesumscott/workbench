@@ -48,6 +48,32 @@ const record = @import("runs_record.zig");
 /// request.
 pub const default_grace_ms: u32 = 10_000;
 
+/// How long the shim waits for `start` to announce it (`spawned.json` naming this process) before it
+/// gives up without launching the command: `start` writes it right after the spawn, a matter of
+/// milliseconds, so this bound only ever matters when `start` has failed or died.
+pub const announce_timeout_ms: u32 = 10_000;
+
+/// Test-only override of `announce_timeout_ms`; `void` outside tests, so production carries no seam.
+pub var test_announce_timeout_ms: if (builtin.is_test) ?u32 else void = if (builtin.is_test) null else {};
+
+/// Whether `spawned.json` names this very process within the bound. A file that is absent, mid-write
+/// or names another pid is "not yet".
+fn announced(allocator: Allocator, io: Io, dir: Io.Dir) bool {
+    var timeout_ms: u32 = announce_timeout_ms;
+    if (comptime builtin.is_test) {
+        if (test_announce_timeout_ms) |t| timeout_ms = t;
+    }
+    const me: i32 = @intCast(platform.selfPid());
+    const deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (true) {
+        if (record.readSpawnedShim(allocator, io, dir) catch null) |sp| {
+            if (sp.shim_pid == me) return true;
+        }
+        if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) return false;
+        Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+}
+
 /// Runs the shim to completion for the run recorded at `run_dir` (an absolute path). Returns once
 /// `exit.json` and the terminal event are written and the lock is released; this is the whole
 /// lifetime of the run.
@@ -73,6 +99,14 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
     }
     var log: EventLog = .{};
     try appendEvent(allocator, io, dir, &log, .{ .kind = .started });
+
+    // The command is launched only once `start` has announced this shim. If `start` failed to (it then
+    // kills this process), nothing was ever launched for it to orphan; a shim that outlives that and
+    // never sees the announcement ends the run as `not_announced` without launching anything.
+    if (!announced(allocator, io, dir)) {
+        try finish(allocator, io, dir, &log, .{ .kind = .not_announced, .finished_ms = record.nowMs(io) });
+        return error.NotAnnounced;
+    }
 
     var stdout_f = try dir.createFile(io, "logs/stdout.log", .{});
     defer stdout_f.close(io);
@@ -106,6 +140,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         .unknown => |code| .{ .kind = .unknown, .exit_code = @truncate(code), .finished_ms = finished_ms },
     };
     if (waited.cancelled) exit_info.kind = .cancelled;
+    exit_info.cancel_request_unreadable = waited.cancel_request_unreadable;
     try finish(allocator, io, dir, &log, exit_info);
     return identity_result;
 }
@@ -141,7 +176,13 @@ fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: platf
     });
 }
 
-const Waited = struct { term: std.process.Child.Term, cancelled: bool };
+const Waited = struct {
+    term: std.process.Child.Term,
+    cancelled: bool,
+    /// `cancel.json` existed but could not be read or parsed, so the default grace was used instead
+    /// of the caller's; recorded in `exit.json`.
+    cancel_request_unreadable: bool = false,
+};
 
 fn cancelRequested(io: Io, dir: Io.Dir) bool {
     dir.access(io, "cancel.json", .{}) catch return false;
@@ -175,7 +216,11 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
         .cancelled => {},
     }
 
-    const grace_ms: u32 = if (record.readCancelRequest(allocator, io, dir) catch null) |req| req.grace_ms else default_grace_ms;
+    var request_unreadable = false;
+    const grace_ms: u32 = if (record.readCancelRequest(allocator, io, dir)) |req| (if (req) |r| r.grace_ms else default_grace_ms) else |_| blk: {
+        request_unreadable = true;
+        break :blk default_grace_ms;
+    };
     const deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
 
     const term = switch (first) {
@@ -201,7 +246,7 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
         }
         try Io.sleep(io, .fromMilliseconds(20), .awake);
     }
-    return .{ .term = term, .cancelled = true };
+    return .{ .term = term, .cancelled = true, .cancel_request_unreadable = request_unreadable };
 }
 
 const AppendArgs = struct {

@@ -38,11 +38,7 @@ const git_tools = @import("git_tools");
 /// a relative root names "the enclosing work tree of the server's cwd"). Null when the cwd cannot be
 /// resolved or lies in no work tree -- the refusal then carries no suggestion.
 pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    // `realPathFile(".")`, not `cwd().realPath`: the latter reads /proc/self/fd/AT_FDCWD, which
-    // never exists (eceac4c).
-    const n = Io.Dir.cwd().realPathFile(io, ".", &buf) catch return null;
-    const cwd_real = arena.dupe(u8, buf[0..n]) catch return null;
+    const cwd_real = platform.realCwdAlloc(arena, io) catch return null;
     return config.findWorkTreeTop(io, cwd_real) catch null;
 }
 
@@ -463,21 +459,6 @@ test "server_tools: cwdWorkTreeTop names the work tree enclosing the process cwd
     _ = try Io.Dir.cwd().statFile(testing.io, build_zig, .{});
 }
 
-fn runGitForTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
-    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
-    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer testing.allocator.free(r.stdout);
-    defer testing.allocator.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) {
-        std.debug.print("git command failed (argv len {d}): {s}\n", .{ argv.len, r.stderr });
-        return error.GitCommandFailed;
-    }
-}
-
 test "server_tools + git_tools: server_info(root) lists the .workbench.json a git_commit call itself read against that root, and a root with no config lists none" {
     // This is the seam this task built: `git_tools.zig`'s `git_commit` (a SEPARATE build module
     // from `server_tools.zig`'s own) now routes its config read through `config.zig`'s shared
@@ -486,15 +467,9 @@ test "server_tools + git_tools: server_info(root) lists the .workbench.json a gi
     // call's already does.
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try runGitForTest(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
-    try runGitForTest(tmp.dir, io, &.{ "git", "config", "user.email", "server-tools-test@example.com" });
-    try runGitForTest(tmp.dir, io, &.{ "git", "config", "user.name", "server tools test" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
-    try runGitForTest(tmp.dir, io, &.{ "git", "add", "README" });
-    try runGitForTest(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
+    var repo = try ts.GitTestRepo.init(io);
+    defer repo.deinit();
+    const tmp = repo.tmp;
 
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);

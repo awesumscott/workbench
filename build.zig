@@ -149,6 +149,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .optimize = optimize,
         .imports = &.{
             .{ .name = "roots", .module = roots },
+            .{ .name = "platform", .module = platform },
         },
     });
     const config_test = b.addTest(.{ .root_module = config });
@@ -165,6 +166,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{
             .{ .name = "edt", .module = edt },
             .{ .name = "config", .module = config },
+            .{ .name = "platform", .module = platform },
         },
     });
     const exe = b.addExecutable(.{ .name = "edt", .root_module = exe_mod });
@@ -189,6 +191,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{
             .{ .name = "edt", .module = edt },
             .{ .name = "config", .module = config },
+            .{ .name = "platform", .module = platform },
         },
     });
     const main_test = b.addTest(.{ .root_module = main_test_mod });
@@ -430,6 +433,8 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .target = target,
         .optimize = optimize,
     });
+    // The procfs read guard masks Zig source through the same masker (`doclint.maskZigSource`).
+    procfs_guard.addImport("doclint", doclint);
     const doclint_test = b.addTest(.{ .root_module = doclint });
     _ = addTestRun(b, test_step, cross_step, doclint_test);
 

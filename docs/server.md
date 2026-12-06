@@ -59,7 +59,7 @@ Forces:
 decision the PreToolUse hook asks for), **`selftest`** (spawns a given binary's `serve` over pipes and
 drives `initialize`, `tools/list` and canned `scope-check` calls that must deny a subagent's
 orchestrator-only call, bare and in the hook's `mcp__workbench__` form, and allow a subagent-callable one,
-so a build that denies everything fails; every leg is bounded by a deadline, and whatever a broken build
+so a build that denies everything fails; the two responses are matched by id from everything `serve` printed, so a notification line before them does not count against it, and a serve that times out is reported by what it printed (a malformed response as that, no response as "did not answer"); every leg is bounded by a deadline, and whatever a broken build
 prints or however it exits is a failed selftest, never a crash of the installer), and **`install`** (the same code the
 `server_install` tool runs, for bootstrapping without a session). The tool table, the scope table and the
 config parser come from one build, so the hook and the server can disagree only across an install, and
@@ -94,7 +94,9 @@ new ones.
   inode, so live sessions keep working; a new session or `/mcp` reconnect starts the new build. This is
   why a single static binary replaced by rename is safe where session-rag's in-place publish over lazily
   loaded assemblies was not (finding-20260613224612). A failed self-test leaves the installed binary
-  untouched and returns the transcript.
+  untouched and returns the transcript. An install fails, rather than guessing, when the filesystem refuses to say whether a
+  retired-name candidate or the current build's sidecar exists (a permission refusal): only a missing
+  sidecar means there is none to carry to `prev`.
 - **An install is crash-atomic: `workbench` exists at every instant.** Renaming current to
   `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
   every session in every project starts. So no step removes the current name: current is hard-linked
@@ -296,7 +298,7 @@ because one source file may belong to only one module.
 |---|---|---|---|
 | Name a process and wait for it | `openHandle(pid, use)`, `closeHandle`, `waitHandles` | pidfd, `poll` (the `use` needs no rights) | process `HANDLE`, `WaitForMultipleObjects` (a set over the kernel's wait limit, `max_kernel_wait` in `platform_windows.zig`, is probed on a short fixed interval there). `use` is `.wait` (`SYNCHRONIZE` and `PROCESS_QUERY_LIMITED_INFORMATION`: granted for an elevated process too, so `wait`'s `process_exits` works on one, as it does on Linux) or `.signal` (`.wait` plus `PROCESS_TERMINATE`, which a process this user may not terminate refuses: that is `process_kill`'s "another uid" refusal) |
 | Signal it | `signal`, `signalGroup` | `pidfd_send_signal`; the group form carries `PIDFD_SIGNAL_PROCESS_GROUP` | `TerminateProcess` for every `Signal`; the group form is `TerminateJobObject` on the job the process leads (the leader alone when it leads none) |
-| Supervise a spawned child | `spawnGroupLeader`, `GroupLeader`, `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `groupMembers`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)`; `groupMembers` answers null (no group listing) | the child's own handle, and a Job Object formed in the same `spawnGroupLeader` call right after the spawn (`own_group` stays null: Windows has no group spawn option). `spawnGroupLeader` is the one way a group comes into being and returns the child with its `GroupLeader`, the argument every group primitive takes, so a bare pid can never name a group (Linux `kill(-0)` is the server's own group, `kill(-1)` every process it may signal; `GroupLeader.fromPid` refuses pid <= 1). `childPid` and `openChildHandle` form nothing: a child from a plain spawn leads no group. `killGroup`/`terminateGroup` are `TerminateJobObject` (there is no polite stop), `groupAlive` is the job's `ActiveProcesses > 0`, `ownGroupIs` is `IsProcessInJob` on this process. The job handle lives in a 64-slot registry keyed by the leader's pid AND creation time (Windows reuses a pid as soon as its last handle closes): a lookup that can see the process now holding the pid (the caller's handle, else one opened by pid) accepts only that process's own entry, confirmed by `IsProcessInJob`, so a reused pid never reaches an earlier group's job; a by-pid lookup whose current holder owns no entry (the leader is reaped, the pid free or reused by a stranger) reaches the newest entry for the pid, so the group is askable after the leader is reaped; `killGroup`/`terminateGroup` never kill a pid by itself (it may be a stranger), only `killGroupOfChild`, called before the reap, falls back to the leader alone. Entries whose job has emptied are dropped whenever a group is formed; the job is also named by the leader's pid and creation time, so another process (the server cancelling a run the shim started) reaches it from a handle to the leader. A name that already exists (`ERROR_ALREADY_EXISTS` from `CreateJobObjectW`) is someone else's job, never adopted: the child then leads no group. `groupMembers` is the job's `JobObjectBasicProcessIdList`: its live processes and no others. No kill-on-close: a group outlives the process that formed it, as a Linux group does |
+| Supervise a spawned child | `spawnGroupLeader`, `GroupLeader`, `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `groupMembers`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)`; `groupMembers` answers null (no group listing) | the child's own handle, and a Job Object formed in the same `spawnGroupLeader` call right after the spawn (`own_group` stays null: Windows has no group spawn option). `spawnGroupLeader` is the one way a group comes into being and returns the child with its `GroupLeader`, the argument every group primitive takes, so a bare pid can never name a group (Linux `kill(-0)` is the server's own group, `kill(-1)` every process it may signal; `GroupLeader.fromPid` refuses pid <= 1). `childPid` and `openChildHandle` form nothing: a child from a plain spawn leads no group. `killGroup`/`terminateGroup` are `TerminateJobObject` (there is no polite stop), `groupAlive` is the job's `ActiveProcesses > 0`, `ownGroupIs` is `IsProcessInJob` on this process. The job handle lives in a fixed-size registry (`max_jobs` in `platform_windows.zig`) keyed by the leader's pid AND creation time (Windows reuses a pid as soon as its last handle closes): a lookup that can see the process now holding the pid (the caller's handle, else one opened by pid) accepts only that process's own entry, confirmed by `IsProcessInJob`, so a reused pid never reaches an earlier group's job; a by-pid lookup whose current holder owns no entry (the leader is reaped, the pid free or reused by a stranger) reaches the newest entry for the pid, so the group is askable after the leader is reaped; `killGroup`/`terminateGroup` never kill a pid by itself (it may be a stranger), only `killGroupOfChild`, called before the reap, falls back to the leader alone. Entries whose job has emptied are dropped whenever a group is formed; the job is also named by the leader's pid and creation time, so another process (the server cancelling a run the shim started) reaches it from a handle to the leader. A name that already exists (`ERROR_ALREADY_EXISTS` from `CreateJobObjectW`) is someone else's job, never adopted: the child then leads no group. `groupMembers` is the job's `JobObjectBasicProcessIdList`: its live processes and no others. No kill-on-close: a group outlives the process that formed it, as a Linux group does |
 | File leases | none: `Io.File.lock`/`tryLock`/`unlock` | `flock` | `LockFileEx` |
 | The process table | `listProcesses`, `identity`, `statFields`, `startTime`, `selfAndAncestors` | `/proc` | Toolhelp snapshot; uid always 0, state `R`, `start_time` the creation time. `exe`, `start_time` and `state` need only the limited rights; `rss_kb` has its own `PROCESS_VM_READ` open, so a process that refuses it (a protected one) still lists the rest with `rss_kb` null. `argv` and `cwd` come from the target's own memory: `NtQueryInformationProcess(ProcessBasicInformation)` gives the PEB, `ReadProcessMemory` fetches `ProcessParameters`, and `std.process.Args.Iterator.Windows` splits the command line (post-2008 C runtime rules, not `CommandLineToArgvW`'s). The open needs `PROCESS_QUERY_INFORMATION \| PROCESS_VM_READ`: a process that refuses it (another user's, protected, System, elevated when we are not), one that exits mid-read, and a 32-bit WOW64 process (x86_64 PEB only) read as empty `argv` and null `cwd`, which is the platform saying "unreadable", never an invented value; `cwd` loses its trailing separator except at a drive root |
 | Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `recoverExchange`, `hardLink`, `syncDir` | `renameat2` (the exchange is `RENAME_EXCHANGE`: atomic, so `recoverExchange` has nothing to do), `linkat`, `fsync` on the directory | `MoveFileExW` with write-through, `CreateHardLinkW` (std 0.17.1 has no Windows `Dir.hardLink`: it answers `OperationUnsupported`). **No atomic exchange**: `renameExchange` is three renames through a hard link (`a` exists throughout, `b` is absent between the second and third, its content parked at `b.exchange`) and `recoverExchange` finishes a crash there; a running image can be renamed or have one of several names replaced, never replaced or deleted whole (see "Registration, install and updates"). A filesystem with no hard links (a `\\wsl.localhost` share, FAT) is refused as `HardLinksUnsupported`, and the exchange as `ExchangeUnsupported`, changing nothing |
@@ -327,7 +329,7 @@ suspended: it runs from the moment `CreateProcess` returns until the `AssignProc
 `childPid` call lands, one kernel call later. A grandchild it spawned inside that window is outside the job and a
 group kill does not reach it. The window is tens of microseconds and a child needs its image loaded before it can
 spawn anything (milliseconds); `platform.zig`'s group-kill test (`cmd.exe /c ping`) put the grandchild in the job on
-20 of 20 runs. The race is documented, not closed. A job that cannot be formed (the 64-slot registry holds 64 live
+20 of 20 runs. The race is documented, not closed. A job that cannot be formed (the registry, `max_jobs` in `platform_windows.zig`, holds that many live
 groups, or the child is already in a job that forbids nesting, i.e. Windows 7) leaves the child leading nothing:
 group operations then reach the leader alone.
 
@@ -344,8 +346,8 @@ pending read) so the sleep returns at once, and every `MultiReader` user tears d
 leader, read each stream under a policy (`discard`, `head`, `stop`, `tail`, `fail`) to one fixed deadline, poll the cancel
 every `cancel_check_ms` (Server facts; `proc.Tick`), check the deadline after every read too (a child that never stops writing times out), bound the wait after EOF by the same deadline (EOF is not an exit), end the group while the exited leader is still unreaped (its pid is then still its own), take stdin input only up to a pipe's worth (`error.InputTooLarge`), and end the group on EVERY
 way out, an error included, so a build's compiler children and a child that closed its stdio and left a descendant never
-outlive the call. This holds with no group to kill (a full 64-slot
-registry leaves the child leading nothing, so `killGroup` by pid is a no-op). A timeout, a cancel or a byte limit also ends the
+outlive the call. This holds with no group to kill (a full job
+registry, `max_jobs` in `platform_windows.zig`, leaves the child leading nothing, so `killGroup` by pid is a no-op). A timeout, a cancel or a byte limit also ends the
 child's group first (`proc.settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows), because the
 stop must end the child anyway, and cancels the pending reads BEFORE the output slices are taken: the kernel owns a pending
 read's buffer and `toOwnedSlice` frees it, so a descendant that outlives its leader and holds the pipes would otherwise write
@@ -493,7 +495,8 @@ wrong tree).
   fs call on `~/.cache/enix/…` has no enclosing work tree to discover it from. It is a cross-project
   artifact, so claude-harness versions it.
 - **Read on every call; strict on every read.** No restart is needed after an edit. An absent file means
-  no project facts; a present file that is not valid JSON, has an unknown key, or has a value of the wrong
+  no project facts, and only a path that names nothing (no such file, or a parent that is not a
+  directory) is absent: one that cannot be examined (a permission refusal) is an error naming it, never read as "no file". A present file that is not valid JSON, has an unknown key, or has a value of the wrong
   shape is a hard error naming the file and the key, because a typo'd `remote` for `remotes` silently
   ignored is the silent-wrong class `design.md`'s malformed-config ruling already refuses.
   The scratch roots every `fs_*` verb checks and the allowlist `exe_run` checks are read through this same
@@ -583,7 +586,8 @@ groups, alternation, `{m,n}` and a reversed range (`[z-a]`). A search has a fixe
 pathological pattern on a large file is a per-edit refusal ("too complex") rather than a hang. Conflict
 markers are whole tokens (`=======` is the entire line, `<<<<<<<`/`>>>>>>>`/`|||||||` are followed by a
 space or end of line, so a setext `=========` is content). A diff3/zdiff3 `|||||||` base section is
-recognized and never written: `head_preview` and every `keep` exclude it. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
+recognized and never written: `head_preview` and every `keep` exclude it. A preview collapses each run of whitespace (CR and LF
+included) to one space, so a CRLF file previews on one line. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
 exception is `conflict`, whose `mode` becomes the identity of two tools, list and resolve. The two
 surfaces differ in exactly two declared ways, both removals of a shell-era affordance: `apply`'s plan is a
 file path on the CLI and an inline object over MCP, and an edit's `count` defaults to 1 on the CLI and is
@@ -648,7 +652,7 @@ Reads:
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path], lossy}`; `lossy` covers every path and branch name |
+| `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path], lossy}`; `lossy` covers every path and branch name; an in-progress marker file that cannot be examined (a permission refusal) fails the call, never reads as the marker being present |
 | `git_log` | `root`, `rev` or `range` (both is refused), `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]`; read with `-z` and NUL field separators, so no commit body can forge a field or an entry |
 | `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated, lossy}`; paths are verbatim (never git's C-quoting) and a rename is its `path` and `orig_path`; `lossy` covers the patch and every path |
 | `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | `{sha, author, author_date, subject, stat, patch, file, encoding, truncated, lossy}`: the stat (`[{path, orig_path, added, removed, binary}]`, as `git_diff`'s `files`, from `--numstat -z`), patch or file per `mode`; `file` is always a string and `encoding` (`utf8 \| base64`, null outside `mode: file`) says how it carries the bytes; `lossy` covers author, subject, stat and patch, never `file` |
@@ -672,7 +676,7 @@ Writes:
 |---|---|---|---|
 | `git_add` | `root`, `paths` (required, non-empty) | the staged entries after, `[{path, index, lossy}]` | a directory, a pathspec, `.`, a path neither present nor tracked |
 | `git_unstage` | `root`, `paths` | the staged entries after; the working tree is never touched | as `git_add` |
-| `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths, lossy}` | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after) |
+| `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths, lossy, leftover_lock, leftover_lock_error}` (the last two null unless the call's own `index.lock` could not be removed: the path to delete and why) | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after); a refusal or error after which the `index.lock` could not be removed names it |
 | `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail, lossy}`, also carried in the refusal when any remote failed; a tail cut mid-character starts past the cut character | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
 
 - **`git_commit`'s `paths` is an assertion, not a filter** — `edt`'s `count` applied to staging. The verb
@@ -817,7 +821,11 @@ following wait passes that offset and never re-reads what it has seen; for `http
   interval where it does not (DrvFs under `/mnt`). A wait holds ONE inotify instance for all of its
   file conditions, since instances are a per-uid limit (default 128) that a wide `any_of` or many
   concurrent waits would otherwise exhaust for every program on the host; `any_of` takes at most `any_of_members`
-  members (Per-tool facts).
+  members (Per-tool facts). An allocation failure while recording a watch event fails the call with
+  `OutOfMemory`; an event is never dropped, which would leave the wait asleep past a change.
+- **Only a path that names nothing is "nothing yet".** A missing file (or a parent that is not a directory) keeps `file_exists` and
+  `file_line` waiting; a path that cannot be examined or opened (a permission refusal, an I/O error) fails the
+  call with that error rather than waiting out the bound.
 - **A `file_line` regex that exhausts the matcher's step budget on a line refuses the wait** (`file_line: pattern too complex`); it is never read as "no match".
 - **`file_line` reads only what it has not seen**, from its own offset onward, carrying an unterminated
   line forward until its newline arrives; there is no file-size cap. A file that shrank below that
@@ -942,7 +950,8 @@ output read so far, as `git_*` and `exe_run` do. A cancelled call ends the tool 
 Every path must be absolute, and a `..` segment is refused as outside every scratch root, never resolved.
 A refusal is `isError` with `{reason, field, path, detail, lossy}`: the reason's name, the argument it is
 about, the path as given, and a readable explanation (`lossy` when a residue `detail` names a real path
-that is not UTF-8). Results name only paths derived from the call's own arguments, always UTF-8.
+that is not UTF-8). A failure that is no refusal (a permission error, a full disk) is `isError` text
+`<tool>: <error name>`, e.g. `fs_rm: AccessDenied`. Results name only paths derived from the call's own arguments, always UTF-8.
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
@@ -975,7 +984,8 @@ hygiene.
 `server_info` returns the running binary's path and build id, the commit it was compiled from, the
 installed and previous binaries (each present or not, its build id, and its source when the sidecar names
 that binary, else `sidecar_mismatch`), whether the running binary is either, and the config files the
-last call on a given root read, with `lossy` covering every path. `installed` and `prev` are null, and
+last call on a given root read (a project file that exists but cannot be examined is listed, since the read
+attempted it and failed), with `lossy` covering every path. `installed` and `prev` are null, and
 `install_unavailable` (null on every reply otherwise, on Linux too) names the cause, when no absolute home directory
 lets the install prefix be located ("Platforms"); `running` and `source_commit` are answered regardless. `server_install(source)` is above; its
 result is the install's outcome, `installed`/`swapped` or the refusal that left the installed binaries
@@ -1012,9 +1022,12 @@ repository key are parameters on every call.
   `shim_exe shim_prefix_args... <dir>` DETACHED in its own process group (`.pgid = platform.own_group`), returning
   `{run_id, dir, pid, shim_start_time}` as soon as the shim process exists -- it does not wait for the
   shim to acquire its lock or for the run to finish. A failure before the spawn removes the run
-  directory it created, so no run is left for `list` to show as crashed; nothing after the spawn can
-  fail (the start time and `spawned.json` are best effort), because an error there would report a
-  failed start for a run that is running. Right after the spawn `start` writes `spawned.json` (the
+  directory it created, so no run is left for `list` to show as crashed; the start time is best
+  effort, but a `spawned.json` that cannot be written kills the shim and fails the start with that error
+  and the run directory removed, because a run nothing names would read as crashed while it ran. That kill
+  orphans nothing: the shim writes `started`, then waits (bounded, `announce_timeout_ms`, 10 s) for
+  `spawned.json` to name its own pid, and launches the command only after that. A shim that never sees the
+  announcement ends the run with the terminal kind `not_announced` and launches nothing. Right after the spawn `start` writes `spawned.json` (the
   shim's pid and start time), which is what lets a reader tell a shim that has not taken its lock yet
   from one that died first (`runs_read.zig`). `shim_start_time` is the shim's own `/proc` start
   time, read right after `spawn` returns, so a caller that watches the shim before its lock exists
@@ -1066,7 +1079,7 @@ repository key are parameters on every call.
   `start` returning and the shim's lock there is a window of an exec plus runtime start-up
   (milliseconds, longer on Windows), which `spawned.json` makes visible as `starting`. Two events are appended to
   `events.jsonl` per run: `started`, then exactly one terminal event (`exited` / `signalled` /
-  `unknown` / `spawn_failed` / `cancelled`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
+  `unknown` / `spawn_failed` / `not_announced` / `cancelled`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
   exit_code, signal}`, `kind` a Zig enum (`runs.Kind`) rather than a string, which sidesteps the
   string-lifetime hazard of the JSON parser's default `.alloc_if_needed` (a short-lived read buffer
   freed out from under an unparsed string reference) rather than requiring every caller to remember
@@ -1076,7 +1089,9 @@ repository key are parameters on every call.
   An append that fails part way (ENOSPC) is cut back to the offset it started at
   (`setLength`) and consumes no `seq`, so the next append overwrites the torn bytes and the file holds
   whole lines plus at most an unterminated tail; a cut-back that itself fails stops further appends and
-  sets `exit.json`'s `events_incomplete`. A garbled line in the middle of the file is never skipped:
+  sets `exit.json`'s `events_incomplete`. A `cancel.json` that is seen but cannot be read or parsed
+  makes the shim use the default grace instead of the caller's, and sets `exit.json`'s
+  `cancel_request_unreadable`. A garbled line in the middle of the file is never skipped:
   readers still fail on it.
 - **`runs_read.zig`** -- `list(allocator, io, root, repo_key)`, `status(...)`, `log(...,
   stream: .stdout|.stderr, from, max_bytes)`, `wait(..., after_seq, wait_s)`. State is derived, never
@@ -1260,7 +1275,18 @@ child, the same split `git_tools.zig`'s `classifyPush` already uses in this repo
 doc comment states it carries no CLI verbs of its own for git or processes, and this is not an edit `edt`
 owns either. `zig build` installs it to `zig-out/bin/doclint` alongside the other two binaries -- the
 hook execs that path directly and fails loud (naming the missing binary and the fix) if it is not yet
-built, rather than silently passing.
+built, rather than silently passing. The hook, run in a linked worktree that has never been built, falls
+back to the main checkout's `zig-out/bin/doclint` (found through `git rev-parse --git-common-dir`, and
+only when that directory is a work tree other than the worktree itself), saying on stderr which binary it
+used and that it may be stale; with no such binary it refuses and names the missing one.
+
+`doclint check` reads each commit's paths with `git diff-tree -z`, so a path is the exact bytes git
+stores: under git's default `core.quotePath` a non-ASCII path such as `src/café.zig` is otherwise printed
+as a quoted, escaped string that no longer starts with `src/` and would pass the lint unchecked. Any
+failure other than a git failure (which prints git's own stderr) is printed as `doclint: check failed:
+<error name>` before the exit 2, never a silent one. The `std.os.linux` reach scan and the procfs read
+guard share one Zig source masker (`doclint.maskZigSource`), which masks the whole file, so a line of any
+length is scanned in full.
 
 ## Rejected alternatives
 

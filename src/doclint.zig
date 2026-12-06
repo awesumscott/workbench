@@ -226,32 +226,60 @@ fn isIdent(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-/// `line` with its `//` comment and every string or character literal body blanked out, so a mention
-/// in prose or in a message never counts. A multi-line string line (`\\ ...`) is blank wholesale.
-fn codeOnly(line: []const u8, buf: []u8) []const u8 {
-    const t = std.mem.trimStart(u8, line, " \t");
-    if (std.mem.startsWith(u8, t, "\\\\")) return buf[0..0];
-    const n = @min(line.len, buf.len);
-    @memcpy(buf[0..n], line[0..n]);
-    var quote: u8 = 0;
+/// Zig source `text` with every `//` comment, every string or character literal body and every
+/// multi-line string line (`\\ ...`) blanked to spaces: the same length, with newlines and so every
+/// offset and line number kept, so a mention in prose or in a message never counts as code.
+/// `literal_starts` holds the offset of the opening quote of each string literal (and of each
+/// multi-line string line) whose content starts with the `literal_prefix` the caller asked for.
+pub const MaskedSource = struct {
+    code: []u8,
+    literal_starts: []usize,
+
+    pub fn deinit(self: MaskedSource, gpa: std.mem.Allocator) void {
+        gpa.free(self.code);
+        gpa.free(self.literal_starts);
+    }
+};
+
+/// The one Zig source masker: `doclint`'s `std.os.linux` reach scan and the procfs read guard both
+/// read their code through it. Works on the whole file, so a line of any length is masked whole.
+pub fn maskZigSource(gpa: std.mem.Allocator, text: []const u8, literal_prefix: []const u8) !MaskedSource {
+    const out = try gpa.dupe(u8, text);
+    errdefer gpa.free(out);
+    var starts: std.ArrayList(usize) = .empty;
+    errdefer starts.deinit(gpa);
+
+    const n = text.len;
     var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const c = buf[i];
-        if (quote != 0) {
-            if (c == '\\' and i + 1 < n) {
-                buf[i] = ' ';
-                i += 1;
-                buf[i] = ' ';
-            } else if (c == quote) {
-                quote = 0;
-            } else buf[i] = ' ';
+    while (i < n) {
+        const c = text[i];
+        if (std.mem.startsWith(u8, text[i..], "//")) {
+            const j = std.mem.findScalarPos(u8, text, i, '\n') orelse n;
+            blankRange(out, i, j);
+            i = j;
+        } else if (std.mem.startsWith(u8, text[i..], "\\\\")) { // a multi-line string line
+            const j = std.mem.findScalarPos(u8, text, i, '\n') orelse n;
+            if (literal_prefix.len > 0 and std.mem.startsWith(u8, text[i + 2 .. j], literal_prefix)) try starts.append(gpa, i);
+            blankRange(out, i, j);
+            i = j;
         } else if (c == '"' or c == '\'') {
-            quote = c;
-        } else if (c == '/' and i + 1 < n and buf[i + 1] == '/') {
-            return buf[0..i];
+            var j = i + 1;
+            while (j < n and text[j] != c and text[j] != '\n') j += if (text[j] == '\\') 2 else 1;
+            j = @min(j, n);
+            if (c == '"' and literal_prefix.len > 0 and std.mem.startsWith(u8, text[i + 1 .. j], literal_prefix)) try starts.append(gpa, i);
+            blankRange(out, i + 1, j);
+            i = j + 1;
+        } else {
+            i += 1;
         }
     }
-    return buf[0..n];
+    return .{ .code = out, .literal_starts = try starts.toOwnedSlice(gpa) };
+}
+
+fn blankRange(out: []u8, a: usize, b: usize) void {
+    for (out[a..b]) |*ch| {
+        if (ch.* != '\n') ch.* = ' ';
+    }
 }
 
 /// Whether the code text `code` names `std.os.linux`: `os.linux` (so `std.os.linux`, `@import("std").os.linux`
@@ -280,12 +308,15 @@ fn namesLinux(code: []const u8) bool {
 pub fn findLinuxReach(gpa: std.mem.Allocator, source: []const u8) ![]LinuxReach {
     var out: std.ArrayList(LinuxReach) = .empty;
     errdefer out.deinit(gpa);
-    var buf: [4096]u8 = undefined;
-    var it = std.mem.splitScalar(u8, source, '\n');
+    const masked = try maskZigSource(gpa, source, "");
+    defer masked.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var code_lines = std.mem.splitScalar(u8, masked.code, '\n');
     var n: usize = 0;
-    while (it.next()) |line| {
+    while (lines.next()) |line| {
+        const code = code_lines.next().?; // the mask keeps every newline, so the two split alike
         n += 1;
-        if (namesLinux(codeOnly(line, &buf))) try out.append(gpa, .{ .line = n, .text = std.mem.trim(u8, line, " \t\r") });
+        if (namesLinux(code)) try out.append(gpa, .{ .line = n, .text = std.mem.trim(u8, line, " \t\r") });
     }
     return out.toOwnedSlice(gpa);
 }
@@ -313,6 +344,19 @@ test "findLinuxReach: std.os.linux, an os alias and a bare linux alias are found
     const want = [_]usize{ 1, 2, 4, 5, 6, 13 };
     try std.testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| try std.testing.expectEqual(w, g.line);
+}
+
+test "findLinuxReach: a reach past byte 4096 of a long line is found, and a multi-line string mid-line is blank" {
+    const gpa = std.testing.allocator;
+    const pad = try gpa.alloc(u8, 5000);
+    defer gpa.free(pad);
+    @memset(pad, ' ');
+    const src = try std.fmt.allocPrint(gpa, "const x = 1;{s}_ = std.os.linux.getpid();\nconst s = \\\\ std.os.linux in a multi-line string\nconst y = 2;\n", .{pad});
+    defer gpa.free(src);
+    const got = try findLinuxReach(gpa, src);
+    defer gpa.free(got);
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    try std.testing.expectEqual(@as(usize, 1), got[0].line);
 }
 
 test "linuxReachAllowed: the layer everywhere, a listed file only in its allowed scope, nothing else" {

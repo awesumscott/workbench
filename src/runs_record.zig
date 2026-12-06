@@ -36,10 +36,14 @@
 //!                     spawn time (no manual pump loop).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const proc = @import("proc");
 const platform = @import("platform");
+
+/// Test-only: makes the `spawned.json` write fail. `void` outside tests, so production carries no seam.
+pub var test_fail_spawned_write: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 pub const format_version: u32 = 1;
 
@@ -80,6 +84,9 @@ pub const Kind = enum {
     signalled,
     unknown,
     spawn_failed,
+    /// `start` never announced the shim (`spawned.json` naming it) within `runs_shim.announce_timeout_ms`,
+    /// so the shim ended the run without launching the command.
+    not_announced,
     /// The command ended after a `cancel.json` request, however it ended; `exit_code`/`signal`
     /// still say how (a command that ignored SIGTERM shows the shim's SIGKILL).
     cancelled,
@@ -103,6 +110,9 @@ pub const ExitInfo = struct {
     /// whole line, so the shim stopped appending: the log ends before the run does and holds no
     /// terminal event.
     events_incomplete: bool = false,
+    /// A cancel request was seen but `cancel.json` could not be read or parsed, so the grace was the
+    /// default, not the caller's.
+    cancel_request_unreadable: bool = false,
 };
 
 /// The processes a run consists of, as `process.json` records them. Not part of `RunRecord`:
@@ -490,10 +500,10 @@ pub fn readExitInfo(allocator: Allocator, io: Io, dir: Io.Dir) !?ExitInfo {
 /// for what a reader sees in it) or for the run's command to finish.
 ///
 /// Every failure before the spawn removes the run directory it created, so `list` never shows a
-/// run that no shim was ever started for. Once the shim exists nothing after it can fail: the start
-/// time and `spawned.json` are best effort (a run whose `spawned.json` is missing reads `.crashed`
-/// until its shim locks, which is the cost), because an error here would report a failed start for a
-/// run that is in fact running.
+/// run that no shim was ever started for. The shim start time is best effort (null reads as "no
+/// match"); `spawned.json` is not: when it cannot be written the shim is killed and the start fails
+/// with that error and the run directory removed, because a run that nothing names would read
+/// `.crashed` while it runs.
 ///
 /// The spawned shim process is reaped by a detached raw thread so it never becomes a zombie; that
 /// thread's only job is `Child.wait`, and it discards the result -- the run's true outcome is
@@ -554,8 +564,10 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
         .stderr = .ignore,
         .pgid = platform.own_group,
     });
-    // From here the shim runs unannounced until `spawned.json` exists: nothing below returns an
-    // error, so the `deleteTree` above can no longer run on a directory that is the shim's now.
+    // From here the shim runs unannounced until `spawned.json` exists. A failure to write it kills the
+    // shim (below) and removes the run, so the caller sees a failed start, never a run nothing can find.
+    // Past the write nothing can fail, and the `deleteTree` above can no longer run on a directory
+    // that is the shim's now (the shim launches nothing until the write is done).
 
     const pid = platform.childPid(child.id.?);
     // Read BEFORE the reaper thread is even spawned: the tightest this parent can get to the
@@ -566,10 +578,23 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     // says every caller must treat as "no match".
     const shim_start_time = proc.startTime(allocator, io, pid) catch null;
 
-    writeJsonFileAtomic(allocator, io, dir, "spawned.json", SpawnedShim{
-        .shim_pid = pid,
-        .shim_start_time = shim_start_time,
-    }) catch {};
+    const announced = blk: {
+        if (comptime builtin.is_test) {
+            if (test_fail_spawned_write) break :blk error.InjectedFault;
+        }
+        writeJsonFileAtomic(allocator, io, dir, "spawned.json", SpawnedShim{
+            .shim_pid = pid,
+            .shim_start_time = shim_start_time,
+        }) catch |e| break :blk e;
+        break :blk {};
+    };
+    announced catch |e| {
+        // Nothing names this shim, so a reader would find the run `.crashed` while it ran: stop it
+        // and let the errdefers remove the run directory. The shim launches the command only after
+        // `spawned.json` names it (`runs_shim.announced`), so nothing has been launched to orphan.
+        child.kill(io);
+        return e;
+    };
 
     const reaper = struct {
         fn run(c: std.process.Child, i: Io) void {
@@ -591,6 +616,33 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
 // ── the run record's byte-exact codec ────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
+
+test "start: a spawned.json that cannot be written fails the start, kills the shim and removes the run directory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    test_fail_spawned_write = true;
+    defer test_fail_spawned_write = false;
+    // A stand-in shim that outlives the call unless it is killed.
+    try testing.expectError(error.InjectedFault, start(gpa, io, .{
+        .root = root,
+        .repo_key = "k",
+        .argv = &.{"true"},
+        .shim_exe = ts.sleep_exe_path,
+        .shim_prefix_args = &.{"30"},
+    }));
+    var key_dir = try tmp.dir.openDir(io, "k", .{ .iterate = true });
+    defer key_dir.close(io);
+    var it = key_dir.iterate();
+    try testing.expect(try it.next(io) == null); // no run directory left behind
+}
 
 test "run.json: every non-UTF-8 string round-trips byte-identically, carried as standard base64 with its discriminator beside it" {
     const gpa = testing.allocator;

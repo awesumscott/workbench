@@ -315,6 +315,15 @@ pub fn realPathAlloc(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
     return gpa.dupe(u8, z);
 }
 
+/// The process's real current directory as a plain `[]u8` owned by `gpa`. `realPathFile(".")` opens a
+/// real fd for ".": `cwd().realPath` reads `/proc/self/fd/<handle>`, and `Io.Dir.cwd()`'s handle is
+/// the `AT_FDCWD` sentinel, which never exists there.
+pub fn realCwdAlloc(gpa: Allocator, io: Io) ![]u8 {
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try Io.Dir.cwd().realPathFile(io, ".", &buf);
+    return gpa.dupe(u8, buf[0..n]);
+}
+
 // ── time ──────────────────────────────────────────────────────────────────────────────────────
 
 /// Milliseconds left until `timeout`, `-1` for "unbounded" (`.none`), clamped to `[0, i32 max]`.
@@ -406,6 +415,23 @@ pub fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, c
         return e;
     };
     return .{ .bytes = bytes, .truncated = truncated };
+}
+
+/// Whether `path` names anything (a symlink is not followed). `FileNotFound` and `NotDir` (a path
+/// component is not a directory, so the path names nothing) mean absent; any other failure
+/// (`AccessDenied`, an I/O error) is returned, because the answer is unknown, not "no".
+pub fn pathExists(io: Io, path: []const u8) Io.Dir.StatFileError!bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return e,
+    };
+    return true;
+}
+
+/// `pathExists` for a caller that cannot return an error: a failure other than absence answers true,
+/// so the read that follows reports the real error instead of the file being treated as not there.
+pub fn fileExists(io: Io, path: []const u8) bool {
+    return pathExists(io, path) catch true;
 }
 
 /// Reads a whole file at an absolute `path` in a growing loop, never trusting `stat`'s size (a
@@ -628,6 +654,30 @@ fn expired(io: Io, deadline: Io.Timeout) bool {
 test {
     // The Windows implementation's own tests (its job registry is private to it).
     if (builtin.target.os.tag == .windows) _ = @import("platform_windows.zig");
+}
+
+test "fileExists: only FileNotFound and NotDir are absent; a file behind a directory that cannot be searched is not reported missing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (selfUid() == 0) return error.SkipZigTest; // root reads through a 000 directory
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "locked", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "locked/f", .data = "x" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    var path_buf: [Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const present = try std.fmt.bufPrint(&path_buf, "{s}/locked/f", .{buf[0..n]});
+    try std.testing.expect(fileExists(io, present));
+    var under_buf: [Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const under_file = try std.fmt.bufPrint(&under_buf, "{s}/child", .{present});
+    try std.testing.expect(!fileExists(io, under_file)); // NotDir: `f` is a file, so nothing is below it
+    try tmp.dir.setFilePermissions(io, "locked", @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, "locked", @fromBackingInt(@intCast(0o755)), .{}) catch {};
+    try std.testing.expect(fileExists(io, present)); // AccessDenied: the read that follows reports it
+    var missing_buf: [Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const missing = try std.fmt.bufPrint(&missing_buf, "{s}/no-such-file", .{buf[0..n]});
+    try std.testing.expect(!fileExists(io, missing));
 }
 
 test "rename: noreplace refuses an existing target and changes nothing; without it the target is replaced" {
@@ -1370,6 +1420,30 @@ const WatchDir = struct {
     }
 };
 
+test "Watcher: drain propagates an allocation failure instead of dropping the event" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var wdir = try WatchDir.init(gpa, io);
+    defer wdir.deinit(gpa, io);
+    const target = try Io.Dir.path.join(gpa, &.{ wdir.root, "x.txt" });
+    defer gpa.free(target);
+
+    var w: Watcher = .{};
+    defer w.deinit();
+    const wd = w.add(gpa, target, .appears);
+    try testing.expect(wd >= 0);
+    const h = w.handle() orelse return error.TestUnexpectedResult;
+    try wdir.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
+    var hs = [1]Handle{h};
+    var ready = [1]bool{true};
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
+
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var fired: std.ArrayList(i32) = .empty;
+    defer fired.deinit(gpa);
+    try testing.expectError(error.OutOfMemory, w.drain(&fired, failing.allocator()));
+}
+
 test "Watcher: a watch reports a created entry through its waitable handle, a second watch on the directory shares the descriptor, and a directory that does not exist is refused" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1393,7 +1467,7 @@ test "Watcher: a watch reports a created entry through its waitable handle, a se
 
     var fired: std.ArrayList(i32) = .empty;
     defer fired.deinit(gpa);
-    w.drain(&fired, gpa);
+    try w.drain(&fired, gpa);
     try testing.expectEqual(@as(usize, 0), fired.items.len); // nothing happened yet
     var hs = [1]Handle{h};
     var ready = [1]bool{true};
@@ -1402,7 +1476,7 @@ test "Watcher: a watch reports a created entry through its waitable handle, a se
 
     try wdir.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
     try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
-    w.drain(&fired, gpa);
+    try w.drain(&fired, gpa);
     try testing.expect(fired.items.len >= 1);
     try testing.expectEqual(wd, fired.items[0]);
 
@@ -1445,7 +1519,7 @@ test "Watcher: stopping or widening one watch while another watch's completion h
 
     var fired: std.ArrayList(i32) = .empty;
     defer fired.deinit(gpa);
-    w.drain(&fired, gpa);
+    try w.drain(&fired, gpa);
     try testing.expect(std.mem.indexOfScalar(i32, fired.items, wb) != null);
     try testing.expect(std.mem.indexOfScalar(i32, fired.items, wa) == null);
 
@@ -1457,7 +1531,7 @@ test "Watcher: stopping or widening one watch while another watch's completion h
     // A's and B's completions land independently: drain until A has reported, not after a fixed nap.
     const reported_by = eventually(io);
     while (std.mem.indexOfScalar(i32, fired.items, wa) == null) {
-        w.drain(&fired, gpa);
+        try w.drain(&fired, gpa);
         if (std.mem.indexOfScalar(i32, fired.items, wa) != null) break;
         if (expired(io, reported_by)) break;
         _ = try waitHandles(io, &hs, &ready, msTimeout(100));

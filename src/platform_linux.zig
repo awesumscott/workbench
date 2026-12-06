@@ -41,7 +41,7 @@ pub const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
 /// flows through `readChunkRaw`'s REAL classification switch below, so an armed `.SRCH` exercises
 /// exactly the arm a live race would. Read only under `if (builtin.is_test)`, so it compiles out of
 /// any non-test build.
-var read_fault: ?ReadFault = null;
+var read_fault: if (builtin.is_test) ?ReadFault else void = if (builtin.is_test) null else {};
 
 pub const ReadFault = struct {
     /// Every read of a path CONTAINING this substring fails with `errno`.
@@ -91,6 +91,7 @@ pub fn readChunkRaw(path: []const u8, file: Io.File, buf: []u8) ChunkError!usize
 }
 
 fn injectedErrno(path: []const u8) ?std.posix.E {
+    if (comptime !builtin.is_test) return null;
     const f = read_fault orelse return null;
     if (std.mem.find(u8, path, f.path_needle) == null) return null;
     return f.errno;
@@ -921,7 +922,7 @@ pub const Watcher = struct {
     /// level-triggered -- recording each event's watch descriptor in `fired`. The event names are
     /// not inspected: the caller re-verifies real filesystem state, so an event for an unrelated
     /// entry in a watched directory costs one extra recheck, never a missed or false match.
-    pub fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) void {
+    pub fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) Allocator.Error!void {
         if (self.fd < 0) return;
         var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
         while (true) {
@@ -933,7 +934,7 @@ pub const Watcher = struct {
                 // where one variable-length event ends and the next begins.
                 const wd = std.mem.readInt(i32, buf[off..][0..4], native_endian);
                 const name_len = std.mem.readInt(u32, buf[off + 12 ..][0..4], native_endian);
-                fired.append(gpa, wd) catch {};
+                try fired.append(gpa, wd);
                 off += @sizeOf(linux.inotify_event) + name_len;
             }
         }

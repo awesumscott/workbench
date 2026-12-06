@@ -12,6 +12,7 @@ const Io = std.Io;
 const edt = @import("edt");
 const edit = edt.edit;
 const config = @import("config");
+const platform = @import("platform");
 const mcp = @import("mcp");
 
 const usage =
@@ -458,13 +459,8 @@ pub fn main(init: std.process.Init) !void {
     // 01M2JMMNH/01M2HQBYF): the call's root is `--file`'s own directory when a single `--file` names
     // the call's one target (never alongside `--glob`), else the process cwd -- see the discovery
     // helpers above.
-    // `cwd.realPath` (not `realPathFile`) reads `/proc/self/fd/<handle>`, and `Io.Dir.cwd()`'s handle
-    // is the `AT_FDCWD` sentinel, not a real fd -- `realPathFile(io, ".", ...)` opens a real fd for
-    // "." first, which is why every other real-cwd resolution in this codebase uses that form.
-    var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const cwd_abs_n = cwd.realPathFile(io, ".", &cwd_buf) catch |err|
+    const cwd_abs = platform.realCwdAlloc(gpa, io) catch |err|
         die(err_out, 2, "edt: cannot resolve the current directory: {s}", .{@errorName(err)});
-    const cwd_abs = try gpa.dupe(u8, cwd_buf[0..cwd_abs_n]);
     const single_file = if (flags.glob == null) flags.file else null;
     const call_root_abs = try resolveCallRoot(gpa, cwd_abs, single_file);
     const extra_excludes = try loadExtraExcludes(io, gpa, err_out, call_root_abs);

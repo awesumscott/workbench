@@ -19,7 +19,19 @@ set -eu
 top="$(git rev-parse --show-toplevel)"
 bin="$top/zig-out/bin/doclint"
 if [ ! -x "$bin" ]; then
-    echo "pre-merge-commit: $bin not built -- run 'zig build' in $top first (doclint ships with the rest of this repo's binaries)" >&2
-    exit 1
+    # A linked worktree that has never been built has no zig-out of its own: fall back to the main
+    # checkout's binary (the parent of the repository's common git dir), if that is a work tree.
+    common="$(git rev-parse --path-format=absolute --git-common-dir)"
+    main_top="$(dirname "$common")"
+    main_bin="$main_top/zig-out/bin/doclint"
+    if [ "$main_bin" != "$bin" ] && [ -x "$main_bin" ] &&
+        [ "$(git -C "$main_top" rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+        main_head="$(git -C "$main_top" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        echo "pre-merge-commit: $top has no built doclint; using $main_bin, built from the main checkout's tree (HEAD $main_head at hook time) -- it may be stale relative to this worktree's src/doclint*.zig" >&2
+        bin="$main_bin"
+    else
+        echo "pre-merge-commit: $bin not built -- run 'zig build' in $top first (doclint ships with the rest of this repo's binaries)" >&2
+        exit 1
+    fi
 fi
 exec "$bin" check

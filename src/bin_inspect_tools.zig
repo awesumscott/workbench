@@ -46,19 +46,6 @@ const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const platform = @import("platform");
 
-pub fn Outcome(comptime Ok: type) type {
-    return union(enum) { ok: Ok, refused: Refused };
-}
-
-pub const Refused = struct { detail: []const u8 };
-
-fn refused(detail: []const u8) Refused {
-    return .{ .detail = detail };
-}
-
-const jsonOk = mcp.jsonOk;
-const jsonErr = mcp.jsonErr;
-
 /// A whole-binary `objdump -d` scan (the audited stack-frame-sweep shape) can run several MiB; an
 /// implementation choice, not a measured floor -- raise it by measuring a real call that needed more.
 pub const default_max_bytes: usize = 8 << 20;

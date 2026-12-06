@@ -1453,7 +1453,7 @@ pub const Watcher = struct {
     }
 
     /// Clears the event, then reports and re-arms every directory whose request has completed.
-    pub fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) void {
+    pub fn drain(self: *Watcher, fired: *std.ArrayList(i32), gpa: Allocator) Allocator.Error!void {
         const event = self.event orelse return;
         // Reset BEFORE looking: a completion after the reset re-signals the event, so none is lost.
         _ = ResetEvent(event);
@@ -1463,11 +1463,13 @@ pub const Watcher = struct {
             var n: DWORD = 0;
             if (GetOverlappedResult(w.dir, &w.ov, &n, 0) == 0) {
                 if (GetLastError() == ERROR_IO_INCOMPLETE) continue; // nothing yet
-                w.armed = false; // the request failed (the directory is gone): report it once, then stop
-                fired.append(gpa, @intCast(i)) catch {};
+                // The request failed (the directory is gone): report it once, then stop. Reported before
+                // `armed` clears, so an allocation failure here leaves it to be reported by the next drain.
+                try fired.append(gpa, @intCast(i));
+                w.armed = false;
                 continue;
             }
-            fired.append(gpa, @intCast(i)) catch {};
+            try fired.append(gpa, @intCast(i));
             _ = w.arm(event);
         }
     }
