@@ -217,17 +217,6 @@ fn graceDeadline(io: Io, grace_s: f64) ?Io.Timeout {
     return (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(io);
 }
 
-const CancelAdapter = struct {
-    fn isRequested(ctx: ?*anyopaque) bool {
-        const c: *const mcp.Cancel = @ptrCast(@alignCast(ctx.?));
-        return c.isRequested();
-    }
-    fn check(cancel: ?*const mcp.Cancel) ?proc.CancelCheck {
-        const c = cancel orelse return null;
-        return .{ .ctx = @constCast(c), .isRequested = isRequested };
-    }
-};
-
 /// Text for a `proc.KillRefusal` -- the "every caller" refusals now live in `proc.openCheckedPidfd`
 /// (Opus review findings 11/12), applied by `proc.killPidChecked`/`proc.killByName`; this module
 /// only translates the resulting error into the refusal text this tool's callers see.
@@ -248,7 +237,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
     if (has_pid == has_name) return .{ .refused = refused("process_kill requires exactly one of `pid` or `name`") };
 
     const deadline = graceDeadline(io, args.grace_s) orelse return .{ .refused = refused("refused: grace_s must be between 0 and 900") };
-    const cancel_check = CancelAdapter.check(cancel);
+    const cancel_check = proc.CancelCheck.ofOptional(cancel);
 
     if (has_pid) {
         const pid = args.pid.?;

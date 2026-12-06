@@ -382,69 +382,22 @@ pub const BoundedRun = struct {
 /// whole group at `timeout` (module doc comment). `gpa` is an arena: `stderr_tail` is never freed
 /// here.
 pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const u8, environ_map: ?*const std.process.Environ.Map, timeout: Io.Timeout, tail_bytes: usize) !BoundedRun {
-    var child = try std.process.spawn(io, .{
-        .argv = argv,
-        .cwd = .{ .path = cwd },
-        .environ_map = environ_map,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .pipe,
-        .pgid = platform.own_group,
+    const run = try proc.runCaptured(gpa, io, argv, .{
+        .cwd = cwd,
+        .env = environ_map,
+        .timeout = timeout,
+        .stderr = .{ .tail = tail_bytes },
     });
-    defer child.kill(io); // a no-op once `wait` has reaped it
-    const pgid = platform.childPid(child.id.?);
-
-    const deadline = timeout.toDeadline(io);
-    var dropped: u64 = 0;
-    var timed_out = false;
-    const tail = blk: {
-        var mr_buffer: Io.File.MultiReader.Buffer(1) = undefined;
-        var mr: Io.File.MultiReader = undefined;
-        mr.init(gpa, io, mr_buffer.toStreams(), &.{child.stderr.?});
-        defer proc.deinitReads(io, &mr);
-        const r = mr.reader(0);
-        while (true) {
-            mr.fill(4096, deadline) catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.Timeout => {
-                    timed_out = true;
-                    break;
-                },
-                else => |e| return e,
-            };
-            const len = r.bufferedLen();
-            if (len > tail_bytes) {
-                dropped += len - tail_bytes;
-                r.toss(len - tail_bytes);
-            }
-        }
-        if (!timed_out) try mr.checkAnyError();
-        // A timeout leaves a read pending on the pipe; the group dies and the read ends before
-        // `toOwnedSlice` frees the buffer it aims at (`proc.settleReads`).
-        if (timed_out) proc.settleReads(io, &mr, pgid, .kill);
-        const len = r.bufferedLen();
-        if (len > tail_bytes) {
-            dropped += len - tail_bytes;
-            r.toss(len - tail_bytes);
-        }
-        const kept = try mr.toOwnedSlice(0);
-        // A tail whose start the bound cut inside a UTF-8 character begins past that character's
-        // orphaned continuation bytes (counted as dropped), so the cut itself never reads as `lossy`.
-        var orphans: usize = 0;
-        if (dropped > 0) while (orphans < kept.len and orphans < 3 and (kept[orphans] & 0xC0) == 0x80) : (orphans += 1) {};
-        dropped += orphans;
-        break :blk kept[orphans..];
+    // A tail whose start the bound cut inside a UTF-8 character begins past that character's
+    // orphaned continuation bytes (counted as dropped), so the cut itself never reads as `lossy`.
+    var orphans: usize = 0;
+    if (run.stderr_dropped > 0) while (orphans < run.stderr.len and orphans < 3 and (run.stderr[orphans] & 0xC0) == 0x80) : (orphans += 1) {};
+    return .{
+        .term = run.term,
+        .timed_out = run.timed_out,
+        .stderr_tail = run.stderr[orphans..],
+        .stderr_dropped = run.stderr_dropped + orphans,
     };
-
-    // stderr at EOF does not mean the process has exited: the wait is bounded by the same deadline.
-    var term: ?std.process.Child.Term = null;
-    if (!timed_out) switch (try proc.waitDeadline(&child, io, deadline)) {
-        .term => |t| term = t,
-        .timed_out => timed_out = true,
-    };
-    // `child.kill` (the defer) signals only the leader; the group kill reaches what it spawned.
-    if (timed_out) platform.killGroup(pgid);
-    return .{ .term = term, .timed_out = timed_out, .stderr_tail = tail, .stderr_dropped = dropped };
 }
 
 // ── source provenance ────────────────────────────────────────────────────────────────────────────
@@ -1385,6 +1338,43 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
     try testing.expect(!fileExists(io, p.prev));
     // None of the four got as far as a self-test except the last.
     try testing.expectEqual(@as(usize, 1), probe.seen.items.len);
+}
+
+test "installOrSwap build: a build that outlives its bound reports timed_out, leaves the installed binary and prefix unchanged, and its group is gone" {
+    // POSIX-only: the build is `sh`, which starts a `sleep` of its own as `zig build` starts compilers.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const src = try fixtureCheckout(gpa, io, &tmp);
+    const target: Target = .{ .prefix = try Io.Dir.path.join(gpa, &.{ home, "prefix" }), .binary_name = "srv" };
+    const p = try Paths.init(gpa, target);
+    try Io.Dir.cwd().createDirPath(io, p.bin_dir);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "INSTALLED" });
+    var probe: Probe = .{ .gpa = gpa };
+
+    const timed = try installOrSwap(gpa, io, target, .{ .build = .{
+        .argv = &.{ "sh", "-c", try gpa.print("echo $$ > '{s}/leader.pid'; exec >&- 2>&-; sleep 30 & wait", .{home}), "sh" },
+        .cwd = src,
+        .timeout_s = 1,
+    } }, probe.selftest());
+    try testing.expect(timed == .build_failed);
+    try testing.expect(timed.build_failed.timed_out);
+    try testing.expect(timed.build_failed.exit_code == null);
+    try expectContent(gpa, io, p.current, "INSTALLED");
+    try testing.expect(!fileExists(io, p.staging));
+    try testing.expect(!fileExists(io, p.prev));
+    try testing.expectEqual(@as(usize, 0), probe.seen.items.len);
+
+    // The build's whole group, its `sleep` included, was ended at the bound.
+    const pid_text = try tmp.dir.readFileAlloc(io, "leader.pid", gpa, .limited(64));
+    const leader = platform.GroupLeader.fromPid(try std.fmt.parseInt(platform.Pid, std.mem.trim(u8, pid_text, " \n"), 10)).?;
+    try testing.expect(try ts.groupGoneWithin(io, leader, 2000));
 }
 
 test "installOrSwap prev: no prev refuses; a held install lock refuses a concurrent install and changes nothing; a self-tested prev swaps back; a prev that fails its self-test does not" {

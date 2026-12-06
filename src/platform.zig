@@ -58,9 +58,49 @@ pub const max_wait_handles = 256;
 
 /// `spawn`'s `.pgid` value that starts the child as the leader of a NEW process group, or null where
 /// the platform has no such spawn option. Null does not mean "no group": Windows forms the group (a Job
-/// Object) after the spawn, in the first `childPid`/`openChildHandle` call for the child, so a caller
-/// passes this value to `spawn` and calls `childPid` right after, on both platforms.
+/// Object) after the spawn. Only `spawnGroupLeader` and the detached `runs` start use it directly.
 pub const own_group: ?std.posix.pid_t = impl.own_group;
+
+/// The leader of a process group workbench itself formed: the pid of a child that `spawnGroupLeader`
+/// started as the head of its own group (Linux: a new process group; Windows: a Job Object formed in
+/// the same call). It is not a bare `Pid` so a group primitive cannot be handed a pid that leads no
+/// group of ours: on Linux `kill(-0)` is the caller's own group and `kill(-1)` is everything the
+/// caller may signal, and on Windows a pid with no job is a stranger. The sanctioned ways to hold one are
+/// `spawnGroupLeader` and `GroupLeader.fromPid` (which refuses pid <= 1). The enum is non-exhaustive, so a
+/// value can still be forged with `@enumFromInt`: that is for this layer and for tests that need a fixture
+/// pid, never for a caller.
+pub const GroupLeader = enum(Pid) {
+    _,
+
+    /// The leader's pid, for a record that names it (`process.json`) or a report.
+    pub fn pid(self: GroupLeader) Pid {
+        return @backingInt(self);
+    }
+
+    /// A leader named only by a pid read back from somewhere (a test, a record). Null for pid <= 1:
+    /// those name no group a caller may end.
+    pub fn fromPid(p: Pid) ?GroupLeader {
+        if (p <= 1) return null;
+        return @fromBackingInt(@intCast(p));
+    }
+};
+
+/// A child started as the leader of its own group, and the group's name.
+pub const GroupSpawn = struct {
+    child: std.process.Child,
+    leader: GroupLeader,
+};
+
+/// Spawns `opts.argv` as the leader of a NEW process group and forms the group's kill handle in the same
+/// call: `.pgid = own_group` on Linux, a Job Object assigned right after the spawn on Windows, so a
+/// descendant the child starts from then on is in the group. `opts.pgid` is overwritten. This is the one
+/// way a group comes into being; every group primitive takes the `GroupLeader` it returns.
+pub fn spawnGroupLeader(io: Io, opts: std.process.SpawnOptions) !GroupSpawn {
+    var o = opts;
+    o.pgid = own_group;
+    const child = try std.process.spawn(io, o);
+    return .{ .child = child, .leader = @fromBackingInt(@intCast(impl.formGroup(child.id.?))) };
+}
 
 pub const Load = struct { one: f64, five: f64, fifteen: f64 };
 
@@ -363,10 +403,9 @@ pub const signalGroup = impl.signalGroup;
 pub const childPid = impl.childPid;
 pub const openChildHandle = impl.openChildHandle;
 pub const closeChildHandle = impl.closeChildHandle;
-/// SIGKILL to the whole group a spawned child leads (`own_group`), by its leader pid. Windows:
-/// `TerminateJobObject`.
+/// SIGKILL to the whole group the leader leads. Windows: `TerminateJobObject`.
 pub const killGroup = impl.killGroup;
-/// The pids alive in the group the leader `pgid` leads -- exactly the group's, never a same-named
+/// The pids alive in the group the leader leads -- exactly the group's, never a same-named
 /// stranger's -- caller-owned. Null when the platform cannot list a group (Linux: the Windows job of
 /// an `exe_run` child is out of sight, so the caller falls back to `tasklist.exe` by image name).
 pub const groupMembers = impl.groupMembers;
@@ -377,11 +416,12 @@ pub const terminateGroup = impl.terminateGroup;
 /// Windows returns at once instead of sleeping until a pending read completes ("Platforms"). Call it
 /// only when the batch has a pending operation (the APC is otherwise left queued). A no-op on Linux.
 pub const wakeBatchCancel = impl.wakeBatchCancel;
-/// Whether any process is left in the group `pgid` names (Windows: the job has an active process).
+/// Whether any process is left in the leader's group (Windows: the job has an active process).
 pub const groupAlive = impl.groupAlive;
-/// SIGKILL to the group of this process's own unreaped child.
+/// SIGKILL to the group of this process's own child the caller has not yet reaped: signalled through a handle
+/// to the leader, so a reused pid cannot redirect it (Windows: a child that leads no job is killed alone).
 pub const killGroupOfChild = impl.killGroupOfChild;
-/// Whether this process is itself a member of group `pgid`.
+/// Whether this process is itself a member of group `pgid`: a pid read back from a record, never a `GroupLeader`.
 pub const ownGroupIs = impl.ownGroupIs;
 
 // Sockets.
@@ -866,42 +906,50 @@ fn findChildOf(gpa: Allocator, io: Io, parent: Pid) !Pid {
     return error.TestUnexpectedResult;
 }
 
-test "process group: killing the leader's group reaches its grandchild and not a bystander; a pid that leads nothing has no group" {
+test "GroupLeader.fromPid refuses the pids whose group a caller may never end" {
+    try testing.expect(GroupLeader.fromPid(0) == null); // kill(-0) is the caller's own group
+    try testing.expect(GroupLeader.fromPid(1) == null);
+    try testing.expect(GroupLeader.fromPid(-1) == null); // kill(-(-1)) is every process the caller may signal
+    try testing.expectEqual(@as(Pid, 4242), GroupLeader.fromPid(4242).?.pid());
+}
+
+test "process group: killing the leader's group reaches its grandchild and not a bystander, however the group is named; a pid that leads nothing has no group" {
     const gpa = testing.allocator;
     const io = testing.io;
-    try testing.expect(!groupAlive(0x7ffffff0));
+    try testing.expect(!groupAlive(GroupLeader.fromPid(0x7ffffff0).?));
 
-    var bystander = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = own_group });
-    defer bystander.kill(io);
-    const by_pid = childPid(bystander.id.?);
-    const by_h = try openChildHandle(bystander.id.?);
-    defer closeChildHandle(by_h);
+    var bystander = try spawnGroupLeader(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer bystander.child.kill(io);
+    const by_pid = bystander.leader.pid();
 
-    // Both ways a caller reaches a group: by the leader's pid (`killGroup`) and by a handle to the leader (`signalGroup`).
-    for ([_]bool{ false, true }) |by_handle| {
-        var child = try std.process.spawn(io, .{ .argv = grandchildArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = own_group });
-        defer child.kill(io);
-        const pid = childPid(child.id.?);
-        const gc_pid = try findChildOf(gpa, io, pid);
+    // Every way a caller reaches a group: the leader (`killGroup`), a handle to the leader (`signalGroup`), and the
+    // leader of a child not yet reaped (`killGroupOfChild`).
+    for ([_]enum { by_leader, by_handle, of_child }{ .by_leader, .by_handle, .of_child }) |way| {
+        var spawned = try spawnGroupLeader(io, .{ .argv = grandchildArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+        defer spawned.child.kill(io);
+        const leader = spawned.leader;
+        const gc_pid = try findChildOf(gpa, io, leader.pid());
         const gc = try openHandle(gc_pid);
         defer closeHandle(gc);
-        try testing.expect(groupAlive(pid));
+        try testing.expect(groupAlive(leader));
 
-        if (by_handle) {
-            const lh = try openChildHandle(child.id.?);
-            defer closeChildHandle(lh);
-            try testing.expect(signalGroup(lh, .kill) == null);
-        } else {
-            killGroup(pid);
+        switch (way) {
+            .by_leader => killGroup(leader),
+            .by_handle => {
+                const lh = try openChildHandle(spawned.child.id.?);
+                defer closeChildHandle(lh);
+                try testing.expect(signalGroup(lh, .kill) == null);
+            },
+            .of_child => killGroupOfChild(leader),
         }
 
         var hs = [1]Handle{gc};
         var ready = [1]bool{false};
         try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
-        _ = try child.wait(io);
+        _ = try spawned.child.wait(io);
         var tries: usize = 0;
-        while (groupAlive(pid) and tries < 100) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
-        try testing.expect(!groupAlive(pid));
+        while (groupAlive(leader) and tries < 100) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
+        try testing.expect(!groupAlive(leader));
     }
 
     // The bystander shares nothing with the groups killed above.
@@ -909,38 +957,55 @@ test "process group: killing the leader's group reaches its grandchild and not a
     defer closeHandle(hs[0]);
     var ready = [1]bool{true};
     try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
-    try testing.expect(groupAlive(by_pid));
-    terminateGroup(by_pid);
+    try testing.expect(groupAlive(bystander.leader));
+    terminateGroup(bystander.leader);
     try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+}
+
+test "a child started with plain spawn leads no group: asking for its pid or a handle forms nothing" {
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const pid = childPid(child.id.?);
+    const h = try openChildHandle(child.id.?);
+    defer closeChildHandle(h);
+    if (builtin.os.tag == .windows) {
+        // No job was formed by either call, so the pid names no group and no group is alive.
+        try testing.expect(!groupAlive(GroupLeader.fromPid(pid).?));
+        try testing.expect(!ownGroupIs(pid));
+    }
+    var hs = [1]Handle{h};
+    var ready = [1]bool{true};
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
 }
 
 test "groupMembers: a group lists its own processes and not a same-image stranger; Linux says it cannot list" {
     const gpa = testing.allocator;
     const io = testing.io;
     if (builtin.os.tag != .windows) {
-        try testing.expect((try groupMembers(gpa, 1)) == null);
+        try testing.expect((try groupMembers(gpa, GroupLeader.fromPid(2).?)) == null);
         return;
     }
-    // Two children of the same image: only the first is formed into a job (`childPid`).
+    // Two children of the same image: only the one spawned as a group leader is formed into a job.
     var stranger = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer stranger.kill(io);
-    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
-    defer child.kill(io);
-    const pid = childPid(child.id.?);
+    var spawned = try spawnGroupLeader(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer spawned.child.kill(io);
+    const leader = spawned.leader;
 
     // A pid that leads no job is "cannot say" (null), never an empty list.
-    try testing.expect((try groupMembers(gpa, 0x7ffffff0)) == null);
+    try testing.expect((try groupMembers(gpa, GroupLeader.fromPid(0x7ffffff0).?)) == null);
 
-    const live = (try groupMembers(gpa, pid)).?;
+    const live = (try groupMembers(gpa, leader)).?;
     defer gpa.free(live);
     // Exactly the group's one process: the stranger, same image, is alive and not in the list.
     try testing.expectEqual(@as(usize, 1), live.len);
-    try testing.expectEqual(pid, live[0]);
+    try testing.expectEqual(leader.pid(), live[0]);
 
-    killGroup(pid);
+    killGroup(leader);
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
-        const now = (try groupMembers(gpa, pid)).?;
+        const now = (try groupMembers(gpa, leader)).?;
         defer gpa.free(now);
         if (now.len == 0) break;
         try Io.sleep(io, .fromMilliseconds(50), .awake);

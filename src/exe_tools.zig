@@ -235,7 +235,7 @@ const settle_attempts: usize = 5;
 const settle_pause_ms: i64 = 200;
 
 /// The query's context for a run: the group its child led.
-const GroupQuery = struct { leader: platform.Pid };
+const GroupQuery = struct { leader: platform.GroupLeader };
 
 /// The run's own group when the platform can list one (native Windows: the child's Job Object, so an
 /// unrelated process of the same image is never reported); else `tasklistQuery` by image name, the
@@ -317,13 +317,6 @@ fn tasklistQuery(_: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8,
 
 // ---- the tool ------------------------------------------------------------------------------------
 
-const CancelAdapter = struct {
-    fn isRequested(ctx: ?*anyopaque) bool {
-        const c: *const mcp.Cancel = @ptrCast(@alignCast(ctx.?));
-        return c.isRequested();
-    }
-};
-
 fn elapsedMs(from: Io.Timestamp, io: Io) i64 {
     return from.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 }
@@ -363,7 +356,7 @@ fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRu
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         .stdout_limit = .limited(pa.stdout_max_bytes),
         .stderr_limit = .limited(pa.stdout_max_bytes),
-        .cancel = .{ .ctx = @constCast(cancel), .isRequested = CancelAdapter.isRequested },
+        .cancel = .of(cancel),
     }) catch |e| switch (e) {
         error.OutOfMemory => return mcp.Outcome.err("oom"),
         error.ExeNotAbsolute => return mcp.Outcome.err("exe must be an absolute path"),
@@ -603,7 +596,7 @@ test "01M2JST7B: exe_run's code-page stdout is a lossy JSON string; UTF-8 output
     var env_names = [_][]const u8{"FOO"};
     const Run = struct {
         fn make(stdout: []const u8, stderr: []const u8, truncated: bool, env: [][]const u8) proc.WindowsRunResult {
-            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env };
+            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env, .group_leader = platform.GroupLeader.fromPid(1234).? };
         }
     };
 
@@ -811,14 +804,14 @@ test "groupOrImageQuery natively answers from the run's job: exactly its own pro
     const argv = [_][]const u8{ ping, "-n", "30", "127.0.0.1" };
     var stranger = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer stranger.kill(io);
-    var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
-    defer child.kill(io);
-    var group: GroupQuery = .{ .leader = platform.childPid(child.id.?) };
+    var spawned = try platform.spawnGroupLeader(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer spawned.child.kill(io);
+    var group: GroupQuery = .{ .leader = spawned.leader };
 
     // By image name this would list both pings; the job lists only ours.
     const live = groupOrImageQuery(&group, gpa, io, "PING.EXE", 5000).?;
     defer gpa.free(live);
-    try testing.expectEqualSlices(i64, &.{group.leader}, live);
+    try testing.expectEqualSlices(i64, &.{group.leader.pid()}, live);
 
     platform.killGroup(group.leader);
     var tries: usize = 0;
