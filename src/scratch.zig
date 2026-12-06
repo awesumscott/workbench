@@ -369,6 +369,14 @@ fn removeAny(io: Io, abs_path: []const u8) RemoveError!void {
 /// byte-for-byte instead resolves relative to the symlink's OWN (new) directory at the
 /// destination -- exactly where it needs to, since the whole tree moved together -- and an
 /// already-absolute target is preserved exactly as it was, matching `cp -a`'s own default.
+/// Test seam (typed `void` outside tests): the error `copySymlinkEntry`'s follow-stat answers.
+var test_follow_error: if (builtin.is_test) ?Io.Dir.StatFileError else void = if (builtin.is_test) null else {};
+
+fn followStat(io: Io, abs_path: []const u8) Io.Dir.StatFileError!Io.File.Stat {
+    if (builtin.is_test) if (test_follow_error) |e| return e;
+    return Io.Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = true });
+}
+
 fn copySymlinkEntry(io: Io, from_abs: []const u8, dest_abs: []const u8) !void {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try Io.Dir.readLinkAbsolute(io, from_abs, &buf);
@@ -381,7 +389,7 @@ fn copySymlinkEntry(io: Io, from_abs: []const u8, dest_abs: []const u8) !void {
     // read off what the source link resolves to, so a directory link stays one (a file link to a
     // directory cannot be traversed). A dangling source resolves to nothing and is a file link. The
     // flag is ignored on POSIX.
-    const is_directory = if (Io.Dir.cwd().statFile(io, from_abs, .{ .follow_symlinks = true })) |st|
+    const is_directory = if (followStat(io, from_abs)) |st|
         st.kind == .directory
     else |e| switch (e) {
         error.FileNotFound, error.NotDir => false, // dangling: a file link
@@ -2020,12 +2028,36 @@ test "fs_cp: a recursive overwrite onto a directory LINK replaces the link itsel
             return error.TestUnexpectedResult;
         },
     }
+    // This only discriminates on Windows: there a directory link must be removed as a directory
+    // (`removeLink`'s IsDir retry), while on POSIX the plain unlink arm removes a link too.
     const st = try Io.Dir.cwd().statFile(io, to, .{ .follow_symlinks = false });
     try testing.expect(st.kind == .directory); // a real directory now, no longer the link
     const copied = try Io.Dir.path.join(gpa, &.{ to, "new.txt" });
     defer gpa.free(copied);
     try testing.expect(try existsNoFollow(io, copied));
     try testing.expect(try existsNoFollow(io, keep)); // the link's old target was never entered
+}
+
+test "copySymlinkEntry: only a dangling source is a file link; any other failure to look at the source is the copy's failure" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+    const link = try Io.Dir.path.join(gpa, &.{ env.root_a, "l" });
+    defer gpa.free(link);
+    try ts.symLink(io, "missing-target", link, .{}); // dangling: follow-stat is FileNotFound
+    const dest = try Io.Dir.path.join(gpa, &.{ env.root_b, "l-copy" });
+    defer gpa.free(dest);
+    const dest2 = try Io.Dir.path.join(gpa, &.{ env.root_b, "l-copy2" });
+    defer gpa.free(dest2);
+
+    try copySymlinkEntry(io, link, dest); // dangling copies as a (file) link
+    try testing.expect(try existsNoFollow(io, dest));
+
+    test_follow_error = error.AccessDenied;
+    defer test_follow_error = null;
+    try testing.expectError(error.AccessDenied, copySymlinkEntry(io, link, dest2));
+    try testing.expect(!try existsNoFollow(io, dest2));
 }
 
 test "fs_cp: a `from` symlink to a directory is overlap-checked on the directory it names, so a copy into that directory is refused (A7's sibling in cp)" {
