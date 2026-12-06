@@ -807,9 +807,9 @@ test "edt_tools: the doc parity checker fails a table that drifts from the tools
         // A tool with no row.
         .{ .from = "| `edt_replace`, `edt_regex` |", .to = "| `edt_replace` |" },
         // A row for a tool that does not exist.
-        .{ .from = "| `edt_replace_between` |", .to = "| `edt_replace_between`, `edt_frobnicate` |" },
+        .{ .from = "| `edt_replace_between` | `root`", .to = "| `edt_replace_between`, `edt_frobnicate` | `root`" },
         // A tool in two rows.
-        .{ .from = "| `edt_conflict_list` |", .to = "| `edt_conflict_list`, `edt_append` |" },
+        .{ .from = "| `edt_conflict_list` | `root`", .to = "| `edt_conflict_list`, `edt_append` | `root`" },
     };
     for (drifts) |d| {
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, server_md, d.from));

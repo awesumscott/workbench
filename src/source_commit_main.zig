@@ -13,17 +13,7 @@
 
 const std = @import("std");
 
-/// The variables `git_tools.scrubbed_git_env` removes before a git child runs: each relocates the
-/// repository, work tree or index away from cwd. A build launched from a git hook (or `git rebase
-/// --exec`) inherits them, and `rev-parse HEAD` would then name that other repository's commit while
-/// the `.git` check above looked at this one. Duplicated, not imported: this helper is a standalone
-/// build executable with no module graph, and `git_tools.zig` needs `mcp`, `roots` and the rest.
-const scrubbed_git_env = [_][]const u8{
-    "GIT_DIR",                 "GIT_WORK_TREE",         "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",          "GIT_OBJECT_DIRECTORY",  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CEILING_DIRECTORIES", "GIT_NAMESPACE",         "GIT_QUARANTINE_PATH",
-    "GIT_IMPLICIT_WORK_TREE",  "GIT_CONFIG_PARAMETERS",
-};
+const scrubbed_git_env = @import("git_env").scrubbed_git_env;
 
 pub fn main(init: std.process.Init) !void {
     var out_buf: [128]u8 = undefined;

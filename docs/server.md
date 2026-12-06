@@ -497,14 +497,50 @@ wrong tree).
 ### Tool families
 
 Shapes at the level a builder needs. Every result is JSON; every failure of the verb itself is `isError`
-with the reason; every `timeout_s` is required, and is capped at 900 s, the measured survivable stdio call
-(01M2GTT47), raised only by measuring a longer one; `process_kill`'s `grace_s` carries the same cap.
-`disk_usage`'s `depth` is likewise capped, at 32 (`host_tools.max_disk_usage_list_depth`), and its walk at
-256 directory levels (`host_tools.max_disk_usage_walk_depth`) and 900 s; `wait`'s `any_of` takes at most
-16 members (`wait_tools.max_any_of_members`); `bin_inspect`'s `max_bytes` caps at 64 MiB
-(`bin_inspect_tools.max_max_bytes`) and `addr2line`'s `addresses` at 256
-(`bin_inspect_tools.max_addresses`). These are implementation choices, not measured bounds;
-raise one the same way, by measuring a real need for more.
+with the reason; every `timeout_s` is required and capped (the table below carries the numbers).
+
+#### Per-tool facts
+
+One row per registered tool, in the fixed form the parity test (`src/tool_facts.zig`) reads against the tool's `mcp.Annotations` and the limit constants: a tool with no row, a row naming no tool, or a cell that disagrees fails `zig build test`. `Read-only` is `yes`/`no`; `Cancel` is `cancelable` (a `notifications/cancelled` ends the wait) or `runs_to_completion`; `Lock` is `root` when the loop serializes the call per `root` ("The protocol loop"), else `none`. A limit is `key=value`, bytes with a `KiB`/`MiB` suffix, `-` for none:
+
+| Tool | Read-only | Cancel | Lock | Limits |
+|---|---|---|---|---|
+| `edt_apply` | no | runs_to_completion | root | - |
+| `edt_replace` | no | runs_to_completion | root | - |
+| `edt_regex` | no | runs_to_completion | root | - |
+| `edt_replace_between` | no | runs_to_completion | root | - |
+| `edt_append` | no | runs_to_completion | root | - |
+| `edt_conflict_list` | yes | cancelable | none | - |
+| `edt_conflict_resolve` | no | runs_to_completion | root | - |
+| `process_list` | yes | cancelable | none | `argv_bytes=1MiB` |
+| `process_kill` | no | cancelable | none | `grace_s=900` |
+| `system_status` | yes | cancelable | none | - |
+| `disk_usage` | yes | cancelable | none | `depth=32`, `walk_depth=256`, `walk_s=900` |
+| `wait` | yes | cancelable | none | `timeout_s=900`, `any_of_members=16`, `line_bytes=1MiB` |
+| `fs_mkdir` | no | runs_to_completion | none | - |
+| `fs_rm` | no | runs_to_completion | none | - |
+| `fs_cp` | no | runs_to_completion | none | - |
+| `fs_mv` | no | runs_to_completion | none | - |
+| `server_info` | yes | cancelable | none | - |
+| `server_install` | no | runs_to_completion | none | - |
+| `git_status` | yes | cancelable | none | `bound_s=60` |
+| `git_log` | yes | cancelable | none | `bound_s=60` |
+| `git_diff` | yes | cancelable | none | `bound_s=60` |
+| `git_show` | yes | cancelable | none | `bound_s=60` |
+| `git_rev_parse` | yes | cancelable | none | `bound_s=60` |
+| `git_branch_list` | yes | cancelable | none | `bound_s=60` |
+| `git_worktree_list` | yes | cancelable | none | `bound_s=60` |
+| `git_merge_base` | yes | cancelable | none | `bound_s=60` |
+| `git_add` | no | runs_to_completion | root | `bound_s=60` |
+| `git_unstage` | no | runs_to_completion | root | `bound_s=60` |
+| `git_commit` | no | runs_to_completion | root | `bound_s=900` |
+| `git_push` | no | runs_to_completion | none | `bound_s=60` |
+| `exe_run` | no | cancelable | none | `timeout_s=900`, `stdout_max_bytes_default=1MiB` |
+| `bin_inspect` | yes | cancelable | none | `timeout_s=900`, `max_bytes_default=8MiB`, `max_bytes=64MiB`, `addresses=256` |
+
+- `timeout_s`: the cap on the caller's required `timeout_s`; `grace_s` and `walk_s` carry the same cap, the measured survivable stdio call (01M2GTT47), raised only by measuring a longer one. `bound_s`: the fixed bound on one git invocation (`git_commit` runs hooks, so it is the same cap; the others are one read or one push attempt). These are implementation choices, not measured bounds; raise one the same way, by measuring a real need for more.
+- `depth`: `disk_usage`'s `depth` cap; `walk_depth`: directory levels the walk descends before refusing. `any_of_members`: members of a `wait` `any_of`. `addresses`: `addr2line` addresses per call. `argv_bytes`: the command line `process_list` reads per process. `line_bytes`: the part of a `file_line` line that is matched.
+- `max_bytes` (`bin_inspect`) is the caller's cap on the `stdout` and `stderr` each, `max_bytes_default` its default; `stdout_max_bytes_default` is `exe_run`'s likewise.
 
 #### edt
 

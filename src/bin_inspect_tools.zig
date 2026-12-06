@@ -59,13 +59,9 @@ fn refused(detail: []const u8) Refused {
 const jsonOk = mcp.jsonOk;
 const jsonErr = mcp.jsonErr;
 
-/// Matches `wait_tools.max_timeout_s`/`exe_tools.max_timeout_s`: the family-wide 900 s cap
-/// (`01M2GTT47`, the measured survivable stdio call).
-pub const max_timeout_s: f64 = 900;
-
 /// A whole-binary `objdump -d` scan (the audited stack-frame-sweep shape) can run several MiB; an
 /// implementation choice, not a measured floor -- raise it by measuring a real call that needed more.
-const default_max_bytes: usize = 8 << 20;
+pub const default_max_bytes: usize = 8 << 20;
 /// A hard ceiling so a caller cannot ask this call to hold an unbounded amount of memory.
 pub const max_max_bytes: usize = 64 << 20;
 /// `addr2line`'s own bound: keeps argv, and this call's own memory use, finite regardless of how many
@@ -215,7 +211,7 @@ fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutc
     }
 
     if (!(args.timeout_s >= 0)) return refuse(arena, "timeout_s: must not be negative", .{});
-    if (args.timeout_s > max_timeout_s) return refuse(arena, "timeout_s: exceeds the 900 s cap", .{});
+    if (args.timeout_s > proc.max_timeout_s) return refuse(arena, "timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s});
     if (args.max_bytes == 0) return refuse(arena, "max_bytes: must be positive", .{});
     if (args.max_bytes > max_max_bytes) return refuse(arena, "max_bytes: exceeds the {d}-byte cap", .{max_max_bytes});
     return .{ .ok = addresses };
@@ -343,9 +339,9 @@ pub const tool_table = [_]mcp.Tool(Ctx){
             "compile-time check such as @compileLog for a presence assertion, never this), `readelf` " ++
             "(one fixed `view`: header, sections, symbols, or program_headers), or `addr2line` (resolve " ++
             "one or more `addresses` to function/file:line). Each variant's `path` must be absolute. " ++
-            "`timeout_s` is required and capped at 900 s (a timeout is a result, timed_out:true, never " ++
-            "an error); `max_bytes` bounds stdout and stderr independently and truncates rather than " ++
-            "failing.",
+            std.fmt.comptimePrint("`timeout_s` is required and capped at {d} s (a timeout is a result, timed_out:true, never " ++
+                "an error); `max_bytes` bounds stdout and stderr independently and truncates rather than " ++
+                "failing.", .{proc.max_timeout_s}),
         .{ .read_only = true },
         binInspectHandler,
     ),
@@ -455,7 +451,7 @@ test "bin_inspect args: readelf's view is a closed enum, refused when not one of
 
 test "bin_inspect args: timeout_s and max_bytes bounds" {
     try expectRefused("{\"tool\":{\"nm\":{\"path\":\"/x.elf\"}},\"timeout_s\":-1}", "timeout_s: must not be negative");
-    try expectRefused("{\"tool\":{\"nm\":{\"path\":\"/x.elf\"}},\"timeout_s\":901}", "timeout_s: exceeds the 900 s cap");
+    try expectRefused(std.fmt.comptimePrint("{{\"tool\":{{\"nm\":{{\"path\":\"/x.elf\"}}}},\"timeout_s\":{d}}}", .{proc.max_timeout_s + 1}), std.fmt.comptimePrint("timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s}));
     try expectRefused("{\"tool\":{\"nm\":{\"path\":\"/x.elf\"}},\"timeout_s\":5,\"max_bytes\":0}", "max_bytes: must be positive");
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -700,7 +696,7 @@ test "runBinutils: a cancelled call ends the tool and its group at the next tick
     var cancel: mcp.Cancel = .{};
     cancel.state.store(.stop, .release);
     const start = Io.Timestamp.now(io, .awake);
-    const run = try runBinutils(gpa, io, ts.sleepArgv(30), 900, 1024, .of(&cancel));
+    const run = try runBinutils(gpa, io, ts.sleepArgv(30), proc.max_timeout_s, 1024, .of(&cancel));
     defer gpa.free(run.stdout);
     defer gpa.free(run.stderr);
     try testing.expect(run.cancelled);

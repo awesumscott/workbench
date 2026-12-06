@@ -40,12 +40,15 @@ pub fn build(b: *std.Build) void {
     // build; an unchanged commit regenerates identical bytes, so nothing importing it recompiles.
     // The cwd is the build root, where the helper requires a `.git` of its own (`src/
     // source_commit_main.zig`), so a package unpacked inside another repository reports "unknown".
+    // `git_env`: the variables a git child must not inherit, one list shared with `git_tools`.
+    const git_env_host = b.createModule(.{ .root_source_file = b.path("src/git_env.zig"), .target = b.graph.host });
     const source_commit_exe = b.addExecutable(.{
         .name = "source-commit",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/source_commit_main.zig"),
             .target = b.graph.host,
             .optimize = .debug,
+            .imports = &.{.{ .name = "git_env", .module = git_env_host }},
         }),
     });
     const source_commit_run = b.addRunArtifact(source_commit_exe);
@@ -362,6 +365,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
             .{ .name = "config", .module = config },
             .{ .name = "proc", .module = proc },
             .{ .name = "platform", .module = platform },
+            .{ .name = "git_env", .module = b.createModule(.{ .root_source_file = b.path("src/git_env.zig"), .target = target, .optimize = optimize }) },
         },
     });
     const git_tools_test = b.addTest(.{ .root_module = git_tools });

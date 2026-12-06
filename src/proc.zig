@@ -161,6 +161,12 @@ pub const CancelCheck = struct {
 /// busy-poll. The one value `wait_tools` shares.
 pub const cancel_check_ms: i64 = 100;
 
+/// The one cap on every tool's required `timeout_s` (and `process_kill`'s `grace_s`, `disk_usage`'s
+/// walk bound, `git commit`'s bound): the measured survivable stdio call (01M2GTT47), raised only by
+/// measuring a longer one. Every refusal and description formats from it; docs/server.md's per-tool
+/// table is parity-tested against it.
+pub const max_timeout_s: f64 = 900;
+
 /// One bounded poll of a wait that ends at a fixed `deadline` and may be watching a cancellation.
 pub const Tick = struct {
     /// What to hand this one poll: the time left, capped at `cancel_check_ms` when a cancellation is
