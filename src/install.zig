@@ -1359,7 +1359,7 @@ test "installOrSwap build: a build that outlives its bound reports timed_out, le
     var probe: Probe = .{ .gpa = gpa };
 
     const timed = try installOrSwap(gpa, io, target, .{ .build = .{
-        .argv = &.{ "sh", "-c", "exec >&- 2>&-; sleep 30 & wait", "sh" },
+        .argv = &.{ "sh", "-c", try gpa.print("echo $$ > '{s}/leader.pid'; exec >&- 2>&-; sleep 30 & wait", .{home}), "sh" },
         .cwd = src,
         .timeout_s = 1,
     } }, probe.selftest());
@@ -1370,6 +1370,11 @@ test "installOrSwap build: a build that outlives its bound reports timed_out, le
     try testing.expect(!fileExists(io, p.staging));
     try testing.expect(!fileExists(io, p.prev));
     try testing.expectEqual(@as(usize, 0), probe.seen.items.len);
+
+    // The build's whole group, its `sleep` included, was ended at the bound.
+    const pid_text = try tmp.dir.readFileAlloc(io, "leader.pid", gpa, .limited(64));
+    const leader = platform.GroupLeader.fromPid(try std.fmt.parseInt(platform.Pid, std.mem.trim(u8, pid_text, " \n"), 10)).?;
+    try testing.expect(try ts.groupGoneWithin(io, leader, 2000));
 }
 
 test "installOrSwap prev: no prev refuses; a held install lock refuses a concurrent install and changes nothing; a self-tested prev swaps back; a prev that fails its self-test does not" {

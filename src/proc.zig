@@ -170,10 +170,15 @@ pub const Tick = struct {
     /// False when the cap shortened it, which only means "look at the cancellation, then poll again".
     at_deadline: bool,
 
+    /// `ms` (negative: unbounded) shortened to `cancel_check_ms` when a cancellation is being watched: for a
+    /// wait loop that computes its own bound from several sources and polls with it.
+    pub fn capMs(ms: i64, watching_cancel: bool) i64 {
+        return if (watching_cancel and (ms < 0 or ms > cancel_check_ms)) cancel_check_ms else ms;
+    }
+
     pub fn next(io: Io, deadline: Io.Timeout, watching_cancel: bool) Tick {
         const remaining_ms = timeoutMs(io, deadline); // -1: unbounded
-        var tick_ms: i64 = remaining_ms;
-        if (watching_cancel and (tick_ms < 0 or tick_ms > cancel_check_ms)) tick_ms = cancel_check_ms;
+        const tick_ms = capMs(remaining_ms, watching_cancel);
         return .{ .timeout = msTimeout(tick_ms), .at_deadline = remaining_ms >= 0 and remaining_ms <= tick_ms };
     }
 };
@@ -229,13 +234,22 @@ pub const CancelableWaitOutcome = union(enum) {
     cancelled,
 };
 
-/// `waitDeadline`, also ending early when `cancel` reports a request (checked every
-/// `cancel_check_ms`). Like `waitDeadline` it never cancels a blocking `child.wait`: it polls a
-/// pidfd, and reaps only once that pidfd says the child is already dead.
-pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !CancelableWaitOutcome {
-    const id = child.id orelse return .{ .term = try child.wait(io) };
+/// What `waitExit` saw.
+pub const ExitOutcome = enum {
+    /// The child has exited and is NOT reaped: its pid is still its own.
+    exited,
+    timed_out,
+    cancelled,
+};
+
+/// Polls the child's handle until it has exited, `timeout` passes, or `cancel` reports a request (checked
+/// every `cancel_check_ms`), and reaps nothing. A caller that must act on the exited-but-unreaped leader
+/// (end its group while its pid still names it) uses this and then `child.wait`. A child already reaped
+/// reads as `.exited`.
+pub fn waitExit(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !ExitOutcome {
+    const id = child.id orelse return .exited;
     const fd = platform.openChildHandle(id) catch |e| switch (e) {
-        error.NoSuchProcess => return .{ .term = try child.wait(io) },
+        error.NoSuchProcess => return .exited,
         else => return e,
     };
     defer platform.closeChildHandle(fd);
@@ -243,10 +257,21 @@ pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Tim
     const deadline = timeout.toDeadline(io);
     while (true) {
         const tick = Tick.next(io, deadline, cancel != null);
-        if (try pollPidfd(io, fd, tick.timeout)) return .{ .term = try child.wait(io) };
+        if (try pollPidfd(io, fd, tick.timeout)) return .exited;
         if (cancel) |c| if (c.isRequested(c.ctx)) return .cancelled;
         if (tick.at_deadline) return .timed_out;
     }
+}
+
+/// `waitDeadline`, also ending early when `cancel` reports a request (checked every
+/// `cancel_check_ms`). Like `waitDeadline` it never cancels a blocking `child.wait`: it polls a
+/// pidfd, and reaps only once that pidfd says the child is already dead.
+pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !CancelableWaitOutcome {
+    return switch (try waitExit(child, io, timeout, cancel)) {
+        .exited => .{ .term = try child.wait(io) },
+        .timed_out => .timed_out,
+        .cancelled => .cancelled,
+    };
 }
 
 // ── kill by pid or exact name ─────────────────────────────────────────────────────────────────
@@ -740,12 +765,17 @@ pub const StreamPolicy = union(enum) {
     fail: usize,
 };
 
+/// The most `CapturedOptions.input` takes: what the smallest pipe either platform gives a child holds, so
+/// the write completes without the child reading.
+pub const max_input_bytes: usize = 4096;
+
 pub const CapturedOptions = struct {
     cwd: ?[]const u8 = null,
     /// The child's whole environment; null inherits this process's own.
     env: ?*const std.process.Environ.Map = null,
-    /// Written to the child's stdin, which is then closed; null leaves stdin ignored. A child that
-    /// exits without reading it is that child's failure to report, never an error here.
+    /// Written to the child's stdin, which is then closed; null leaves stdin ignored. At most
+    /// `max_input_bytes` (`error.InputTooLarge` past it). A child that exits without reading it is that
+    /// child's failure to report, never an error here.
     input: ?[]const u8 = null,
     /// A REAL total bound: it is fixed once, so a child that prints more often than the bound still
     /// times out.
@@ -795,10 +825,8 @@ const StreamState = struct {
     /// Applies the policy to what `r` has buffered. True when the run must end (`.stop` exceeded).
     fn apply(self: *StreamState, gpa: Allocator, r: *Io.Reader) !bool {
         switch (self.policy) {
-            .discard => {
-                self.dropped += r.bufferedLen();
-                r.tossBuffered();
-            },
+            // Thrown away by request, not cut: nothing was lost that the caller asked to keep.
+            .discard => r.tossBuffered(),
             .head => |n| {
                 if (self.kept == null and r.bufferedLen() > n) {
                     self.kept = try gpa.dupe(u8, r.buffered()[0..n]);
@@ -858,6 +886,7 @@ const StreamState = struct {
 /// bounded too. A deadline or a cancel is data (`timed_out`, `cancelled`), never an error; output read
 /// so far is returned either way.
 pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: CapturedOptions) !Captured {
+    if (opts.input) |input| if (input.len > max_input_bytes) return error.InputTooLarge;
     var spawned = try platform.spawnGroupLeader(io, .{
         .argv = argv,
         .cwd = if (opts.cwd) |c| .{ .path = c } else .inherit,
@@ -871,10 +900,12 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     defer child.kill(io); // runs last: reaps the leader once the group is gone; a no-op if already reaped
 
     if (opts.input) |input| {
-        var buf: [4096]u8 = undefined;
-        var w = child.stdin.?.writerStreaming(io, &buf);
-        w.interface.writeAll(input) catch {};
-        w.interface.flush() catch {};
+        // Written before anything is read, so it must fit the pipe the child has not started draining: a
+        // child that fills its own stdout first would otherwise deadlock against this write.
+        child.stdin.?.writeStreamingAll(io, input) catch |e| switch (e) {
+            error.BrokenPipe => {}, // the child exited without reading it: its failure to report
+            else => return e,
+        };
         child.stdin.?.close(io);
         child.stdin = null;
     }
@@ -885,7 +916,8 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     defer deinitReads(io, &mr);
     // Declared after the reads' cleanup, so it runs BEFORE it on every exit: the group is ended first,
     // and the cleanup then has nothing left holding a pipe (a leader's `child.kill` reaches no further).
-    defer endGroup(leader, opts.end);
+    var group_ended = false; // once the leader is reaped its pid may be reused, so the group is not signalled again
+    defer if (!group_ended) endGroup(leader, opts.end);
 
     var streams = [2]StreamState{ .{ .policy = opts.stdout }, .{ .policy = opts.stderr } };
     errdefer for (&streams) |*st| if (st.kept) |k| gpa.free(k);
@@ -915,6 +947,11 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
             cancelled = true;
             break :read_loop;
         };
+        // A child that never stops writing never makes `fill` time out, so the deadline is checked here too.
+        if (timeoutMs(io, deadline) == 0) {
+            timed_out = true;
+            break :read_loop;
+        }
         for (&streams, 0..) |*st, i| {
             if (try st.apply(gpa, mr.reader(i))) {
                 stopped = true;
@@ -940,8 +977,14 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     // the same deadline and cancel. A child still running at either leaves via the group end above or
     // below.
     var term: ?std.process.Child.Term = null;
-    if (!(timed_out or cancelled or stopped)) switch (try waitDeadlineCancelable(child, io, deadline, opts.cancel)) {
-        .term => |t| term = t,
+    if (!(timed_out or cancelled or stopped)) switch (try waitExit(child, io, deadline, opts.cancel)) {
+        .exited => {
+            // The leader has exited but is not reaped, so its pid still names its group and no other: end
+            // what it left behind NOW, before `wait` frees the pid for reuse.
+            endGroup(leader, opts.end);
+            group_ended = true;
+            term = try child.wait(io);
+        },
         .timed_out => timed_out = true,
         .cancelled => cancelled = true,
     };
@@ -2703,15 +2746,7 @@ test "readWholeFile: an allocation failure partway through frees everything accu
     try testing.expect(oom_seen > 0);
 }
 
-/// Polls a group until nothing is left in it (a SIGKILLed member is gone once its reaper has run).
-fn groupGoneWithin(io: Io, leader: platform.GroupLeader, ms: i64) !bool {
-    var waited: i64 = 0;
-    while (platform.groupAlive(leader)) : (waited += 20) {
-        if (waited >= ms) return false;
-        try Io.sleep(io, .fromMilliseconds(20), .awake);
-    }
-    return true;
-}
+const groupGoneWithin = ts.groupGoneWithin;
 
 test "runCaptured: a child that closes its stdio and keeps a grandchild running past the timeout leaves no group behind" {
     if (builtin.os.tag == .windows) return error.SkipZigTest; // `sh`, and a Linux group
@@ -2819,5 +2854,39 @@ test "runCaptured: input reaches the child's stdin, which is then closed" {
     });
     defer res.deinit(gpa);
     try testing.expectEqualStrings("hello\n", res.stdout);
+    try testing.expectEqual(@as(u8, 0), res.term.?.exited);
+}
+
+test "runCaptured: a child that never stops writing still times out at the deadline, and its group is gone" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // `cat /dev/zero`
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const start = Io.Timestamp.now(io, .awake);
+    const res = try runCaptured(gpa, io, &.{ "cat", "/dev/zero" }, .{
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } },
+        .stdout = .discard,
+    });
+    defer res.deinit(gpa);
+    try testing.expect(res.timed_out);
+    try testing.expect(res.term == null);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 5_000);
+    try testing.expect(try groupGoneWithin(io, res.leader, 2000));
+    // Discarded by request is not a cut.
+    try testing.expectEqual(@as(u64, 0), res.stdout_dropped);
+}
+
+test "runCaptured: input past the pipe-sized bound is refused by name, never written" {
+    const big: [max_input_bytes + 1]u8 = @splat('x');
+    try testing.expectError(error.InputTooLarge, runCaptured(testing.allocator, testing.io, ts.sleepArgv(1), .{ .input = &big }));
+}
+
+test "runCaptured: a child that exits without reading its input is not an error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // `true`
+    const gpa = testing.allocator;
+    const res = try runCaptured(gpa, testing.io, &.{"true"}, .{
+        .input = "ignored\n",
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } },
+    });
+    defer res.deinit(gpa);
     try testing.expectEqual(@as(u8, 0), res.term.?.exited);
 }

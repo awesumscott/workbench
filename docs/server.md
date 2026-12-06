@@ -332,7 +332,7 @@ had the stall. `proc.cancelReads` queues a no-op APC on the thread first (`platf
 pending read) so the sleep returns at once, and every `MultiReader` user tears down through `proc.deinitReads`. They are all one function,
 `proc.runCaptured` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`, `selftest`): spawn as a group
 leader, read each stream under a policy (`discard`, `head`, `stop`, `tail`, `fail`) to one fixed deadline, poll the cancel
-every 100 ms (`proc.Tick`), bound the wait after EOF by the same deadline (EOF is not an exit), and end the group on EVERY
+every 100 ms (`proc.Tick`), check the deadline after every read too (a child that never stops writing times out), bound the wait after EOF by the same deadline (EOF is not an exit), end the group while the exited leader is still unreaped (its pid is then still its own), take stdin input only up to a pipe's worth (`error.InputTooLarge`), and end the group on EVERY
 way out, an error included, so a build's compiler children and a child that closed its stdio and left a descendant never
 outlive the call. This holds with no group to kill (a full 64-slot
 registry leaves the child leading nothing, so `killGroup` by pid is a no-op). A timeout, a cancel or a byte limit also ends the

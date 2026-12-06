@@ -65,8 +65,10 @@ pub const own_group: ?std.posix.pid_t = impl.own_group;
 /// started as the head of its own group (Linux: a new process group; Windows: a Job Object formed in
 /// the same call). It is not a bare `Pid` so a group primitive cannot be handed a pid that leads no
 /// group of ours: on Linux `kill(-0)` is the caller's own group and `kill(-1)` is everything the
-/// caller may signal, and on Windows a pid with no job is a stranger. The only ways to hold one are
-/// `spawnGroupLeader` and `GroupLeader.fromPid` (which refuses pid <= 1).
+/// caller may signal, and on Windows a pid with no job is a stranger. The sanctioned ways to hold one are
+/// `spawnGroupLeader` and `GroupLeader.fromPid` (which refuses pid <= 1). The enum is non-exhaustive, so a
+/// value can still be forged with `@enumFromInt`: that is for this layer and for tests that need a fixture
+/// pid, never for a caller.
 pub const GroupLeader = enum(Pid) {
     _,
 
