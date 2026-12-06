@@ -943,7 +943,8 @@ output read so far, as `git_*` and `exe_run` do. A cancelled call ends the tool 
 Every path must be absolute, and a `..` segment is refused as outside every scratch root, never resolved.
 A refusal is `isError` with `{reason, field, path, detail, lossy}`: the reason's name, the argument it is
 about, the path as given, and a readable explanation (`lossy` when a residue `detail` names a real path
-that is not UTF-8). Results name only paths derived from the call's own arguments, always UTF-8.
+that is not UTF-8). A failure that is no refusal (a permission error, a full disk) is `isError` text
+`<tool>: <error name>`, e.g. `fs_rm: AccessDenied`. Results name only paths derived from the call's own arguments, always UTF-8.
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes

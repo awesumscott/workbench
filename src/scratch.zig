@@ -10,9 +10,9 @@
 //! implementation; this module keeps no local copy. `config` (the unified config module, formerly
 //! this family's own `scratch_config.zig`) discovers the allowlist for a given call.
 //!
-//! `tool_table` below is registered by `registry.zig` (through `scratch_tools.zig`), mirroring
-//! `edt.verb_table`'s role for `edt_*`: name, input fields,
-//! refusals, taken verbatim from `docs/server.md`'s "Scratch fs" table.
+//! The tools themselves (name, input fields, refusals, taken from `docs/server.md`'s "Scratch fs"
+//! table) are built in `scratch_tools.zig` with `mcp.def`, which `registry.zig` registers; this
+//! file is the plain library they call.
 //!
 //! Every verb takes `home` explicitly (the caller's `$HOME`, absolute) rather than reading the
 //! environment itself -- see `config`'s own module doc comment for why. A future server's
@@ -90,10 +90,12 @@ pub const Refusal = enum {
     rollback_failed_with_residue,
 };
 
+/// Which argument a refusal is about.
+pub const Field = enum { path, from, to };
+
 pub const Refused = struct {
     reason: Refusal,
-    /// Which argument the refusal is about: "path", "from", or "to".
-    field: []const u8,
+    field: Field,
     /// The literal (caller-supplied) path value that triggered the refusal.
     path: []const u8,
     /// Human-readable detail, safe to surface directly in an MCP `isError` result.
@@ -105,7 +107,7 @@ pub const Refused = struct {
     }
 };
 
-fn makeRefused(gpa: Allocator, reason: Refusal, field: []const u8, path: []const u8, detail: []const u8) !Refused {
+fn makeRefused(gpa: Allocator, reason: Refusal, field: Field, path: []const u8, detail: []const u8) !Refused {
     return .{
         .reason = reason,
         .field = field,
@@ -117,7 +119,7 @@ fn makeRefused(gpa: Allocator, reason: Refusal, field: []const u8, path: []const
 /// `config.scratchRootsFor`, with a config problem (a typo'd key, a wrong-shaped value, in either
 /// config file) translated at this module's boundary into a `config_invalid` refusal naming the file
 /// and the key, rather than a raw Zig error a caller could only report as "I/O error".
-fn rootsOrRefuse(io: Io, gpa: Allocator, field: []const u8, path: []const u8, home: []const u8) !union(enum) { roots: []const []const u8, refused: Refused } {
+fn rootsOrRefuse(io: Io, gpa: Allocator, field: Field, path: []const u8, home: []const u8) !union(enum) { roots: []const []const u8, refused: Refused } {
     switch (try config.scratchRootsFor(io, gpa, path, home)) {
         .ok => |roots| return .{ .roots = roots },
         .invalid => |p| {
@@ -133,12 +135,80 @@ fn rootsOrRefuse(io: Io, gpa: Allocator, field: []const u8, path: []const u8, ho
 /// outright by that primitive, review finding 1) becomes an ordinary `Refused` value here, exactly
 /// like any other "outside every allowlisted scratch root" outcome, rather than a raw Zig error a
 /// caller would have to special-case.
-fn resolveOrRefuse(io: Io, gpa: Allocator, path: []const u8, field: []const u8) !union(enum) { resolved: []const u8, refused: Refused } {
+fn resolveOrRefuse(io: Io, gpa: Allocator, path: []const u8, field: Field) !union(enum) { resolved: []const u8, refused: Refused } {
     const resolved = paths.resolveForContainment(io, gpa, path) catch |e| switch (e) {
         error.DotDotSegment => return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, field, path, "a '..' path segment is refused outright, never resolved") },
         else => |other| return other,
     };
     return .{ .resolved = resolved };
+}
+
+/// The caller's absolute-path check, as a refusal naming `field`.
+fn notAbsolute(gpa: Allocator, path: []const u8, field: Field) !?Refused {
+    if (Io.Dir.path.isAbsolute(path)) return null;
+    const detail = try gpa.print("{s} must be absolute", .{@tagName(field)});
+    defer gpa.free(detail);
+    return try makeRefused(gpa, .not_absolute, field, path, detail);
+}
+
+/// A path a verb writes through, checked: absolute, resolved with the containment primitives, and
+/// inside an allowlisted scratch root. The caller frees `roots` with `config.freeStrings` and
+/// `resolved` with `gpa`.
+const WriteTarget = struct {
+    roots: []const []const u8,
+    resolved: []const u8,
+    containment: paths.Containment,
+
+    fn deinit(self: WriteTarget, gpa: Allocator) void {
+        config.freeStrings(gpa, self.roots);
+        gpa.free(self.resolved);
+    }
+};
+
+const WriteCheck = union(enum) { ok: WriteTarget, refused: Refused };
+
+const WriteCheckOpts = struct {
+    /// When set, the path being a scratch root itself is refused as `is_scratch_root` with this
+    /// detail; null allows it (`fs_mkdir` of an existing root is a no-op).
+    root_itself_detail: ?[]const u8 = null,
+};
+
+/// The prologue every write target goes through: `path` (the argument named `field`) is absolute,
+/// the allowlist config is valid, no `..` segment survives, and it resolves inside a scratch root.
+fn checkWriteTarget(io: Io, gpa: Allocator, home: []const u8, path: []const u8, field: Field, opts: WriteCheckOpts) !WriteCheck {
+    if (try notAbsolute(gpa, path, field)) |r| return .{ .refused = r };
+
+    const roots = switch (try rootsOrRefuse(io, gpa, field, path, home)) {
+        .roots => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
+    errdefer config.freeStrings(gpa, roots);
+    const resolved = switch (try resolveOrRefuse(io, gpa, path, field)) {
+        .resolved => |r| r,
+        .refused => |r| {
+            config.freeStrings(gpa, roots);
+            return .{ .refused = r };
+        },
+    };
+    errdefer gpa.free(resolved);
+    const target: WriteTarget = .{
+        .roots = roots,
+        .resolved = resolved,
+        .containment = (try paths.containingRoot(gpa, resolved, roots)) orelse {
+            const detail = try gpa.print("{s} resolves outside every allowlisted scratch root", .{@tagName(field)});
+            defer gpa.free(detail);
+            const refused = try makeRefused(gpa, .outside_scratch_roots, field, path, detail);
+            config.freeStrings(gpa, roots);
+            gpa.free(resolved);
+            return .{ .refused = refused };
+        },
+    };
+    if (target.containment.is_root_itself) if (opts.root_itself_detail) |detail| {
+        const refused = try makeRefused(gpa, .is_scratch_root, field, path, detail);
+        target.deinit(gpa);
+        return .{ .refused = refused };
+    };
+    return .{ .ok = target };
 }
 
 pub fn Outcome(comptime Ok: type) type {
@@ -164,22 +234,11 @@ pub const MkdirOk = struct {
 pub const MkdirOutcome = Outcome(MkdirOk);
 
 pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOutcome {
-    if (!Io.Dir.path.isAbsolute(args.path))
-        return .{ .refused = try makeRefused(gpa, .not_absolute, "path", args.path, "path must be absolute") };
-
-    const roots = switch (try rootsOrRefuse(io, gpa, "path", args.path, home)) {
-        .roots => |r| r,
+    const target = switch (try checkWriteTarget(io, gpa, home, args.path, .path, .{})) {
+        .ok => |t| t,
         .refused => |r| return .{ .refused = r },
     };
-    defer config.freeStrings(gpa, roots);
-
-    const resolved = switch (try resolveOrRefuse(io, gpa, args.path, "path")) {
-        .resolved => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer gpa.free(resolved);
-    if (try paths.containingRoot(gpa, resolved, roots) == null)
-        return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "path", args.path, "path resolves outside every allowlisted scratch root") };
+    defer target.deinit(gpa);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -198,9 +257,6 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
         var end: usize = Io.Dir.path.parsePath(normalized).root.len;
         while (end <= normalized.len) {
             const slash = std.mem.findAnyPos(u8, normalized, end, paths.path_seps) orelse normalized.len;
-            if (slash > end or slash == normalized.len) {
-                // Guard against a doubled separator; ordinary case is slash > 1-past-start.
-            }
             try prefixes.append(arena, normalized[0..slash]);
             if (slash == normalized.len) break;
             end = slash + 1;
@@ -230,7 +286,7 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
     }
 
     if (!args.parents and first_missing != prefixes.items.len - 1) {
-        return .{ .refused = try makeRefused(gpa, .missing_parent_without_parents, "path", args.path, "an intermediate directory is missing; pass parents=true") };
+        return .{ .refused = try makeRefused(gpa, .missing_parent_without_parents, .path, args.path, "an intermediate directory is missing; pass parents=true") };
     }
 
     var created: std.ArrayList([]const u8) = .empty;
@@ -260,25 +316,12 @@ pub const RmOk = struct {
 pub const RmOutcome = Outcome(RmOk);
 
 pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
-    if (!Io.Dir.path.isAbsolute(args.path))
-        return .{ .refused = try makeRefused(gpa, .not_absolute, "path", args.path, "path must be absolute") };
-
-    const roots = switch (try rootsOrRefuse(io, gpa, "path", args.path, home)) {
-        .roots => |r| r,
+    const target = switch (try checkWriteTarget(io, gpa, home, args.path, .path, .{ .root_itself_detail = "refusing to remove a scratch root itself" })) {
+        .ok => |t| t,
         .refused => |r| return .{ .refused = r },
     };
-    defer config.freeStrings(gpa, roots);
-
-    const resolved = switch (try resolveOrRefuse(io, gpa, args.path, "path")) {
-        .resolved => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer gpa.free(resolved);
-    const containment = try paths.containingRoot(gpa, resolved, roots) orelse
-        return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "path", args.path, "path resolves outside every allowlisted scratch root") };
-
-    if (containment.is_root_itself)
-        return .{ .refused = try makeRefused(gpa, .is_scratch_root, "path", args.path, "refusing to remove a scratch root itself") };
+    defer target.deinit(gpa);
+    const resolved = target.resolved;
 
     // Every operation below acts on `resolved` (the CHECKED path), never the raw `args.path`
     // (review finding 1): `resolved`'s ancestor chain is already the real, symlink-followed
@@ -286,7 +329,7 @@ pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
     // could only ever repeat that same answer -- and, before `..` was refused outright, could
     // instead land somewhere the check never saw at all.
     const st = Io.Dir.cwd().statFile(io, resolved, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return .{ .refused = try makeRefused(gpa, .source_not_found, "path", args.path, "no such file or directory") },
+        error.FileNotFound => return .{ .refused = try makeRefused(gpa, .source_not_found, .path, args.path, "no such file or directory") },
         else => return err,
     };
 
@@ -297,7 +340,7 @@ pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
                 try Io.Dir.cwd().deleteTree(io, resolved);
             } else {
                 Io.Dir.deleteDirAbsolute(io, resolved) catch |err| switch (err) {
-                    error.DirNotEmpty => return .{ .refused = try makeRefused(gpa, .not_empty_without_recursive, "path", args.path, "directory is not empty; pass recursive=true") },
+                    error.DirNotEmpty => return .{ .refused = try makeRefused(gpa, .not_empty_without_recursive, .path, args.path, "directory is not empty; pass recursive=true") },
                     else => return err,
                 };
             }
@@ -448,10 +491,8 @@ pub fn cp(io: Io, gpa: Allocator, home: []const u8, args: CpArgs) !CpOutcome {
 }
 
 fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams) !CpOutcome {
-    if (!Io.Dir.path.isAbsolute(args.from))
-        return .{ .refused = try makeRefused(gpa, .not_absolute, "from", args.from, "from must be absolute") };
-    if (!Io.Dir.path.isAbsolute(args.to))
-        return .{ .refused = try makeRefused(gpa, .not_absolute, "to", args.to, "to must be absolute") };
+    if (try notAbsolute(gpa, args.from, .from)) |r| return .{ .refused = r };
+    if (try notAbsolute(gpa, args.to, .to)) |r| return .{ .refused = r };
 
     // `from` is a read: no allowlist check (docs/server.md, "Scratch fs") -- but it IS resolved
     // (review finding 17), so the two can be compared canonically below. Resolved FOLLOWING a
@@ -460,29 +501,21 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
     // otherwise `from=/s/link -> /s/dir, to=/s/dir/sub` passes as non-overlapping and `copyTree`
     // descends into its own growing copy.
     const resolved_from = paths.resolveForWriteThrough(io, gpa, args.from) catch |e| switch (e) {
-        error.DotDotSegment => return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "from", args.from, "a '..' path segment is refused outright, never resolved") },
-        error.DanglingSymlink => return .{ .refused = try makeRefused(gpa, .source_not_found, "from", args.from, "from is a symlink whose target does not exist") },
+        error.DotDotSegment => return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, .from, args.from, "a '..' path segment is refused outright, never resolved") },
+        error.DanglingSymlink => return .{ .refused = try makeRefused(gpa, .source_not_found, .from, args.from, "from is a symlink whose target does not exist") },
         else => |other| return other,
     };
     defer gpa.free(resolved_from);
 
-    const roots = switch (try rootsOrRefuse(io, gpa, "to", args.to, home)) {
-        .roots => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer config.freeStrings(gpa, roots);
-    const resolved_to = switch (try resolveOrRefuse(io, gpa, args.to, "to")) {
-        .resolved => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer gpa.free(resolved_to);
-    const to_containment = try paths.containingRoot(gpa, resolved_to, roots) orelse
-        return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "to", args.to, "to resolves outside every allowlisted scratch root") };
     // Review-2 finding A8: an overwrite of a root replaces the root itself (docs/server.md: "no
     // removal of a scratch root itself"), and a copy onto a missing root turns the root into a copy
     // of `from` -- a file, even. Copy INTO the root instead.
-    if (to_containment.is_root_itself)
-        return .{ .refused = try makeRefused(gpa, .is_scratch_root, "to", args.to, "to is a scratch root itself; copy to a path inside it") };
+    const to_target = switch (try checkWriteTarget(io, gpa, home, args.to, .to, .{ .root_itself_detail = "to is a scratch root itself; copy to a path inside it" })) {
+        .ok => |t| t,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer to_target.deinit(gpa);
+    const resolved_to = to_target.resolved;
 
     // Review finding 17 (BUG-adjacent RISK): `to == from`, `to` inside `from`, or `from` inside
     // `to` are all refused BEFORE either `removeAny` or `copyTree` ever runs. Without this,
@@ -491,7 +524,7 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
     // destination INSIDE the source it is still walking, descending into its own growing copy
     // until `NameTooLong`.
     if (paths.isWithinOrEqual(resolved_from, resolved_to) or paths.isWithinOrEqual(resolved_to, resolved_from))
-        return .{ .refused = try makeRefused(gpa, .source_dest_overlap, "to", args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
+        return .{ .refused = try makeRefused(gpa, .source_dest_overlap, .to, args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
 
     // `to` acts on `resolved_to` (the CHECKED path) from here on, never the raw `args.to` (review
     // finding 1) -- `from` stays the raw `args.from` for the actual read operations below, since it
@@ -499,10 +532,10 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
     // form above exists only for the overlap comparison).
     const to_exists = try existsNoFollow(io, resolved_to);
     if (to_exists and !args.overwrite)
-        return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to already exists; pass overwrite=true") };
+        return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, .to, args.to, "to already exists; pass overwrite=true") };
 
     const from_st = Io.Dir.cwd().statFile(io, args.from, .{ .follow_symlinks = true }) catch |err| switch (err) {
-        error.FileNotFound => return .{ .refused = try makeRefused(gpa, .source_not_found, "from", args.from, "no such file or directory") },
+        error.FileNotFound => return .{ .refused = try makeRefused(gpa, .source_not_found, .from, args.from, "no such file or directory") },
         else => return err,
     };
 
@@ -510,11 +543,11 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
     // `follow_symlinks = true` stat above -- matching "from is a read") must resolve to a regular
     // file or a directory; a FIFO, device node, or socket is refused rather than read as content.
     if (from_st.kind != .directory and from_st.kind != .file)
-        return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from is not a regular file or directory") };
+        return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, .from, args.from, "from is not a regular file or directory") };
 
     if (from_st.kind == .directory) {
         if (!args.recursive)
-            return .{ .refused = try makeRefused(gpa, .recursive_required, "from", args.from, "from is a directory; pass recursive=true") };
+            return .{ .refused = try makeRefused(gpa, .recursive_required, .from, args.from, "from is a directory; pass recursive=true") };
         if (to_exists) {
             // Copy to a TEMPORARY SIBLING of `to`, then swap it into place (review finding 17's
             // second half) -- never remove-then-copy: a `copyTree` failure partway through used to
@@ -526,14 +559,14 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
             copyTree(io, gpa, args.from, tmp_to) catch |e| {
                 removeAny(io, tmp_to) catch {};
                 switch (e) {
-                    error.SpecialFileNotCopyable => return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from contains a FIFO, device node, or socket -- not copyable") },
+                    error.SpecialFileNotCopyable => return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, .from, args.from, "from contains a FIFO, device node, or socket -- not copyable") },
                     else => |other| return other,
                 }
             };
             const installed = installReplacing(io, gpa, tmp_to, resolved_to, seams) catch |e| {
                 removeAny(io, tmp_to) catch {};
                 switch (e) {
-                    error.PathAlreadyExists => return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to was (re)created by another writer during this copy") },
+                    error.PathAlreadyExists => return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, .to, args.to, "to was (re)created by another writer during this copy") },
                     else => |other| return other,
                 }
             };
@@ -545,7 +578,7 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
                     defer gpa.free(r.tomb);
                     const detail = try gpa.print("the copy committed -- {s} holds the complete copy -- but cleanup left residue: the replaced to's tombstone {s} ({s}); remove the residue with fs_rm; the copy itself needs no retry", .{ resolved_to, r.tomb, @errorName(r.cause) });
                     defer gpa.free(detail);
-                    return .{ .refused = try makeRefused(gpa, .copied_with_residue, "to", args.to, detail) };
+                    return .{ .refused = try makeRefused(gpa, .copied_with_residue, .to, args.to, detail) };
                 },
                 // NOT committed, and the old `to` could not be put back (Enix 01M2K2SDZ, 01M2K32NH).
                 .unrestored_residue => |r| {
@@ -558,7 +591,7 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
             copyTree(io, gpa, args.from, resolved_to) catch |e| switch (e) {
                 error.SpecialFileNotCopyable => {
                     removeAny(io, resolved_to) catch {};
-                    return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from contains a FIFO, device node, or socket -- not copyable") };
+                    return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, .from, args.from, "from contains a FIFO, device node, or socket -- not copyable") };
                 },
                 else => |other| return other,
             };
@@ -611,6 +644,45 @@ fn siblingName(io: Io, gpa: Allocator, abs_path: []const u8, tag: []const u8) ![
 /// 01M2K32NH for every other errno): the tombstone then holds the only copy of the old `to` and is
 /// kept. The caller still owns `staged_abs` whenever the install did not commit.
 fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []const u8, seams: CpSeams) !InstallOutcome {
+    const Install = struct {
+        seams: CpSeams,
+        staged_abs: []const u8,
+        to_abs: []const u8,
+        fn run(self: @This()) anyerror!void {
+            try self.seams.install_rename(self.staged_abs, self.to_abs, true);
+        }
+    };
+    const replaced = try replaceWith(void, io, gpa, to_abs, seams.put_back_rename, seams.remove_superseded, Install{ .seams = seams, .staged_abs = staged_abs, .to_abs = to_abs });
+    return switch (replaced) {
+        .committed => |c| if (c.superseded) |r| .{ .superseded_residue = r } else .installed,
+        .unrestored => |r| .{ .unrestored_residue = r },
+    };
+}
+
+/// What `replaceWith` did: the commit action ran and committed (`superseded` is the replaced `to`'s
+/// tombstone when deleting it failed), or it failed and the replaced `to` could not be put back.
+fn Replaced(comptime T: type) type {
+    return union(enum) {
+        committed: struct { value: T, superseded: ?SupersededResidue },
+        unrestored: UnrestoredResidue,
+    };
+}
+
+/// The set-aside, commit, put-back sequence `installReplacing` documents, for any commit action:
+/// the old `to_abs` is renamed to a tombstone (nothing to set aside when it has vanished), `ctx.run()`
+/// commits, a failed commit renames the tombstone back and returns the commit's error, and a
+/// committed one deletes the tombstone. A failed put-back is `unrestored`, a failed delete is the
+/// result's `superseded`; nothing past the commit point returns an error. Used by `fs_cp`'s staged
+/// install and by `fs_mv`'s overwrite.
+fn replaceWith(
+    comptime T: type,
+    io: Io,
+    gpa: Allocator,
+    to_abs: []const u8,
+    put_back_rename: Rename,
+    remove_superseded: Remove,
+    ctx: anytype,
+) !Replaced(T) {
     const tomb = try siblingName(io, gpa, to_abs, "wbtomb");
     var tomb_owned = true;
     defer if (tomb_owned) gpa.free(tomb);
@@ -619,19 +691,19 @@ fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []co
         error.SourceNotFound => set_aside = false,
         else => return e,
     };
-    seams.install_rename(staged_abs, to_abs, true) catch |e| {
-        if (set_aside) seams.put_back_rename(tomb, to_abs, true) catch |back| {
+    const value = ctx.run() catch |e| {
+        if (set_aside) put_back_rename(tomb, to_abs, true) catch |back| {
             tomb_owned = false;
-            return .{ .unrestored_residue = .{ .tomb = tomb, .cause = e, .put_back = back } };
+            return .{ .unrestored = .{ .tomb = tomb, .cause = e, .put_back = back } };
         };
         return e;
     };
-    // Committed: `to_abs` holds the complete staged copy.
-    if (set_aside) seams.remove_superseded(io, tomb) catch |e| {
+    // Committed: `to_abs` holds the complete result.
+    if (set_aside) remove_superseded(io, tomb) catch |e| {
         tomb_owned = false;
-        return .{ .superseded_residue = .{ .tomb = tomb, .cause = e } };
+        return .{ .committed = .{ .value = value, .superseded = .{ .tomb = tomb, .cause = e } } };
     };
-    return .installed;
+    return .{ .committed = .{ .value = value, .superseded = null } };
 }
 
 /// A non-error `installReplacing` result.
@@ -672,11 +744,11 @@ fn unrestoredRefusal(gpa: Allocator, verb: []const u8, to_arg: []const u8, to_ab
     if (r.put_back == error.PathAlreadyExists) {
         const detail = try gpa.print("to was (re)created by another writer during this {s}, so the {s} did not happen ({s}) and the previous to could not be put back: it is preserved at {s}, while {s} holds the other writer's entry; nothing was deleted", .{ verb, verb, @errorName(r.cause), r.tomb, to_abs });
         defer gpa.free(detail);
-        return makeRefused(gpa, .raced_with_residue, "to", to_arg, detail);
+        return makeRefused(gpa, .raced_with_residue, .to, to_arg, detail);
     }
     const detail = try gpa.print("the {s} did not happen ({s}), and putting the previous to back at {s} failed ({s}): the previous to was set aside at {s} and is kept there; nothing was deleted", .{ verb, @errorName(r.cause), to_abs, @errorName(r.put_back), r.tomb });
     defer gpa.free(detail);
-    return makeRefused(gpa, .rollback_failed_with_residue, "to", to_arg, detail);
+    return makeRefused(gpa, .rollback_failed_with_residue, .to, to_arg, detail);
 }
 
 /// EXDEV fallback (review finding 20): `renameat2` cannot move a dirent between filesystems, and
@@ -776,116 +848,107 @@ const MvSeams = struct {
     remove_superseded: Remove = removeAny,
 };
 
+/// The refusal for a move that failed before committing (the old `to`, if any, is already put back),
+/// or the error itself when it is not one a caller can recover from.
+fn moveFailure(gpa: Allocator, args: MvArgs, e: anyerror) !Refused {
+    return switch (e) {
+        error.SpecialFileNotCopyable => makeRefused(gpa, .special_file_not_copyable, .from, args.from, "from contains a FIFO, device node, or socket -- not movable across filesystems"),
+        error.PathAlreadyExists => makeRefused(gpa, .exists_without_overwrite, .to, args.to, "to was (re)created by another writer during this move"),
+        error.SourceNotFound => makeRefused(gpa, .source_not_found, .from, args.from, "no such file or directory"),
+        else => e,
+    };
+}
+
 pub fn mv(io: Io, gpa: Allocator, home: []const u8, args: MvArgs) !MvOutcome {
     return mvWith(io, gpa, home, args, .{});
 }
 
 fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams) !MvOutcome {
-    if (!Io.Dir.path.isAbsolute(args.from))
-        return .{ .refused = try makeRefused(gpa, .not_absolute, "from", args.from, "from must be absolute") };
-    if (!Io.Dir.path.isAbsolute(args.to))
-        return .{ .refused = try makeRefused(gpa, .not_absolute, "to", args.to, "to must be absolute") };
+    if (try notAbsolute(gpa, args.from, .from)) |r| return .{ .refused = r };
+    if (try notAbsolute(gpa, args.to, .to)) |r| return .{ .refused = r };
 
     // Unlike cp, mv's `from` IS checked: a move removes its source (docs/server.md, "Scratch fs").
-    const roots_from = switch (try rootsOrRefuse(io, gpa, "from", args.from, home)) {
-        .roots => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer config.freeStrings(gpa, roots_from);
-    const resolved_from = switch (try resolveOrRefuse(io, gpa, args.from, "from")) {
-        .resolved => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer gpa.free(resolved_from);
-    const from_containment = try paths.containingRoot(gpa, resolved_from, roots_from) orelse
-        return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "from", args.from, "from resolves outside every allowlisted scratch root") };
     // Review-2 finding A8: moving a root away removes it (docs/server.md: "no removal of a scratch
     // root itself").
-    if (from_containment.is_root_itself)
-        return .{ .refused = try makeRefused(gpa, .is_scratch_root, "from", args.from, "from is a scratch root itself; a move would remove it") };
+    const from_target = switch (try checkWriteTarget(io, gpa, home, args.from, .from, .{ .root_itself_detail = "from is a scratch root itself; a move would remove it" })) {
+        .ok => |t| t,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer from_target.deinit(gpa);
+    const resolved_from = from_target.resolved;
 
-    const roots_to = switch (try rootsOrRefuse(io, gpa, "to", args.to, home)) {
-        .roots => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer config.freeStrings(gpa, roots_to);
-    const resolved_to = switch (try resolveOrRefuse(io, gpa, args.to, "to")) {
-        .resolved => |r| r,
-        .refused => |r| return .{ .refused = r },
-    };
-    defer gpa.free(resolved_to);
-    const to_containment = try paths.containingRoot(gpa, resolved_to, roots_to) orelse
-        return .{ .refused = try makeRefused(gpa, .outside_scratch_roots, "to", args.to, "to resolves outside every allowlisted scratch root") };
     // A8's other half: an overwrite of a root replaces the root itself, and a move onto a missing
     // root turns the root into `from`.
-    if (to_containment.is_root_itself)
-        return .{ .refused = try makeRefused(gpa, .is_scratch_root, "to", args.to, "to is a scratch root itself; move to a path inside it") };
+    const to_target = switch (try checkWriteTarget(io, gpa, home, args.to, .to, .{ .root_itself_detail = "to is a scratch root itself; move to a path inside it" })) {
+        .ok => |t| t,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer to_target.deinit(gpa);
+    const resolved_to = to_target.resolved;
 
     // Review-2 finding A7 (review finding 17's overlap guard, which `cp` had and `mv` lacked): with
     // `overwrite`, a `to` equal to `from` or an ancestor of it is replaced -- and `from` with it --
     // before the rename can run, and a `to` inside `from` is a directory moved into itself.
     if (paths.isWithinOrEqual(resolved_from, resolved_to) or paths.isWithinOrEqual(resolved_to, resolved_from))
-        return .{ .refused = try makeRefused(gpa, .source_dest_overlap, "to", args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
+        return .{ .refused = try makeRefused(gpa, .source_dest_overlap, .to, args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
 
     // Both ends act on their CHECKED path from here on, never the raw `args.from`/`args.to`
     // (review finding 1).
     const to_exists = try existsNoFollow(io, resolved_to);
     if (to_exists and !args.overwrite)
-        return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to already exists; pass overwrite=true") };
+        return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, .to, args.to, "to already exists; pass overwrite=true") };
 
     if (!try existsNoFollow(io, resolved_from))
-        return .{ .refused = try makeRefused(gpa, .source_not_found, "from", args.from, "no such file or directory") };
+        return .{ .refused = try makeRefused(gpa, .source_not_found, .from, args.from, "no such file or directory") };
 
     // Review finding 20: plain POSIX `rename()` cannot replace a destination of a DIFFERENT kind (a
     // file onto a directory: EISDIR; a directory onto a file: ENOTDIR) or a non-empty directory
-    // (ENOTEMPTY), so `overwrite=true` first gets the old `to` out of the way. It is RENAMED aside
-    // to a tombstone, never deleted, until the move has fully succeeded (review-2 finding A29: the
-    // pre-fix `removeAny` here meant a failed cross-device copy lost the old `to` AND the new one);
-    // a failed move renames it back, or, when that rename back fails -- another writer has occupied
-    // `to` since, or anything else -- keeps it under the tombstone and names it (Enix 01M2K2SDZ,
-    // 01M2K32NH).
-    var tomb: ?[]u8 = null;
-    defer if (tomb) |t| gpa.free(t);
-    if (args.overwrite and to_exists) {
-        const t = try siblingName(io, gpa, resolved_to, "wbtomb");
-        if (renameViaSyscall(resolved_to, t, true)) {
-            tomb = t;
-        } else |e| {
-            gpa.free(t);
-            switch (e) {
-                error.SourceNotFound => {}, // already gone: nothing to set aside
-                else => |other| return other,
-            }
-        }
-    }
-
+    // (ENOTEMPTY), so `overwrite=true` runs the move through `replaceWith`: the old `to` is RENAMED
+    // aside to a tombstone, never deleted, until the move has fully succeeded (review-2 finding A29:
+    // the pre-fix `removeAny` here meant a failed cross-device copy lost the old `to` AND the new
+    // one); a failed move renames it back, or, when that rename back fails -- another writer has
+    // occupied `to` since, or anything else -- keeps it under the tombstone and names it (Enix
+    // 01M2K2SDZ, 01M2K32NH).
+    //
     // `RENAME_NOREPLACE` unconditionally (review finding 20): `to_abs` does not exist right now
     // (never did, or was just set aside), and NOREPLACE catches the residual race (another writer
     // recreating it in between) as `error.PathAlreadyExists` rather than silently clobbering it.
-    const residue = moveEntry(io, gpa, resolved_from, resolved_to, seams) catch |e| {
-        if (tomb) |t| seams.put_back_rename(t, resolved_to, true) catch |back| {
-            // Enix 01M2K2SDZ, 01M2K32NH: the move did not happen and the old `to` could not be put
-            // back, so it exists only under its tombstone -- kept and named, never deleted.
-            return .{ .refused = try unrestoredRefusal(gpa, "move", args.to, resolved_to, .{ .tomb = t, .cause = e, .put_back = back }) };
-        };
-        switch (e) {
-            error.SpecialFileNotCopyable => return .{ .refused = try makeRefused(gpa, .special_file_not_copyable, "from", args.from, "from contains a FIFO, device node, or socket -- not movable across filesystems") },
-            error.PathAlreadyExists => return .{ .refused = try makeRefused(gpa, .exists_without_overwrite, "to", args.to, "to was (re)created by another writer during this move") },
-            error.SourceNotFound => return .{ .refused = try makeRefused(gpa, .source_not_found, "from", args.from, "no such file or directory") },
-            else => |other| return other,
+    const Move = struct {
+        io: Io,
+        gpa: Allocator,
+        from_abs: []const u8,
+        to_abs: []const u8,
+        seams: MvSeams,
+        fn run(self: @This()) anyerror!?SourceResidue {
+            return moveEntry(self.io, self.gpa, self.from_abs, self.to_abs, self.seams);
         }
     };
+    const move: Move = .{ .io = io, .gpa = gpa, .from_abs = resolved_from, .to_abs = resolved_to, .seams = seams };
+    var superseded: ?SupersededResidue = null;
+    defer if (superseded) |r| gpa.free(r.tomb);
+    const residue: ?SourceResidue = if (args.overwrite) blk: {
+        const replaced = replaceWith(?SourceResidue, io, gpa, resolved_to, seams.put_back_rename, seams.remove_superseded, move) catch |e|
+            return .{ .refused = try moveFailure(gpa, args, e) };
+        switch (replaced) {
+            // Enix 01M2K2SDZ, 01M2K32NH: the move did not happen and the old `to` could not be put
+            // back, so it exists only under its tombstone -- kept and named, never deleted.
+            .unrestored => |r| {
+                defer gpa.free(r.tomb);
+                return .{ .refused = try unrestoredRefusal(gpa, "move", args.to, resolved_to, r) };
+            },
+            .committed => |c| {
+                superseded = c.superseded;
+                break :blk c.value;
+            },
+        }
+    } else move.run() catch |e| return .{ .refused = try moveFailure(gpa, args, e) };
     defer if (residue) |r| if (r.tomb) |t| gpa.free(t);
 
     // The move has COMMITTED (Enix 01M2JZH7Y): `to` holds the complete move, so nothing from here
     // on is a failed move to roll back. The old `to`'s tombstone existed only to undo an uncommitted
-    // move and is superseded, so it is deleted and never renamed back -- `to` is occupied, so a
+    // move and is superseded, so it was deleted and never renamed back -- `to` is occupied, so a
     // rename back could only fail and leave it behind untracked.
-    var superseded_failure: ?RemoveError = null;
-    if (tomb) |t| seams.remove_superseded(io, t) catch |e| {
-        superseded_failure = e;
-    };
-    if (residue != null or superseded_failure != null) {
+    if (residue != null or superseded != null) {
         var detail: std.ArrayList(u8) = .empty;
         defer detail.deinit(gpa);
         try detail.print(gpa, "the move committed -- {s} holds the complete move -- but cleanup left residue:", .{resolved_to});
@@ -895,13 +958,13 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
             else
                 try detail.print(gpa, " the source itself, {s}, which could not be renamed aside ({s});", .{ resolved_from, @errorName(r.cause) });
         }
-        if (superseded_failure) |e|
-            try detail.print(gpa, " the replaced to's tombstone {s} ({s});", .{ tomb.?, @errorName(e) });
+        if (superseded) |r|
+            try detail.print(gpa, " the replaced to's tombstone {s} ({s});", .{ r.tomb, @errorName(r.cause) });
         try detail.appendSlice(gpa, " remove the residue with fs_rm; the move itself needs no retry");
         return if (residue != null)
-            .{ .refused = try makeRefused(gpa, .moved_with_residue, "from", args.from, detail.items) }
+            .{ .refused = try makeRefused(gpa, .moved_with_residue, .from, args.from, detail.items) }
         else
-            .{ .refused = try makeRefused(gpa, .moved_with_residue, "to", args.to, detail.items) };
+            .{ .refused = try makeRefused(gpa, .moved_with_residue, .to, args.to, detail.items) };
     }
 
     const moved = try gpa.alloc(PathPair, 1);
@@ -1005,18 +1068,10 @@ test "fs_mkdir: outside every scratch root is refused; inside succeeds" {
     const good = try Io.Dir.path.join(gpa, &.{ env.root_a, "newdir" });
     defer gpa.free(good);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = good });
-    switch (good_outcome) {
-        .ok => |o| {
-            try testing.expectEqual(@as(usize, 1), o.created.len);
-            try testing.expectEqualStrings(good, o.created[0]);
-            for (o.created) |c| gpa.free(c);
-            gpa.free(o.created);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    defer freeOk(gpa, good_outcome);
+    try testing.expect(good_outcome == .ok);
+    try testing.expectEqual(@as(usize, 1), good_outcome.ok.created.len);
+    try testing.expectEqualStrings(good, good_outcome.ok.created[0]);
 }
 
 test "every fs verb refuses a typo'd key in the host or the project config, naming the file and the key, and touches nothing" {
@@ -1089,16 +1144,7 @@ test "fs_mkdir: any `..` segment is refused outright -- an escaping one AND a be
     const clean = try Io.Dir.path.join(gpa, &.{ env.root_a, "newdir3" });
     defer gpa.free(clean);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = clean });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.created) |c| gpa.free(c);
-            gpa.free(o.created);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
 }
 
 test "fs_mkdir: the root-prefix-sibling trick is refused; the real root is not" {
@@ -1116,16 +1162,7 @@ test "fs_mkdir: the root-prefix-sibling trick is refused; the real root is not" 
     const real = try Io.Dir.path.join(gpa, &.{ env.root_a, "newdir" });
     defer gpa.free(real);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = real });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.created) |c| gpa.free(c);
-            gpa.free(o.created);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
 }
 
 test "fs_mkdir: a symlinked ancestor pointing outside every root is refused" {
@@ -1158,16 +1195,7 @@ test "fs_mkdir: a missing intermediate directory without parents is its OWN refu
     freeRefused(gpa, bad_outcome);
 
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = deep, .parents = true });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.created) |c| gpa.free(c);
-            gpa.free(o.created);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
 }
 
 test "fs_rm: a scratch root itself is refused; something inside it is removed" {
@@ -1184,17 +1212,9 @@ test "fs_rm: a scratch root itself is refused; something inside it is removed" {
     defer gpa.free(file);
     try touchFile(io, file);
     const ok_outcome = try rm(io, gpa, env.home, .{ .path = file });
-    switch (ok_outcome) {
-        .ok => |o| {
-            try testing.expectEqual(@as(usize, 1), o.removed.len);
-            for (o.removed) |p| gpa.free(p);
-            gpa.free(o.removed);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    defer freeOk(gpa, ok_outcome);
+    try testing.expect(ok_outcome == .ok);
+    try testing.expectEqual(@as(usize, 1), ok_outcome.ok.removed.len);
     try testing.expect(!try existsNoFollow(io, file));
 }
 
@@ -1227,16 +1247,7 @@ test "fs_rm: a non-empty directory without recursive is refused; with recursive 
     freeRefused(gpa, bad_outcome);
 
     const good_outcome = try rm(io, gpa, env.home, .{ .path = dir, .recursive = true });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.removed) |p| gpa.free(p);
-            gpa.free(o.removed);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
     try testing.expect(!try existsNoFollow(io, dir));
 }
 
@@ -1255,16 +1266,7 @@ test "fs_rm: removes a symlink inside a root that points outside it, and never f
     try ts.symLinkAbsolute(io, victim, link_path, .{});
 
     const outcome = try rm(io, gpa, env.home, .{ .path = link_path });
-    switch (outcome) {
-        .ok => |o| {
-            for (o.removed) |p| gpa.free(p);
-            gpa.free(o.removed);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, outcome);
     try testing.expect(!try existsNoFollow(io, link_path)); // the link is gone
     try testing.expect(try existsNoFollow(io, victim)); // its target is untouched
 }
@@ -1289,16 +1291,7 @@ test "fs_rm: removes a symlink to a DIRECTORY (a directory link on Windows), lea
     // Recursive too: `deleteTree` must never be handed the link, or it would empty `real_dir`.
     for ([_]bool{ false, true }) |recursive| {
         const outcome = try rm(io, gpa, env.home, .{ .path = link_path, .recursive = recursive });
-        switch (outcome) {
-            .ok => |o| {
-                for (o.removed) |p| gpa.free(p);
-                gpa.free(o.removed);
-            },
-            .refused => |r| {
-                r.deinit(gpa);
-                return error.TestUnexpectedResult;
-            },
-        }
+        try expectOk(gpa, outcome);
         try testing.expect(!try existsNoFollow(io, link_path));
         try testing.expect(try existsNoFollow(io, inner));
         if (!recursive) try ts.symLinkAbsolute(io, real_dir, link_path, .{ .is_directory = true });
@@ -1323,16 +1316,7 @@ test "fs_rm: removes a directory link that needs no privilege (a junction on Win
     try ts.dirLink(io, "../outside/realdir", junction);
     for ([_]bool{ false, true }) |recursive| {
         const outcome = try rm(io, gpa, env.home, .{ .path = junction, .recursive = recursive });
-        switch (outcome) {
-            .ok => |o| {
-                for (o.removed) |p| gpa.free(p);
-                gpa.free(o.removed);
-            },
-            .refused => |r| {
-                r.deinit(gpa);
-                return error.TestUnexpectedResult;
-            },
-        }
+        try expectOk(gpa, outcome);
         try testing.expect(!try existsNoFollow(io, junction));
         try testing.expect(try existsNoFollow(io, inner));
         if (!recursive) try ts.dirLink(io, "../outside/realdir", junction);
@@ -1365,14 +1349,9 @@ test "fs_rm: a symlink-then-`..` escape is refused, not silently resolved to som
     defer gpa.free(escape);
 
     const outcome = try rm(io, gpa, env.home, .{ .path = escape });
-    switch (outcome) {
-        .refused => |r| r.deinit(gpa), // correct: a `..` segment is refused outright
-        .ok => |o| {
-            for (o.removed) |p| gpa.free(p);
-            gpa.free(o.removed);
-            return error.TestUnexpectedResult; // the escape: victim.txt would already be gone
-        },
-    }
+    // A `..` segment is refused outright; an ok here is the escape (victim.txt would already be gone).
+    defer freeOk(gpa, outcome);
+    try expectRefused(outcome, .outside_scratch_roots);
     try testing.expect(try existsNoFollow(io, victim)); // untouched either way
 }
 
@@ -1437,16 +1416,7 @@ test "fs_mkdir: a glob-segment host scratch root allows a path inside it, refuse
     const inside = try Io.Dir.path.join(gpa, &.{ env.scratchpad, "newdir" });
     defer gpa.free(inside);
     const good_outcome = try mkdir(io, gpa, env.home, .{ .path = inside });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.created) |c| gpa.free(c);
-            gpa.free(o.created);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
 
     // One segment short of the pattern: no `*` may span the missing `/`.
     const bad_outcome = try mkdir(io, gpa, env.home, .{ .path = env.too_short });
@@ -1488,19 +1458,7 @@ test "fs_cp: `to` outside every scratch root is refused; inside succeeds" {
     const good_to = try Io.Dir.path.join(gpa, &.{ env.root_a, "dst.txt" });
     defer gpa.free(good_to);
     const good_outcome = try cp(io, gpa, env.home, .{ .from = src, .to = good_to });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.copied) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.copied);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
 }
 
 test "fs_cp: `from` outside every scratch root is ALLOWED -- it is a read" {
@@ -1516,19 +1474,7 @@ test "fs_cp: `from` outside every scratch root is ALLOWED -- it is a read" {
     const to = try Io.Dir.path.join(gpa, &.{ env.root_a, "copy.txt" });
     defer gpa.free(to);
     const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to });
-    switch (outcome) {
-        .ok => |o| {
-            for (o.copied) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.copied);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, outcome);
 }
 
 test "fs_cp: an existing `to` without overwrite is refused; with overwrite it replaces" {
@@ -1549,19 +1495,7 @@ test "fs_cp: an existing `to` without overwrite is refused; with overwrite it re
     freeRefused(gpa, bad_outcome);
 
     const good_outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .overwrite = true });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.copied) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.copied);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
 }
 
 test "fs_mv: `from` outside every scratch root is refused (unlike cp, a move removes its source)" {
@@ -1600,19 +1534,7 @@ test "fs_mv: `to` outside every scratch root is refused; a same-tree move succee
     const good_to = try Io.Dir.path.join(gpa, &.{ env.root_b, "dst.txt" });
     defer gpa.free(good_to);
     const good_outcome = try mv(io, gpa, env.home, .{ .from = src, .to = good_to });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.moved) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.moved);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
     try testing.expect(!try existsNoFollow(io, src));
     try testing.expect(try existsNoFollow(io, good_to));
 }
@@ -1636,19 +1558,7 @@ test "fs_mv: an existing `to` without overwrite is refused; with overwrite it re
     try testing.expect(try existsNoFollow(io, src)); // refused: source untouched
 
     const good_outcome = try mv(io, gpa, env.home, .{ .from = src, .to = to, .overwrite = true });
-    switch (good_outcome) {
-        .ok => |o| {
-            for (o.moved) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.moved);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, good_outcome);
     try testing.expect(!try existsNoFollow(io, src));
 }
 
@@ -1749,19 +1659,7 @@ test "fs_cp: a RELATIVE symlink is copied verbatim, so it resolves inside the CO
     const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "destdir" });
     defer gpa.free(to);
     const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true });
-    switch (outcome) {
-        .ok => |o| {
-            for (o.copied) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.copied);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, outcome);
 
     const copied_link = try Io.Dir.path.join(gpa, &.{ to, "link.txt" });
     defer gpa.free(copied_link);
@@ -1829,12 +1727,19 @@ fn writeSmall(io: Io, abs_path: []const u8, data: []const u8) !void {
 fn freeOk(gpa: Allocator, outcome: anytype) void {
     switch (outcome) {
         .ok => |o| {
-            const pairs = if (@hasField(@TypeOf(o), "moved")) o.moved else o.copied;
-            for (pairs) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
+            const T = @TypeOf(o);
+            if (@hasField(T, "created") or @hasField(T, "removed")) {
+                const names = if (@hasField(T, "created")) o.created else o.removed;
+                for (names) |n| gpa.free(n);
+                gpa.free(names);
+            } else {
+                const pairs = if (@hasField(T, "moved")) o.moved else o.copied;
+                for (pairs) |e| {
+                    gpa.free(e.from);
+                    gpa.free(e.to);
+                }
+                gpa.free(pairs);
             }
-            gpa.free(pairs);
         },
         .refused => |r| r.deinit(gpa),
     }
@@ -1965,19 +1870,7 @@ test "fs_cp: a recursive copy keeps a directory symlink a directory symlink (a f
     const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "destdir" });
     defer gpa.free(to);
     const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true });
-    switch (outcome) {
-        .ok => |o| {
-            for (o.copied) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.copied);
-        },
-        .refused => |r| {
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, outcome);
 
     const copied_link = try Io.Dir.path.join(gpa, &.{ to, "sublink" });
     defer gpa.free(copied_link);
@@ -2014,20 +1907,7 @@ test "fs_cp: a recursive overwrite onto a directory LINK replaces the link itsel
     try ts.dirLink(io, "real", to);
 
     const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true, .overwrite = true });
-    switch (outcome) {
-        .ok => |o| {
-            for (o.copied) |e| {
-                gpa.free(e.from);
-                gpa.free(e.to);
-            }
-            gpa.free(o.copied);
-        },
-        .refused => |r| {
-            std.debug.print("refused: {s}\n", .{r.detail});
-            r.deinit(gpa);
-            return error.TestUnexpectedResult;
-        },
-    }
+    try expectOk(gpa, outcome);
     // This only discriminates on Windows: there a directory link must be removed as a directory
     // (`removeLink`'s IsDir retry), while on POSIX the plain unlink arm removes a link too.
     const st = try Io.Dir.cwd().statFile(io, to, .{ .follow_symlinks = false });
@@ -2288,11 +2168,11 @@ fn onlyEntryWithPrefix(io: Io, gpa: Allocator, dir_abs: []const u8, prefix: []co
 
 /// Fails unless `outcome` is a `reason` refusal (`moved_with_residue`, `copied_with_residue`,
 /// `raced_with_residue` or `rollback_failed_with_residue`) about `field` whose detail names every path in `named`.
-fn expectResidue(outcome: anytype, reason: Refusal, field: []const u8, named: []const []const u8) !void {
+fn expectResidue(outcome: anytype, reason: Refusal, field: Field, named: []const []const u8) !void {
     switch (outcome) {
         .refused => |r| {
             try testing.expectEqual(reason, r.reason);
-            try testing.expectEqualStrings(field, r.field);
+            try testing.expectEqual(field, r.field);
             for (named) |p| if (std.mem.find(u8, r.detail, p) == null) {
                 std.debug.print("refusal detail does not name {s}: {s}\n", .{ p, r.detail });
                 return error.TestUnexpectedResult;
@@ -2327,7 +2207,7 @@ test "fs_mv: a cross-device move whose source delete fails partway refuses as mo
     const tomb_abs = try onlyEntryWithPrefix(io, gpa, env.root_a, "src.wbtomb-", true);
     defer gpa.free(tomb_abs);
     // Before 01M2JZH7Y this surfaced as a bare `error.AccessDenied`, as if nothing had moved.
-    try expectResidue(outcome, .moved_with_residue, "from", &.{ to, tomb_abs });
+    try expectResidue(outcome, .moved_with_residue, .from, &.{ to, tomb_abs });
     {
         var d = try Io.Dir.openDirAbsolute(io, tomb_abs, .{ .iterate = true });
         defer d.close(io);
@@ -2377,7 +2257,7 @@ test "fs_mv: a committed cross-device OVERWRITE whose source cleanup fails delet
 
     const src_tomb = try onlyEntryWithPrefix(io, gpa, env.root_a, "src.wbtomb-", true);
     defer gpa.free(src_tomb);
-    try expectResidue(outcome, .moved_with_residue, "from", &.{ to, src_tomb });
+    try expectResidue(outcome, .moved_with_residue, .from, &.{ to, src_tomb });
     // The new tree is `to`, and the old `to` is gone rather than left as `dst.wbtomb-*`: before the
     // fix mvWith tried to rename it back over the committed copy, NOREPLACE refused, and the
     // tombstone stayed behind untracked. (The pre-commit half -- a failed copy puts the old `to`
@@ -2430,7 +2310,7 @@ test "fs_mv: a committed cross-device move whose source cannot be renamed aside 
         .source_tombstone_rename = renameColliding,
     });
     defer freeOk(gpa, outcome);
-    try expectResidue(outcome, .moved_with_residue, "from", &.{ to, src });
+    try expectResidue(outcome, .moved_with_residue, .from, &.{ to, src });
     try expectTombTestTreeComplete(io, gpa, src);
     try expectTombTestTreeComplete(io, gpa, to);
     try expectNoStagingDebris(io, env.root_a);
@@ -2461,7 +2341,7 @@ test "fs_mv: a committed overwrite whose superseded old-`to` tombstone cannot be
     defer freeOk(gpa, outcome);
     const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
     defer gpa.free(dst_tomb);
-    try expectResidue(outcome, .moved_with_residue, "to", &.{ to, dst_tomb });
+    try expectResidue(outcome, .moved_with_residue, .to, &.{ to, dst_tomb });
     try expectTombTestTreeComplete(io, gpa, to);
     try testing.expect(!try existsNoFollow(io, src));
     try expectNoStagingDebris(io, env.root_a);
@@ -2543,7 +2423,7 @@ test "fs_cp: a committed recursive overwrite whose superseded old-`to` tombstone
     defer freeOk(gpa, outcome);
     const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
     defer gpa.free(dst_tomb);
-    try expectResidue(outcome, .copied_with_residue, "to", &.{ fx.to, dst_tomb });
+    try expectResidue(outcome, .copied_with_residue, .to, &.{ fx.to, dst_tomb });
 
     // The refusal's claims are true: `to` holds the complete copy, the old `to` survives only under
     // the named tombstone, and the source is untouched.
@@ -2624,7 +2504,7 @@ fn renameFailingAccessDenied(from_abs: []const u8, to_abs: []const u8, noreplace
 fn expectRollbackFailed(outcome: anytype, verb: []const u8, tomb: []const u8) !void {
     var did_not_happen: [64]u8 = undefined;
     const phrase = try std.mem.print(&did_not_happen, "the {s} did not happen", .{verb});
-    try expectResidue(outcome, .rollback_failed_with_residue, "to", &.{ phrase, "(AccessDenied)", tomb });
+    try expectResidue(outcome, .rollback_failed_with_residue, .to, &.{ phrase, "(AccessDenied)", tomb });
     if (std.mem.find(u8, outcome.refused.detail, "another writer") != null) {
         std.debug.print("rollback_failed_with_residue detail claims another writer: {s}\n", .{outcome.refused.detail});
         return error.TestUnexpectedResult;
@@ -2679,7 +2559,7 @@ test "fs_cp: a recursive overwrite raced by another writer recreating `to` refus
     defer freeOk(gpa, outcome);
     const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
     defer gpa.free(dst_tomb);
-    try expectResidue(outcome, .raced_with_residue, "to", &.{ fx.to, dst_tomb, "another writer" });
+    try expectResidue(outcome, .raced_with_residue, .to, &.{ fx.to, dst_tomb, "another writer" });
 
     // The refusal's claims are true: the old `to` survives, whole, under the named tombstone; the
     // other writer's entry is `to`, untouched; the source is untouched.
@@ -2727,7 +2607,7 @@ test "fs_mv: an overwrite raced by another writer recreating `to` refuses as rac
     defer freeOk(gpa, outcome);
     const dst_tomb = try onlyEntryWithPrefix(io, gpa, env.root_b, "dst.wbtomb-", false);
     defer gpa.free(dst_tomb);
-    try expectResidue(outcome, .raced_with_residue, "to", &.{ fx.to, dst_tomb, "another writer" });
+    try expectResidue(outcome, .raced_with_residue, .to, &.{ fx.to, dst_tomb, "another writer" });
 
     // The refusal's claims are true: nothing moved -- the source is whole under its own name -- the
     // old `to` survives, whole, under the named tombstone, and the other writer's entry is `to`.
@@ -2840,19 +2720,7 @@ test "fs_mv: overwrite replaces across DIFFERENT kinds -- a directory replacing 
         try touchFile(io, to); // an existing FILE at `to`
 
         const outcome = try mv(io, gpa, env.home, .{ .from = src_dir, .to = to, .overwrite = true });
-        switch (outcome) {
-            .ok => |o| {
-                for (o.moved) |e| {
-                    gpa.free(e.from);
-                    gpa.free(e.to);
-                }
-                gpa.free(o.moved);
-            },
-            .refused => |r| {
-                r.deinit(gpa);
-                return error.TestUnexpectedResult;
-            },
-        }
+        try expectOk(gpa, outcome);
         try testing.expect(!try existsNoFollow(io, src_dir));
         const moved_inner = try Io.Dir.path.join(gpa, &.{ to, "x.txt" });
         defer gpa.free(moved_inner);
@@ -2872,19 +2740,7 @@ test "fs_mv: overwrite replaces across DIFFERENT kinds -- a directory replacing 
         try touchFile(io, inner2); // a NON-EMPTY directory at `to`
 
         const outcome = try mv(io, gpa, env.home, .{ .from = src_file, .to = to_dir, .overwrite = true });
-        switch (outcome) {
-            .ok => |o| {
-                for (o.moved) |e| {
-                    gpa.free(e.from);
-                    gpa.free(e.to);
-                }
-                gpa.free(o.moved);
-            },
-            .refused => |r| {
-                r.deinit(gpa);
-                return error.TestUnexpectedResult;
-            },
-        }
+        try expectOk(gpa, outcome);
         try testing.expect(!try existsNoFollow(io, src_file));
         const st = try Io.Dir.cwd().statFile(io, to_dir, .{ .follow_symlinks = false });
         try testing.expect(st.kind == .file); // `to_dir` is now the moved FILE, not a directory
