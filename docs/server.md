@@ -1025,9 +1025,12 @@ repository key are parameters on every call.
   directory it created, so no run is left for `list` to show as crashed; the start time is best
   effort, but a `spawned.json` that cannot be written kills the shim and fails the start with that error
   and the run directory removed, because a run nothing names would read as crashed while it ran. That kill
-  orphans nothing: the shim writes `started`, then waits (bounded, `announce_timeout_ms`, 10 s) for
-  `spawned.json` to name its own pid, and launches the command only after that. A shim that never sees the
-  announcement ends the run with the terminal kind `not_announced` and launches nothing. Right after the spawn `start` writes `spawned.json` (the
+  orphans nothing: `start` spawns the shim with its stdin a pipe, writes `spawned.json`, then writes one
+  go-byte and closes its end; the shim writes `started`, then blocks reading that pipe and launches the
+  command only on the byte (the command itself gets no stdin). End of input without the byte (`start`
+  failed, gave up or died; the kernel closes the pipe with its holder, on both OSes) ends the run at once
+  with the terminal kind `not_announced`, launching nothing. There is no deadline: the pipe's lifetime is
+  the bound. A host binary's `run` mode must therefore leave its stdin to `runMain`. Right after the spawn `start` writes `spawned.json` (the
   shim's pid and start time), which is what lets a reader tell a shim that has not taken its lock yet
   from one that died first (`runs_read.zig`). `shim_start_time` is the shim's own `/proc` start
   time, read right after `spawn` returns, so a caller that watches the shim before its lock exists

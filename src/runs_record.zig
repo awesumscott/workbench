@@ -43,6 +43,7 @@ const proc = @import("proc");
 const platform = @import("platform");
 
 /// Test-only: makes the `spawned.json` write fail. `void` outside tests, so production carries no seam.
+pub var test_announce_delay_ms: if (builtin.is_test) u32 else void = if (builtin.is_test) 1500 else {};
 pub var test_fail_spawned_write: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 pub const format_version: u32 = 1;
@@ -84,8 +85,8 @@ pub const Kind = enum {
     signalled,
     unknown,
     spawn_failed,
-    /// `start` never announced the shim (`spawned.json` naming it) within `runs_shim.announce_timeout_ms`,
-    /// so the shim ended the run without launching the command.
+    /// `start` never announced the shim (its stdin closed without the go-byte, after `spawned.json` was
+    /// written or failed), so the shim ended the run without launching the command.
     not_announced,
     /// The command ended after a `cancel.json` request, however it ended; `exit_code`/`signal`
     /// still say how (a command that ignored SIGTERM shows the shim's SIGKILL).
@@ -559,7 +560,8 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
         .argv = shim_argv.items,
         .cwd = .inherit,
         .environ_map = if (env_map) |*m| m else null,
-        .stdin = .ignore,
+        // The announcement pipe: the shim launches its command only on the go-byte below.
+        .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
         .pgid = platform.own_group,
@@ -580,18 +582,27 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
 
     const announced = blk: {
         if (comptime builtin.is_test) {
-            if (test_fail_spawned_write) break :blk error.InjectedFault;
+            if (test_fail_spawned_write) {
+                // Long enough that a shim which did not wait for the go-byte would have launched.
+                Io.sleep(io, .fromMilliseconds(test_announce_delay_ms), .awake) catch {};
+                break :blk error.InjectedFault;
+            }
         }
         writeJsonFileAtomic(allocator, io, dir, "spawned.json", SpawnedShim{
             .shim_pid = pid,
             .shim_start_time = shim_start_time,
         }) catch |e| break :blk e;
+        // The go-byte: the shim launches the command on it.
+        child.stdin.?.writeStreamingAll(io, &.{1}) catch |e| break :blk e;
         break :blk {};
     };
+    // The pipe closes either way; without the byte the shim records `not_announced` on its own.
+    child.stdin.?.close(io);
+    child.stdin = null;
     announced catch |e| {
-        // Nothing names this shim, so a reader would find the run `.crashed` while it ran: stop it
-        // and let the errdefers remove the run directory. The shim launches the command only after
-        // `spawned.json` names it (`runs_shim.announced`), so nothing has been launched to orphan.
+        // Nothing names this shim, so a reader would find the run `.crashed` while it ran. The shim has
+        // launched nothing (it needs the go-byte), so killing it orphans nothing; the errdefers then
+        // remove the run directory.
         child.kill(io);
         return e;
     };
