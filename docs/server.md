@@ -1280,7 +1280,7 @@ owns either. `zig build` installs it to `zig-out/bin/doclint` alongside the othe
 hook execs that path directly and fails loud (naming the missing binary and the fix) if it is not yet
 built, rather than silently passing. The hook, run in a linked worktree that has never been built, falls
 back to the main checkout's `zig-out/bin/doclint` (found through `git rev-parse --git-common-dir`, and
-only when that directory is a work tree other than the worktree itself), saying on stderr which binary it
+only when that directory, asked with git's `GIT_DIR` family cleared, is a work tree other than the worktree itself), saying on stderr which binary it
 used and that it may be stale; with no such binary it refuses and names the missing one.
 
 `doclint check` reads each commit's paths with `git diff-tree -z`, so a path is the exact bytes git

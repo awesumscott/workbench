@@ -24,9 +24,11 @@ if [ ! -x "$bin" ]; then
     common="$(git rev-parse --path-format=absolute --git-common-dir)"
     main_top="$(dirname "$common")"
     main_bin="$main_top/zig-out/bin/doclint"
+    # git exports GIT_DIR (and friends) to hooks, and they override -C: clear them to ask about main_top.
+    main_git() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$main_top" "$@"; }
     if [ "$main_bin" != "$bin" ] && [ -x "$main_bin" ] &&
-        [ "$(git -C "$main_top" rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
-        main_head="$(git -C "$main_top" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        [ "$(main_git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+        main_head="$(main_git rev-parse --short HEAD 2>/dev/null || echo unknown)"
         echo "pre-merge-commit: $top has no built doclint; using $main_bin, built from the main checkout's tree (HEAD $main_head at hook time) -- it may be stale relative to this worktree's src/doclint*.zig" >&2
         bin="$main_bin"
     else
