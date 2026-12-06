@@ -1,6 +1,6 @@
 # Zig 0.17.1 `std` bugs on Windows: upstream status and ready-to-file reports
 
-Five defects found while porting a program to Windows on Zig 0.17.1. Upstream search was read-only (Codeberg API plus the archived GitHub issue search) on 2026-12-03, and master was `a4d7425e56` (`0.18.0-dev`) at that time.
+Eight defects found while porting a program to Windows on Zig 0.17.1. Upstream search was read-only (Codeberg API plus the archived GitHub issue search) on 2026-12-03, and master was `a4d7425e56` (`0.18.0-dev`) at that time. Entries 6 to 8 were found and searched on 2026-12-05 (Codeberg API only); their call sites were read in the 0.17.1 source and not compared with master.
 
 | # | Bug | Upstream |
 |---|-----|----------|
@@ -9,6 +9,9 @@ Five defects found while porting a program to Windows on Zig 0.17.1. Upstream se
 | 3 | `Socket.receiveTimeout` returns `error.ConcurrencyUnavailable` on Windows | already reported: [#36047](https://codeberg.org/ziglang/zig/issues/36047) (open) |
 | 4 | `process.spawn` passes `bInheritHandles = TRUE` with no handle list | partially: [#30727](https://codeberg.org/ziglang/zig/issues/30727) (open); comment or new issue |
 | 5 | `Io.Batch.cancel` blocks until the peer writes or exits when a pipe read is pending | not found, file it (related: [#36897](https://codeberg.org/ziglang/zig/issues/36897), PR [#36196](https://codeberg.org/ziglang/zig/pulls/36196)) |
+| 6 | `File.Permissions.readOnly` / `setReadOnly` do not compile on Windows | not found, file it |
+| 7 | `Dir.setFilePermissions` panics (`TODO`) on Windows | not found, file it |
+| 8 | `File.Stat.permissions` is always `.default_file` on Windows | not found, file it |
 
 ## How to report
 
@@ -379,3 +382,139 @@ Further measurements (same child, `Batch.cancel` after a 300 ms `fill`; measured
 Expected: `Batch.cancel` returns promptly (cancelled reads report `error.Canceled` or equivalent), independent of the peer's behaviour.
 
 Suggested fix: issue `NtCancelIoFileEx` for every pending operation first, then wait for the resulting `CANCELLED` APCs. Drop the leading `waitForApcOrAlert()` (or only wait when something is already known to have completed). The final `while (b.pending.head != .none) waitForApcOrAlert();` then terminates because each cancelled read posts its APC.
+
+## 6. `File.Permissions.readOnly` and `setReadOnly` do not compile on Windows
+
+Upstream: not found. Searched Codeberg (issues and pulls, all states, owner `ziglang`) on 2026-12-05 for: `FILE_ATTRIBUTE_READONLY`, `readOnly windows`, `setReadOnly`, `Permissions`, `File permissions windows`, `setPermissions`, `chmod windows`. No hit concerns this. Nearest, none the same: [#31967](https://codeberg.org/ziglang/zig/pulls/31967) open PR: `File.Atomic` should not rely solely on `openat` for permissions (POSIX creation mode, not these methods); [#36631](https://codeberg.org/ziglang/zig/pulls/36631) open PR: Windows rename behaviour.
+
+Suggested title: `std.Io.File.Permissions.readOnly/setReadOnly: compile error on Windows (windows.FILE_ATTRIBUTE_READONLY does not exist)`
+
+Description. On Windows `Permissions` is an `enum(DWORD)` of file attributes (`lib/std/Io/File.zig`:332). Its `readOnly` (`:346-349`) and `setReadOnly` (`:351-357`) name `windows.FILE_ATTRIBUTE_READONLY`, which `std.os.windows` no longer declares: the attribute now lives as `windows.FILE.ATTRIBUTE.READONLY`, a `packed struct(ULONG)` field (`lib/std/os/windows.zig`:655-657), and `toAttributes` already returns that struct. The methods are lazily analysed, so nothing fails until a Windows build calls either one; then the build stops inside std.
+
+Repro `repro6_permissions_readonly.zig`:
+
+```zig
+const std = @import("std");
+
+pub fn main() void {
+    const p: std.Io.File.Permissions = .default_file;
+    std.debug.print("readOnly: {}\n", .{p.readOnly()});
+}
+```
+
+Build:
+
+```
+zig build-exe -target x86_64-windows-gnu repro6_permissions_readonly.zig
+```
+
+Observed:
+
+```
+lib/std/Io/File.zig:348:36: error: root source file struct 'os.windows' has no member named 'FILE_ATTRIBUTE_READONLY'
+        return attributes & windows.FILE_ATTRIBUTE_READONLY != 0;
+```
+
+Expected: it compiles and returns whether the read-only attribute is set.
+
+Suggested fix: use the struct field, e.g. `return toAttributes(self).READONLY;` and, for `setReadOnly`, `var a = toAttributes(self); a.READONLY = read_only; return @fromBackingInt(@intCast(@as(windows.DWORD, @bitCast(a))));`. Add a Windows-target compile of a call to each to the std tests so this cannot regress unseen.
+
+## 7. `Dir.setFilePermissions` and `Dir.setPermissions` panic on Windows
+
+Upstream: not found. Searched Codeberg (issues and pulls, all states, owner `ziglang`) on 2026-12-05 for: `setFilePermissions`, `dirSetFilePermissions`, `dirSetPermissionsWindows`, `TODO implement`, `setPermissions`, `chmod windows`. The `TODO implement` hits are unrelated compiler items.
+
+Suggested title: `std.Io.Dir.setFilePermissions / setPermissions panic with "TODO implement" on Windows`
+
+Description. `dirSetFilePermissions` (`lib/std/Io/Threaded.zig`:8600-8609) begins with `if (is_windows) @panic("TODO implement dirSetFilePermissions windows");`, and `dirSetPermissionsWindows` (`:8585-8590`) is `@panic("TODO implement dirSetPermissionsWindows")`. Both are reachable from the public `Dir.setFilePermissions` / `Dir.setPermissions` with no compile-time or error-union warning. The by-handle `File.setPermissions` is implemented on Windows (`fileSetPermissions`, `:9331-9362`, via `NtSetInformationFile` `.Basic`), so the by-path form can open the file and delegate. A caller cannot catch a panic, and the signatures advertise `SetFilePermissionsError`.
+
+Repro `repro7_setfilepermissions.zig`:
+
+```zig
+const std = @import("std");
+const Io = std.Io;
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const cwd = Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = "perm_target.txt", .data = "x" });
+    const readonly: Io.File.Permissions = @enumFromInt(0x1); // FILE_ATTRIBUTE_READONLY
+
+    // The by-handle form works ...
+    var f = try cwd.openFile(io, "perm_target.txt", .{ .mode = .read_write });
+    try f.setPermissions(io, readonly);
+    f.close(io);
+    std.debug.print("File.setPermissions: ok\n", .{});
+
+    // ... the by-path form panics.
+    try cwd.setFilePermissions(io, "perm_target.txt", .default_file, .{});
+    std.debug.print("Dir.setFilePermissions: ok\n", .{});
+}
+```
+
+Build and run (from a directory on an NTFS C: volume; delete `perm_target.txt` with `attrib -r` or `Remove-Item -Force` between runs, since it is left read-only):
+
+```
+zig build-exe -target x86_64-windows-gnu repro7_setfilepermissions.zig
+.\repro7_setfilepermissions.exe
+```
+
+Observed:
+
+```
+File.setPermissions: ok
+thread 9176 panic: TODO implement dirSetFilePermissions windows
+```
+
+Expected: `Dir.setFilePermissions` sets the attributes, or returns an error from `SetFilePermissionsError`.
+
+Suggested fix: on Windows open the file (`FILE_WRITE_ATTRIBUTES`, honouring `follow_symlinks`) and reuse `fileSetPermissions`; implement `dirSetPermissionsWindows` the same way on the directory handle. Note for any caller: the by-handle route cannot CLEAR a read-only attribute through `File.openFile`, because `.read_only` maps to `GENERIC_READ` (no `WRITE_ATTRIBUTES`) and `.write_only` is denied by the attribute itself; a by-path implementation opening with `FILE_WRITE_ATTRIBUTES` avoids that.
+
+## 8. `File.Stat.permissions` is always `.default_file` on Windows
+
+Upstream: not found. Searched Codeberg (issues and pulls, all states, owner `ziglang`) on 2026-12-05 for: `stat permissions`, `Stat permissions windows`, `FileAttributes`, `Permissions`, `readOnly windows`. No hit.
+
+Suggested title: `std.Io.File.Stat.permissions is always .default_file on Windows, so the read-only attribute cannot be read back`
+
+Description. `Stat.permissions` is documented as the file's permissions, and on POSIX it is the mode. The Windows stat paths hard-code `.permissions = .default_file` (`lib/std/Io/Threaded.zig`:4148 for devices, `:4175` for the ordinary `NtQueryInformationFile` path), although the latter has already queried `info.BasicInformation.FileAttributes` (it uses it for `.kind` on the next line). Consequence: a program cannot learn the attributes of a file by `stat`, and cannot do read-modify-write of `Permissions` (`setPermissions(stat.permissions)` writes attributes `0`, which `NtSetInformationFile` treats as "no change"). `Permissions.readOnly()` (entry 6, once it compiles) is therefore always false for a stat'ed file.
+
+Repro `repro8_stat_permissions.zig`:
+
+```zig
+const std = @import("std");
+const Io = std.Io;
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const cwd = Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = "stat_target.txt", .data = "x" });
+    const readonly: Io.File.Permissions = @enumFromInt(0x1); // FILE_ATTRIBUTE_READONLY
+    var f = try cwd.openFile(io, "stat_target.txt", .{ .mode = .read_write });
+    try f.setPermissions(io, readonly);
+    f.close(io);
+
+    const st = try cwd.statFile(io, "stat_target.txt", .{});
+    std.debug.print("stat.permissions = 0x{x} (the file is read-only; expected 0x1 bit set)\n", .{@intFromEnum(st.permissions)});
+    if (cwd.openFile(io, "stat_target.txt", .{ .mode = .write_only })) |w| {
+        w.close(io);
+        std.debug.print("opened for write: unexpected\n", .{});
+    } else |err| std.debug.print("open for write: error.{t} (the attribute is set)\n", .{err});
+}
+```
+
+Build and run (same cleanup note as entry 7):
+
+```
+zig build-exe -target x86_64-windows-gnu repro8_stat_permissions.zig
+.\repro8_stat_permissions.exe
+```
+
+Observed:
+
+```
+stat.permissions = 0x0 (the file is read-only; expected 0x1 bit set)
+open for write: error.AccessDenied (the attribute is set)
+```
+
+Expected: `stat.permissions` carries the file's attributes (`0x1` here).
+
+Suggested fix: in the `:4175` path set `.permissions = @fromBackingInt(@bitCast(info.BasicInformation.FileAttributes))` (the attributes the function already holds), and do the same wherever the other Windows stat variants have the attributes at hand.

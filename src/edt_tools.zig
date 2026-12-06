@@ -210,7 +210,9 @@ fn edtApplyHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: Apply
         if (glob_msg) |m| return mcp.Outcome.err(m);
     }
     const edits = arena.alloc(edt.Edit, args.edits.len) catch return mcp.Outcome.err("oom");
-    for (args.edits, 0..) |e, i| edits[i] = .{ .file = e.file, .glob = e.glob, .op = e.op, .find = e.find, .until = e.until, .replace = e.replace, .count = e.count };
+    for (args.edits, edits) |e, *out| {
+        out.* = edt.edit.editOf(.{ .file = e.file, .glob = e.glob, .op = e.op, .find = e.find, .until = e.until, .replace = e.replace, .count = e.count }) catch |err| return errFmt(arena, "edt_apply: {s}", .{@errorName(err)});
+    }
 
     var dir = openRootDir(io, root_real) catch return mcp.Outcome.err("edt_apply: cannot open root directory");
     defer dir.close(io);
@@ -345,7 +347,7 @@ pub const ConflictResolveArgs = struct {
     root: []const u8,
     file: []const u8,
     hunk: ?usize = null,
-    keep: ?edt.Keep = null,
+    keep: ?edt.KeepSide = null,
     flip: bool = false,
     count: ?usize = null,
     dry_run: bool = false,
@@ -357,14 +359,17 @@ fn edtConflictResolveHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, a
     const msg = checkRelPath(arena, io, root_real, args.file, "file", true) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
     if (msg) |m| return mcp.Outcome.err(m);
 
+    // `flip` only means something under `keep: both`; the typed API makes that unrepresentable, so the
+    // refusal is made here, where the two arguments are still separate.
+    const keep = edt.edit.keepOf(args.keep, args.flip) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
+
     var dir = openRootDir(io, root_real) catch return mcp.Outcome.err("cannot open root directory");
     defer dir.close(io);
 
     const res = edt.conflictResolve(io, arena, dir, .{
         .file = args.file,
         .hunk = args.hunk,
-        .keep = args.keep,
-        .flip = args.flip,
+        .keep = keep,
         .count = args.count,
         .dry_run = args.dry_run,
     }) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
@@ -372,6 +377,7 @@ fn edtConflictResolveHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, a
         .resolved => |r| jsonOk(arena, r),
         .count_mismatch => |cm| jsonErr(arena, cm),
         .hunk_out_of_range => |ho| jsonErr(arena, ho),
+        .write_failed => |wf| jsonErr(arena, wf),
     };
 }
 
@@ -400,7 +406,7 @@ const ts = @import("test_support");
 // from verb to tool and the declared differences, as data:
 //   * every tool adds `root` (docs/server.md "Paths": the explicit-root rule);
 //   * `apply`'s `plan` (a file path) is `edits` (the plan's edit objects inline), and each
-//     `EditIn` carries `edt.Edit`'s fields exactly, with `count` required;
+//     `EditIn` carries `edt.PlanEdit`'s fields exactly, with `count` required;
 //   * `count` is required over MCP where the verb has it optional -- except `conflict`, whose
 //     `count` is an optional assertion on both surfaces;
 //   * `conflict` splits into `edt_conflict_list`/`edt_conflict_resolve`: `mode` becomes the tool's
@@ -459,7 +465,7 @@ fn kindMatches(kind: edt.edit.ParamKind, comptime T: type) bool {
         .string => Inner == []const u8,
         .usize => Inner == usize,
         .bool => Inner == bool,
-        .keep_enum => Inner == edt.Keep,
+        .keep_enum => Inner == edt.KeepSide,
         .conflict_mode => false, // never a field: it is the tool identity
     };
 }
@@ -557,8 +563,8 @@ test "edt_tools: every verb_table verb has a tool, every tool is a verb's, and e
     }
 }
 
-test "edt_tools: EditIn carries edt.Edit's fields exactly, with count made required (the declared inline-plan difference)" {
-    const edit_info = @typeInfo(edt.Edit).@"struct";
+test "edt_tools: EditIn carries edt.PlanEdit's fields exactly, with count made required (the declared inline-plan difference)" {
+    const edit_info = @typeInfo(edt.PlanEdit).@"struct";
     const in_info = @typeInfo(EditIn).@"struct";
     try testing.expectEqual(edit_info.field_names.len, in_info.field_names.len);
     inline for (edit_info.field_names, edit_info.field_types, edit_info.field_attrs, in_info.field_names, in_info.field_types, in_info.field_attrs) |ef_name, EF, ef_attrs, inf_name, INF, inf_attrs| {

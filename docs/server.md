@@ -502,12 +502,12 @@ raise one the same way, by measuring a real need for more.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `lossy` (a glob-expanded file name) |
+| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `stage_failed`, `write_failed` (`{file, err, leftover_temp}` or null), `leftover_temps`, `lossy` (a glob-expanded file name) |
 | `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
 | `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start, end, head_preview, incoming_preview, lossy}]}` |
-| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}` |
+| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}`, or `{file, err}` on a failed write |
 
 **The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
 a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
@@ -528,6 +528,32 @@ asserts that every verb has a tool and that each tool's parameters equal its ver
 requiredness, apart from `root` and those declared differences, which it holds as data, so a new verb or
 parameter cannot ship without its tool. Before calling the module, the server
 applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
+
+**Writes are two-phase and atomic per file.** Phase 1 stages a temp file beside every target (a fixed
+`.edt-<hex>.tmp` name in the target's directory; created, written, mode copied). Any failure there -- a
+read-only file or directory, no space, anything -- deletes every temp and refuses the whole plan: `ok: false`,
+`stage_failed` (`{file, err}`) naming the file, nothing written, CLI exit 1. Phase 2 only renames, so a file is
+replaced whole or not at all and is never left truncated, and only a rename failing partway can leave the tree
+partly changed: `apply` then returns `ok: false` with `write_failed` and `files_written` listing what was
+replaced, and the CLI exits 3 (exit 1 if the first rename failed, since nothing changed). A temp that cannot be
+removed is reported (`leftover_temps`, `leftover_temp`), never dropped. A symlink is written through.
+`conflictResolve` replaces one file the same way, so its write failure (`write_failed` in the result, any
+error) leaves the file unchanged and is exit 1, as is an unreadable `--file`. CLI exits: 0 ok, 1 refused with
+nothing written, 2 usage, 3 write failed with the tree partly changed; the legend is in the usage and in every
+verb's help. "Keeping the mode" keeps the permission bits only. On POSIX it does not keep
+the owner and group (the file becomes the writer's) or hard links (the result is a separate file, so another
+name for the old one keeps the old content); on Windows it keeps nothing, since attributes and the ACL are
+those of a new file. Errors are the real ones: a missing or unreadable file is `FileNotFound`, `AccessDenied`
+and so on, not a generic `CannotRead`.
+
+**The CLI refuses a flag its verb does not declare** (exit 2), checked against `verb_table`'s `params`:
+`apply --count 3`, `append --count 0`, `replace --until X`, `conflict list --keep head` and a stray positional
+are errors, not silently dropped. The typed API refuses the same (`ArgNotApplicable`). Messages are not
+length-limited: a 300-byte unknown flag or a 2 KB path prints in full. The verb, its flags, its required arguments
+and `--flip`'s pairing are all validated before `.workbench.json` is read, so `edt bogusverb` is usage even
+when the config is malformed. A plan file is
+parsed with the strict parser `edt_apply` uses, so `"op":2`, an unknown key or a mistyped field is refused;
+`conflict list` takes `--count` as an assertion like the MCP tool.
 
 #### git
 

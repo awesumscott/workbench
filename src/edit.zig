@@ -26,31 +26,29 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 const rx = @import("rx.zig");
+
+/// The CLI's exit codes, appended to the top-level usage and to every verb help that can write.
+pub const exit_legend =
+    "exit: 0 ok | 1 refused, nothing written | 2 usage | 3 write failed, the tree may be partly changed";
 
 pub const Op = enum { replace, insert_after, insert_before, delete, append, regex, replace_between };
 
-/// One edit against one file (or, with `glob` set, against every file the glob discovers -- see
-/// `glob`'s doc comment). `count` is the REQUIRED number of matches: the run fails unless the anchor
+/// One edit against one file or, with a `.glob` target, against every file the glob discovers -- see
+/// `Edit.target`. `count` is the REQUIRED number of matches: the run fails unless the anchor
 /// matches exactly this many times. Default 1. `count = 0` is not "any" -- it is a genuine assertion
 /// that the anchor is absent, which makes an idempotence check expressible.
+///
+/// This is the typed, internal shape: the target is a `Target`, so "both of file/glob" and "neither"
+/// cannot be represented. The JSON-facing shape an agent writes is `PlanEdit`, converted once by
+/// `editOf`.
 pub const Edit = struct {
-    /// Target file. Exactly one of `file` / `glob` is set on the plan JSON an agent writes; `glob`
-    /// is expanded into one concrete `Edit` per matched file (with `file` filled in and `glob`
-    /// cleared) BEFORE validation runs -- see `glob`'s doc comment for why that makes `count`
-    /// per-file automatically, with no separate code path.
-    file: []const u8 = "",
-    /// A file-discovery glob in place of a literal `file` (docs/design.md's
-    /// `--glob`). Supports `*` within one path segment and `**` matching zero or more whole
-    /// segments (so it crosses directories); no `?`, no classes, no brace expansion -- the same
-    /// evidence-minimal-subset stance as the regex op. RULING: `count` is enforced PER FILE, not
-    /// aggregated. Expansion turns one glob-edit into N ordinary file-edits sharing the same
-    /// op/find/until/replace/count, and the EXISTING whole-plan atomicity (one edit's count wrong
-    /// fails everything, nothing written) then makes per-file strictness fall out for free -- an
-    /// aggregate count would let a zero-match file hide behind a two-match file, which is exactly
-    /// the silent-wrong `count` exists to prevent. A glob matching zero files is itself a refusal
-    /// (the "silently doing nothing" failure class), never a silent no-op.
-    glob: []const u8 = "",
+    /// Target file, or a file-discovery glob in place of a literal one (docs/design.md's `--glob`).
+    /// A `.glob` is expanded into one concrete `.file` `Edit` per matched file BEFORE validation
+    /// runs, so `validate` only ever sees `.file` -- see `Target` for why that makes `count` per-file
+    /// automatically, with no separate code path.
+    target: Target,
     op: Op = .replace,
     /// Literal anchor text, or a pattern when `op == .regex`, or the START anchor when
     /// `op == .replace_between`. Ignored by `.append`.
@@ -67,7 +65,51 @@ pub const Edit = struct {
     /// be the start anchor text of the next).
     replace: []const u8 = "",
     count: usize = 1,
+
+    /// The concrete file an expanded edit targets. Only `validate` and the write pass call this, and
+    /// only on edits `expandGlobs` produced, which are all `.file`.
+    fn file(e: Edit) []const u8 {
+        return e.target.file;
+    }
 };
+
+/// The JSON-facing edit: what a plan file or an MCP call spells. Exactly one of `file` / `glob` is
+/// non-empty; `editOf` turns the pair into an `Edit`'s `Target` once, so nothing past the parse
+/// boundary re-checks it.
+pub const PlanEdit = struct {
+    file: []const u8 = "",
+    glob: []const u8 = "",
+    op: Op = .replace,
+    find: []const u8 = "",
+    until: []const u8 = "",
+    replace: []const u8 = "",
+    count: usize = 1,
+};
+
+/// A plan as the JSON an agent writes it.
+pub const PlanJson = struct { edits: []const PlanEdit };
+
+/// `pe` as a typed `Edit`: `file`/`glob` resolved into a `Target` (empty string means unset).
+pub fn editOf(pe: PlanEdit) EditTargetError!Edit {
+    return .{
+        .target = try resolveTarget(
+            if (pe.file.len != 0) pe.file else null,
+            if (pe.glob.len != 0) pe.glob else null,
+        ),
+        .op = pe.op,
+        .find = pe.find,
+        .until = pe.until,
+        .replace = pe.replace,
+        .count = pe.count,
+    };
+}
+
+/// `pj` as a typed `Plan` (the edits slice is allocated from `arena`).
+pub fn planOf(arena: Allocator, pj: PlanJson) (EditTargetError || Allocator.Error)!Plan {
+    const edits = try arena.alloc(Edit, pj.edits.len);
+    for (pj.edits, edits) |pe, *e| e.* = try editOf(pe);
+    return .{ .edits = edits };
+}
 
 pub const Plan = struct { edits: []const Edit };
 
@@ -98,7 +140,7 @@ pub fn countOccurrences(hay: []const u8, needle: []const u8) usize {
 /// finds, not a byte-anchor count.
 /// `re` is the edit's compiled pattern, required (and used) only for `.regex`: `validate` compiles
 /// each regex once and hands it to both this and `applyToBuf`.
-fn matchCount(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) !usize {
+fn matchCount(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) (rx.Error || Allocator.Error)!usize {
     return switch (e.op) {
         .append => 1,
         .regex => try rx.count(re.?, src),
@@ -130,7 +172,7 @@ const Region = struct { start: usize, s_end: usize, e_start: usize, e_end: usize
 /// A `find` match with no `until` anywhere after it is simply not counted -- that surfaces as an
 /// ordinary `count` mismatch (a REFUSAL) rather than a distinct error, the same policy as every other
 /// anchor in this file. An empty `find` or `until` matches nothing, same policy as `countOccurrences`.
-fn regionsOf(gpa: Allocator, src: []const u8, find: []const u8, until: []const u8) !std.ArrayList(Region) {
+fn regionsOf(gpa: Allocator, src: []const u8, find: []const u8, until: []const u8) Allocator.Error!std.ArrayList(Region) {
     var out: std.ArrayList(Region) = .empty;
     errdefer out.deinit(gpa);
     if (find.len == 0 or until.len == 0) return out;
@@ -151,7 +193,7 @@ fn regionsOf(gpa: Allocator, src: []const u8, find: []const u8, until: []const u
 /// buffer feeds ever reaches disk until the whole plan has validated (a failed run leaves the tree
 /// byte-identical) -- see `validate`'s doc comment for how N edits on the SAME file chain through
 /// this function in sequence rather than each reading a stale on-disk snapshot.
-fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) ![]u8 {
+fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) (rx.Error || Allocator.Error)![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
@@ -218,6 +260,10 @@ fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) ![]u8 {
 /// `validate` (see `ValidateResult`); the caller frees `.data`.
 pub const FileResult = struct { file: []const u8, data: []u8 };
 
+/// What `validate` can fail with beyond a refusal (which is data in `Outcome`): reading a file that
+/// exists but cannot be read, or running out of memory. Pattern-level failures never reach here.
+pub const ValidateError = Io.Dir.ReadFileAllocError;
+
 pub const ValidateResult = struct {
     ok: bool,
     /// Final content for every distinct file the plan touched, one entry per file, in first-seen
@@ -226,14 +272,14 @@ pub const ValidateResult = struct {
     files: std.ArrayList(FileResult),
 };
 
-/// The refusal note for a pattern-level failure, or null for anything else (OutOfMemory, I/O), which
-/// must propagate rather than be dressed up as a bad pattern.
-fn patternNote(err: anyerror) ?[]const u8 {
+/// The refusal note for a pattern-level failure. `rx.Error` is exactly the pattern-level set, so an
+/// allocation or I/O error can never be dressed up as a bad pattern: callers split `OutOfMemory` off
+/// before calling this.
+fn patternNote(err: rx.Error) []const u8 {
     return switch (err) {
         error.UnsupportedPattern => "pattern uses groups/alternation/{m,n}/backreferences/unknown escapes -- unsupported, refused not guessed",
         error.BadPattern => "malformed pattern",
         error.TooComplex => "pattern too complex for this input (search step budget exhausted) -- refused",
-        else => null,
     };
 }
 
@@ -256,7 +302,7 @@ fn patternNote(err: anyerror) ?[]const u8 {
 /// insert a marker in one edit and act relative to it in the next, within one atomic plan, and a
 /// count that is only correct against the STALE original (the concrete 01M125V5V failure) is now a
 /// clean whole-plan refusal instead of a half-apply.
-fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !ValidateResult {
+fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) ValidateError!ValidateResult {
     std.debug.assert(out.len >= plan.edits.len);
     var bufs: std.array_hash_map.String([]u8) = .empty;
     defer bufs.deinit(gpa);
@@ -264,16 +310,17 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !Va
     var all_ok = true;
 
     for (plan.edits, 0..) |e, idx| {
-        const cur: []const u8 = bufs.get(e.file) orelse got: {
-            const loaded = dir.readFileAlloc(io, e.file, gpa, .limited(64 << 20)) catch |err| {
+        const file = e.file();
+        const cur: []const u8 = bufs.get(file) orelse got: {
+            const loaded = dir.readFileAlloc(io, file, gpa, .limited(64 << 20)) catch |err| {
                 if (err == error.FileNotFound) {
-                    out[idx] = .{ .file = e.file, .matches = 0, .required = e.count, .ok = false, .note = "file not found" };
+                    out[idx] = .{ .file = file, .matches = 0, .required = e.count, .ok = false, .note = "file not found" };
                     all_ok = false;
                     continue;
                 }
                 return err;
             };
-            try bufs.put(gpa, e.file, loaded);
+            try bufs.put(gpa, file, loaded);
             break :got loaded;
         };
         // A regex is compiled once per edit and shared by the count and the rewrite below.
@@ -281,29 +328,44 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !Va
         defer if (re) |*r| r.deinit(gpa);
         const refusal: ?[]const u8 = refuse: {
             if (e.op == .regex) {
-                re = rx.compile(gpa, e.find) catch |err| break :refuse patternNote(err) orelse return err;
+                re = rx.compile(gpa, e.find) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => |pe| break :refuse patternNote(pe),
+                };
             }
             break :refuse null;
         };
         if (refusal) |note| {
-            out[idx] = .{ .file = e.file, .matches = 0, .required = e.count, .ok = false, .note = note };
+            out[idx] = .{ .file = file, .matches = 0, .required = e.count, .ok = false, .note = note };
             all_ok = false;
             continue;
         }
-        const n = matchCount(gpa, cur, e, re) catch |err| {
-            out[idx] = .{ .file = e.file, .matches = 0, .required = e.count, .ok = false, .note = patternNote(err) orelse return err };
-            all_ok = false;
-            continue;
+        const n = matchCount(gpa, cur, e, re) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |pe| {
+                out[idx] = .{ .file = file, .matches = 0, .required = e.count, .ok = false, .note = patternNote(pe) };
+                all_ok = false;
+                continue;
+            },
         };
         const ok = (n == e.count);
-        out[idx] = .{ .file = e.file, .matches = n, .required = e.count, .ok = ok };
+        out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = ok };
         if (!ok) {
             all_ok = false;
             continue; // a non-matching edit never folds in; this file's buffer is left as-is
         }
-        const next = try applyToBuf(gpa, cur, e, re);
+        // A regex that matched `count` times in `matchCount` can still exhaust the step budget while
+        // rewriting; that is the same refusal, not an error.
+        const next = applyToBuf(gpa, cur, e, re) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |pe| {
+                out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = false, .note = patternNote(pe) };
+                all_ok = false;
+                continue;
+            },
+        };
         gpa.free(cur);
-        try bufs.put(gpa, e.file, next);
+        try bufs.put(gpa, file, next);
     }
 
     var files: std.ArrayList(FileResult) = .empty;
@@ -319,6 +381,15 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !Va
 /// An edit's (or a simple verb's) target: exactly one of `file`/`glob`. Making this a tagged union
 /// rather than two optional fields moves "exactly one of file/glob" from a runtime check duplicated
 /// at every call site into something `resolveTarget` establishes once.
+///
+/// A `.glob` supports `*` within one path segment and `**` matching zero or more whole segments (so
+/// it crosses directories); no `?`, no classes, no brace expansion -- the same evidence-minimal-subset
+/// stance as the regex op. RULING: `count` is enforced PER FILE, not aggregated. Expansion turns one
+/// glob-edit into N ordinary file-edits sharing the same op/find/until/replace/count, and the EXISTING
+/// whole-plan atomicity (one edit's count wrong fails everything, nothing written) then makes per-file
+/// strictness fall out for free -- an aggregate count would let a zero-match file hide behind a
+/// two-match file, which is exactly the silent-wrong `count` exists to prevent. A glob matching zero
+/// files is itself a refusal (the "silently doing nothing" failure class), never a silent no-op.
 pub const Target = union(enum) { file: []const u8, glob: []const u8 };
 
 /// Shared by `apply` (one per JSON edit) and `simpleEdit`/`resolveTarget` (one per CLI-sugar call):
@@ -338,10 +409,12 @@ pub fn resolveTarget(file: ?[]const u8, glob: ?[]const u8) EditTargetError!Targe
     return error.MissingTarget;
 }
 
+/// Everything `apply` (and so `simpleEdit`) can fail with BEFORE any file is written: a refusal is
+/// data in `ApplyResult`, a failed write is `ApplyResult.write_failed`, and neither appears here.
 pub const ApplyError = error{
     /// The plan has no edits at all.
     NoEdits,
-} || EditTargetError;
+} || EditTargetError || GlobError || ValidateError;
 
 pub const ApplyOptions = struct {
     dry_run: bool = false,
@@ -354,12 +427,25 @@ pub const ApplyOptions = struct {
 };
 
 /// A glob pattern (from the ORIGINAL, unexpanded plan) that matched zero files -- its own refusal,
-/// never a silent no-op (see `Edit.glob`'s doc comment).
+/// never a silent no-op (see `Target`'s doc comment).
 pub const EmptyGlob = struct { pattern: []const u8 };
 
+/// A file's write failed partway through `apply`'s final pass. Validation had already passed, so
+/// this is an I/O failure (out of space, permissions, a vanished directory), never a refusal.
+pub const WriteFailure = struct {
+    /// The file whose write failed. It is unchanged: each file is replaced whole or not at all.
+    file: []const u8,
+    err: WriteError,
+    /// This file's temp file, when removing it after the failure ALSO failed. Reported rather than
+    /// swallowed so the caller can tell the user what to delete.
+    leftover_temp: ?[]const u8 = null,
+};
+
 pub const ApplyResult = struct {
-    /// True iff every edit (after glob expansion) validated AND no glob matched zero files. When
-    /// false, `files_written` is empty and nothing was written to disk.
+    /// True iff every edit (after glob expansion) validated, no glob matched zero files, and (unless
+    /// `dry_run`) every file was written. When false because of a refusal, `files_written` is empty and
+    /// nothing was written to disk; when false because `write_failed` is set, `files_written` lists
+    /// the files already replaced -- the plan is half applied, and the caller must say so.
     ok: bool,
     /// True iff `ApplyOptions.dry_run` was set. `ok` may still be true under a dry run, meaning the
     /// plan WOULD have applied cleanly -- but nothing was written either way.
@@ -369,9 +455,23 @@ pub const ApplyResult = struct {
     outcomes: []const Outcome,
     /// Glob patterns that matched zero files.
     empty_globs: []const EmptyGlob,
-    /// Paths actually written to disk, in the order `validate` folded them. Empty whenever `!ok` or
-    /// `dry_run` -- this list is the ONLY thing that ever touched the filesystem for this call.
+    /// Paths actually written to disk, in the order `validate` folded them. Empty on a refusal or a
+    /// `dry_run`; on a `write_failed` it is the files written before the failure. This list is the
+    /// ONLY thing that ever touched the filesystem for this call.
     files_written: []const []const u8,
+    /// Set when preparing a file failed -- read-only, a read-only directory, no space for the temp, any
+    /// error before the first rename. `apply` is TWO-PHASE: phase 1 creates, writes and chmods a temp
+    /// for EVERY file and deletes them all on any failure, so this is a refusal: `ok == false`, nothing
+    /// written, the failing file and error named.
+    stage_failed: ?WriteFailure = null,
+    /// Temp files that could not be removed after a failure (the failing file's own is in its
+    /// `WriteFailure.leftover_temp`). Empty in the normal case.
+    leftover_temps: []const []const u8 = &.{},
+    /// Set when a RENAME failed partway through phase 2 (the only step that can leave a partial tree); the files after `write_failed.file` in
+    /// `validate`'s order were not attempted. Atomicity is per FILE (temp file plus rename), never
+    /// across files, so this is the one way an apply can leave the tree partly changed -- and it says
+    /// exactly which files changed.
+    write_failed: ?WriteFailure = null,
     /// A file name a glob expanded to, or a note, was not valid UTF-8 and has U+FFFD in place of each
     /// invalid sequence -- set by the MCP front end's `mcp.jsonText`, never by this module.
     lossy: bool = false,
@@ -384,6 +484,11 @@ pub const ApplyResult = struct {
 /// moving it here changes nothing about WHEN a byte reaches disk, only that the caller now gets a
 /// typed `ApplyResult` instead of stdout text and an exit code.
 ///
+/// WRITES are atomic PER FILE (`writeFileAtomic`: temp file in the same directory, then rename, mode
+/// kept), never across files: a failure on file 2 of 3 leaves file 1 replaced and files 2 and 3
+/// byte-identical to before, and the result reports it as `write_failed` with `files_written` naming
+/// file 1. No file is ever left truncated or half written.
+///
 /// Caller-allocator note: this function frees exactly the intermediate memory it can PROVE nothing
 /// downstream still needs (validated file buffers once written or discarded, the glob-expansion
 /// ArrayList spines) -- everything reachable from the returned `ApplyResult` (outcome/empty-glob
@@ -392,12 +497,8 @@ pub const ApplyResult = struct {
 /// per-invocation arena; a caller that is NOT a short-lived CLI process (a long-running MCP server)
 /// must pick its own allocation strategy for each call -- an arena scoped to the call is the natural
 /// fit, matching the CLI, but that choice belongs to 01M2G69M9, not to this module.
-pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions) !ApplyResult {
+pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions) ApplyError!ApplyResult {
     if (plan.edits.len == 0) return error.NoEdits;
-    for (plan.edits) |e| {
-        if (e.file.len != 0 and e.glob.len != 0) return error.BothTargets;
-        if (e.file.len == 0 and e.glob.len == 0) return error.MissingTarget;
-    }
 
     // Glob expansion runs BEFORE validation: every glob-edit becomes N ordinary file-edits, so
     // validate()/applyToBuf() need no glob-awareness and per-file `count` strictness + whole-plan
@@ -435,23 +536,81 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
         };
     }
 
-    // ONE write per distinct FILE (not per edit): `vres.files` already holds each file's content
-    // with every edit that targeted it folded in, in order, by `validate` -- there is no separate
-    // read-modify-write pass here to re-diverge from what was validated (01M125V5V). The content is
-    // freed right after the write; `ApplyResult` only ever needs the PATH, not the bytes.
+    // TWO PHASES. Phase 1 stages a temp (created, written, chmodded) for EVERY file; any failure --
+    // read-only file or directory, no space, anything -- deletes every temp and refuses the whole plan
+    // with nothing written. Phase 2 only renames, so a rename failure is the one thing that can leave
+    // a partial tree.
+    //
+    // Everything that can fail on memory is allocated BEFORE the first rename: an OOM after file 1
+    // was replaced would lose the report of it.
+    const nfiles = vres.files.items.len;
+    const empty_slice = try empty_globs.toOwnedSlice(gpa);
+    var staged: std.ArrayList(Staged) = .empty;
+    defer staged.deinit(gpa);
+    try staged.ensureTotalCapacityPrecise(gpa, nfiles);
+    var leftovers: std.ArrayList([]const u8) = .empty;
+    try leftovers.ensureTotalCapacityPrecise(gpa, nfiles);
     var written: std.ArrayList([]const u8) = .empty;
+    try written.ensureTotalCapacityPrecise(gpa, nfiles);
+
+    var stage_failure: ?WriteFailure = null;
     for (vres.files.items) |fr| {
-        try dir.writeFile(io, .{ .sub_path = fr.file, .data = fr.data });
-        gpa.free(fr.data);
-        try written.append(gpa, fr.file);
+        defer gpa.free(fr.data);
+        if (stage_failure != null) continue;
+        var left: ?[]const u8 = null;
+        const st = stageFile(io, gpa, dir, fr.file, fr.data, &left) catch |err| switch (err) {
+            error.OutOfMemory => {
+                for (staged.items) |*x| discardStaged(io, gpa, x.*, &leftovers);
+                vres.files.deinit(gpa);
+                return error.OutOfMemory;
+            },
+            else => |e| {
+                stage_failure = .{ .file = fr.file, .err = e, .leftover_temp = left };
+                continue;
+            },
+        };
+        staged.appendAssumeCapacity(st);
     }
     vres.files.deinit(gpa);
+    if (stage_failure != null) {
+        for (staged.items) |st| discardStaged(io, gpa, st, &leftovers);
+        return .{
+            .ok = false,
+            .dry_run = false,
+            .outcomes = outcomes,
+            .empty_globs = empty_slice,
+            .files_written = &.{},
+            .stage_failed = stage_failure,
+            .leftover_temps = leftovers.toOwnedSlice(gpa) catch leftovers.items,
+        };
+    }
+
+    var failure: ?WriteFailure = null;
+    for (staged.items) |st| {
+        if (failure != null) {
+            discardStaged(io, gpa, st, &leftovers);
+            continue;
+        }
+        commitStaged(io, st) catch |err| {
+            var left: ?[]const u8 = null;
+            discardTemp(io, gpa, st.dir, st.tmp, &left);
+            gpa.free(st.path);
+            failure = .{ .file = st.target_name, .err = err, .leftover_temp = left };
+            continue;
+        };
+        written.appendAssumeCapacity(st.target_name);
+        gpa.free(st.tmp);
+        gpa.free(st.path);
+    }
     return .{
-        .ok = true,
+        .ok = failure == null,
         .dry_run = false,
         .outcomes = outcomes,
-        .empty_globs = try empty_globs.toOwnedSlice(gpa),
-        .files_written = try written.toOwnedSlice(gpa),
+        .empty_globs = empty_slice,
+        // Exactly sized, so a non-arena caller frees what it was given.
+        .files_written = written.toOwnedSlice(gpa) catch written.items,
+        .write_failed = failure,
+        .leftover_temps = leftovers.toOwnedSlice(gpa) catch leftovers.items,
     };
 }
 
@@ -463,15 +622,17 @@ pub const SimpleEditArgs = struct {
     op: SimpleOp,
     file: ?[]const u8 = null,
     glob: ?[]const u8 = null,
-    /// Ignored for `.append`. `null` means "not given at all" -- distinct from `""` (given but
-    /// empty), which is NOT a `MissingFind` refusal, matching the pre-split CLI's own null-check
-    /// (an empty `--find ""` falls through to the ordinary anchor-count refusal instead).
+    /// Not applicable to `.append` (`ArgNotApplicable`). `null` means "not given at all" -- distinct
+    /// from `""` (given but empty), which is NOT a `MissingFind` refusal, matching the pre-split
+    /// CLI's own null-check (an empty `--find ""` falls through to the ordinary anchor-count refusal
+    /// instead).
     find: ?[]const u8 = null,
-    /// Only meaningful for `.replace_between`; same null-vs-empty distinction as `find`.
+    /// Only for `.replace_between` (`ArgNotApplicable` otherwise); same null-vs-empty distinction as
+    /// `find`.
     until: ?[]const u8 = null,
     replace: []const u8 = "",
-    /// Defaults to 1, same as `Edit.count`; `.append` always counts as 1 regardless of what is
-    /// passed here (there is no anchor to assert a count against).
+    /// Defaults to 1, same as `Edit.count`. Not applicable to `.append` (`ArgNotApplicable`): there is
+    /// no anchor to assert a count against, and silently forcing it to 1 would swallow `count = 0`.
     count: ?usize = null,
     dry_run: bool = false,
     /// See `ApplyOptions.extra_excludes` -- threaded through to the `apply` call this desugars into.
@@ -483,17 +644,23 @@ pub const SimpleEditError = error{
     MissingFind,
     /// `op == .replace_between` and `until` was not given at all.
     MissingUntil,
+    /// A `find`, `until` or `count` was given to an op that has no such argument. Silently ignoring
+    /// an argument that cannot apply is the anti-pattern this tool exists to refuse.
+    ArgNotApplicable,
 } || EditTargetError || ApplyError;
 
 /// Sugar for a one-edit `apply` plan -- the desugaring the CLI's `replace`/`regex`/`append`/
 /// `replace_between` verbs already did before the split, now reusable by any typed caller. It
 /// desugars into the exact same `apply` path, so it cannot be used to skip validation.
-pub fn simpleEdit(io: Io, gpa: Allocator, dir: Io.Dir, args: SimpleEditArgs) !ApplyResult {
+pub fn simpleEdit(io: Io, gpa: Allocator, dir: Io.Dir, args: SimpleEditArgs) SimpleEditError!ApplyResult {
     const target = try resolveTarget(args.file, args.glob);
     if (args.op != .append and args.find == null) return error.MissingFind;
     if (args.op == .replace_between and args.until == null) return error.MissingUntil;
+    if (args.op == .append and (args.find != null or args.count != null)) return error.ArgNotApplicable;
+    if (args.op != .replace_between and args.until != null) return error.ArgNotApplicable;
 
-    var edit: Edit = .{
+    const edit: Edit = .{
+        .target = target,
         .op = switch (args.op) {
             .replace => .replace,
             .regex => .regex,
@@ -503,12 +670,8 @@ pub fn simpleEdit(io: Io, gpa: Allocator, dir: Io.Dir, args: SimpleEditArgs) !Ap
         .find = args.find orelse "",
         .until = args.until orelse "",
         .replace = args.replace,
-        .count = if (args.op == .append) 1 else (args.count orelse 1),
+        .count = args.count orelse 1,
     };
-    switch (target) {
-        .file => |f| edit.file = f,
-        .glob => |g| edit.glob = g,
-    }
     const one = [_]Edit{edit};
     return apply(io, gpa, dir, .{ .edits = &one }, .{ .dry_run = args.dry_run, .extra_excludes = args.extra_excludes });
 }
@@ -530,6 +693,185 @@ pub const Hunk = struct {
 };
 
 pub const ConflictError = error{ Unbalanced, Nested };
+
+// ---- atomic per-file write -----------------------------------------------------------------------
+
+pub const WriteError = Io.Dir.StatFileError || Io.File.OpenError || Io.File.SetPermissionsError ||
+    Io.File.Writer.Error || Io.Dir.RenameError || Io.Dir.RealPathFileError || error{
+    /// The existing file cannot be opened for writing (no write bit; on Windows the read-only
+    /// attribute). Replacing it by rename would succeed where an in-place write would not -- std's
+    /// rename even ignores the Windows attribute -- so it is refused: a read-only file is a statement
+    /// the writer must honour, not route around.
+    ReadOnlyFile,
+    /// Every randomly chosen temp name was already taken.
+    TempNameExhausted,
+};
+
+const max_tmp_attempts = 8;
+
+/// `Permissions.readOnly`/`setReadOnly` do not compile on Windows in Zig 0.17.1 (they name
+/// `windows.FILE_ATTRIBUTE_READONLY`, which no longer exists), so the attribute is read and written
+/// through `FILE.ATTRIBUTE` directly there. `Stat.permissions` is always `.default_file` on Windows in
+/// that release, so for a stat'ed file this is false there today (the probe open in `writeFileAtomic`
+/// is what catches the attribute); it is right once std fills it in.
+fn permsReadOnly(p: Io.File.Permissions) bool {
+    if (builtin.os.tag == .windows) return p.toAttributes().READONLY;
+    return p.readOnly();
+}
+
+fn permsWithReadOnly(p: Io.File.Permissions, read_only: bool) Io.File.Permissions {
+    if (builtin.os.tag == .windows) {
+        var a = p.toAttributes();
+        a.READONLY = read_only;
+        return @fromBackingInt(@intCast(@as(std.os.windows.DWORD, @bitCast(a))));
+    }
+    return p.setReadOnly(read_only);
+}
+
+/// Where a write to `sub_path` really lands, and what it must carry: a symlink is resolved to its
+/// real target (so the link survives), and the existing file's permissions are read.
+const WriteTarget = struct {
+    dir: Io.Dir,
+    path: []const u8,
+    permissions: Io.File.Permissions,
+};
+
+/// Resolve `sub_path` and refuse a file that cannot be written. Two checks, because neither alone is
+/// portable: the mode bits (which also bind root, who can open anything) and a probe open for write
+/// (the only reliable answer on Windows, where std's `stat` does not report the read-only attribute).
+/// The probe does not truncate. `real_buf` backs `path` when a symlink was resolved. This is what
+/// `apply` runs for every file before the first rename.
+fn checkWritable(io: Io, dir: Io.Dir, sub_path: []const u8, real_buf: []u8) WriteError!WriteTarget {
+    var t: WriteTarget = .{ .dir = dir, .path = sub_path, .permissions = undefined };
+    const lst = try dir.statFile(io, sub_path, .{ .follow_symlinks = false });
+    if (lst.kind == .sym_link) {
+        const n = try dir.realPathFile(io, sub_path, real_buf);
+        t.dir = Io.Dir.cwd();
+        t.path = real_buf[0..n];
+    }
+    const st = try t.dir.statFile(io, t.path, .{});
+    t.permissions = st.permissions;
+    if (permsReadOnly(st.permissions)) return error.ReadOnlyFile;
+    if (t.dir.openFile(io, t.path, .{ .mode = .write_only })) |probe| {
+        probe.close(io);
+    } else |e| switch (e) {
+        error.AccessDenied => return error.ReadOnlyFile,
+        else => return e,
+    }
+    return t;
+}
+
+/// Test-only fault: when nonzero, the Nth `commitStaged` from now fails at its rename -- after the
+/// temp file exists -- with `NoSpaceLeft`, so both the cleanup path and a mid-pass failure are
+/// exercised. Comptime-gated: outside a test build this is `void` and the check compiles away.
+var test_fail_rename_countdown: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
+/// One file's replacement, prepared but not yet visible: the temp is written, so only a rename
+/// remains. Owns `path` and `tmp` (both `gpa`'s).
+const Staged = struct {
+    dir: Io.Dir,
+    /// Where the rename lands: the file's real path (a symlink is resolved, so the link survives).
+    path: []u8,
+    tmp: []u8,
+    /// The name the caller asked for, for reports.
+    target_name: []const u8,
+};
+
+const StageError = WriteError || Allocator.Error;
+
+/// Remove `tmp`; if that fails, hand the path to `leftover` (ownership moves) instead of dropping it.
+fn discardTemp(io: Io, gpa: Allocator, dir: Io.Dir, tmp: []u8, leftover: *?[]const u8) void {
+    dir.deleteFile(io, tmp) catch {
+        leftover.* = tmp;
+        return;
+    };
+    gpa.free(tmp);
+}
+
+fn discardStaged(io: Io, gpa: Allocator, st: Staged, leftovers: *std.ArrayList([]const u8)) void {
+    var left: ?[]const u8 = null;
+    discardTemp(io, gpa, st.dir, st.tmp, &left);
+    if (left) |l| leftovers.appendAssumeCapacity(l);
+    gpa.free(st.path);
+}
+
+/// Phase 1 of a replace: check the target is writable, then create a fresh temp in the target's own
+/// directory (so the rename cannot cross a filesystem) carrying the original's permissions, and write
+/// `data` to it. On any failure the temp is removed; if removal fails its path is left in `leftover`.
+///
+/// The temp's name is a fixed short `.edt-<hex>.tmp`, so a long target basename cannot push it past
+/// NAME_MAX. A symlink is written THROUGH, as an in-place write would: the temp and rename happen
+/// beside the link's real target, so the link itself survives.
+///
+/// What "keeping the mode" does NOT keep: on POSIX, the owner and group (the file becomes the
+/// writer's) and hard links (the result is a separate file, so other names for the old inode keep the
+/// old content); on Windows nothing is carried -- attributes and the ACL are those of a new file.
+fn stageFile(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, data: []const u8, leftover: *?[]const u8) StageError!Staged {
+    var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const t = try checkWritable(io, dir, sub_path, &real_buf);
+    const path = try gpa.dupe(u8, t.path);
+    errdefer gpa.free(path);
+
+    var name_buf: [Io.Dir.max_path_bytes + 32]u8 = undefined;
+    const parent = Io.Dir.path.dirname(path) orelse "";
+    var attempt: u8 = 0;
+    var tmp: []u8 = undefined;
+    const file = while (true) : (attempt += 1) {
+        var rnd: u64 = undefined;
+        io.random(@ptrCast(&rnd));
+        const name = (if (parent.len == 0)
+            std.fmt.bufPrint(&name_buf, ".edt-{x:0>16}.tmp", .{rnd})
+        else
+            std.fmt.bufPrint(&name_buf, "{s}/.edt-{x:0>16}.tmp", .{ parent, rnd })) catch return error.NameTooLong;
+        tmp = try gpa.dupe(u8, name);
+        break t.dir.createFile(io, tmp, .{ .exclusive = true, .permissions = t.permissions }) catch |e| {
+            gpa.free(tmp);
+            switch (e) {
+                error.PathAlreadyExists => if (attempt + 1 < max_tmp_attempts) continue else return error.TempNameExhausted,
+                else => return e,
+            }
+        };
+    };
+    errdefer discardTemp(io, gpa, t.dir, tmp, leftover);
+    {
+        defer file.close(io);
+        // `createFile`'s mode is filtered by the umask; the original's mode is the contract.
+        try file.setPermissions(io, t.permissions);
+        try file.writeStreamingAll(io, data);
+    }
+    return .{ .dir = t.dir, .path = path, .tmp = tmp, .target_name = sub_path };
+}
+
+/// Phase 2: the rename that makes the staged file visible.
+fn commitStaged(io: Io, st: Staged) WriteError!void {
+    if (comptime builtin.is_test) {
+        if (test_fail_rename_countdown != 0) {
+            test_fail_rename_countdown -= 1;
+            if (test_fail_rename_countdown == 0) return error.NoSpaceLeft;
+        }
+    }
+    try st.dir.rename(st.tmp, st.dir, st.path, io);
+}
+
+/// Replace one file all-or-nothing (stage, then commit); a failure at any step leaves `sub_path`
+/// byte-identical and the temp removed -- or, if removal fails, named in `leftover`.
+fn writeFileAtomicLeft(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, data: []const u8, leftover: *?[]const u8) StageError!void {
+    const st = try stageFile(io, gpa, dir, sub_path, data, leftover);
+    commitStaged(io, st) catch |err| {
+        discardTemp(io, gpa, st.dir, st.tmp, leftover);
+        gpa.free(st.path);
+        return err;
+    };
+    gpa.free(st.tmp);
+    gpa.free(st.path);
+}
+
+/// `writeFileAtomicLeft` for callers (tests) that have no use for a leftover path.
+fn writeFileAtomic(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, data: []const u8) StageError!void {
+    var left: ?[]const u8 = null;
+    defer if (left) |l| gpa.free(l);
+    try writeFileAtomicLeft(io, gpa, dir, sub_path, data, &left);
+}
 
 fn lineEnd(s: []const u8, from: usize) usize {
     const nl = std.mem.findScalarPos(u8, s, from, '\n') orelse return s.len;
@@ -557,7 +899,7 @@ fn isMarker(line: []const u8, ch: u8) bool {
 /// Parse every conflict hunk. REFUSES on unbalanced or nested markers rather than guessing: a
 /// malformed conflict is exactly where a resolver must stop, not improvise. A diff3/zdiff3 base
 /// section (`|||||||`) is recognized and excluded from both sides, so no resolution writes it.
-fn hunksOf(gpa: Allocator, src: []const u8) !std.ArrayList(Hunk) {
+fn hunksOf(gpa: Allocator, src: []const u8) (ConflictError || Allocator.Error)!std.ArrayList(Hunk) {
     var out: std.ArrayList(Hunk) = .empty;
     errdefer out.deinit(gpa);
     var i: usize = 0;
@@ -602,23 +944,62 @@ fn hunksOf(gpa: Allocator, src: []const u8) !std.ArrayList(Hunk) {
     return out;
 }
 
-pub const Keep = enum { head, incoming, both };
+/// Which side of a conflict survives, as a flag or an MCP field spells it. `flip` is a separate
+/// argument on those surfaces, so `keepOf` is what joins the two into a `Keep`.
+pub const KeepSide = enum { head, incoming, both };
+
+/// Which side survives, typed: `flip` exists only under `both`, so "flip without both" cannot be
+/// represented past the parse boundary.
+pub const Keep = union(enum) {
+    head,
+    incoming,
+    /// `flip` puts the INCOMING side first.
+    both: struct { flip: bool = false },
+
+    pub fn side(k: Keep) KeepSide {
+        return switch (k) {
+            .head => .head,
+            .incoming => .incoming,
+            .both => .both,
+        };
+    }
+};
+
+pub const KeepError = error{
+    /// `--flip` was given without `--keep both`. Silently ignoring a flag that cannot apply is the
+    /// anti-pattern this tool exists to avoid, so this is a hard refusal, never a no-op.
+    FlipRequiresKeepBoth,
+    /// `--flip` was given with no `--keep` at all.
+    KeepRequired,
+};
+
+/// Join a parsed `keep` and `flip` into a typed `Keep` (null when no `keep` was given, so the
+/// "required" check stays where `conflictResolve` documents it). Used by the CLI and the MCP tool,
+/// which both spell the pair as two arguments.
+pub fn keepOf(side: ?KeepSide, flip: bool) KeepError!?Keep {
+    const sd = side orelse return if (flip) error.KeepRequired else null;
+    return switch (sd) {
+        .head => if (flip) error.FlipRequiresKeepBoth else .head,
+        .incoming => if (flip) error.FlipRequiresKeepBoth else .incoming,
+        .both => .{ .both = .{ .flip = flip } },
+    };
+}
 
 /// Rewrite ONE hunk, leaving every other hunk and the rest of the file untouched. One-at-a-time is
 /// the safety property: every hand-written resolver found in this repo's history dropped one side
 /// across the WHOLE file, which is silently wrong the moment two hunks need different answers.
-fn resolveHunk(gpa: Allocator, src: []const u8, h: Hunk, keep: Keep, flip: bool) ![]u8 {
+fn resolveHunk(gpa: Allocator, src: []const u8, h: Hunk, keep: Keep) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, src[0..h.start]);
     switch (keep) {
         .head => try out.appendSlice(gpa, src[h.head_from..h.head_to]),
         .incoming => try out.appendSlice(gpa, src[h.inc_from..h.inc_to]),
-        .both => {
+        .both => |b| {
             // `flip` puts the INCOMING side first. It matters whenever the conflicting region is a
             // sequence whose order carries meaning -- a CHANGELOG where newest goes on top, an import
             // block, a registry. Without it, "keep both" silently commits to file order.
-            if (flip) {
+            if (b.flip) {
                 try out.appendSlice(gpa, src[h.inc_from..h.inc_to]);
                 try out.appendSlice(gpa, src[h.head_from..h.head_to]);
             } else {
@@ -635,7 +1016,7 @@ fn resolveHunk(gpa: Allocator, src: []const u8, h: Hunk, keep: Keep, flip: bool)
 /// static buffer -- a module an MCP server may call repeatedly (potentially from more than one
 /// in-flight request) cannot hold mutable state in a global, which the original CLI-only version did
 /// (`prevbuf`, safe only because a single-threaded CLI never has two calls alive at once).
-fn previewAlloc(gpa: Allocator, s: []const u8) ![]const u8 {
+fn previewAlloc(gpa: Allocator, s: []const u8) Allocator.Error![]const u8 {
     var buf: [72]u8 = undefined;
     var n: usize = 0;
     var sp = false;
@@ -684,16 +1065,14 @@ pub const HunkPreview = struct { index: usize, start: usize, end: usize, head_pr
 
 pub const ConflictListResult = struct { hunks: []const HunkPreview };
 
-pub const ConflictReadError = error{
-    /// The file could not be read (missing, permissions, ...). The CLI already has the path it
-    /// passed in, so this error carries no data of its own.
-    CannotRead,
-} || ConflictError;
+/// `conflictList`'s failures: the real read error (never collapsed into one tag -- a missing file and
+/// a permission error are different problems), or a malformed-marker refusal.
+pub const ConflictListError = Io.Dir.ReadFileAllocError || ConflictError;
 
 /// List every conflict hunk in `file` with a short preview of both sides. REFUSES (via
 /// `ConflictError`) on unbalanced or nested markers, same as `hunksOf`.
-pub fn conflictList(io: Io, gpa: Allocator, dir: Io.Dir, file: []const u8) !ConflictListResult {
-    const src = dir.readFileAlloc(io, file, gpa, .limited(64 << 20)) catch return error.CannotRead;
+pub fn conflictList(io: Io, gpa: Allocator, dir: Io.Dir, file: []const u8) ConflictListError!ConflictListResult {
+    const src = try dir.readFileAlloc(io, file, gpa, .limited(64 << 20));
     defer gpa.free(src);
     var hs = try hunksOf(gpa, src);
     defer hs.deinit(gpa);
@@ -718,15 +1097,15 @@ pub const ConflictResolveArgs = struct {
     /// as they did before the split.
     hunk: ?usize = null,
     /// Same reasoning as `hunk`: required to resolve, but checked after the file/hunks are known.
+    /// `flip` lives inside `.both`; the CLI and MCP spell it as a second argument and join the two
+    /// with `keepOf`, which is where `FlipRequiresKeepBoth` is refused.
     keep: ?Keep = null,
-    /// Only valid with `keep == .both` -- see `ConflictResolveError.FlipRequiresKeepBoth`.
-    flip: bool = false,
     /// Assert the file still has exactly this many hunks before resolving one.
     count: ?usize = null,
     dry_run: bool = false,
 };
 
-pub const Resolved = struct { file: []const u8, hunk: usize, keep: Keep, flipped: bool, remaining: usize, dry_run: bool };
+pub const Resolved = struct { file: []const u8, hunk: usize, keep: KeepSide, flipped: bool, remaining: usize, dry_run: bool };
 pub const CountMismatch = struct { file: []const u8, found: usize, wanted: usize };
 pub const HunkOutOfRange = struct { file: []const u8, found: usize, requested: usize };
 
@@ -738,42 +1117,51 @@ pub const ConflictResolveOutcome = union(enum) {
     resolved: Resolved,
     count_mismatch: CountMismatch,
     hunk_out_of_range: HunkOutOfRange,
+    /// The write failed (`ReadOnlyFile`, out of space, ...). The file is unchanged -- a single-file
+    /// replace is atomic -- so, unlike `apply`, nothing is ever left partly written.
+    write_failed: WriteFailure,
 };
 
 pub const ConflictResolveError = error{
-    CannotRead,
     /// `keep` was not given. Checked AFTER the file reads and its hunks parse cleanly (see
     /// `ConflictResolveArgs.keep`'s doc comment for why the ordering matters).
     KeepRequired,
-    /// `--flip` was set without `keep == .both`. Silently ignoring a flag that cannot apply is the
-    /// anti-pattern this tool exists to avoid, so this is a hard refusal, never a no-op.
-    FlipRequiresKeepBoth,
     /// `hunk` was not given. Checked after `count`, matching the CLI's original order: a `--count`
     /// mismatch must win over "which hunk" when both are absent/wrong at once.
     HunkRequired,
-} || ConflictError;
+} || ConflictListError;
 
 /// Resolve exactly ONE hunk, leaving every other hunk and the rest of the file untouched. The
-/// validation order below -- read, parse, `keep` required, `flip` validity, `count` mismatch, `hunk`
-/// required, `hunk` range -- is not incidental: it is the exact sequence the pre-split CLI ran
-/// inline, preserved so which message wins when more than one thing is wrong stays unchanged.
-pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolveArgs) !ConflictResolveOutcome {
-    const src = dir.readFileAlloc(io, args.file, gpa, .limited(64 << 20)) catch return error.CannotRead;
+/// validation order below -- read, parse, `keep` required, `count` mismatch, `hunk` required, `hunk`
+/// range -- is the sequence the pre-split CLI ran inline, preserved so which message wins when more
+/// than one thing is wrong stays unchanged (the `flip` check moved to `keepOf`, before the read). The
+/// write is atomic (`writeFileAtomic`).
+pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolveArgs) ConflictResolveError!ConflictResolveOutcome {
+    const src = try dir.readFileAlloc(io, args.file, gpa, .limited(64 << 20));
     defer gpa.free(src);
     var hs = try hunksOf(gpa, src);
     defer hs.deinit(gpa);
     const keep = args.keep orelse return error.KeepRequired;
-    if (args.flip and keep != .both) return error.FlipRequiresKeepBoth;
     if (args.count) |want| {
         if (hs.items.len != want) return .{ .count_mismatch = .{ .file = args.file, .found = hs.items.len, .wanted = want } };
     }
     const hn = args.hunk orelse return error.HunkRequired;
     if (hn >= hs.items.len) return .{ .hunk_out_of_range = .{ .file = args.file, .found = hs.items.len, .requested = hn } };
-    const next = try resolveHunk(gpa, src, hs.items[hn], keep, args.flip);
+    const next = try resolveHunk(gpa, src, hs.items[hn], keep);
     defer gpa.free(next);
     const remaining = hs.items.len - 1;
-    if (!args.dry_run) try dir.writeFile(io, .{ .sub_path = args.file, .data = next });
-    return .{ .resolved = .{ .file = args.file, .hunk = hn, .keep = keep, .flipped = args.flip, .remaining = remaining, .dry_run = args.dry_run } };
+    if (!args.dry_run) {
+        var left: ?[]const u8 = null;
+        writeFileAtomicLeft(io, gpa, dir, args.file, next, &left) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| return .{ .write_failed = .{ .file = args.file, .err = e, .leftover_temp = left } },
+        };
+    }
+    const flipped = switch (keep) {
+        .both => |b| b.flip,
+        else => false,
+    };
+    return .{ .resolved = .{ .file = args.file, .hunk = hn, .keep = keep.side(), .flipped = flipped, .remaining = remaining, .dry_run = args.dry_run } };
 }
 
 // ---- glob discovery (docs/design.md's --glob) ----------------------------------------------------
@@ -830,7 +1218,7 @@ fn globMatch(pat_segs: []const []const u8, path_segs: []const []const u8) bool {
     return globMatch(pat_segs[1..], path_segs[1..]);
 }
 
-fn splitSegs(gpa: Allocator, s: []const u8) ![]const []const u8 {
+fn splitSegs(gpa: Allocator, s: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
     var it = std.mem.splitScalar(u8, s, '/');
@@ -957,10 +1345,17 @@ fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
 /// also fixes the secondary "walks the whole `.zig-cache` on every glob-edit" slowness. Sorted so a
 /// glob-edit's expansion order -- and therefore its reported outcomes -- is deterministic across runs,
 /// since the walker's own order is documented undefined.
-fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8, extra_excludes: []const []const u8) ![]const []const u8 {
+/// Ownership: the returned slice and each matched path are `gpa`'s; every intermediate (the pattern's
+/// and each candidate's segment lists, each unmatched path) is freed here, so a caller on a real
+/// allocator rather than an arena leaks nothing it was not handed.
+fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8, extra_excludes: []const []const u8) GlobError![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    errdefer out.deinit(gpa);
+    errdefer {
+        for (out.items) |p| gpa.free(p);
+        out.deinit(gpa);
+    }
     const pat_segs = try splitSegs(gpa, pattern);
+    defer gpa.free(pat_segs);
 
     var root = try dir.openDir(io, ".", .{ .iterate = true });
     defer root.close(io);
@@ -973,20 +1368,29 @@ fn globFiles(io: Io, gpa: Allocator, dir: Io.Dir, pattern: []const u8, extra_exc
         }
         if (ent.kind != .file) continue;
         const norm = try gpa.dupe(u8, ent.path);
+        var kept = false;
+        defer if (!kept) gpa.free(norm);
         for (norm) |*c| {
             if (c.* == '\\') c.* = '/';
         }
         const path_segs = try splitSegs(gpa, norm);
-        if (globMatch(pat_segs, path_segs)) try out.append(gpa, norm);
+        defer gpa.free(path_segs);
+        if (globMatch(pat_segs, path_segs)) {
+            try out.append(gpa, norm);
+            kept = true;
+        }
     }
     std.mem.sort([]const u8, out.items, {}, lessThan);
     return out.toOwnedSlice(gpa);
 }
 
+/// What a glob discovery walk can fail with: opening the root, walking it, or allocating.
+pub const GlobError = Io.Dir.OpenError || Io.Dir.SelectiveWalker.Error || Allocator.Error;
+
 pub const GlobExpansion = struct {
     /// The plan with every glob-edit replaced by one concrete file-edit per match, in sorted order.
     edits: std.ArrayList(Edit),
-    /// Glob patterns that matched zero files -- each one is its own refusal (see `Edit.glob`'s doc
+    /// Glob patterns that matched zero files -- each one is its own refusal (see `Target`'s doc
     /// comment): a typo'd or over-narrow pattern must never silently vanish into a plan that "did
     /// nothing" for it while other edits succeed.
     empty: std.ArrayList([]const u8),
@@ -999,25 +1403,28 @@ pub const GlobExpansion = struct {
 /// targeting the same file against the PRECEDING one's output (01M125V5V), so two expanded edits
 /// sharing a `file` are already handled correctly downstream -- a dedup pass here would be a second,
 /// redundant place to keep that guarantee in sync.
-pub fn expandGlobs(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, extra_excludes: []const []const u8) !GlobExpansion {
+pub fn expandGlobs(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, extra_excludes: []const []const u8) GlobError!GlobExpansion {
     var edits: std.ArrayList(Edit) = .empty;
     errdefer edits.deinit(gpa);
     var empty: std.ArrayList([]const u8) = .empty;
     errdefer empty.deinit(gpa);
     for (plan.edits) |e| {
-        if (e.glob.len == 0) {
-            try edits.append(gpa, e);
-            continue;
-        }
-        const files = try globFiles(io, gpa, dir, e.glob, extra_excludes);
+        const pattern = switch (e.target) {
+            .file => {
+                try edits.append(gpa, e);
+                continue;
+            },
+            .glob => |g| g,
+        };
+        const files = try globFiles(io, gpa, dir, pattern, extra_excludes);
+        defer gpa.free(files); // the spine only: each path is now referenced by an expanded edit
         if (files.len == 0) {
-            try empty.append(gpa, e.glob);
+            try empty.append(gpa, pattern);
             continue;
         }
         for (files) |f| {
             var ne = e;
-            ne.file = f;
-            ne.glob = "";
+            ne.target = .{ .file = f };
             try edits.append(gpa, ne);
         }
     }
@@ -1063,9 +1470,18 @@ pub const verb_table = [_]VerbSpec{
         \\in its sixth edit never half-applies its first five, and two edits on the SAME file (a literal
         \\duplicate `file`, or two `--glob`s whose matched sets overlap) can never validate against a
         \\stale snapshot and then silently double-apply on disk. This is a VALIDATION guarantee, not an
-        \\I/O one: each surviving file is written exactly once, but a disk write failing partway through
-        \\that final pass (out of space, permissions) can still leave some files written and others not --
-        \\there is no cross-file filesystem transaction to fall back on.
+        \\I/O one, and the I/O half is TWO-PHASE and atomic per file. Phase 1 stages a temp file beside
+        \\EVERY target (created, written, mode copied); any failure there -- a read-only file or
+        \\directory, no space, anything -- deletes every temp and refuses the whole plan: nothing
+        \\written, exit 1, the failing file and error named. Phase 2 only renames each temp over its
+        \\target, so a file is replaced whole or not at all and never left truncated, and only a RENAME
+        \\failing partway can leave the tree partly changed (files already replaced stay replaced; the
+        \\report names them and the file that failed; exit 3 -- exit 1 if the first rename failed). A
+        \\symlink is written through. There is no cross-file transaction beyond that.
+        \\
+        \\"Mode kept" means the permission bits. It does NOT keep, on POSIX, the owner and group (the file
+        \\becomes the writer's) or hard links (the result is a separate file; other names for the old one
+        \\keep the old content); on Windows it keeps nothing -- attributes and the ACL are a new file's.
         \\
         \\  {"edits":[{"file":"src/x.zig","op":"replace","find":"old","replace":"new","count":1}]}
         \\
@@ -1094,7 +1510,7 @@ pub const verb_table = [_]VerbSpec{
         \\the cwd, or a single --file's own directory -- to the enclosing work tree's top level) -- so a
         \\project that keeps other agents' live worktrees under its tree lists them there, and a leading
         \\`**` cannot reach them.
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "replace",
@@ -1116,7 +1532,7 @@ pub const verb_table = [_]VerbSpec{
         \\
         \\  edt replace --file build.zig --find old_name --to new_name --count 3
         \\  edt replace --glob "src/**/*.zig" --find old_name --to new_name --count 1
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "regex",
@@ -1141,7 +1557,7 @@ pub const verb_table = [_]VerbSpec{
         \\them is an ERROR, because a silently mis-parsed pattern is a confidently wrong edit.
         \\
         \\  edt regex --file x.zig --find f[0-9]+ --to bar --count 2
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "replace_between",
@@ -1175,7 +1591,7 @@ pub const verb_table = [_]VerbSpec{
         \\count mismatch, i.e. a refusal, not a distinct error).
         \\
         \\  edt replace_between --file docs/CHANGELOG.md --find "## 2026-08-20" --until "## 2026-08-19" --to "- item\n" --count 1
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "append",
@@ -1192,7 +1608,7 @@ pub const verb_table = [_]VerbSpec{
         \\Append text to the end of a file. There is no anchor, so --count does not apply.
         \\
         \\  edt append --file docs/NOTES.md --to "a trailing line"
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "conflict",
@@ -1226,13 +1642,24 @@ pub const verb_table = [_]VerbSpec{
         \\
         \\  edt conflict list --file Makefile
         \\  edt conflict resolve --file Makefile --hunk 0 --keep both --flip
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
 };
 
 pub fn helpFor(verb: []const u8) ?[]const u8 {
-    for (verb_table) |v| if (std.mem.eql(u8, v.name, verb)) return v.help;
+    return (findVerb(verb) orelse return null).help;
+}
+
+pub fn findVerb(verb: []const u8) ?VerbSpec {
+    for (verb_table) |v| if (std.mem.eql(u8, v.name, verb)) return v;
     return null;
+}
+
+/// Does `verb` declare a parameter called `name` (the table's snake_case spelling, `dry_run`)? The
+/// CLI refuses any flag its verb does not declare, so a flag can never be accepted and ignored.
+pub fn verbHasParam(verb: VerbSpec, name: []const u8) bool {
+    for (verb.params) |p| if (std.mem.eql(u8, p.name, name)) return true;
+    return false;
 }
 
 /// Verb names in table order -- what `verbs` used to be, now derived so it cannot drift from
@@ -1283,26 +1710,26 @@ test "countOccurrences: non-overlapping, and an EMPTY needle matches nothing" {
 test "applyToBuf: each op transforms the anchor as named" {
     const gpa = testing.allocator;
     const src = "hello WORLD end";
-    const a = try applyToBuf(gpa, src, .{ .file = "x", .op = .replace, .find = "WORLD", .replace = "zig" }, null);
+    const a = try applyToBuf(gpa, src, .{ .target = .{ .file = "x" }, .op = .replace, .find = "WORLD", .replace = "zig" }, null);
     defer gpa.free(a);
     try testing.expectEqualStrings("hello zig end", a);
-    const b = try applyToBuf(gpa, src, .{ .file = "x", .op = .delete, .find = "WORLD " }, null);
+    const b = try applyToBuf(gpa, src, .{ .target = .{ .file = "x" }, .op = .delete, .find = "WORLD " }, null);
     defer gpa.free(b);
     try testing.expectEqualStrings("hello end", b);
-    const c = try applyToBuf(gpa, src, .{ .file = "x", .op = .insert_after, .find = "WORLD", .replace = "!" }, null);
+    const c = try applyToBuf(gpa, src, .{ .target = .{ .file = "x" }, .op = .insert_after, .find = "WORLD", .replace = "!" }, null);
     defer gpa.free(c);
     try testing.expectEqualStrings("hello WORLD! end", c);
-    const d = try applyToBuf(gpa, src, .{ .file = "x", .op = .insert_before, .find = "WORLD", .replace = ">" }, null);
+    const d = try applyToBuf(gpa, src, .{ .target = .{ .file = "x" }, .op = .insert_before, .find = "WORLD", .replace = ">" }, null);
     defer gpa.free(d);
     try testing.expectEqualStrings("hello >WORLD end", d);
-    const e = try applyToBuf(gpa, src, .{ .file = "x", .op = .append, .replace = "!!" }, null);
+    const e = try applyToBuf(gpa, src, .{ .target = .{ .file = "x" }, .op = .append, .replace = "!!" }, null);
     defer gpa.free(e);
     try testing.expectEqualStrings("hello WORLD end!!", e);
 }
 
 test "regex op replaces every match and counts them" {
     const gpa = testing.allocator;
-    const e: Edit = .{ .file = "x", .op = .regex, .find = "f[0-9]+", .replace = "N", .count = 2 };
+    const e: Edit = .{ .target = .{ .file = "x" }, .op = .regex, .find = "f[0-9]+", .replace = "N", .count = 2 };
     var re = try rx.compile(gpa, e.find);
     defer re.deinit(gpa);
     try testing.expectEqual(@as(usize, 2), try matchCount(gpa, "f1 and f22 and g3", e, re));
@@ -1320,11 +1747,11 @@ test "validate: wrong match count is refused in BOTH directions; count:0 asserts
     var out: [1]Outcome = undefined;
     // TOO MANY, then TOO FEW -- verifying only one direction leaves the silent-no-op half unproven,
     // and the two failures are opposites.
-    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "x", .count = 1 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "x", .count = 1 }} }, &out));
     try testing.expectEqual(@as(usize, 3), out[0].matches);
-    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "zzz", .count = 1 }} }, &out));
-    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "x", .count = 3 }} }, &out));
-    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "gone", .count = 0 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "zzz", .count = 1 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "x", .count = 3 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "gone", .count = 0 }} }, &out));
 }
 
 test "validate: an unsupported regex is a FAILED edit with a reason, never a guess" {
@@ -1334,7 +1761,7 @@ test "validate: an unsupported regex is a FAILED edit with a reason, never a gue
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "abab" });
     var out: [1]Outcome = undefined;
-    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .regex, .find = "(ab)+", .count = 1 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "(ab)+", .count = 1 }} }, &out));
     try testing.expect(std.mem.find(u8, out[0].note, "unsupported") != null);
 }
 
@@ -1349,8 +1776,8 @@ test "validate is WHOLE-PLAN: one bad edit condemns the run so nothing half-appl
     // A good LEADING edit must not buy a partial apply -- that atomicity is what separates this from
     // the inline Python it replaces, where edit 1 lands and edit 2 throws.
     try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{
-        .{ .file = "a.txt", .find = "alpha", .count = 1 },
-        .{ .file = "b.txt", .find = "MISSING", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .find = "alpha", .count = 1 },
+        .{ .target = .{ .file = "b.txt" }, .find = "MISSING", .count = 1 },
     } }, &out));
     try testing.expect(out[0].ok);
     try testing.expect(!out[1].ok);
@@ -1376,8 +1803,8 @@ test "validate: 01M125V5V's concrete half-apply plan is now a clean REFUSAL, and
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo bar" });
     var out: [2]Outcome = undefined;
     var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
-        .{ .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 },
-        .{ .file = "a.txt", .find = "bar", .replace = "baz", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .find = "bar", .replace = "baz", .count = 1 },
     } }, &out);
     defer {
         for (res.files.items) |f| gpa.free(f.data);
@@ -1406,8 +1833,8 @@ test "validate: two edits on the SAME FILE chain correctly and succeed when coun
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo bar" });
     var out: [2]Outcome = undefined;
     var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
-        .{ .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 },
-        .{ .file = "a.txt", .find = "bar", .replace = "baz", .count = 2 },
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .find = "bar", .replace = "baz", .count = 2 },
     } }, &out);
     defer {
         for (res.files.items) |f| gpa.free(f.data);
@@ -1440,17 +1867,17 @@ test "resolveHunk keeps the named side, and --flip reverses `both`" {
     var hs = try hunksOf(gpa, CONFLICT);
     defer hs.deinit(gpa);
     const h = hs.items[0];
-    const a = try resolveHunk(gpa, CONFLICT, h, .head, false);
+    const a = try resolveHunk(gpa, CONFLICT, h, .head);
     defer gpa.free(a);
     try testing.expectEqualStrings("top\nmine\nbottom\n", a);
-    const b = try resolveHunk(gpa, CONFLICT, h, .incoming, false);
+    const b = try resolveHunk(gpa, CONFLICT, h, .incoming);
     defer gpa.free(b);
     try testing.expectEqualStrings("top\nyours\nbottom\n", b);
-    const c = try resolveHunk(gpa, CONFLICT, h, .both, false);
+    const c = try resolveHunk(gpa, CONFLICT, h, .{ .both = .{} });
     defer gpa.free(c);
     try testing.expectEqualStrings("top\nmine\nyours\nbottom\n", c);
     // The flip: order carries meaning whenever the region is a sequence.
-    const d = try resolveHunk(gpa, CONFLICT, h, .both, true);
+    const d = try resolveHunk(gpa, CONFLICT, h, .{ .both = .{ .flip = true } });
     defer gpa.free(d);
     try testing.expectEqualStrings("top\nyours\nmine\nbottom\n", d);
 }
@@ -1461,19 +1888,23 @@ test "resolveHunk touches ONE hunk and leaves the others byte-identical" {
     var hs = try hunksOf(gpa, two);
     defer hs.deinit(gpa);
     try testing.expectEqual(@as(usize, 2), hs.items.len);
-    const got = try resolveHunk(gpa, two, hs.items[0], .head, false);
+    const got = try resolveHunk(gpa, two, hs.items[0], .head);
     defer gpa.free(got);
     try testing.expectEqualStrings("a\n1\nmid\n<<<<<<< H\n3\n=======\n4\n>>>>>>> B\nz\n", got);
 }
 
-test "plan JSON parses with op and count defaulted" {
+test "plan JSON parses with op and count defaulted, and converts to a typed Plan" {
     const gpa = testing.allocator;
-    const parsed = try std.json.parseFromSlice(Plan, gpa,
+    const parsed = try std.json.parseFromSlice(PlanJson, gpa,
         \\{"edits":[{"file":"x.zig","find":"old","replace":"new"}]}
     , .{});
     defer parsed.deinit();
-    try testing.expectEqual(Op.replace, parsed.value.edits[0].op);
-    try testing.expectEqual(@as(usize, 1), parsed.value.edits[0].count);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const plan = try planOf(arena_state.allocator(), parsed.value);
+    try testing.expectEqual(Op.replace, plan.edits[0].op);
+    try testing.expectEqual(@as(usize, 1), plan.edits[0].count);
+    try testing.expectEqualStrings("x.zig", plan.edits[0].target.file);
 }
 
 // ---- replace_between: the load-bearing nesting-naive-nearest-end ruling ---------------------------
@@ -1495,7 +1926,7 @@ test "regionsOf: TWO regions in one file -- nearest-following-end pairing, NOT f
 test "applyToBuf .replace_between: both regions rewritten independently; anchors AND the gap between regions survive byte-identical" {
     const gpa = testing.allocator;
     const src = "pre\nSTART\none\nEND\nmid\nSTART\ntwo\nEND\npost\n";
-    const e: Edit = .{ .file = "x", .op = .replace_between, .find = "START", .until = "END", .replace = "X", .count = 2 };
+    const e: Edit = .{ .target = .{ .file = "x" }, .op = .replace_between, .find = "START", .until = "END", .replace = "X", .count = 2 };
     try testing.expectEqual(@as(usize, 2), try matchCount(gpa, src, e, null));
     const got = try applyToBuf(gpa, src, e, null);
     defer gpa.free(got);
@@ -1528,9 +1959,9 @@ test "validate .replace_between: count is a REGION count, and count:0 asserts ab
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "STARTxENDySTARTzEND" });
     var out: [1]Outcome = undefined;
-    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 2 }} }, &out));
-    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "START", .until = "END", .count = 1 }} }, &out));
-    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .op = .replace_between, .find = "NOPE", .until = "END", .count = 0 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .replace_between, .find = "START", .until = "END", .count = 2 }} }, &out));
+    try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .replace_between, .find = "START", .until = "END", .count = 1 }} }, &out));
+    try testing.expect(try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .replace_between, .find = "NOPE", .until = "END", .count = 0 }} }, &out));
 }
 
 // ---- --glob: file discovery, and its per-file count ruling ----------------------------------------
@@ -1745,7 +2176,7 @@ test "expandGlobs + validate: count is enforced PER FILE -- one matched file wit
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x x" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "x" });
 
-    const plan: Plan = .{ .edits = &.{.{ .glob = "*.txt", .find = "x", .replace = "y", .count = 1 }} };
+    const plan: Plan = .{ .edits = &.{.{ .target = .{ .glob = "*.txt" }, .find = "x", .replace = "y", .count = 1 }} };
     const expansion = try expandGlobs(io, gpa, tmp.dir, plan, &.{});
     try testing.expectEqual(@as(usize, 0), expansion.empty.items.len);
     try testing.expectEqual(@as(usize, 2), expansion.edits.items.len);
@@ -1773,7 +2204,7 @@ test "expandGlobs: a glob matching zero files is its own refusal, never a silent
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x" });
 
-    const plan: Plan = .{ .edits = &.{.{ .glob = "*.md", .find = "x", .replace = "y" }} };
+    const plan: Plan = .{ .edits = &.{.{ .target = .{ .glob = "*.md" }, .find = "x", .replace = "y" }} };
     const expansion = try expandGlobs(io, gpa, tmp.dir, plan, &.{});
     try testing.expectEqual(@as(usize, 1), expansion.empty.items.len);
     try testing.expectEqualStrings("*.md", expansion.empty.items[0]);
@@ -1788,7 +2219,7 @@ test "apply: a correct plan writes the file and reports files_written" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo" });
-    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 }} }, .{});
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 }} }, .{});
     defer gpa.free(res.outcomes);
     defer gpa.free(res.empty_globs);
     defer gpa.free(res.files_written);
@@ -1807,7 +2238,7 @@ test "apply: a wrong-count plan returns ok=false and writes NOTHING" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo foo" });
-    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 }} }, .{});
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 }} }, .{});
     defer gpa.free(res.outcomes);
     defer gpa.free(res.empty_globs);
     defer gpa.free(res.files_written);
@@ -1821,14 +2252,19 @@ test "apply: a wrong-count plan returns ok=false and writes NOTHING" {
     try testing.expectEqualStrings("foo foo", still);
 }
 
-test "apply: an empty plan is the typed error NoEdits, and a plan with both/neither target is BothTargets/MissingTarget" {
+test "apply: an empty plan is the typed error NoEdits; a plan edit with both/neither target is refused at the parse boundary (editOf)" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try testing.expectError(error.NoEdits, apply(io, gpa, tmp.dir, .{ .edits = &.{} }, .{}));
-    try testing.expectError(error.BothTargets, apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a", .glob = "*.zig", .find = "x", .count = 0 }} }, .{}));
-    try testing.expectError(error.MissingTarget, apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .find = "x", .count = 0 }} }, .{}));
+    try testing.expectError(error.BothTargets, editOf(.{ .file = "a", .glob = "*.zig", .find = "x", .count = 0 }));
+    try testing.expectError(error.MissingTarget, editOf(.{ .find = "x", .count = 0 }));
+    const e = try editOf(.{ .glob = "*.zig", .find = "x" });
+    try testing.expectEqualStrings("*.zig", e.target.glob);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    try testing.expectError(error.MissingTarget, planOf(arena_state.allocator(), .{ .edits = &.{.{ .find = "x" }} }));
 }
 
 test "apply: dry_run validates without writing, even when the plan would have applied cleanly" {
@@ -1837,7 +2273,7 @@ test "apply: dry_run validates without writing, even when the plan would have ap
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo" });
-    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 }} }, .{ .dry_run = true });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 }} }, .{ .dry_run = true });
     defer gpa.free(res.outcomes);
     defer gpa.free(res.empty_globs);
     defer gpa.free(res.files_written);
@@ -1913,7 +2349,7 @@ test "conflictResolve: keep/hunk required errors are checked AFTER the file read
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = CONFLICT });
 
     // A missing/unreadable file wins over every later check, keep/hunk included.
-    try testing.expectError(error.CannotRead, conflictResolve(io, gpa, tmp.dir, .{ .file = "nope.txt", .hunk = 0, .keep = .head }));
+    try testing.expectError(error.FileNotFound, conflictResolve(io, gpa, tmp.dir, .{ .file = "nope.txt", .hunk = 0, .keep = .head }));
     try testing.expectError(error.KeepRequired, conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0 }));
     try testing.expectError(error.HunkRequired, conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .keep = .head }));
 }
@@ -1925,7 +2361,11 @@ test "conflictResolve: resolves the named hunk, refuses a count/hunk mismatch as
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = CONFLICT });
 
-    try testing.expectError(error.FlipRequiresKeepBoth, conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .head, .flip = true }));
+    try testing.expectError(error.FlipRequiresKeepBoth, keepOf(.head, true));
+    try testing.expectError(error.FlipRequiresKeepBoth, keepOf(.incoming, true));
+    try testing.expectError(error.KeepRequired, keepOf(null, true));
+    try testing.expectEqual(@as(?Keep, null), try keepOf(null, false));
+    try testing.expectEqual(Keep{ .both = .{ .flip = true } }, (try keepOf(.both, true)).?);
 
     const mismatch = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .head, .count = 2 });
     try testing.expect(mismatch == .count_mismatch);
@@ -1936,7 +2376,7 @@ test "conflictResolve: resolves the named hunk, refuses a count/hunk mismatch as
     try testing.expect(oor == .hunk_out_of_range);
     try testing.expectEqual(@as(usize, 5), oor.hunk_out_of_range.requested);
 
-    const ok = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .both, .flip = true });
+    const ok = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .{ .both = .{ .flip = true } } });
     try testing.expect(ok == .resolved);
     try testing.expectEqual(@as(usize, 0), ok.resolved.remaining);
     const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(1024));
@@ -1953,10 +2393,10 @@ test "hunksOf: a diff3 base section is excluded from head, so keep:head writes n
     try testing.expect(hs.items[0].base != null);
     try testing.expectEqualStrings("mine\n", src[hs.items[0].head_from..hs.items[0].head_to]);
     try testing.expectEqualStrings("yours\n", src[hs.items[0].inc_from..hs.items[0].inc_to]);
-    const head = try resolveHunk(gpa, src, hs.items[0], .head, false);
+    const head = try resolveHunk(gpa, src, hs.items[0], .head);
     defer gpa.free(head);
     try testing.expectEqualStrings("top\nmine\nbottom\n", head);
-    const both = try resolveHunk(gpa, src, hs.items[0], .both, false);
+    const both = try resolveHunk(gpa, src, hs.items[0], .{ .both = .{} });
     defer gpa.free(both);
     try testing.expectEqualStrings("top\nmine\nyours\nbottom\n", both);
 }
@@ -2014,9 +2454,9 @@ test "validate: a regex that cannot be trusted is a refusal, one that is fine is
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
     var out: [3]Outcome = undefined;
     var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
-        .{ .file = "a.txt", .op = .regex, .find = "\\1", .replace = "x" },
-        .{ .file = "a.txt", .op = .regex, .find = "[z-a]", .replace = "x" },
-        .{ .file = "a.txt", .op = .regex, .find = "[^\\n]+", .replace = "L", .count = 2 },
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "\\1", .replace = "x" },
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "[z-a]", .replace = "x" },
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "[^\\n]+", .replace = "L", .count = 2 },
     } }, &out);
     defer {
         for (res.files.items) |f| gpa.free(f.data);
@@ -2040,7 +2480,7 @@ test "validate: a pattern that exhausts the step budget is refused, not hung on"
     try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big });
     var out: [1]Outcome = undefined;
     var res = try validate(io, gpa, tmp.dir, .{ .edits = &.{
-        .{ .file = "big.txt", .op = .regex, .find = "[^;]*NOPE", .replace = "x", .count = 0 },
+        .{ .target = .{ .file = "big.txt" }, .op = .regex, .find = "[^;]*NOPE", .replace = "x", .count = 0 },
     } }, &out);
     defer {
         for (res.files.items) |f| gpa.free(f.data);
@@ -2048,4 +2488,276 @@ test "validate: a pattern that exhausts the step budget is refused, not hung on"
     }
     try testing.expect(!res.ok);
     try testing.expect(std.mem.indexOf(u8, out[0].note, "too complex") != null);
+}
+
+// ---- per-file atomic writes (01M945J1Y) ------------------------------------------------------------
+
+/// Test helper. `Dir.setFilePermissions` is a `@panic("TODO")` on Windows in Zig 0.17.1, so there the
+/// attribute goes through an open handle (`File.setPermissions`), which can set it but not clear it
+/// (a read-only file cannot be opened for write, and read access carries no WRITE_ATTRIBUTES); the
+/// tests' `defer ... catch {}` clears are best-effort and `TmpDir.cleanup` deletes read-only files.
+fn setReadOnly(io: Io, dir: Io.Dir, sub_path: []const u8, read_only: bool) !void {
+    const st = try dir.statFile(io, sub_path, .{});
+    const perms = permsWithReadOnly(st.permissions, read_only);
+    if (builtin.os.tag == .windows) {
+        var f = try dir.openFile(io, sub_path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setPermissions(io, perms);
+    } else {
+        try dir.setFilePermissions(io, sub_path, perms, .{});
+    }
+    // A filesystem that does not carry the bit (a \\wsl.localhost share reached from Windows) leaves
+    // the file writable; the refusal under test cannot be exercised there. `Stat.permissions` is not
+    // reliable on Windows (always the default), so ask the filesystem the way the writer will.
+    if (read_only) {
+        if (dir.openFile(io, sub_path, .{ .mode = .write_only })) |f| {
+            f.close(io);
+            return error.SkipZigTest;
+        } else |_| {}
+    }
+}
+
+/// `dir` holds exactly `want` entries, one of which is `known`. `known` is stat'ed first and must
+/// exist. On Windows a listing that does not contain it (a `\\wsl.localhost` share reached from
+/// Windows lists a different directory) skips the test rather than failing it; anywhere else that is
+/// a failure. A delete is not always visible to a listing at once, so a mismatch is re-read for up to
+/// a second.
+fn expectEntries(io: Io, dir: Io.Dir, known: []const u8, want: usize) !void {
+    _ = try dir.statFile(io, known, .{});
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        var it = dir.iterate();
+        var n: usize = 0;
+        var saw = false;
+        while (try it.next(io)) |e| {
+            n += 1;
+            if (std.mem.eql(u8, e.name, known)) saw = true;
+        }
+        if (!saw) {
+            if (builtin.os.tag == .windows) return error.SkipZigTest;
+            return error.TestUnexpectedResult;
+        }
+        if (n == want) return;
+        if (tries >= 20) return testing.expectEqual(want, n);
+        io.sleep(.fromMilliseconds(50), .awake) catch {};
+    }
+}
+
+test "apply: a write that fails on file 2 of 3 reports the files already written, leaves file 2 byte-identical, and never truncates" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "foo b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "foo c" });
+
+    test_fail_rename_countdown = 2; // the second file's rename fails, as ENOSPC would
+    defer test_fail_rename_countdown = 0;
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "b.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "c.txt" }, .find = "foo", .replace = "bar" },
+    } }, .{});
+    try testing.expect(!res.ok);
+    try testing.expect(res.write_failed != null);
+    try testing.expectEqualStrings("b.txt", res.write_failed.?.file);
+    try testing.expectEqual(error.NoSpaceLeft, res.write_failed.?.err);
+    try testing.expectEqual(@as(usize, 1), res.files_written.len);
+    try testing.expectEqualStrings("a.txt", res.files_written[0]);
+
+    try testing.expectEqualStrings("bar a", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo b", try tmp.dir.readFileAlloc(io, "b.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo c", try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(100)));
+    try expectEntries(io, tmp.dir, "a.txt", 3); // no temp file left behind
+}
+
+test "apply: a read-only file refuses the WHOLE plan before any rename -- nothing written, not a half apply" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "foo b" });
+    try setReadOnly(io, tmp.dir, "b.txt", true);
+    defer setReadOnly(io, tmp.dir, "b.txt", false) catch {};
+
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "b.txt" }, .find = "foo", .replace = "bar" },
+    } }, .{});
+    try testing.expect(!res.ok);
+    try testing.expect(res.write_failed == null);
+    try testing.expectEqual(@as(usize, 0), res.files_written.len);
+    try testing.expect(res.stage_failed != null);
+    try testing.expectEqualStrings("b.txt", res.stage_failed.?.file);
+    try testing.expectEqual(error.ReadOnlyFile, res.stage_failed.?.err);
+    try testing.expectEqualStrings("foo a", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo b", try tmp.dir.readFileAlloc(io, "b.txt", gpa, .limited(100)));
+    try expectEntries(io, tmp.dir, "a.txt", 2);
+}
+
+test "apply: a writable file in a read-only directory as file 2 of 3 refuses the whole plan -- nothing written, no temps left" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // directory attributes do not stop file creation there
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/b.txt", .data = "foo b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "foo c" });
+    try tmp.dir.setFilePermissions(io, "d", .fromMode(0o555), .{});
+    defer tmp.dir.setFilePermissions(io, "d", .fromMode(0o755), .{}) catch {};
+    // As root (or on a filesystem that ignores the bit) the directory is still writable and there is
+    // nothing to refuse.
+    if (tmp.dir.createFile(io, "d/probe", .{})) |f| {
+        f.close(io);
+        tmp.dir.deleteFile(io, "d/probe") catch {};
+        return error.SkipZigTest;
+    } else |_| {}
+
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "d/b.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "c.txt" }, .find = "foo", .replace = "bar" },
+    } }, .{});
+    try testing.expect(!res.ok);
+    try testing.expect(res.write_failed == null);
+    try testing.expectEqual(@as(usize, 0), res.files_written.len);
+    try testing.expectEqualStrings("d/b.txt", res.stage_failed.?.file);
+    try testing.expectEqual(@as(usize, 0), res.leftover_temps.len);
+    try testing.expectEqualStrings("foo a", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo b", try tmp.dir.readFileAlloc(io, "d/b.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo c", try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(100)));
+    try expectEntries(io, tmp.dir, "a.txt", 3); // a.txt, c.txt, d -- the temp staged for a.txt is gone
+    var d = try tmp.dir.openDir(io, "d", .{ .iterate = true });
+    defer d.close(io);
+    try expectEntries(io, d, "b.txt", 1);
+}
+
+test "writeFileAtomic: a rename that fails after the temp exists leaves the target intact and no temp behind" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.txt", .data = "old" });
+    test_fail_rename_countdown = 1;
+    defer test_fail_rename_countdown = 0;
+    try testing.expectError(error.NoSpaceLeft, writeFileAtomic(io, testing.allocator, tmp.dir, "t.txt", "new"));
+    const after = try tmp.dir.readFileAlloc(io, "t.txt", gpa, .limited(100));
+    defer gpa.free(after);
+    try testing.expectEqualStrings("old", after);
+    try expectEntries(io, tmp.dir, "t.txt", 1);
+}
+
+test "writeFileAtomic: a 250-byte basename does not overflow the temp name" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var name: [250]u8 = undefined;
+    @memset(&name, 'n');
+    try tmp.dir.writeFile(io, .{ .sub_path = &name, .data = "old" });
+    try writeFileAtomic(io, testing.allocator, tmp.dir, &name, "new");
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("new", try tmp.dir.readFile(io, &name, &buf));
+}
+
+test "apply: a refusal or dry run has no write_failed and an empty files_written" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "nope" }} }, .{});
+    try testing.expect(!res.ok);
+    try testing.expect(res.write_failed == null);
+    try testing.expectEqual(@as(usize, 0), res.files_written.len);
+}
+
+test "writeFileAtomic: keeps the file's mode, replaces the content whole, leaves no temp file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // no executable bit
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.sh", .data = "old", .flags = .{ .permissions = .fromMode(0o666) } });
+    // 0o666: group/other write bits a typical umask (022) strips from a freshly created temp file, so
+    // only the explicit setPermissions in writeFileAtomic can keep them.
+    try tmp.dir.setFilePermissions(io, "run.sh", .fromMode(0o666), .{});
+    try writeFileAtomic(io, testing.allocator, tmp.dir, "run.sh", "new content");
+    var buf: [32]u8 = undefined;
+    const n = try tmp.dir.readFile(io, "run.sh", &buf);
+    try testing.expectEqualStrings("new content", n);
+    const st = try tmp.dir.statFile(io, "run.sh", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o666), st.permissions.toMode() & 0o777);
+    try expectEntries(io, tmp.dir, "run.sh", 1);
+}
+
+test "writeFileAtomic: a symlink is written through, the link survives" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlinks need privilege there
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "real.txt", .data = "old" });
+    try tmp.dir.symLink(io, "real.txt", "link.txt", .{});
+    try writeFileAtomic(io, testing.allocator, tmp.dir, "link.txt", "new");
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("new", try tmp.dir.readFile(io, "real.txt", &buf));
+    const lst = try tmp.dir.statFile(io, "link.txt", .{ .follow_symlinks = false });
+    try testing.expectEqual(Io.File.Kind.sym_link, lst.kind);
+    try expectEntries(io, tmp.dir, "real.txt", 2);
+}
+
+test "conflictResolve: a read-only file is refused as ReadOnlyFile and left byte-identical" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = CONFLICT });
+    try setReadOnly(io, tmp.dir, "c.txt", true);
+    defer setReadOnly(io, tmp.dir, "c.txt", false) catch {};
+    const res = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .head });
+    try testing.expect(res == .write_failed);
+    try testing.expectEqual(error.ReadOnlyFile, res.write_failed.err);
+    const after = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(1 << 20));
+    defer gpa.free(after);
+    try testing.expectEqualStrings(CONFLICT, after);
+}
+
+test "simpleEdit: an argument the op has no use for is refused, never silently dropped" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `append --count 0` used to be forced to 1.
+    try testing.expectError(error.ArgNotApplicable, simpleEdit(io, gpa, tmp.dir, .{ .op = .append, .file = "a.txt", .replace = "x", .count = 0 }));
+    try testing.expectError(error.ArgNotApplicable, simpleEdit(io, gpa, tmp.dir, .{ .op = .append, .file = "a.txt", .find = "x" }));
+    // `replace --until X` used to be ignored.
+    try testing.expectError(error.ArgNotApplicable, simpleEdit(io, gpa, tmp.dir, .{ .op = .replace, .file = "a.txt", .find = "x", .until = "y" }));
+}
+
+test "globFiles: with a non-arena allocator, only the returned paths are left allocated" {
+    const gpa = testing.allocator; // leak-checking: any pattern/segment/unmatched-path leak fails the test
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/a.zig", .data = "1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/b.txt", .data = "1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "1" });
+    const files = try globFiles(io, gpa, tmp.dir, "**/*.zig", &.{});
+    defer {
+        for (files) |f| gpa.free(f);
+        gpa.free(files);
+    }
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqualStrings("d/a.zig", files[0]);
 }
