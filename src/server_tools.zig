@@ -71,7 +71,8 @@ pub const binary_name = "workbench" ++ (if (builtin.os.tag == .windows) ".exe" e
 pub const no_install_prefix_detail = "the install prefix ~/.local/share/workbench cannot be located: " ++ platform.no_home_detail;
 
 /// The install build, run in the source checkout; `install` appends the stage prefix.
-pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=safe", "--prefix" };
+pub const build_program = "zig";
+pub const build_args = [_][]const u8{ "build", "-Doptimize=safe", "--prefix" };
 
 fn installTarget(ctx: Ctx) ?install.Target {
     return .{ .prefix = ctx.install_prefix orelse return null, .binary_name = binary_name };
@@ -99,7 +100,7 @@ pub fn installFromSource(arena: Allocator, io: Io, ctx: Ctx, source: []const u8)
     const request: install.Request = if (std.mem.eql(u8, source, "prev"))
         .prev
     else if (Io.Dir.path.isAbsolute(source))
-        .{ .build = .{ .argv = &build_argv, .cwd = source } }
+        .{ .build = .{ .program = build_program, .args = &build_args, .cwd = source } }
     else
         return .bad_source;
     const target = installTarget(ctx) orelse return .no_install_prefix;

@@ -172,17 +172,9 @@ const Validated = struct {
 
 const ValidateOutcome = union(enum) { ok: Validated, refused: []const u8 };
 
-/// True if `key` is safe to cross into the Windows environment -- the SAME shape
-/// `proc.runWindowsExe` itself enforces (review finding 9); checked again here, as an
-/// argument-shape refusal, so the message can name the field directly.
-fn validEnvKey(key: []const u8) bool {
-    if (key.len == 0) return false;
-    for (key) |c| switch (c) {
-        '=', ':', '/', 0 => return false,
-        else => {},
-    };
-    return true;
-}
+/// What this host calls a native absolute path: refusals name it so a Windows host is not told to
+/// supply a Linux path.
+const abs_path_noun = if (builtin.os.tag == .windows) "an absolute Windows path" else "an absolute Linux path";
 
 fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
     return .{ .refused = try arena.print(fmt, args) };
@@ -192,27 +184,27 @@ fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.E
 /// strict parser's own `<path>: <message>` form: an absolute `exe`, `cwd` and `path` value; an env
 /// key that is valid and not `WSLENV`; `timeout_s` within 0..900; a positive `stdout_max_bytes`.
 fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
-    if (!Io.Dir.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be an absolute Linux path", .{});
+    if (!Io.Dir.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be {s}", .{abs_path_noun});
 
     const args = try arena.alloc(proc.PathArg, a.args.len);
     for (a.args, args, 0..) |in, *out, i| switch (in) {
         .text => |t| out.* = .{ .text = t },
         .path => |p| {
-            if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "args[{d}].path: must be an absolute Linux path", .{i});
+            if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "args[{d}].path: must be {s}", .{ i, abs_path_noun });
             out.* = .{ .path = p };
         },
     };
 
-    if (a.cwd) |c| if (!Io.Dir.path.isAbsolute(c)) return refuse(arena, "cwd: must be an absolute Linux path", .{});
+    if (a.cwd) |c| if (!Io.Dir.path.isAbsolute(c)) return refuse(arena, "cwd: must be {s}", .{abs_path_noun});
 
     const env = try arena.alloc(proc.EnvEntry, a.env.len);
     for (a.env, env, 0..) |in, *out, i| {
         if (std.ascii.eqlIgnoreCase(in.key, "WSLENV")) return refuse(arena, "env[{d}].key: WSLENV is reserved; the server composes it itself from every env key", .{i});
-        if (!validEnvKey(in.key)) return refuse(arena, "env[{d}].key: must be non-empty and free of '=', ':', '/', and NUL", .{i});
+        if (!proc.validEnvKey(in.key)) return refuse(arena, "env[{d}].key: must be non-empty and free of '=', ':', '/', and NUL", .{i});
         switch (in.value) {
             .text => |t| out.* = .{ .key = in.key, .value = t, .is_path = false },
             .path => |p| {
-                if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "env[{d}].value.path: must be an absolute Linux path", .{i});
+                if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "env[{d}].value.path: must be {s}", .{ i, abs_path_noun });
                 out.* = .{ .key = in.key, .value = p, .is_path = true };
             },
         }
@@ -372,12 +364,13 @@ fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRu
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     defer gpa.free(result.env_passed);
+    defer gpa.free(result.image_name);
 
     var still_running: []i64 = &.{};
     defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
         var group: GroupQuery = .{ .leader = result.group_leader };
-        still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), groupOrImageQuery, &group, settle_budget_ms);
+        still_running = stillRunningWindowsPidsSettled(gpa, io, result.image_name, groupOrImageQuery, &group, settle_budget_ms);
     }
 
     const text = resultText(arena, result, pa.stdout_max_bytes, elapsedMs(start, io), still_running) catch return mcp.Outcome.err("oom");
@@ -465,8 +458,8 @@ test "exe_run args: exe and timeout_s are required" {
 }
 
 test "exe_run args: exe and cwd must be absolute" {
-    try expectRefused("{\"exe\": \"x.exe\", \"timeout_s\": 5}", "exe: must be an absolute Linux path");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"cwd\": \"rel\", \"timeout_s\": 5}", "cwd: must be an absolute Linux path");
+    try expectRefused("{\"exe\": \"x.exe\", \"timeout_s\": 5}", "exe: must be " ++ abs_path_noun);
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"cwd\": \"rel\", \"timeout_s\": 5}", "cwd: must be " ++ abs_path_noun);
 }
 
 test "exe_run args: an args entry is a string or {path: ...} only -- never a bare-looking-like-a-path string inferred" {
@@ -487,7 +480,7 @@ test "exe_run args: an args entry is a string or {path: ...} only -- never a bar
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [42], \"timeout_s\": 5}", "args[0]: expected a string, or an object with exactly one key, one of \"path\", got 42");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"file\": \"/tmp\"}], \"timeout_s\": 5}", "args[0].file: unknown variant tag; expected one of \"path\"");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"a\", {\"path\": \"/tmp\", \"x\": 1}], \"timeout_s\": 5}", "args[1]: expected exactly one variant key, one of \"path\", got 2 keys");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"path\": \"relative\"}], \"timeout_s\": 5}", "args[0].path: must be an absolute Linux path");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"path\": \"relative\"}], \"timeout_s\": 5}", "args[0].path: must be " ++ abs_path_noun);
 }
 
 test "exe_run args: a caller WSLENV key is refused, in any case" {
@@ -498,7 +491,7 @@ test "exe_run args: a caller WSLENV key is refused, in any case" {
 test "exe_run args: an env entry's value is a string or {path: ...}, required, and an invalid key is refused" {
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"FOO\"}], \"timeout_s\": 5}", "env[0].value: missing required field");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"A=B\", \"value\": \"v\"}], \"timeout_s\": 5}", "env[0].key: must be non-empty and free of '=', ':', '/', and NUL");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"P\", \"value\": {\"path\": \"rel\"}}], \"timeout_s\": 5}", "env[0].value.path: must be an absolute Linux path");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"P\", \"value\": {\"path\": \"rel\"}}], \"timeout_s\": 5}", "env[0].value.path: must be " ++ abs_path_noun);
     // The pre-union shape, {key, path}, is refused by name rather than read as a missing value.
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"BAZ\", \"path\": \"/tmp\"}], \"timeout_s\": 5}", "env[0].path: unknown field");
 
@@ -596,7 +589,7 @@ test "01M2JST7B: exe_run's code-page stdout is a lossy JSON string; UTF-8 output
     var env_names = [_][]const u8{"FOO"};
     const Run = struct {
         fn make(stdout: []const u8, stderr: []const u8, truncated: bool, env: [][]const u8) proc.WindowsRunResult {
-            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env, .group_leader = platform.GroupLeader.fromPid(1234).? };
+            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env, .image_name = @constCast("x.exe"), .group_leader = platform.GroupLeader.fromPid(1234).? };
         }
     };
 

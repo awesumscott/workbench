@@ -171,14 +171,31 @@ fn processListHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: Pr
 
 // ---- process_kill ----------------------------------------------------------------------------
 
-pub const ProcessKillArgs = struct {
-    pid: ?i32 = null,
-    /// Checked against the pid's live `/proc/<pid>/stat` start_time when given -- a mismatch is a
-    /// refusal ("the pid was reused"), never a silent kill of the wrong process.
+/// One process, by pid. `start_time` is checked against the pid's live `/proc/<pid>/stat`
+/// start_time when given -- a mismatch is a refusal ("the pid was reused"), never a silent kill of the
+/// wrong process.
+pub const KillPid = struct {
+    pid: i32,
     start_time: ?u64 = null,
-    name: ?[]const u8 = null,
-    /// Required with `name`: an assertion, not a filter (docs/server.md Invariants).
-    count: ?u32 = null,
+};
+
+/// Every process with this exact executable name. `count` is required: an assertion, not a filter
+/// (docs/server.md Invariants).
+pub const KillName = struct {
+    name: []const u8,
+    count: u32,
+};
+
+/// The target is a tagged union, as `bin_inspect`'s `tool` is, so a field that applies to only one
+/// form (`start_time` to a pid, `count` to a name) cannot be given with the other and silently
+/// ignored.
+pub const KillTarget = union(enum) {
+    pid: KillPid,
+    name: KillName,
+};
+
+pub const ProcessKillArgs = struct {
+    target: KillTarget,
     signal: proc.Signal = .term,
     /// How long to wait, after signalling, before reporting who exited vs. who is still running.
     /// 0 (default) reports immediately with no wait. At most `max_grace_s`; a cancellation ends
@@ -232,15 +249,11 @@ fn killRefusalText(e: proc.KillRefusal) []const u8 {
 
 /// `cancel` (null outside the server) ends the grace wait early; the signal itself is never undone.
 pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs, cancel: ?*const mcp.Cancel) !Outcome(ProcessKillResult) {
-    const has_pid = args.pid != null;
-    const has_name = args.name != null;
-    if (has_pid == has_name) return .{ .refused = refused("process_kill requires exactly one of `pid` or `name`") };
-
     const deadline = graceDeadline(io, args.grace_s) orelse return .{ .refused = refused("refused: grace_s must be between 0 and 900") };
     const cancel_check = proc.CancelCheck.ofOptional(cancel);
 
-    if (has_pid) {
-        const pid = args.pid.?;
+    if (args.target == .pid) {
+        const pid = args.target.pid.pid;
 
         // Only for the report's `name` field -- the actual kill-eligibility check and signal are
         // proc.killPidChecked's job now, not duplicated here.
@@ -251,7 +264,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
         };
         proc.freeProcesses(gpa, procs);
 
-        const result = proc.killPidChecked(gpa, io, pid, args.signal, args.start_time, deadline, cancel_check) catch |e| switch (e) {
+        const result = proc.killPidChecked(gpa, io, pid, args.signal, args.target.pid.start_time, deadline, cancel_check) catch |e| switch (e) {
             error.RefusedPidRange, error.RefusedSelfOrAncestor, error.RefusedOtherUid, error.RefusedStartTimeMismatch, error.RefusedNoSuchProcess => |ke| return .{ .refused = refused(killRefusalText(ke)) },
             else => return e,
         };
@@ -268,8 +281,8 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
         } };
     }
 
-    const name = args.name.?;
-    const count = args.count orelse return .{ .refused = refused("process_kill with `name` requires `count`") };
+    const name = args.target.name.name;
+    const count = args.target.name.count;
 
     const res = proc.killByName(gpa, io, name, count, args.signal, deadline, cancel_check) catch |e| switch (e) {
         error.PatternShapedName => return .{ .refused = refused("refused: `name` must be a plain exact basename, never a pattern") },
@@ -375,9 +388,10 @@ fn systemStatusHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: S
 
 // ---- disk_usage ------------------------------------------------------------------------------
 
-/// docs/server.md says `depth` is "capped" without naming the number -- this module's own choice,
-/// noted as an assumption in this task's report rather than resolved silently.
-pub const max_disk_usage_depth: u32 = 32;
+/// The cap on `depth`, how many levels below `path` get a listed entry (docs/server.md says "capped"
+/// without naming the number -- this module's own choice). Distinct from `max_disk_usage_walk_depth`,
+/// which bounds how deep the walk SUMS.
+pub const max_disk_usage_list_depth: u32 = 32;
 
 pub const DiskUsageArgs = struct {
     path: []const u8,
@@ -406,6 +420,14 @@ const WalkFrame = struct {
 };
 
 const WalkStop = enum { cancelled, too_deep, timed_out };
+
+/// An entry's kind, asking the file itself (never following a symlink) when the iterator could not say.
+/// Null when the entry vanished or cannot be statted.
+fn entryKind(io: Io, dir: Io.Dir, entry: Io.Dir.Entry) ?Io.File.Kind {
+    if (entry.kind != .unknown) return entry.kind;
+    const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch return null;
+    return st.kind;
+}
 
 /// Sums every regular file under `root` (symlinks never followed), appending an entry for each
 /// directory within `list_depth` levels -- the shape `du -d N` reports. Iterative, with an explicit
@@ -438,7 +460,10 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
             if (done.path) |p| try out.append(arena, .{ .path = p, .bytes = done.total });
             continue;
         };
-        switch (entry.kind) {
+        // std yields `.unknown` when the filesystem does not fill in `d_type`; skipping those dropped
+        // whole subtrees from a total reported as complete, so ask the file itself.
+        const kind = entryKind(io, top.dir, entry) orelse continue;
+        switch (kind) {
             .directory => {
                 // Stack depth counts `root` as level 0, so a new frame is at level `stack.len`.
                 if (stack.items.len > max_disk_usage_walk_depth) return .{ .stopped = .too_deep };
@@ -477,11 +502,16 @@ pub fn diskUsage(gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, 
     if (!Io.Dir.path.isAbsolute(args.path)) return .{ .refused = .{
         .detail = try arena.print("refused: path '{s}' is not an absolute path", .{args.path}),
     } };
-    const depth = @min(args.depth, max_disk_usage_depth);
+    const depth = @min(args.depth, max_disk_usage_list_depth);
 
     const root_path = try arena.dupe(u8, args.path);
     const st = Io.Dir.cwd().statFile(io, root_path, .{ .follow_symlinks = false }) catch |e| return .{ .refused = .{
         .detail = try arena.print("refused: could not stat '{s}': {t}", .{ root_path, e }),
+    } };
+    // The walk never follows a symlink below `path`, so a symlink AT `path` is refused rather than
+    // reported as the link's own few bytes (the target's size is what a caller asks about).
+    if (st.kind == .sym_link) return .{ .refused = .{
+        .detail = try arena.print("refused: '{s}' is a symlink; pass the path it points to", .{root_path}),
     } };
 
     var out: std.ArrayList(DiskUsageEntry) = .empty;
@@ -495,8 +525,8 @@ pub fn diskUsage(gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, 
                 .total => |t| t,
                 .stopped => |why| return .{ .refused = refused(switch (why) {
                     .cancelled => "refused: disk_usage was cancelled before the walk finished",
-                    .too_deep => "refused: the tree is deeper than 256 directory levels below `path`",
-                    .timed_out => "refused: disk_usage exceeded its 900 s bound before the walk finished",
+                    .too_deep => try arena.print("refused: the tree is deeper than {d} directory levels below `path`", .{max_disk_usage_walk_depth}),
+                    .timed_out => try arena.print("refused: disk_usage exceeded its {d} s bound before the walk finished", .{max_disk_usage_s}),
                 }) },
             };
         },
@@ -708,7 +738,7 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
     defer _ = plain.kill(io);
     const Kill = struct {
         fn signalled(a: Allocator, g: Allocator, i: Io, c: *mcp.Cancel, pid: i32) !std.json.Value {
-            const out = processKillHandler(.{}, g, i, a, .{ .pid = pid, .signal = .kill }, c);
+            const out = processKillHandler(.{}, g, i, a, .{ .target = .{ .pid = .{ .pid = pid } }, .signal = .kill }, c);
             try testing.expect(!out.is_error);
             const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.text, .{});
             return v.object.get("signalled").?.array.items[0];
@@ -722,29 +752,33 @@ test "01M2JST7B: process_list and disk_usage carry a non-UTF-8 argv element or d
     try testing.expect(!plain_kill.object.get("lossy").?.bool);
 }
 
-test "processKill: refuses when neither or both of pid/name are given" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+test "process_kill args: exactly one target variant; a count with a pid, a start_time with a name, or neither are refused by the schema" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    const neither = try processKill(gpa, io, arena, .{}, null);
-    try testing.expect(neither == .refused);
-
-    const both = try processKill(gpa, io, arena, .{ .pid = 123, .name = "sleep" }, null);
-    try testing.expect(both == .refused);
-}
-
-test "processKill: name without count is refused; a correct count signals and reports exited" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const no_count = try processKill(gpa, io, arena, .{ .name = "sleep" }, null);
-    try testing.expect(no_count == .refused);
+    const bad = [_][]const u8{
+        "{\"target\":{\"pid\":{\"pid\":123,\"count\":1}}}",
+        "{\"target\":{\"name\":{\"name\":\"sleep\",\"count\":1,\"start_time\":5}}}",
+        "{\"target\":{\"name\":{\"name\":\"sleep\"}}}",
+        "{\"target\":{\"pid\":{\"pid\":123},\"name\":{\"name\":\"sleep\",\"count\":1}}}",
+        "{}",
+    };
+    for (bad) |text| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+        switch (try mcp.parseArgsStrict(ProcessKillArgs, arena, v)) {
+            .ok => {
+                std.debug.print("accepted: {s}\n", .{text});
+                return error.TestUnexpectedResult;
+            },
+            .err => {},
+        }
+    }
+    const good = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"target\":{\"pid\":{\"pid\":123,\"start_time\":7}}}", .{});
+    const parsed = switch (try mcp.parseArgsStrict(ProcessKillArgs, arena, good)) {
+        .ok => |a| a,
+        .err => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u64, 7), parsed.target.pid.start_time.?);
 }
 
 test "processKill: pid form refuses pid 1, self, and an ancestor" {
@@ -754,17 +788,17 @@ test "processKill: pid form refuses pid 1, self, and an ancestor" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const r1 = try processKill(gpa, io, arena, .{ .pid = 1 }, null);
+    const r1 = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = 1 } } }, null);
     try testing.expect(r1 == .refused);
 
     const self_pid = proc.selfPid();
-    const r2 = try processKill(gpa, io, arena, .{ .pid = self_pid }, null);
+    const r2 = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = self_pid } } }, null);
     try testing.expect(r2 == .refused);
 
     const ancestors = try proc.selfAndAncestors(gpa, io);
     defer gpa.free(ancestors);
     if (ancestors.len > 1) {
-        const r3 = try processKill(gpa, io, arena, .{ .pid = ancestors[1] }, null);
+        const r3 = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = ancestors[1] } } }, null);
         try testing.expect(r3 == .refused);
     }
 }
@@ -780,7 +814,7 @@ test "processKill: pid form refuses a start_time mismatch, and succeeds with the
     const pid = platform.childPid(child.id.?);
     const real_start = (try proc.startTime(gpa, io, pid)).?;
 
-    const mismatched = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start + 999999 }, null);
+    const mismatched = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = pid, .start_time = real_start + 999999 } } }, null);
     try testing.expect(mismatched == .refused);
     // Still alive: the mismatched call must not have signalled it.
     try testing.expect((try proc.startTime(gpa, io, pid)) != null);
@@ -788,7 +822,7 @@ test "processKill: pid form refuses a start_time mismatch, and succeeds with the
     // The grace is a ceiling, not a delay: the wait returns the moment the pidfd turns readable. It is
     // sized for a host at load average 30+ (a SIGKILLed child can wait seconds for a CPU slice to die
     // on; a 1 s grace failed here at that load, trk 01M8X3J6T), not for the property under test.
-    const ok = try processKill(gpa, io, arena, .{ .pid = pid, .start_time = real_start, .signal = .kill, .grace_s = 60 }, null);
+    const ok = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = pid, .start_time = real_start } }, .signal = .kill, .grace_s = 60 }, null);
     try testing.expect(ok == .ok);
     try testing.expectEqual(@as(usize, 1), ok.ok.signalled.len);
     try testing.expectEqual(@as(usize, 1), ok.ok.exited.len);
@@ -807,7 +841,7 @@ test "processKill: name form refuses on a count mismatch, signalling nothing, an
     defer _ = child.kill(io);
     const pid = platform.childPid(child.id.?);
 
-    const wrong = try processKill(gpa, io, arena, .{ .name = ts.sleep_name, .count = 0 }, null);
+    const wrong = try processKill(gpa, io, arena, .{ .target = .{ .name = .{ .name = ts.sleep_name, .count = 0 } } }, null);
     try testing.expect(wrong == .refused);
     try testing.expect(wrong.refused.matched.len >= 1);
     var found = false;
@@ -826,7 +860,7 @@ test "processKill: name form with a pattern-shaped name is refused before touchi
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const r = try processKill(gpa, io, arena, .{ .name = "sleep*", .count = 1 }, null);
+    const r = try processKill(gpa, io, arena, .{ .target = .{ .name = .{ .name = "sleep*", .count = 1 } } }, null);
     try testing.expect(r == .refused);
 }
 
@@ -853,7 +887,7 @@ test "processKill: name form with an exact count kills and reports still_running
     // The grace is a ceiling, not a delay: the wait returns the moment the pidfd turns readable. It is
     // sized for a host at load average 30+ (a SIGKILLed child can wait seconds for a CPU slice to die
     // on; a 1 s grace failed here at that load, trk 01M8X3J6T), not for the property under test.
-    const result = try processKill(gpa, io, arena, .{ .name = unique_name, .count = 1, .signal = .kill, .grace_s = 60 }, null);
+    const result = try processKill(gpa, io, arena, .{ .target = .{ .name = .{ .name = unique_name, .count = 1 } }, .signal = .kill, .grace_s = 60 }, null);
     try testing.expect(result == .ok);
     var found_exited = false;
     for (result.ok.exited) |p| if (p == pid) {
@@ -1033,6 +1067,78 @@ test "diskUsage: a tree deeper than max_disk_usage_walk_depth is refused; one ex
     try testing.expect(deep == .refused);
 }
 
+test "diskUsage: a symlink path is refused, a plain file path reports its size, a directory path walks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlink creation needs privilege
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/f", .data = "12345" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain", .data = "123" });
+    try tmp.dir.symLink(io, "d", "link", .{ .is_directory = true });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const link = try Io.Dir.path.join(arena, &.{ root, "link" });
+    const via_link = try diskUsage(gpa, io, arena, .{ .path = link }, null);
+    try testing.expect(via_link == .refused);
+    try testing.expect(std.mem.find(u8, via_link.refused.detail, "symlink") != null);
+
+    const plain = try Io.Dir.path.join(arena, &.{ root, "plain" });
+    const file = try diskUsage(gpa, io, arena, .{ .path = plain }, null);
+    try testing.expect(file == .ok);
+    try testing.expectEqual(@as(u64, 3), file.ok[0].bytes);
+
+    const dir = try Io.Dir.path.join(arena, &.{ root, "d" });
+    const walked = try diskUsage(gpa, io, arena, .{ .path = dir }, null);
+    try testing.expect(walked == .ok);
+    try testing.expectEqual(@as(u64, 5), walked.ok[0].bytes);
+}
+
+test "walkTotals: a zero time bound stops with timed_out, never a total" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try ts.skipIfUnc(io, tmp.dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "abc" });
+    var out: std.ArrayList(DiskUsageEntry) = .empty;
+    const stopped = try walkTotals(arena, io, tmp.dir, ".", 0, 0, null, &out);
+    try testing.expect(stopped == .stopped);
+    try testing.expectEqual(WalkStop.timed_out, stopped.stopped);
+    // Paired positive: a real bound completes the same tree.
+    const done = try walkTotals(arena, io, tmp.dir, ".", 0, 60_000, null, &out);
+    try testing.expectEqual(@as(u64, 3), done.total);
+}
+
+test "entryKind: an entry whose d_type is unknown is resolved by statting it, a symlink staying a symlink" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlink creation needs privilege
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "x" });
+    try tmp.dir.symLink(io, "sub", "link", .{ .is_directory = true });
+    const unknown = struct {
+        fn of(name: []const u8) Io.Dir.Entry {
+            return .{ .name = name, .kind = .unknown, .inode = 0 };
+        }
+    }.of;
+    try testing.expectEqual(Io.File.Kind.directory, entryKind(io, tmp.dir, unknown("sub")).?);
+    try testing.expectEqual(Io.File.Kind.file, entryKind(io, tmp.dir, unknown("file")).?);
+    try testing.expectEqual(Io.File.Kind.sym_link, entryKind(io, tmp.dir, unknown("link")).?);
+    try testing.expect(entryKind(io, tmp.dir, unknown("gone")) == null);
+    // A known kind is taken as given, no stat.
+    try testing.expectEqual(Io.File.Kind.file, entryKind(io, tmp.dir, .{ .name = "gone", .kind = .file, .inode = 0 }).?);
+}
+
 test "processKill: grace_s beyond 900, negative, or infinite is refused before any conversion; 900 itself is accepted (A10)" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1045,12 +1151,12 @@ test "processKill: grace_s beyond 900, negative, or infinite is refused before a
     const pid = platform.childPid(child.id.?);
 
     for ([_]f64{ 1e300, std.math.inf(f64), 900.001, -1 }) |g| {
-        const r = try processKill(gpa, io, arena, .{ .pid = pid, .signal = .kill, .grace_s = g }, null);
+        const r = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = pid } }, .signal = .kill, .grace_s = g }, null);
         try testing.expect(r == .refused);
     }
     try testing.expect((try proc.startTime(gpa, io, pid)) != null); // nothing was signalled
 
-    const ok = try processKill(gpa, io, arena, .{ .pid = pid, .signal = .kill, .grace_s = 900 }, null);
+    const ok = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = pid } }, .signal = .kill, .grace_s = 900 }, null);
     try testing.expect(ok == .ok);
     try testing.expectEqual(@as(usize, 1), ok.ok.exited.len);
 }

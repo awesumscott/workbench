@@ -215,7 +215,8 @@ pub const WaitResult = struct {
     /// How the satisfying condition was actually observed: `"immediate"` (already true before the
     /// first check -- never touched a wait mechanism at all), `"pidfd"` / `"inotify"` (this
     /// condition's own fd woke the shared `poll(2)` call), or `"poll"` (found on a fixed-interval
-    /// fallback tick -- inotify could not be established, or the deadline forced one final check).
+    /// fallback tick -- inotify could not be established). Null when nothing was satisfied (a timeout
+    /// or a cancel).
     /// Proves docs/server.md's inotify path was actually taken rather than silently always falling
     /// back to the fixed interval.
     mode: ?[]const u8 = null,
@@ -539,7 +540,7 @@ fn elapsedSecs(from: Io.Timestamp, io: Io) f64 {
 /// `cancel_check_ms`, so a cancellation is observed within that bound.
 pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*const mcp.Cancel) !Outcome(WaitResult) {
     if (args.timeout_s < 0) return .{ .refused = refused("timeout_s must not be negative") };
-    if (args.timeout_s > max_timeout_s) return .{ .refused = refused("timeout_s exceeds the 900s cap") };
+    if (args.timeout_s > max_timeout_s) return .{ .refused = refused(try arena.print("timeout_s exceeds the {d}s cap", .{@as(u32, @intFromFloat(max_timeout_s))})) };
 
     var watcher: Watcher = .{};
     defer watcher.deinit();
@@ -555,7 +556,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     const members: []const AnyOfMember = switch (args.condition) {
         .any_of => |list| blk: {
             if (list.len == 0) return .{ .refused = refused("any_of requires at least one member") };
-            if (list.len > max_any_of_members) return .{ .refused = refused("any_of accepts at most 16 members") };
+            if (list.len > max_any_of_members) return .{ .refused = refused(try arena.print("any_of accepts at most {d} members", .{max_any_of_members})) };
             break :blk list;
         },
         .process_exits => |pe| blk: {
@@ -669,7 +670,9 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         var woke_by_own_fd: [max_any_of_members + 1]bool = @splat(false);
         fired_wds.clearRetainingCapacity();
         if (poll_len > 0) {
-            const ready = platform.waitHandles(io, wait_handles[0..poll_len], wait_ready[0..poll_len], bound) catch 0;
+            // A failing wait propagates: swallowing it turned a persistent failure into a busy loop
+            // that re-evaluated every condition at full speed until the deadline.
+            const ready = try pollHandles(io, wait_handles[0..poll_len], wait_ready[0..poll_len], bound);
             if (ready > 0) {
                 for (wait_ready[0..poll_len], 0..) |is_ready, slot| {
                     if (is_ready) woke_by_own_fd[slot] = true;
@@ -683,7 +686,10 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         }
 
         for (owned, 0..) |*e, i| {
-            if (evalOnce(gpa, io, &e.cond, remaining_ms) catch |err| switch (err) {
+            // The budget is whatever is left NOW, after the wait above and any earlier member's
+            // attempt: an `http_ok` attempt is clamped to it so it cannot run past the deadline.
+            const budget_ms = Io.Timestamp.now(io, .awake).durationTo(deadline_ts).toMilliseconds();
+            if (evalOnce(gpa, io, &e.cond, budget_ms) catch |err| switch (err) {
                 error.TooComplex => return .{ .refused = refused(too_complex_refusal) },
                 else => |other| return other,
             }) |hit| {
@@ -709,14 +715,25 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         }
     }
 
-    return .{ .ok = .{
-        .satisfied = false,
-        .which = null,
-        .mode = "poll",
-        .timed_out = true,
-        .elapsed_s = elapsedSecs(start_ts, io),
-        .observed = .{},
-    } };
+    return .{
+        .ok = .{
+            .satisfied = false,
+            .which = null,
+            // `mode` names the observation that satisfied the call; a timeout satisfied nothing.
+            .mode = null,
+            .timed_out = true,
+            .elapsed_s = elapsedSecs(start_ts, io),
+            .observed = .{},
+        },
+    };
+}
+
+/// Test-only: makes `pollHandles` fail, to prove the wait propagates a failing poll instead of spinning.
+var test_fail_poll: bool = false;
+
+fn pollHandles(io: Io, handles: []const platform.Handle, ready: []bool, timeout: Io.Timeout) !usize {
+    if (builtin.is_test and test_fail_poll) return error.SystemResources;
+    return platform.waitHandles(io, handles, ready, timeout);
 }
 
 /// Copies whatever heap-owned bytes an `Observed` carries (`file_line.line`, `gpa`-owned from
@@ -731,7 +748,7 @@ fn observedHitCopy(gpa: Allocator, arena: Allocator, obs: Observed) !Observed {
 }
 
 fn waitHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: *const mcp.Cancel) mcp.Outcome {
-    const result = wait(gpa, io, arena, args, cancel) catch return mcp.Outcome.err("wait failed");
+    const result = wait(gpa, io, arena, args, cancel) catch |e| return mcp.Outcome.err(arena.print("wait failed: {t}", .{e}) catch "wait failed");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
         .refused => |r| jsonErr(arena, r),
@@ -739,7 +756,7 @@ fn waitHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs,
 }
 
 pub const tool_table = [_]mcp.Tool(Ctx){
-    mcp.def(Ctx, WaitArgs, "wait", "Blocks until a typed condition (process_exits, file_exists, file_line, or any_of them) holds or timeout_s passes. A timeout is a result (timed_out: true), never an error.", .{ .read_only = true }, waitHandler),
+    mcp.def(Ctx, WaitArgs, "wait", std.fmt.comptimePrint("Blocks until a typed condition (process_exits, file_exists, file_line, http_ok, or any_of them, at most {d} members) holds or timeout_s (at most {d} s) passes. A timeout is a result (timed_out: true), never an error.", .{ max_any_of_members, @as(u32, @intFromFloat(max_timeout_s)) }), .{ .read_only = true }, waitHandler),
 };
 
 // ---- tests -------------------------------------------------------------------------------------
@@ -750,6 +767,38 @@ const ts = @import("test_support");
 test "tool_table: one entry, matching docs/server.md's wait row" {
     try testing.expectEqual(@as(usize, 1), tool_table.len);
     try testing.expectEqualStrings("wait", tool_table[0].name);
+}
+
+test "wait: a failing poll propagates its error instead of spinning to the deadline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
+    defer _ = child.kill(io);
+    const pid = platform.childPid(child.id.?);
+
+    test_fail_poll = true;
+    defer test_fail_poll = false;
+    const start = Io.Timestamp.now(io, .awake);
+    const r = wait(gpa, io, arena, .{ .condition = .{ .process_exits = .{ .pid = pid } }, .timeout_s = 20 }, null);
+    try testing.expectError(error.SystemResources, r);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+}
+
+test "wait: a timed-out result reports no mode" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var child = try proc.spawn(io, gpa, .{ .argv = ts.sleepArgv(30) });
+    defer _ = child.kill(io);
+    const pid = platform.childPid(child.id.?);
+    const r = try wait(gpa, io, arena, .{ .condition = .{ .process_exits = .{ .pid = pid } }, .timeout_s = 0.2 }, null);
+    try testing.expect(r.ok.timed_out);
+    try testing.expect(r.ok.mode == null);
 }
 
 test "wait: process_exits on a pid that never existed is a REFUSAL, not an instant success" {
@@ -1666,6 +1715,28 @@ test "wait: http_ok times out against a port nothing listens on, never blocking 
     try testing.expect(!r.ok.satisfied);
     try testing.expect(r.ok.timed_out);
     try testing.expect(elapsed_ms < 3000); // generous bound; must not run anywhere near http_attempt_timeout_ms stacked per tick
+}
+
+test "wait: an http_ok attempt started after a loop wait is clamped to what is left of the deadline, never overrunning it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Listening but never accepting: each connect succeeds from the backlog and the read hangs, so
+    // an attempt lasts exactly its budget. The first (pre-loop) attempt eats the 2 s attempt bound,
+    // leaving ~300 ms; the loop then waits up to 250 ms before the next attempt, whose budget must be
+    // recomputed after that wait (~50 ms), not the stale 300 ms (which ended the call ~250 ms late).
+    var srv = try TestHttpServer.start(io);
+    defer srv.server.deinit(io);
+    const url = try arena.print("http://127.0.0.1:{d}/", .{srv.port});
+    const timeout_s: f64 = 2.3;
+    const start = Io.Timestamp.now(io, .awake);
+    const r = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = url } }, .timeout_s = timeout_s }, null);
+    const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(r.ok.timed_out);
+    try testing.expect(elapsed_ms < 2300 + 150);
 }
 
 /// A minimal, single-shot HTTP responder on `127.0.0.1`, ephemeral port: accepts ONE connection,

@@ -366,7 +366,7 @@ pub const GitRunResult = struct {
 
 /// The per-attempt timeout for one `git` invocation (every read, and each `git_push` attempt), as
 /// `docs/server.md`'s git section states. An implementation choice, not a measured bound, like
-/// `host_tools.zig`'s `max_disk_usage_depth`.
+/// `host_tools.zig`'s `max_disk_usage_list_depth`.
 pub const default_timeout_s: f64 = 60;
 
 /// `git commit`'s own bound: it runs the project's hooks, which may legitimately take minutes (a

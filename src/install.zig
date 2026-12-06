@@ -109,9 +109,11 @@ pub const Selftest = struct {
 };
 
 pub const Build = struct {
-    /// The build command. The stage prefix is appended as its last argument, so it ends with
-    /// `--prefix` (e.g. `zig build -Doptimize=safe --prefix`).
-    argv: []const []const u8,
+    /// The build program, e.g. `zig`.
+    program: []const u8,
+    /// Its arguments. The stage prefix is appended as the last one, so they end with `--prefix`
+    /// (e.g. `build -Doptimize=safe --prefix`).
+    args: []const []const u8,
     /// The source checkout the build runs in; its git state is the sidecar's `source`.
     cwd: []const u8,
     /// The build's environment; null inherits the calling process's.
@@ -199,6 +201,25 @@ fn sweepRetired(gpa: Allocator, io: Io, p: Paths) void {
     for (names.items) |n| dir.deleteFile(io, n) catch {};
 }
 
+/// Test-only seams (never reachable outside `builtin.is_test`): how many of the next renames
+/// `renameFile` refuses with `AccessDenied` (the Windows running-image refusal, which Linux never
+/// raises), and whether `recoverParked` reports an unrecoverable parked file.
+var test_rename_denials: u8 = 0;
+var test_recovery_fails: bool = false;
+
+fn renameFile(from: []const u8, to: []const u8) !void {
+    if (builtin.is_test and test_rename_denials > 0) {
+        test_rename_denials -= 1;
+        return error.AccessDenied;
+    }
+    return platform.rename(from, to, false);
+}
+
+fn recoverParked(gpa: Allocator, a: []const u8, b: []const u8) !void {
+    if (builtin.is_test and test_recovery_fails) return error.ExchangeNotRecovered;
+    return platform.recoverExchange(gpa, a, b);
+}
+
 /// Where `renameOverRetiring` stops for the crash-injection test: after `to` has its second name.
 const retire_fault_step: u8 = 5;
 
@@ -210,7 +231,7 @@ const retire_fault_step: u8 = 5;
 /// image the second name makes replaceable is retired. A sharing violation (`FileBusy`: an open
 /// handle, antivirus) is not retired either, and is returned as it is.
 fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []const u8, fault: Fault) !void {
-    platform.rename(from, to, false) catch |e| switch (e) {
+    renameFile(from, to) catch |e| switch (e) {
         error.AccessDenied => {
             var n: u32 = 0;
             const retired = while (true) : (n += 1) {
@@ -219,7 +240,7 @@ fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []
             };
             try platform.hardLink(to, retired);
             try fault.at(retire_fault_step);
-            platform.rename(from, to, false) catch |e2| {
+            renameFile(from, to) catch |e2| {
                 deleteIfExists(io, retired);
                 return e2;
             };
@@ -500,7 +521,7 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
     // Held under the lock, so nothing else is mid-install: an exchange a crash interrupted is finished
     // before either name is read, and retired images of exited processes go.
     for ([_][2][]const u8{ .{ p.current, p.prev }, .{ p.cur_meta, p.prev_meta } }) |pair| {
-        platform.recoverExchange(gpa, pair[0], pair[1]) catch |e| switch (e) {
+        recoverParked(gpa, pair[0], pair[1]) catch |e| switch (e) {
             error.ExchangeNotRecovered => return .{ .recovery_failed = try gpa.print("an interrupted exchange left {s}{s} and it can be neither renamed to {s} nor deleted; move or delete it by hand", .{ pair[1], platform.exchange_parked_suffix, pair[1] }) },
             else => return e,
         };
@@ -531,9 +552,9 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
     Io.Dir.cwd().deleteTree(io, p.stage_prefix) catch {};
     defer Io.Dir.cwd().deleteTree(io, p.stage_prefix) catch {};
 
-    const argv = try std.mem.concat(gpa, []const u8, &.{ build.argv, &.{p.stage_prefix} });
+    const argv = try std.mem.concat(gpa, []const u8, &.{ &.{build.program}, build.args, &.{p.stage_prefix} });
     const run = runBounded(gpa, io, argv, build.cwd, build.environ_map, .{ .duration = .{ .raw = .fromSeconds(build.timeout_s), .clock = .awake } }, build_stderr_tail_bytes) catch |e|
-        return .{ .build_failed = .{ .timed_out = false, .exit_code = null, .stderr_tail = try gpa.print("could not run the build ({s}): {t}", .{ build.argv[0], e }), .stderr_dropped = 0 } };
+        return .{ .build_failed = .{ .timed_out = false, .exit_code = null, .stderr_tail = try gpa.print("could not run the build ({s}): {t}", .{ build.program, e }), .stderr_dropped = 0 } };
     const exit_code: ?u8 = if (run.term) |t| switch (t) {
         .exited => |c| c,
         else => null,
@@ -801,6 +822,73 @@ test "promote: an uninterrupted install makes staging current and the old curren
     try expectContent(gpa, io, first.current, "NEW");
     try testing.expect(!fileExists(io, first.prev));
     try testing.expect(!fileExists(io, first.prev_meta));
+}
+
+test "renameOverRetiring: a replace refused twice removes the retired name, returns the refusal and leaves the target untouched; refused once it retires and replaces" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "retire");
+    const retired = try gpa.print("{s}{s}0", .{ p.current, retired_marker });
+
+    test_rename_denials = 2;
+    defer test_rename_denials = 0;
+    try testing.expectError(error.AccessDenied, renameOverRetiring(gpa, io, p, p.staging, p.current, .{}));
+    try testing.expect(!fileExists(io, retired));
+    try expectContent(gpa, io, p.current, "OLD");
+    try expectContent(gpa, io, p.staging, "NEW");
+
+    // Paired positive: refused once, the retire path runs and the replace lands.
+    test_rename_denials = 1;
+    try renameOverRetiring(gpa, io, p, p.staging, p.current, .{});
+    try expectContent(gpa, io, p.current, "NEW");
+    try testing.expect(fileExists(io, retired));
+}
+
+test "installOrSwap: a parked exchange file that cannot be recovered reports recovery_failed naming it, changing nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "recovery");
+    const target: Target = .{ .prefix = Io.Dir.path.dirname(p.bin_dir).?, .binary_name = fixture_binary };
+    var probe: Probe = .{ .gpa = gpa };
+
+    test_recovery_fails = true;
+    defer test_recovery_fails = false;
+    const out = try installOrSwap(gpa, io, target, .prev, probe.selftest());
+    try testing.expect(out == .recovery_failed);
+    try testing.expect(std.mem.find(u8, out.recovery_failed, p.prev) != null);
+    try testing.expect(std.mem.find(u8, out.recovery_failed, "by hand") != null);
+    try expectContent(gpa, io, p.current, "OLD");
+    try expectContent(gpa, io, p.prev, "OLDER");
+    try testing.expectEqual(@as(usize, 0), probe.seen.items.len);
+}
+
+test "promote: a current binary with no sidecar becomes prev, and a stale prev sidecar is removed rather than left describing the wrong binary" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "nometa");
+    try Io.Dir.deleteFileAbsolute(io, p.cur_meta);
+    try testing.expect(fileExists(io, p.prev_meta)); // describes the old prev ("OLDER")
+    try promote(gpa, io, p, try sidecarFor(gpa, io, p.staging, "new"), .{});
+    try expectContent(gpa, io, p.current, "NEW");
+    try expectContent(gpa, io, p.prev, "OLD");
+    try testing.expect(!fileExists(io, p.prev_meta));
+    try expectPair(gpa, io, p.current, p.cur_meta, "new");
+    try testing.expect(binaryInfo(gpa, io, p.prev, p.prev_meta).source == null);
 }
 
 test "swapPrev: a crash after either step leaves BOTH binaries exchanged, and an uninterrupted swap exchanges binaries and sidecars and inverts itself" {
@@ -1232,7 +1320,7 @@ fn fakeBuilder(gpa: Allocator, io: Io, dir: []const u8, content: []const u8, exi
         \\
     , .{ dir, exit_code, exit_code, content });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data = body });
-    return gpa.dupe([]const u8, &.{ "sh", script });
+    return gpa.dupe([]const u8, &.{script});
 }
 
 /// A stand-in self-test: passes a binary whose content starts with "GOOD", and records every path it
@@ -1273,7 +1361,7 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
     const p = try Paths.init(gpa, target);
     var probe: Probe = .{ .gpa = gpa };
 
-    const first = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "GOOD-1", 0), .cwd = src, .environ_map = &env } }, probe.selftest());
+    const first = try installOrSwap(gpa, io, target, .{ .build = .{ .program = "sh", .args = try fakeBuilder(gpa, io, home, "GOOD-1", 0), .cwd = src, .environ_map = &env } }, probe.selftest());
     try testing.expect(first == .installed);
     try testing.expect(first.succeeded());
     // The self-test ran against the staged name, before the promote.
@@ -1290,7 +1378,7 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
     try testing.expect(!fileExists(io, p.stage_prefix));
     try testing.expect(!fileExists(io, p.staging));
 
-    const second = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "GOOD-2", 0), .cwd = src, .environ_map = &env } }, probe.selftest());
+    const second = try installOrSwap(gpa, io, target, .{ .build = .{ .program = "sh", .args = try fakeBuilder(gpa, io, home, "GOOD-2", 0), .cwd = src, .environ_map = &env } }, probe.selftest());
     try testing.expect(second == .installed);
     try testing.expectEqualStrings(first.installed.build_id, second.installed.prev_build_id.?);
     try expectContent(gpa, io, p.prev, "GOOD-1");
@@ -1316,21 +1404,21 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.current, .data = "INSTALLED" });
     var probe: Probe = .{ .gpa = gpa };
 
-    const failed = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "GOOD", 3), .cwd = src } }, probe.selftest());
+    const failed = try installOrSwap(gpa, io, target, .{ .build = .{ .program = "sh", .args = try fakeBuilder(gpa, io, home, "GOOD", 3), .cwd = src } }, probe.selftest());
     try testing.expect(failed == .build_failed);
     try testing.expect(!failed.succeeded());
     try testing.expectEqual(@as(?u8, 3), failed.build_failed.exit_code);
     try testing.expect(std.mem.find(u8, failed.build_failed.stderr_tail, "fake compile failure") != null);
     try expectContent(gpa, io, p.current, "INSTALLED");
 
-    const unstartable = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = &.{"/nonexistent/zig"}, .cwd = src } }, probe.selftest());
+    const unstartable = try installOrSwap(gpa, io, target, .{ .build = .{ .program = "/nonexistent/zig", .args = &.{}, .cwd = src } }, probe.selftest());
     try testing.expect(unstartable == .build_failed);
     try testing.expect(std.mem.find(u8, unstartable.build_failed.stderr_tail, "could not run the build") != null);
 
-    const nothing = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = &.{ "sh", "-c", "exit 0", "sh" }, .cwd = src } }, probe.selftest());
+    const nothing = try installOrSwap(gpa, io, target, .{ .build = .{ .program = "sh", .args = &.{ "-c", "exit 0", "sh" }, .cwd = src } }, probe.selftest());
     try testing.expect(nothing == .stage_failed);
 
-    const refused = try installOrSwap(gpa, io, target, .{ .build = .{ .argv = try fakeBuilder(gpa, io, home, "BAD", 0), .cwd = src } }, probe.selftest());
+    const refused = try installOrSwap(gpa, io, target, .{ .build = .{ .program = "sh", .args = try fakeBuilder(gpa, io, home, "BAD", 0), .cwd = src } }, probe.selftest());
     try testing.expect(refused == .selftest_failed);
     try testing.expect(std.mem.find(u8, refused.selftest_failed, "BAD") != null);
     try expectContent(gpa, io, p.current, "INSTALLED");
@@ -1359,7 +1447,8 @@ test "installOrSwap build: a build that outlives its bound reports timed_out, le
     var probe: Probe = .{ .gpa = gpa };
 
     const timed = try installOrSwap(gpa, io, target, .{ .build = .{
-        .argv = &.{ "sh", "-c", try gpa.print("echo $$ > '{s}/leader.pid'; exec >&- 2>&-; sleep 30 & wait", .{home}), "sh" },
+        .program = "sh",
+        .args = &.{ "-c", try gpa.print("echo $$ > '{s}/leader.pid'; exec >&- 2>&-; sleep 30 & wait", .{home}), "sh" },
         .cwd = src,
         .timeout_s = 1,
     } }, probe.selftest());
