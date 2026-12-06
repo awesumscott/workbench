@@ -830,6 +830,31 @@ pub fn loadProjectConfigForRoot(io: Io, gpa: Allocator, root_real: []const u8) !
 const testing = std.testing;
 const ts = @import("test_support");
 
+test "loadProjectConfigForRoot: a project file that cannot be read is recorded as read and the load fails with the error" {
+    // Directory permissions cannot make the stat of `.workbench.json` alone fail (the `.git` lookup
+    // beside it fails first), so what is observable is the record plus the load's own error; the stat's
+    // "cannot examine counts as present" rule is `platform.fileExists`'s own test.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root reads a 000 file
+    const io = testing.io;
+    defer resetConfigFilesRecordForTest(io);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = project_config_filename, .data = "{}" });
+    try tmp.dir.setFilePermissions(io, project_config_filename, @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, project_config_filename, @fromBackingInt(@intCast(0o644)), .{}) catch {};
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    try testing.expectError(error.AccessDenied, loadProjectConfigForRoot(io, testing.allocator, root));
+    const recorded = try configFilesFor(io, arena, root);
+    try testing.expectEqual(@as(usize, 1), recorded.len);
+    try testing.expect(std.mem.endsWith(u8, recorded[0], project_config_filename));
+}
+
 test "configFilesFor: the returned list is the caller's own copy -- a later record for the same root frees the stored one without touching it (review A33)" {
     const io = testing.io;
     defer resetConfigFilesRecordForTest(io);

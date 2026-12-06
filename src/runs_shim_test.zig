@@ -668,7 +668,7 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
     try std.testing.expectEqual(runs.Kind.cancelled, (try alreadyTerminalOf(again)).kind);
 }
 
-test "announce: a shim that is never announced launches nothing and ends the run as not_announced" {
+test "announce: a shim whose stdin ends without the go-byte launches nothing and ends the run as not_announced" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try absPathOf(tmp.dir);
@@ -684,11 +684,13 @@ test "announce: a shim that is never announced launches nothing and ends the run
     const argv: []const []const u8 = if (ts.is_windows) &.{ "cmd", "/c", touch } else &.{ "sh", "-c", touch };
     try runs.record.writeRunRecord(gpa, io, dir, .{ .repo_key = "t", .argv = argv, .created_ms = 1 });
 
-    runs.shim.test_announce_timeout_ms = 150;
-    defer runs.shim.test_announce_timeout_ms = null;
+    // The shim's stdin: a file that ends at once, as a pipe does when `start` closed it without the go-byte.
+    try tmp.dir.writeFile(io, .{ .sub_path = "eof", .data = "" });
+    var eof = try tmp.dir.openFile(io, "eof", .{});
+    defer eof.close(io);
     const dir_path = try absPathOf(dir);
     defer gpa.free(dir_path);
-    try std.testing.expectError(error.NotAnnounced, runs.runMain(gpa, io, dir_path));
+    try std.testing.expectError(error.NotAnnounced, runs.shim.runMainWith(gpa, io, dir_path, eof));
     const exit_info = (try runs.record.readExitInfo(gpa, io, dir)).?;
     try std.testing.expectEqual(runs.Kind.not_announced, exit_info.kind);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "marker", .{}));
@@ -724,7 +726,7 @@ test "cancel: a cancel.json that cannot be parsed uses the default grace and say
     const root = try absPathOf(tmp.dir);
     defer gpa.free(root);
 
-    const result = try startTest(root, if (ts.is_windows) &.{ "cmd", "/c", "ping -n 3 127.0.0.1 > nul" } else &.{ "sh", "-c", "sleep 2" });
+    const result = try startTest(root, if (ts.is_windows) &.{ "cmd", "/c", "ping -n 31 127.0.0.1 > nul" } else &.{ "sh", "-c", "sleep 30" });
     defer gpa.free(result.run_id);
     defer gpa.free(result.dir);
     try waitForState(root, "t", result.run_id, .running, 5000);
@@ -735,7 +737,8 @@ test "cancel: a cancel.json that cannot be parsed uses the default grace and say
     try run_dir.writeFile(io, .{ .sub_path = "cancel.json", .data = "this is not json" });
 
     var tries: u32 = 0;
-    while (tries < 400) : (tries += 1) {
+    // The command outlives the cancel, so the shim applies the default grace (10 s) and then ends it.
+    while (tries < 600) : (tries += 1) {
         if (try runs.record.readExitInfo(gpa, io, run_dir)) |exit_info| {
             try std.testing.expectEqual(runs.Kind.cancelled, exit_info.kind);
             try std.testing.expect(exit_info.cancel_request_unreadable);

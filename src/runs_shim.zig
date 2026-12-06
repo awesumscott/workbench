@@ -48,36 +48,27 @@ const record = @import("runs_record.zig");
 /// request.
 pub const default_grace_ms: u32 = 10_000;
 
-/// How long the shim waits for `start` to announce it (`spawned.json` naming this process) before it
-/// gives up without launching the command: `start` writes it right after the spawn, a matter of
-/// milliseconds, so this bound only ever matters when `start` has failed or died.
-pub const announce_timeout_ms: u32 = 10_000;
-
-/// Test-only override of `announce_timeout_ms`; `void` outside tests, so production carries no seam.
-pub var test_announce_timeout_ms: if (builtin.is_test) ?u32 else void = if (builtin.is_test) null else {};
-
-/// Whether `spawned.json` names this very process within the bound. A file that is absent, mid-write
-/// or names another pid is "not yet".
-fn announced(allocator: Allocator, io: Io, dir: Io.Dir) bool {
-    var timeout_ms: u32 = announce_timeout_ms;
-    if (comptime builtin.is_test) {
-        if (test_announce_timeout_ms) |t| timeout_ms = t;
-    }
-    const me: i32 = @intCast(platform.selfPid());
-    const deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
-    while (true) {
-        if (record.readSpawnedShim(allocator, io, dir) catch null) |sp| {
-            if (sp.shim_pid == me) return true;
-        }
-        if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) return false;
-        Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
-    }
+/// Whether `start` has announced this shim: it reads one go-byte from `go` (the shim's stdin, a pipe
+/// `start` holds the other end of). The byte means `spawned.json` is written and the command may
+/// launch. End of input without it means `start` failed, gave up or died (the kernel closes the pipe
+/// with its holder, on both OSes), and a read that fails is no go-byte either: nothing is launched.
+/// There is no deadline and no pid comparison; the pipe's own lifetime is the bound.
+fn announced(io: Io, go: Io.File) bool {
+    var buf: [1]u8 = undefined;
+    var r = go.readerStreaming(io, &buf);
+    _ = r.interface.takeByte() catch return false;
+    return true;
 }
 
 /// Runs the shim to completion for the run recorded at `run_dir` (an absolute path). Returns once
 /// `exit.json` and the terminal event are written and the lock is released; this is the whole
 /// lifetime of the run.
 pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
+    return runMainWith(allocator, io, run_dir, Io.File.stdin());
+}
+
+/// `runMain` with the announcement pipe given (the shim's stdin in production).
+pub fn runMainWith(allocator: Allocator, io: Io, run_dir: []const u8, go: Io.File) !void {
     var dir = try Io.Dir.openDirAbsolute(io, run_dir, .{});
     defer dir.close(io);
 
@@ -100,10 +91,11 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
     var log: EventLog = .{};
     try appendEvent(allocator, io, dir, &log, .{ .kind = .started });
 
-    // The command is launched only once `start` has announced this shim. If `start` failed to (it then
-    // kills this process), nothing was ever launched for it to orphan; a shim that outlives that and
-    // never sees the announcement ends the run as `not_announced` without launching anything.
-    if (!announced(allocator, io, dir)) {
+    // The command is launched only once `start` has announced this shim (`spawned.json` is written and
+    // the go-byte sent). If `start` failed to, nothing was ever launched for it to orphan: the shim ends
+    // the run as `not_announced` the moment its stdin closes without the byte. The command itself gets
+    // no stdin from here (`.ignore` below), never this pipe.
+    if (!announced(io, go)) {
         try finish(allocator, io, dir, &log, .{ .kind = .not_announced, .finished_ms = record.nowMs(io) });
         return error.NotAnnounced;
     }
