@@ -580,12 +580,13 @@ pub fn environBlock(gpa: Allocator, io: Io) error{OutOfMemory}!?BoundedRead {
 
 // ── sockets ──────────────────────────────────────────────────────────────────────────────────────
 
-pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) P.SocketRead {
+pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) error{Canceled}!P.SocketRead {
     const handle = socket.handle;
     var pfd = [1]std.posix.pollfd{.{ .fd = handle, .events = std.posix.POLL.IN, .revents = 0 }};
     const ready = pollDeadline(io, &pfd, timeout) catch |e| return .{ .failed = e };
     if (ready == 0) return .timed_out;
     const n = std.posix.read(handle, buf) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
         error.ConnectionResetByPeer => return .closed,
         else => return .{ .failed = e },
     };

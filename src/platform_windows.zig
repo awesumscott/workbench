@@ -949,7 +949,7 @@ pub fn ownGroupIs(pgid: Pid) bool {
 /// `ws2_32` rejects (`WSAENOTSOCK`, measured). The bound is therefore the AFD poll std itself
 /// would issue, `IOCTL_AFD_POLL` with the kernel's own timeout, followed by a stream `net_read`
 /// that finds the data already there.
-pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) P.SocketRead {
+pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) error{Canceled}!P.SocketRead {
     const ms = P.timeoutMs(io, timeout.toDeadline(io));
     const event = CreateEventW(null, 0, 0, null) orelse return .{ .failed = error.SystemResources };
     defer _ = CloseHandle(event);
@@ -975,7 +975,9 @@ pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeou
     // The data is already there, so this read returns at once. (`Socket.receive` is the datagram
     // call and answers a stream socket `INVALID_PARAMETER`; `net_read` is the stream one.)
     var bufs = [1][]u8{buf};
-    const res = io.operate(.{ .net_read = .{ .socket_handle = socket.handle, .data = &bufs } }) catch |e| return .{ .failed = e };
+    const res = io.operate(.{ .net_read = .{ .socket_handle = socket.handle, .data = &bufs } }) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
+    };
     const got = res.net_read catch |e| switch (e) {
         error.ConnectionResetByPeer => return .closed,
         else => return .{ .failed = e },

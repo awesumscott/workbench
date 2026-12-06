@@ -396,7 +396,7 @@ fn parseStatusLine(buf: []const u8) ?u16 {
 /// an unparseable response -- means "not yet satisfied", the same as a `file_exists` stat failing: a
 /// connection refused while a health endpoint is still starting is the EXPECTED steady state
 /// mid-poll, never an error.
-fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
+fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) error{Canceled}!?u16 {
     const bound_ms = @min(http_attempt_timeout_ms, @max(budget_ms, 0));
     const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(bound_ms), .clock = .awake } }).toDeadline(io);
 
@@ -412,7 +412,7 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
     // below does not cover. `poll`+`read`, which DO take a real deadline, bound the phase that
     // matters for a health check anyway: a listener that accepted but never answers.
     var addr = target.addr;
-    var stream = addr.connect(io, .{ .mode = .stream }) catch return null;
+    var stream = addr.connect(io, .{ .mode = .stream }) catch |e| return if (e == error.Canceled) error.Canceled else null;
     defer stream.close(io);
 
     var wbuf: [512]u8 = undefined;
@@ -422,7 +422,7 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
 
     // No response within the attempt's bound, or nothing read: null.
     var rbuf: [http_response_buf_bytes]u8 = undefined;
-    const n = switch (platform.socketReadTimeout(io, &stream.socket, &rbuf, deadline)) {
+    const n = switch (try platform.socketReadTimeout(io, &stream.socket, &rbuf, deadline)) {
         .data => |n| n,
         // No response within the attempt's bound, a peer that hung up unanswered, or a failed read.
         .timed_out, .closed, .failed => return null,
@@ -506,7 +506,7 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
         },
         .http_ok => {
             const target = &cond.http.?;
-            const status = httpAttempt(io, target, budget_ms) orelse return null;
+            const status = (try httpAttempt(io, target, budget_ms)) orelse return null;
             if (target.expect_status) |want| {
                 if (status != want) return null;
             }
