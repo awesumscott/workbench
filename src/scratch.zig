@@ -648,7 +648,7 @@ fn installReplacing(io: Io, gpa: Allocator, staged_abs: []const u8, to_abs: []co
         seams: CpSeams,
         staged_abs: []const u8,
         to_abs: []const u8,
-        fn run(self: @This()) anyerror!void {
+        fn run(self: @This()) RenameError!void {
             try self.seams.install_rename(self.staged_abs, self.to_abs, true);
         }
     };
@@ -903,7 +903,7 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
 
     // Review finding 20: plain POSIX `rename()` cannot replace a destination of a DIFFERENT kind (a
     // file onto a directory: EISDIR; a directory onto a file: ENOTDIR) or a non-empty directory
-    // (ENOTEMPTY), so `overwrite=true` runs the move through `replaceWith`: the old `to` is RENAMED
+    // (ENOTEMPTY), so `overwrite=true` onto an existing `to` runs the move through `replaceWith`: the old `to` is RENAMED
     // aside to a tombstone, never deleted, until the move has fully succeeded (review-2 finding A29:
     // the pre-fix `removeAny` here meant a failed cross-device copy lost the old `to` AND the new
     // one); a failed move renames it back, or, when that rename back fails -- another writer has
@@ -919,14 +919,14 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
         from_abs: []const u8,
         to_abs: []const u8,
         seams: MvSeams,
-        fn run(self: @This()) anyerror!?SourceResidue {
+        fn run(self: @This()) !?SourceResidue {
             return moveEntry(self.io, self.gpa, self.from_abs, self.to_abs, self.seams);
         }
     };
     const move: Move = .{ .io = io, .gpa = gpa, .from_abs = resolved_from, .to_abs = resolved_to, .seams = seams };
     var superseded: ?SupersededResidue = null;
     defer if (superseded) |r| gpa.free(r.tomb);
-    const residue: ?SourceResidue = if (args.overwrite) blk: {
+    const residue: ?SourceResidue = if (args.overwrite and to_exists) blk: {
         const replaced = replaceWith(?SourceResidue, io, gpa, resolved_to, seams.put_back_rename, seams.remove_superseded, move) catch |e|
             return .{ .refused = try moveFailure(gpa, args, e) };
         switch (replaced) {
