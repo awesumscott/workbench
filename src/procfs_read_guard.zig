@@ -33,6 +33,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
+const doclint = @import("doclint");
 
 const proc_prefix = "/proc/";
 
@@ -69,60 +70,6 @@ fn skipSpace(code: []const u8, pos: usize) usize {
     var p = pos;
     while (p < code.len and std.ascii.isWhitespace(code[p])) p += 1;
     return p;
-}
-
-/// `code` is `text` with comment text and string/char CONTENTS blanked to spaces (offsets and
-/// newlines preserved); `proc_starts` holds the offset of every string literal whose content starts
-/// with `/proc/`.
-const Masked = struct {
-    code: []u8,
-    proc_starts: []usize,
-
-    fn deinit(self: Masked, gpa: Allocator) void {
-        gpa.free(self.code);
-        gpa.free(self.proc_starts);
-    }
-};
-
-fn mask(gpa: Allocator, text: []const u8) !Masked {
-    const out = try gpa.dupe(u8, text);
-    errdefer gpa.free(out);
-    var starts: std.ArrayList(usize) = .empty;
-    errdefer starts.deinit(gpa);
-
-    const blank = struct {
-        fn f(o: []u8, a: usize, b: usize) void {
-            for (o[a..b]) |*ch| {
-                if (ch.* != '\n') ch.* = ' ';
-            }
-        }
-    }.f;
-
-    const n = text.len;
-    var i: usize = 0;
-    while (i < n) {
-        const c = text[i];
-        if (std.mem.startsWith(u8, text[i..], "//")) {
-            const j = std.mem.findScalarPos(u8, text, i, '\n') orelse n;
-            blank(out, i, j);
-            i = j;
-        } else if (std.mem.startsWith(u8, text[i..], "\\\\")) { // a multiline string literal line
-            const j = std.mem.findScalarPos(u8, text, i, '\n') orelse n;
-            if (std.mem.startsWith(u8, text[i + 2 .. j], proc_prefix)) try starts.append(gpa, i);
-            blank(out, i, j);
-            i = j;
-        } else if (c == '"' or c == '\'') {
-            var j = i + 1;
-            while (j < n and text[j] != c and text[j] != '\n') j += if (text[j] == '\\') 2 else 1;
-            j = @min(j, n);
-            if (c == '"' and std.mem.startsWith(u8, text[i + 1 .. j], proc_prefix)) try starts.append(gpa, i);
-            blank(out, i + 1, j);
-            i = j + 1;
-        } else {
-            i += 1;
-        }
-    }
-    return .{ .code = out, .proc_starts = try starts.toOwnedSlice(gpa) };
 }
 
 /// Index of the bracket closing the `(` at `open_idx` (the code is masked, so no string holds one).
@@ -163,7 +110,6 @@ fn callParen(code: []const u8, pos: usize, names: []const []const u8) ?usize {
 
 const Event = struct {
     off: usize,
-    order: u2,
     what: union(enum) {
         open,
         close,
@@ -172,10 +118,6 @@ const Event = struct {
         call: struct { kind: Kind, paren: usize, close: usize },
         reader: []const u8,
     },
-
-    fn lessThan(_: void, x: Event, y: Event) bool {
-        return x.off < y.off or (x.off == y.off and x.order < y.order);
-    }
 };
 
 /// `(const|var) ws+ NAME ws* (: [^=;]*)? = (not =)` at `pos`: the name and the offset after `=`.
@@ -232,7 +174,7 @@ pub fn scan(gpa: Allocator, text: []const u8) ![]Hit {
     // Every hit needs a `/proc/` literal, so a file without the text cannot hit.
     if (std.mem.find(u8, text, proc_prefix) == null) return hits.toOwnedSlice(gpa);
 
-    const m = try mask(gpa, text);
+    const m = try doclint.maskZigSource(gpa, text, proc_prefix);
     defer m.deinit(gpa);
     const code = m.code;
 
@@ -241,19 +183,19 @@ pub fn scan(gpa: Allocator, text: []const u8) ![]Hit {
     var decl_resume: usize = 0; // declaration matches never overlap, as with a regex finditer
     for (code, 0..) |ch, k| {
         switch (ch) {
-            '{' => try events.append(gpa, .{ .off = k, .order = 0, .what = .open }),
-            '}' => try events.append(gpa, .{ .off = k, .order = 0, .what = .close }),
+            '{' => try events.append(gpa, .{ .off = k, .what = .open }),
+            '}' => try events.append(gpa, .{ .off = k, .what = .close }),
             else => {},
         }
         if (wordAt(code, k) == null) continue;
         if (k >= decl_resume) if (declAt(code, k)) |d| {
-            try events.append(gpa, .{ .off = k, .order = 1, .what = .{ .decl = .{ .name = d.name, .a = d.end, .b = statementEnd(code, d.end) } } });
+            try events.append(gpa, .{ .off = k, .what = .{ .decl = .{ .name = d.name, .a = d.end, .b = statementEnd(code, d.end) } } });
             decl_resume = d.end;
         };
         if (callParen(code, k, &.{"readFileAlloc"})) |paren| {
-            try events.append(gpa, .{ .off = k, .order = 2, .what = .{ .call = .{ .kind = .read_file_alloc, .paren = paren, .close = matchingClose(code, paren) } } });
+            try events.append(gpa, .{ .off = k, .what = .{ .call = .{ .kind = .read_file_alloc, .paren = paren, .close = matchingClose(code, paren) } } });
         } else if (callParen(code, k, &.{"readFileAllocOptions"})) |paren| {
-            try events.append(gpa, .{ .off = k, .order = 2, .what = .{ .call = .{ .kind = .read_file_alloc_options, .paren = paren, .close = matchingClose(code, paren) } } });
+            try events.append(gpa, .{ .off = k, .what = .{ .call = .{ .kind = .read_file_alloc_options, .paren = paren, .close = matchingClose(code, paren) } } });
         }
         // NAME.reader ws* (   -- NAME starts with a letter or `_`.
         if (std.ascii.isAlphabetic(code[k]) or code[k] == '_') {
@@ -261,11 +203,10 @@ pub fn scan(gpa: Allocator, text: []const u8) ![]Hit {
             if (std.mem.startsWith(u8, code[e..], ".reader")) {
                 const p = skipSpace(code, e + ".reader".len);
                 if (p < code.len and code[p] == '(')
-                    try events.append(gpa, .{ .off = k, .order = 2, .what = .{ .reader = text[k..e] } }); // `text`, which outlives the masked copy; an identifier is never masked
+                    try events.append(gpa, .{ .off = k, .what = .{ .reader = text[k..e] } }); // `text`, which outlives the masked copy; an identifier is never masked
             }
         }
     }
-    std.sort.block(Event, events.items, {}, Event.lessThan);
 
     var depth: usize = 0;
     var paths: Scope = .empty;
@@ -281,7 +222,7 @@ pub fn scan(gpa: Allocator, text: []const u8) ![]Hit {
         },
         .decl => |d| {
             var lit = false;
-            for (m.proc_starts) |s| {
+            for (m.literal_starts) |s| {
                 if (d.a <= s and s < d.b) lit = true;
             }
             if (lit) try paths.put(gpa, d.name, depth) else _ = paths.remove(d.name);
@@ -289,10 +230,10 @@ pub fn scan(gpa: Allocator, text: []const u8) ![]Hit {
             var k = d.a;
             while (k < d.b) : (k += 1) {
                 const paren = callParen(code, k, &.{ "openFile", "openFileAbsolute" }) orelse continue;
-                if (hasProc(code, m.proc_starts, paren + 1, matchingClose(code, paren), &paths)) try files.put(gpa, d.name, depth);
+                if (hasProc(code, m.literal_starts, paren + 1, matchingClose(code, paren), &paths)) try files.put(gpa, d.name, depth);
             }
         },
-        .call => |c| if (hasProc(code, m.proc_starts, c.paren, c.close, &paths)) {
+        .call => |c| if (hasProc(code, m.literal_starts, c.paren, c.close, &paths)) {
             try hits.append(gpa, .{ .line = std.mem.countScalar(u8, text[0..ev.off], '\n') + 1, .kind = c.kind });
         },
         .reader => |name| if (files.contains(name)) {

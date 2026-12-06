@@ -432,6 +432,8 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .target = target,
         .optimize = optimize,
     });
+    // The procfs read guard masks Zig source through the same masker (`doclint.maskZigSource`).
+    procfs_guard.addImport("doclint", doclint);
     const doclint_test = b.addTest(.{ .root_module = doclint });
     _ = addTestRun(b, test_step, cross_step, doclint_test);
 

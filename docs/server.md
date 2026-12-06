@@ -1265,6 +1265,14 @@ owns either. `zig build` installs it to `zig-out/bin/doclint` alongside the othe
 hook execs that path directly and fails loud (naming the missing binary and the fix) if it is not yet
 built, rather than silently passing.
 
+`doclint check` reads each commit's paths with `git diff-tree -z`, so a path is the exact bytes git
+stores: under git's default `core.quotePath` a non-ASCII path such as `src/café.zig` is otherwise printed
+as a quoted, escaped string that no longer starts with `src/` and would pass the lint unchecked. Any
+failure other than a git failure (which prints git's own stderr) is printed as `doclint: check failed:
+<error name>` before the exit 2, never a silent one. The `std.os.linux` reach scan and the procfs read
+guard share one Zig source masker (`doclint.maskZigSource`), which masks the whole file, so a line of any
+length is scanned in full.
+
 ## Rejected alternatives
 
 - **A server per tool family** (an `edt` server, a git server, a process server). Server count is

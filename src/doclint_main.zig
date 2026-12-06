@@ -90,10 +90,9 @@ fn gitCapture(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, args: []const []co
     return r.stdout;
 }
 
-/// Splits `text` on '\n' into trimmed, non-empty lines. Used for both a `rev-list`/`diff-tree`
-/// path list and (indirectly, via the caller) nothing else -- commit MESSAGES are evaluated whole,
-/// never line-split by this helper, so `doclint.isEscaped`'s own per-line walk is the only place a
-/// message's line structure matters.
+/// Splits `text` on '\n' into trimmed, non-empty lines: the `rev-list` sha list. Commit MESSAGES are
+/// evaluated whole, never line-split by this helper, so `doclint.isEscaped`'s own per-line walk is the
+/// only place a message's line structure matters; paths come from `diff-tree -z` through `splitNul`.
 fn splitLines(gpa: std.mem.Allocator, text: []const u8) ![][]const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(gpa);
@@ -102,6 +101,16 @@ fn splitLines(gpa: std.mem.Allocator, text: []const u8) ![][]const u8 {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len > 0) try list.append(gpa, trimmed);
     }
+    return list.toOwnedSlice(gpa);
+}
+
+/// Splits NUL-terminated `git -z` output into its non-empty entries, byte for byte: a `-z` path is
+/// never quoted or escaped, so a non-ASCII `src/` path stays what it is.
+fn splitNul(gpa: std.mem.Allocator, text: []const u8) ![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(gpa);
+    var it = std.mem.splitScalar(u8, text, 0);
+    while (it.next()) |entry| if (entry.len > 0) try list.append(gpa, entry);
     return list.toOwnedSlice(gpa);
 }
 
@@ -148,9 +157,9 @@ pub fn check(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, out: *Io.Writer, er
     defer gpa.free(shas);
 
     for (shas) |sha| {
-        const paths_raw = try gitCapture(gpa, io, cwd, &.{ "diff-tree", "--no-commit-id", "--name-only", "-r", sha }, err_out);
+        const paths_raw = try gitCapture(gpa, io, cwd, &.{ "diff-tree", "-z", "--no-commit-id", "--name-only", "-r", sha }, err_out);
         defer gpa.free(paths_raw);
-        const paths = try splitLines(gpa, paths_raw);
+        const paths = try splitNul(gpa, paths_raw);
         defer gpa.free(paths);
 
         const message = try gitCapture(gpa, io, cwd, &.{ "log", "-1", "--format=%B", sha }, err_out);
@@ -180,6 +189,12 @@ pub fn check(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, out: *Io.Writer, er
 
     try out.print("doclint: {d} commit(s) checked, {d} violation(s), {d} escaped, {d} carrying a docs/ hunk\n", .{ outcome.checked, outcome.violations.items.len, outcome.escaped, outcome.documented });
     return outcome;
+}
+
+/// The head `check` uses when none is given: the `GITHEAD_<sha>` variable's sha (see the comment in
+/// `main`), else the literal ref `MERGE_HEAD`.
+fn defaultHead(environ_names: []const []const u8) []const u8 {
+    return doclint.githeadSha(environ_names) orelse "MERGE_HEAD";
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -240,9 +255,11 @@ pub fn main(init: std.process.Init) !void {
     // variable exists (a manual `git merge --no-commit` followed by a direct `doclint check`, where
     // `.git/MERGE_HEAD` genuinely is on disk by then), so a caller outside the automatic hook path
     // still gets the right default.
-    const head = if (argv.len > 3) argv[3] else doclint.githeadSha(init.environ_map.keys()) orelse "MERGE_HEAD";
+    const head = if (argv.len > 3) argv[3] else defaultHead(init.environ_map.keys());
 
-    var outcome = check(gpa, io, .inherit, out, err_out, base, head) catch {
+    var outcome = check(gpa, io, .inherit, out, err_out, base, head) catch |e| {
+        // `GitFailed` already printed git's own stderr; anything else would otherwise be a silent exit 2.
+        if (e != error.GitFailed) try err_out.print("doclint: check failed: {s}\n", .{@errorName(e)});
         try out.flush();
         try err_out.flush();
         std.process.exit(2);
@@ -399,4 +416,55 @@ test "check: a multi-commit range only PASSES if EVERY src-touching commit is pa
     try testing.expectEqual(@as(usize, 2), outcome.checked);
     try testing.expectEqual(@as(usize, 1), outcome.violations.items.len);
     try testing.expectEqualStrings("add a, no doc", outcome.violations.items[0].subject);
+}
+
+test "check: a non-ASCII src path is a VIOLATION (git's default core.quotePath would quote it past the src/ check)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try TestRepo.init(io);
+    defer repo.deinit();
+
+    try repo.commitFiles(io, &.{.{ .path = "src/caf\xc3\xa9.zig", .data = "pub fn f() void {}\n" }}, "add a non-ASCII source file");
+
+    var out_buf: [8192]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var err_buf: [4096]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+
+    var outcome = try check(gpa, io, .{ .dir = repo.tmp.dir }, &out_w, &err_w, "HEAD~1", "HEAD");
+    defer outcome.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), outcome.violations.items.len);
+    try testing.expect(std.mem.find(u8, out_w.buffered(), "VIOLATION") != null);
+}
+
+test "check, end to end over a merge: the head defaults to the GITHEAD_<sha> variable and the incoming src commit with no docs hunk is a VIOLATION" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var repo = try TestRepo.init(io);
+    defer repo.deinit();
+
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "lane" });
+    try repo.commitFiles(io, &.{.{ .path = "src/lane.zig", .data = "pub fn f() void {}\n" }}, "lane work, no docs");
+    const rev = try std.process.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "HEAD" }, .cwd = .{ .dir = repo.tmp.dir } });
+    defer gpa.free(rev.stdout);
+    defer gpa.free(rev.stderr);
+    const sha = std.mem.trim(u8, rev.stdout, " \n");
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
+
+    const var_name = try gpa.print("GITHEAD_{s}", .{sha});
+    defer gpa.free(var_name);
+    const head = defaultHead(&.{ "PATH", var_name });
+    try testing.expectEqualStrings(sha, head);
+    try testing.expectEqualStrings("MERGE_HEAD", defaultHead(&.{"PATH"}));
+
+    var out_buf: [8192]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var err_buf: [4096]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+    var outcome = try check(gpa, io, .{ .dir = repo.tmp.dir }, &out_w, &err_w, "HEAD", head);
+    defer outcome.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), outcome.checked);
+    try testing.expectEqual(@as(usize, 1), outcome.violations.items.len);
 }
