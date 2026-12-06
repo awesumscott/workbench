@@ -25,7 +25,7 @@
 //! loop, so there is nothing here that can fall behind or drop a line under backpressure.
 //!
 //! **Cancellation: the canceller sends SIGTERM; the shim owns everything after it.** The command
-//! runs in its own process group (`.pgid = platform.own_group`), so the group is everything the command started (a
+//! runs in its own process group (`platform.spawnGroupLeader`), so the group is everything the command started (a
 //! make and the QEMU under it) and never this shim. Right after spawning, the shim records
 //! `process.json` -- its own pid and the command's, each with its `/proc` start time -- so
 //! `runs_cancel.cancel` can verify what it is about to signal. The shim then waits on a pidfd
@@ -94,7 +94,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
     // Failing to record the identity must not abandon the command: the run still completes and
     // records its exit, and the error is returned after that. A run without `process.json` cannot
     // be cancelled (`runs_cancel` reports `not_started`), which is the whole cost.
-    const identity_result = writeProcessIdentity(allocator, io, dir, leader.pid());
+    const identity_result = writeProcessIdentity(allocator, io, dir, leader);
 
     const waited = try waitWithCancel(allocator, io, dir, &spawned.child, leader);
     const finished_ms = record.nowMs(io);
@@ -129,15 +129,15 @@ fn finish(allocator: Allocator, io: Io, dir: Io.Dir, log: *EventLog, exit: recor
     try record.writeJsonFileAtomic(allocator, io, dir, "exit.json", final);
 }
 
-fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: platform.Pid) !void {
+fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: platform.GroupLeader) !void {
     const self_pid = proc.selfPid();
     try record.writeJsonFileAtomic(allocator, io, dir, "process.json", record.ProcessIdentity{
         .shim_pid = self_pid,
         .shim_start_time = try proc.startTime(allocator, io, self_pid),
-        .pgid = leader,
+        .pgid = leader.pid(),
         // The command is this process's unreaped child, so its `/proc` entry names it and nothing
         // else, even if it has already exited.
-        .leader_start_time = try proc.startTime(allocator, io, leader),
+        .leader_start_time = try proc.startTime(allocator, io, leader.pid()),
     });
 }
 
@@ -186,7 +186,7 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
             break :blk switch (try proc.waitDeadline(child, io, grace)) {
                 .term => |t| t,
                 .timed_out => b: {
-                    platform.killGroupOfChild(leader.pid());
+                    platform.killGroupOfChild(leader);
                     break :b try child.wait(io);
                 },
             };
@@ -194,9 +194,9 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
     };
     // The leader is reaped now. A process group id stays allocated while any member of the group
     // remains, so `kill(-pgid)` below still names this group and no other.
-    while (platform.groupAlive(leader.pid())) {
+    while (platform.groupAlive(leader)) {
         if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) {
-            platform.killGroup(leader.pid());
+            platform.killGroup(leader);
             break;
         }
         try Io.sleep(io, .fromMilliseconds(20), .awake);

@@ -18,6 +18,7 @@ const windows = std.os.windows;
 const P = @import("platform.zig");
 
 const Pid = P.Pid;
+const GroupLeader = P.GroupLeader;
 const Identity = P.Identity;
 const StatFields = P.StatFields;
 const ProcessInfo = P.ProcessInfo;
@@ -32,8 +33,8 @@ pub const Handle = windows.HANDLE;
 pub const E = enum { SUCCESS, SRCH, ACCES, INVAL, UNKNOWN };
 
 /// Windows has no spawn option that starts a child as a group leader, so the spawn passes nothing. The
-/// group is a Job Object formed right AFTER the spawn, by the first `childPid` or `openChildHandle`
-/// call for the child (see "a child this process spawned").
+/// group is a Job Object formed right AFTER the spawn, by `formGroup` (`platform.spawnGroupLeader`; see
+/// "a child this process spawned").
 pub const own_group: ?std.posix.pid_t = null;
 
 const max_kernel_wait = 64;
@@ -635,12 +636,17 @@ pub fn signalGroup(h: Handle, s: Signal) ?E {
 
 // ── a child this process spawned ─────────────────────────────────────────────────────────────────
 
-/// `std.process.Child.id` is already the process handle on Windows.
-///
-/// The first call for a child (here or in `openChildHandle`) also forms its group: a Job Object is
-/// created and the child assigned to it, so `killGroup`, `terminateGroup`, `groupAlive` and
-/// `ownGroupIs` mean the same here as `kill(-pgid)` does on Linux -- the leader and every process it
-/// spawns from then on, however deep. Every caller calls `childPid` right after the spawn.
+/// `std.process.Child.id` is already the process handle on Windows; this is its pid. Pure: the child's
+/// group is formed by `formGroup` (`platform.spawnGroupLeader`), never by asking for its pid or a
+/// handle, so a plain `proc.spawn` child leads nothing.
+pub fn childPid(id: std.process.Child.Id) Pid {
+    return @intCast(GetProcessId(id));
+}
+
+/// The group `spawnGroupLeader` forms right after the spawn: a Job Object is created and the child
+/// assigned to it, so `killGroup`, `terminateGroup`, `groupAlive` and `ownGroupIs` mean the same here as
+/// `kill(-pgid)` does on Linux -- the leader and every process it spawns from then on, however deep.
+/// Returns the leader's pid whether or not a job could be formed.
 ///
 /// **The race.** `std.process.spawn` does not start the child suspended, so the child runs from the
 /// moment `CreateProcess` returns until `AssignProcessToJobObject` lands. A grandchild it spawns inside
@@ -653,19 +659,13 @@ pub fn signalGroup(h: Handle, s: Signal) ?E {
 /// A job that cannot be formed (the registry is full of live groups, or the child already sits in a job
 /// that does not allow nesting, which is every job on Windows 7) leaves the child leading nothing: group
 /// operations then reach the leader alone, as on every Windows build before this one.
-pub fn childPid(id: std.process.Child.Id) Pid {
-    ensureJob(id);
-    return @intCast(GetProcessId(id));
-}
-
-/// Forms the child's group (`ensureJob`) and names its leader: `spawnGroupLeader`'s second half.
 pub fn formGroup(id: std.process.Child.Id) Pid {
     ensureJob(id);
     return @intCast(GetProcessId(id));
 }
 
+/// The child's own handle, as is: opening it forms nothing.
 pub fn openChildHandle(id: std.process.Child.Id) OpenError!Handle {
-    ensureJob(id);
     return id;
 }
 
@@ -888,21 +888,21 @@ fn selfInJob(_: void, job: Handle) bool {
 /// leads no job (none could be formed, the name collided, or the emptied job was dropped from the
 /// registry by a later group's formation and the leader is reaped). Askable after the leader is
 /// reaped, like `groupAlive`.
-pub fn groupMembers(gpa: Allocator, pgid: Pid) error{OutOfMemory}!?[]Pid {
+pub fn groupMembers(gpa: Allocator, leader: GroupLeader) error{OutOfMemory}!?[]Pid {
     const Ctx = struct {
         gpa: Allocator,
         fn f(self: @This(), job: Handle) ?[]Pid {
             return jobProcessIds(self.gpa, job) catch null;
         }
     };
-    return withJob(pgid, null, ?[]Pid, Ctx{ .gpa = gpa }, Ctx.f) orelse null;
+    return withJob(leader.pid(), null, ?[]Pid, Ctx{ .gpa = gpa }, Ctx.f) orelse null;
 }
 
 /// Terminates every process in the group the leader `pgid` leads. The leader may already be reaped
 /// (its pid then names whatever was issued it since), so a pid with no job is never killed by pid:
 /// that would be a stranger. `killGroupOfChild` is the form that falls back to the leader.
-pub fn killGroup(pgid: Pid) void {
-    _ = withJob(pgid, null, bool, {}, terminateJob);
+pub fn killGroup(leader: GroupLeader) void {
+    _ = withJob(leader.pid(), null, bool, {}, terminateJob);
 }
 
 fn noopApc(_: ?*anyopaque, _: *windows.IO_STATUS_BLOCK, _: windows.ULONG) callconv(.winapi) void {}
@@ -916,21 +916,21 @@ pub fn wakeBatchCancel() void {
 }
 
 /// Windows has no polite stop for a process, so the group is terminated: `killGroup`.
-pub fn terminateGroup(pgid: Pid) void {
-    killGroup(pgid);
+pub fn terminateGroup(leader: GroupLeader) void {
+    killGroup(leader);
 }
 
 /// Whether the job still has an active process. True while the leader runs, as on Linux; the callers
 /// ask after the leader is reaped, to learn whether anything it spawned is left.
-pub fn groupAlive(pgid: Pid) bool {
-    return withJob(pgid, null, bool, {}, jobHasProcesses) orelse false;
+pub fn groupAlive(leader: GroupLeader) bool {
+    return withJob(leader.pid(), null, bool, {}, jobHasProcesses) orelse false;
 }
 
 /// `killGroup` for a child the caller has not reaped, so its pid still names it: a child that leads
 /// no job (none could be formed) is killed alone.
-pub fn killGroupOfChild(pid: Pid) void {
-    if (withJob(pid, null, bool, {}, terminateJob) != null) return;
-    const h = openHandle(pid) catch return;
+pub fn killGroupOfChild(leader: GroupLeader) void {
+    if (withJob(leader.pid(), null, bool, {}, terminateJob) != null) return;
+    const h = openHandle(leader.pid()) catch return;
     defer closeHandle(h);
     _ = signal(h, .kill);
 }
@@ -1425,8 +1425,8 @@ test "job registry: a stale entry carrying another process's job is not used for
     defer a.kill(io);
     var b = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer b.kill(io);
-    _ = childPid(a.id.?);
-    const b_pid = childPid(b.id.?);
+    _ = formGroup(a.id.?);
+    const b_pid = formGroup(b.id.?);
 
     // The stale entry a reused pid would meet: B's pid, A's creation time and A's (live) job. Looked up
     // by pid alone it is the newest entry for B's pid, which is the bug being guarded.
@@ -1449,8 +1449,8 @@ test "job registry: a stale entry carrying another process's job is not used for
     try std.testing.expectEqual(WAIT_OBJECT_0, WaitForSingleObject(b.id.?, 5000));
     try std.testing.expectEqual(WAIT_TIMEOUT, WaitForSingleObject(a.id.?, 100)); // A's group was not touched
     // By pid alone, B's process is gone-or-exited and its own entry (not the stale one) is its group.
-    try std.testing.expect(!groupAlive(b_pid));
-    try std.testing.expect(groupAlive(@intCast(GetProcessId(a.id.?))));
+    try std.testing.expect(!groupAlive(@fromBackingInt(@intCast(b_pid))));
+    try std.testing.expect(groupAlive(@fromBackingInt(@intCast(@as(Pid, @intCast(GetProcessId(a.id.?)))))));
 }
 
 test "job registry: a by-pid lookup after the leader's pid was reused reaches the group, never the stranger" {
@@ -1460,8 +1460,9 @@ test "job registry: a by-pid lookup after the leader's pid was reused reaches th
     defer a.kill(io);
     var c = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer c.kill(io);
-    _ = childPid(a.id.?);
+    _ = formGroup(a.id.?);
     const c_pid: Pid = @intCast(GetProcessId(c.id.?)); // C leads no job: the stranger now holding the pid
+    const c_leader: GroupLeader = @fromBackingInt(@intCast(c_pid));
 
     var a_job: ?Handle = null;
     lockJobs();
@@ -1479,14 +1480,14 @@ test "job registry: a by-pid lookup after the leader's pid was reused reaches th
         unlockJobs();
     }
 
-    try std.testing.expect(groupAlive(c_pid)); // the old group, found though the pid names C
-    killGroup(c_pid);
+    try std.testing.expect(groupAlive(c_leader)); // the old group, found though the pid names C
+    killGroup(c_leader);
     try std.testing.expectEqual(WAIT_OBJECT_0, WaitForSingleObject(a.id.?, 5000));
     try std.testing.expectEqual(WAIT_TIMEOUT, WaitForSingleObject(c.id.?, 100)); // the stranger lives
     // With no entry at all, killGroup does nothing to the stranger.
     lockJobs();
     jobs[forged] = null;
     unlockJobs();
-    killGroup(c_pid);
+    killGroup(c_leader);
     try std.testing.expectEqual(WAIT_TIMEOUT, WaitForSingleObject(c.id.?, 100));
 }

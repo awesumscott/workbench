@@ -235,7 +235,7 @@ const settle_attempts: usize = 5;
 const settle_pause_ms: i64 = 200;
 
 /// The query's context for a run: the group its child led.
-const GroupQuery = struct { leader: platform.Pid };
+const GroupQuery = struct { leader: platform.GroupLeader };
 
 /// The run's own group when the platform can list one (native Windows: the child's Job Object, so an
 /// unrelated process of the same image is never reported); else `tasklistQuery` by image name, the
@@ -367,7 +367,7 @@ fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRu
     var still_running: []i64 = &.{};
     defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
-        var group: GroupQuery = .{ .leader = result.group_leader.pid() };
+        var group: GroupQuery = .{ .leader = result.group_leader };
         still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), groupOrImageQuery, &group, settle_budget_ms);
     }
 
@@ -763,14 +763,14 @@ test "groupOrImageQuery natively answers from the run's job: exactly its own pro
     const argv = [_][]const u8{ ping, "-n", "30", "127.0.0.1" };
     var stranger = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer stranger.kill(io);
-    var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
-    defer child.kill(io);
-    var group: GroupQuery = .{ .leader = platform.childPid(child.id.?) };
+    var spawned = try platform.spawnGroupLeader(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer spawned.child.kill(io);
+    var group: GroupQuery = .{ .leader = spawned.leader };
 
     // By image name this would list both pings; the job lists only ours.
     const live = groupOrImageQuery(&group, gpa, io, "PING.EXE", 5000).?;
     defer gpa.free(live);
-    try testing.expectEqualSlices(i64, &.{group.leader}, live);
+    try testing.expectEqualSlices(i64, &.{group.leader.pid()}, live);
 
     platform.killGroup(group.leader);
     var tries: usize = 0;

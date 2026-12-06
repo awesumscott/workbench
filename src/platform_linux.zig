@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const P = @import("platform.zig");
 
 const Pid = P.Pid;
+const GroupLeader = P.GroupLeader;
 const Identity = P.Identity;
 const StatFields = P.StatFields;
 const ProcessInfo = P.ProcessInfo;
@@ -210,9 +211,9 @@ pub fn seedUserEnvironment(map: *std.process.Environ.Map) error{ OutOfMemory, Us
 
 /// Null: this platform cannot list a Windows job's processes. A WSL host sees a Windows process only
 /// through `tasklist.exe`, by image name, which `exe_run` falls back to (docs/server.md "exe_run").
-pub fn groupMembers(gpa: Allocator, pgid: Pid) error{OutOfMemory}!?[]Pid {
+pub fn groupMembers(gpa: Allocator, leader: GroupLeader) error{OutOfMemory}!?[]Pid {
     _ = gpa;
-    _ = pgid;
+    _ = leader;
     return null;
 }
 
@@ -522,30 +523,30 @@ pub fn closeChildHandle(h: Handle) void {
     closeHandle(h);
 }
 
-pub fn killGroup(pgid: Pid) void {
-    _ = linux.kill(-pgid, .KILL);
+pub fn killGroup(leader: GroupLeader) void {
+    _ = linux.kill(-leader.pid(), .KILL);
 }
 
 pub fn wakeBatchCancel() void {}
 
-pub fn terminateGroup(pgid: Pid) void {
-    _ = linux.kill(-pgid, .TERM);
-    _ = linux.kill(-pgid, .CONT);
+pub fn terminateGroup(leader: GroupLeader) void {
+    _ = linux.kill(-leader.pid(), .TERM);
+    _ = linux.kill(-leader.pid(), .CONT);
 }
 
 /// Whether any process is left in group `pgid` (signal 0 checks without delivering).
-pub fn groupAlive(pgid: Pid) bool {
-    return std.posix.errno(linux.kill(-pgid, @fromBackingInt(0))) != .SRCH;
+pub fn groupAlive(leader: GroupLeader) bool {
+    return std.posix.errno(linux.kill(-leader.pid(), @fromBackingInt(0))) != .SRCH;
 }
 
-pub fn killGroupOfChild(pid: Pid) void {
-    const fd = openHandle(pid) catch {
-        killGroup(pid);
+pub fn killGroupOfChild(leader: GroupLeader) void {
+    const fd = openHandle(leader.pid()) catch {
+        killGroup(leader);
         return;
     };
     defer closeHandle(fd);
     // A kernel without the group flag: the leader is unreaped, so its pid still names the group.
-    if (signalGroup(fd, .kill) != null) killGroup(pid);
+    if (signalGroup(fd, .kill) != null) killGroup(leader);
 }
 
 pub fn ownGroupIs(pgid: Pid) bool {

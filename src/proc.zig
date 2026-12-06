@@ -712,16 +712,12 @@ pub fn deinitReads(io: Io, mr: *Io.File.MultiReader) void {
 /// Ends the pipe reads of an early-stopped child (timeout, cancel, byte limit) before the output is
 /// taken. On Windows a read left pending on a pipe is the kernel's, aimed at the reader's buffer;
 /// `MultiReader.toOwnedSlice` reallocates (frees) that buffer, so bytes the child or a descendant writes
-/// next land in freed memory. The group `pgid` leads is ended first (the stop must end the child anyway,
+/// next land in freed memory. The group `leader` leads is ended first (the stop must end the child anyway,
 /// and a leader reaped with a live descendant is the case a bare cancel cannot see), then the reads are
-/// cancelled (`cancelReads`, which no longer depends on the group dying). `pgid` is `platform.childPid`
-/// taken right after the spawn (on Windows that call forms the group). A no-op on a read that is not
+/// cancelled (`cancelReads`, which no longer depends on the group dying). A no-op on a read that is not
 /// pending, so every path may call it.
-pub fn settleReads(io: Io, mr: *Io.File.MultiReader, pgid: platform.Pid, end: GroupEnd) void {
-    switch (end) {
-        .terminate => platform.terminateGroup(pgid),
-        .kill => platform.killGroup(pgid),
-    }
+pub fn settleReads(io: Io, mr: *Io.File.MultiReader, leader: platform.GroupLeader, end: GroupEnd) void {
+    endGroup(leader, end);
     cancelReads(io, mr);
 }
 
@@ -930,7 +926,7 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     // An early stop ends the group and the pending reads BEFORE the output is taken: the kernel owns a
     // pending read's buffer and `toOwnedSlice` frees it (`settleReads`). A clean EOF has none pending.
     if (timed_out or cancelled or stopped) {
-        settleReads(io, &mr, leader.pid(), opts.end);
+        settleReads(io, &mr, leader, opts.end);
     } else {
         try mr.checkAnyError();
     }
@@ -964,8 +960,8 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
 
 fn endGroup(leader: platform.GroupLeader, end: GroupEnd) void {
     switch (end) {
-        .terminate => platform.terminateGroup(leader.pid()),
-        .kill => platform.killGroup(leader.pid()),
+        .terminate => platform.terminateGroup(leader),
+        .kill => platform.killGroup(leader),
     }
 }
 
@@ -2710,7 +2706,7 @@ test "readWholeFile: an allocation failure partway through frees everything accu
 /// Polls a group until nothing is left in it (a SIGKILLed member is gone once its reaper has run).
 fn groupGoneWithin(io: Io, leader: platform.GroupLeader, ms: i64) !bool {
     var waited: i64 = 0;
-    while (platform.groupAlive(leader.pid())) : (waited += 20) {
+    while (platform.groupAlive(leader)) : (waited += 20) {
         if (waited >= ms) return false;
         try Io.sleep(io, .fromMilliseconds(20), .awake);
     }
