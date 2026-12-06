@@ -1368,6 +1368,13 @@ pub fn Server(comptime Ctx: type) type {
                         self.answerProtocolError(out, -32600, "Invalid Request: line exceeds the maximum request size");
                         continue;
                     },
+                    // The line buffer could not grow (the only way `line.writer` fails): that line
+                    // is lost, the server is not. Skip to its delimiter without buffering it.
+                    error.WriteFailed => {
+                        _ = in.discardDelimiterInclusive('\n') catch {};
+                        self.answerCreateFailure(out, line.written());
+                        continue;
+                    },
                     else => |e| return e,
                 }
                 const at_eof = in.bufferedLen() == 0;
@@ -1411,13 +1418,13 @@ pub fn Server(comptime Ctx: type) type {
             };
         }
 
-        /// A line whose task could not be created or parsed for lack of memory (the only way
-        /// `DispatchTask.create` fails) costs that line, not the server: the static -32603 line,
-        /// id null since the line could not be read, and nothing at all when the line has no `"id"`
-        /// anywhere, which is a notification (or a line no id could be read from, which JSON-RPC
-        /// does not answer either). Never allocates.
-        fn answerCreateFailure(self: *Self, out: *Io.Writer, msg: []const u8) void {
-            if (std.mem.find(u8, msg, "\"id\"") == null) return;
+        /// A line that could not be buffered, or whose task could not be created or parsed, for lack
+        /// of memory costs that line, not the server: the static -32603 line (id null, since the line
+        /// could not be read), unless `line` is shown to be a notification, which is never answered.
+        /// `line` may be only the prefix that was buffered. Never allocates (`topLevelId` scans on a
+        /// stack buffer).
+        fn answerCreateFailure(self: *Self, out: *Io.Writer, line: []const u8) void {
+            if (topLevelId(line) == .absent) return;
             self.writeLine(out, oom_response_line);
         }
 
@@ -1642,6 +1649,84 @@ pub fn Server(comptime Ctx: type) type {
             try resp.appendSlice(gpa, "]}");
         }
     };
+}
+
+const IdScan = enum {
+    /// `line` is a complete JSON object with an `"id"` key at its top level: a request.
+    present,
+    /// `line` is a complete JSON object with no top-level `"id"` key: a notification.
+    absent,
+    /// Not decidable without more memory or more of the line: truncated, not an object, malformed,
+    /// nested too deeply for the scan buffer. Treated as a possible request by the caller.
+    unknown,
+};
+
+/// Whether `line` has an `id` key at the top level of its object, by a scan that allocates only
+/// from a small stack buffer (the point is to decide while the heap is exhausted). A key with an
+/// escape in it is never `id`; a nested `"id"` (a `params` key) does not count.
+fn topLevelId(line: []const u8) IdScan {
+    var stack_buf: [2048]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&stack_buf);
+    var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), line);
+    var depth: usize = 0;
+    var expect_key = false;
+    var key: [3]u8 = undefined;
+    var key_len: usize = 0;
+    var key_plain = true;
+    while (true) {
+        const tok = scanner.next() catch return .unknown;
+        if (depth == 0) {
+            switch (tok) {
+                .object_begin => {
+                    depth = 1;
+                    expect_key = true;
+                    key_len = 0;
+                    key_plain = true;
+                },
+                else => return .unknown,
+            }
+            continue;
+        }
+        if (depth == 1 and expect_key) {
+            switch (tok) {
+                .partial_string => |frag| {
+                    if (key_len + frag.len > key.len) key_plain = false else {
+                        @memcpy(key[key_len..][0..frag.len], frag);
+                        key_len += frag.len;
+                    }
+                },
+                .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => key_plain = false,
+                .string => |frag| {
+                    const full_len = key_len + frag.len;
+                    if (key_plain and full_len == 2) {
+                        var full: [2]u8 = undefined;
+                        @memcpy(full[0..key_len], key[0..key_len]);
+                        @memcpy(full[key_len..2], frag);
+                        if (std.mem.eql(u8, &full, "id")) return .present;
+                    }
+                    expect_key = false;
+                    key_len = 0;
+                    key_plain = true;
+                },
+                .object_end => return .absent,
+                else => return .unknown,
+            }
+            continue;
+        }
+        // A value (at depth 1) or the inside of a nested one.
+        switch (tok) {
+            .object_begin, .array_begin => depth += 1,
+            .object_end, .array_end => {
+                depth -= 1;
+                if (depth == 1) expect_key = true;
+            },
+            .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4, .partial_number => {},
+            .string, .number, .true, .false, .null => if (depth == 1) {
+                expect_key = true;
+            },
+            .allocated_string, .allocated_number, .end_of_document => return .unknown,
+        }
+    }
 }
 
 /// Is `id` an id this loop answers with: a string, an integer (or a `number_string` too large for
@@ -3153,40 +3238,107 @@ test "mcp: a request id alone on a notifications/cancelled line (nothing to canc
     try testing.expect(std.mem.find(u8, out, "-32601") != null);
 }
 
-test "serve: running out of memory on one line costs that line, not the server: -32603 id null for a request, nothing for a notification" {
+/// An allocator that fails exactly one allocation (the `fail_at`-th, from 0) and serves every other,
+/// so a test can lose one line's memory and watch the server carry on.
+const FailOnce = struct {
+    child: Allocator,
+    fail_at: usize,
+    count: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *FailOnce) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        if (self.count.fetchAdd(1, .monotonic) == self.fail_at) return null;
+        return self.child.rawAlloc(len, alignment, ra);
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        if (self.count.fetchAdd(1, .monotonic) == self.fail_at) return null;
+        return self.child.rawRemap(memory, alignment, new_len, ra);
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
+test "serve: failing to grow the line buffer costs that line -- answered -32603 id null -- and the next line is still served" {
     const gpa = testing.allocator;
     const io = testing.io;
     const tools = testTools();
-    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
-    const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+    // Allocation 0 is the first line's buffer growth.
+    var once: FailOnce = .{ .child = gpa, .fail_at = 0 };
+    var srv = Server(void).init(once.allocator(), io, {}, &tools, "s", "0");
+    defer srv.deinit();
+    var reader: Io.Reader = .fixed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+    var writer: Io.Writer.Allocating = .init(gpa);
+    defer writer.deinit();
+    try srv.serve(&reader, &writer.writer);
+    const out = writer.written();
+    try testing.expect(std.mem.startsWith(u8, out, oom_response_line ++ "\n"));
+    try testing.expect(std.mem.find(u8, out, "\"id\":2,\"result\"") != null);
+    try testing.expect(std.mem.find(u8, out, "\"id\":1,") == null);
+}
+
+test "serve: losing one allocation anywhere never ends the server, and every line written is valid JSON" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = testTools();
+    const input = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
     var saw_static_line = false;
-    for ([_][]const u8{ request, notification }) |input| {
-        var fail_index: usize = 0;
-        while (fail_index < 24) : (fail_index += 1) {
-            var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
-            var srv = Server(void).init(failing.allocator(), io, {}, &tools, "s", "0");
-            defer srv.deinit();
-            var reader: Io.Reader = .fixed(input);
-            var writer: Io.Writer.Allocating = .init(gpa);
-            defer writer.deinit();
-            srv.serve(&reader, &writer.writer) catch |e| switch (e) {
-                error.WriteFailed => {}, // the line buffer itself, before any task exists
-                else => return e, // never OutOfMemory: the server survives it
-            };
-            const out = writer.written();
-            if (input.ptr == notification.ptr) {
-                try testing.expectEqual(@as(usize, 0), out.len);
-            } else if (std.mem.eql(u8, out, oom_response_line ++ "\n")) {
-                saw_static_line = true;
-            } else if (out.len != 0) {
-                // Whatever else was written is the real answer or the in-task OOM line carrying id 1.
-                const parsed = try std.json.parseFromSlice(Value, gpa, std.mem.trim(u8, out, "\n"), .{});
-                defer parsed.deinit();
-                try testing.expectEqual(@as(i64, 1), parsed.value.object.get("id").?.integer);
-            }
+    var fail_at: usize = 0;
+    while (fail_at < 24) : (fail_at += 1) {
+        var once: FailOnce = .{ .child = gpa, .fail_at = fail_at };
+        var srv = Server(void).init(once.allocator(), io, {}, &tools, "s", "0");
+        defer srv.deinit();
+        var reader: Io.Reader = .fixed(input);
+        var writer: Io.Writer.Allocating = .init(gpa);
+        defer writer.deinit();
+        try srv.serve(&reader, &writer.writer);
+        var lines = std.mem.tokenizeScalar(u8, writer.written(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.eql(u8, line, oom_response_line)) saw_static_line = true;
+            const parsed = try std.json.parseFromSlice(Value, gpa, line, .{});
+            parsed.deinit();
         }
     }
     try testing.expect(saw_static_line);
+}
+
+test "answerCreateFailure: a notification gets nothing even when its params carry an id key; a request, a malformed or a cut-off line gets the static line" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const tools = testTools();
+    var srv = Server(void).init(gpa, io, {}, &tools, "s", "0");
+    defer srv.deinit();
+    const cases = [_]struct { line: []const u8, answered: bool }{
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"id\":5,\"requestId\":7}}", .answered = false },
+        .{ .line = "{\"method\":\"x\",\"params\":[{\"id\":1},{\"a\":{\"id\":2}}]}", .answered = false },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .answered = true },
+        .{ .line = "{\"params\":{\"x\":1},\"id\":null,\"method\":\"ping\"}", .answered = true },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"par", .answered = true },
+        .{ .line = "", .answered = true },
+        .{ .line = "[1,2]", .answered = true },
+        .{ .line = "not json", .answered = true },
+    };
+    for (cases) |c| {
+        var writer: Io.Writer.Allocating = .init(gpa);
+        defer writer.deinit();
+        srv.answerCreateFailure(&writer.writer, c.line);
+        if (c.answered) {
+            try testing.expectEqualStrings(oom_response_line ++ "\n", writer.written());
+        } else {
+            try testing.expectEqual(@as(usize, 0), writer.written().len);
+        }
+    }
 }
 
 fn trimSlashKey(arena: Allocator, io: Io, raw_root: []const u8) Allocator.Error![]const u8 {

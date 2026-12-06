@@ -419,6 +419,29 @@ test "server_tools: rootLockKey gives every spelling of one root the same key, a
     try testing.expect(!std.mem.eql(u8, plain, try rootLockKey(arena, io, try arena.print("{s}{s}other", .{ root, sep }))));
 }
 
+test "server_tools: a root that cannot be resolved still keys by its lexical form, so /r and /r/ share a lock" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest; // root reads through a 000 directory
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "locked", .default_dir);
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    try tmp.dir.setFilePermissions(io, "locked", @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, "locked", @fromBackingInt(@intCast(0o755)), .{}) catch {};
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const under = try arena.print("{s}/locked/sub", .{buf[0..n]});
+    // The real resolution fails here (the ancestor cannot be searched), so only the fallback can answer.
+    try testing.expect(std.meta.isError(roots.resolveRoot(io, arena, under)));
+    const plain = try rootLockKey(arena, io, under);
+    try testing.expectEqualStrings(under, plain);
+    try testing.expectEqualStrings(plain, try rootLockKey(arena, io, try arena.print("{s}/", .{under})));
+    try testing.expectEqualStrings(plain, try rootLockKey(arena, io, try arena.print("{s}/./", .{under})));
+}
+
 test "server_tools: server_install is not cancelable and takes no lock" {
     for (tool_table) |t| {
         if (std.mem.eql(u8, t.name, "server_install")) {
