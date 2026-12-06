@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const platform = @import("platform");
+const testing = std.testing;
 
 pub const is_windows = builtin.os.tag == .windows;
 
@@ -187,3 +188,73 @@ pub const ScratchDir = struct {
         gpa.free(self.root);
     }
 };
+
+/// Runs `argv` with `dir` as cwd and fails with `error.GitCommandFailed` (printing stderr) on a
+/// non-zero exit. Skips under a UNC checkout, where Git for Windows cannot run.
+pub fn runGit(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    try skipIfUnc(io, dir);
+    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    defer testing.allocator.free(r.stdout);
+    defer testing.allocator.free(r.stderr);
+    const ok = switch (r.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("git command failed (argv len {d}): {s}\n", .{ argv.len, r.stderr });
+        return error.GitCommandFailed;
+    }
+}
+
+/// A throwaway repository on `main` with one commit (`README`) and a test identity.
+pub const GitTestRepo = struct {
+    tmp: testing.TmpDir,
+
+    pub fn init(io: Io) !GitTestRepo {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try runGit(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
+        try runGit(tmp.dir, io, &.{ "git", "config", "user.email", "workbench-test@example.com" });
+        try runGit(tmp.dir, io, &.{ "git", "config", "user.name", "workbench test" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
+        try runGit(tmp.dir, io, &.{ "git", "add", "README" });
+        try runGit(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
+        return .{ .tmp = tmp };
+    }
+
+    pub fn deinit(self: *GitTestRepo) void {
+        self.tmp.cleanup();
+    }
+
+    /// Writes each file (creating its parent directory), stages it and commits them together.
+    pub fn commitFiles(self: *GitTestRepo, io: Io, files: []const struct { path: []const u8, data: []const u8 }, message: []const u8) !void {
+        for (files) |f| {
+            if (Io.Dir.path.dirname(f.path)) |dir| {
+                self.tmp.dir.createDir(io, dir, .default_dir) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+            }
+            try self.tmp.dir.writeFile(io, .{ .sub_path = f.path, .data = f.data });
+            try runGit(self.tmp.dir, io, &.{ "git", "add", f.path });
+        }
+        try runGit(self.tmp.dir, io, &.{ "git", "commit", "-q", "-m", message });
+    }
+};
+
+/// Copies the real `sleep` binary into `tmp` under a per-call unique basename, so an exact
+/// process-name match count can never collide with another process on a shared host (two `/proc`
+/// scans for a name like "sleep" can disagree when the host has its own background `sleep` churn).
+/// Returns the copy's absolute path; the caller frees it.
+pub fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
+    const bytes = (try platform.readWholeFile(gpa, io, sleep_exe_path, 8 << 20)) orelse return error.SleepBinaryNotFound;
+    defer gpa.free(bytes);
+    const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}{s}", .{ platform.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds, exe_suffix });
+    defer gpa.free(name);
+    var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
+    defer f.close(io);
+    try f.writeStreamingAll(io, bytes);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    return Io.Dir.path.join(gpa, &.{ dir_path, name });
+}

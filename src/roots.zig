@@ -437,18 +437,6 @@ fn globRootMatch(gpa: Allocator, resolved_abs: []const u8, pattern: []const u8) 
 const testing = std.testing;
 const ts = @import("test_support");
 
-fn runGit(dir: Io.Dir, argv: []const []const u8) !void {
-    try ts.skipIfUnc(testing.io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
-    const r = try std.process.run(testing.allocator, testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer testing.allocator.free(r.stdout);
-    defer testing.allocator.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) return error.GitCommandFailed;
-}
-
 fn contains(hay: []const u8, needle: []const u8) bool {
     return std.mem.find(u8, hay, needle) != null;
 }
@@ -457,15 +445,10 @@ test "tree: \"main\" resolves to the main checkout from either vantage point, wo
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.email", "roots-test@example.com" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.name", "roots test" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(tmp.dir, &.{ "git", "add", "README" });
-    try runGit(tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    var repo = try ts.GitTestRepo.init(io);
+    defer repo.deinit();
+    const tmp = repo.tmp;
+    try ts.runGit(tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -495,7 +478,7 @@ test "tree: \"main\" resolves to the main checkout from either vantage point, wo
     // claiming this repo's own registration are all refused -- and named why.
     var other = testing.tmpDir(.{});
     defer other.cleanup();
-    try runGit(other.dir, &.{ "git", "init", "-q" });
+    try ts.runGit(other.dir, io, &.{ "git", "init", "-q" });
     const other_abs = try other.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(other_abs);
 
@@ -526,15 +509,10 @@ test "tree: a resolver started INSIDE a linked worktree still resolves \"main\" 
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.email", "roots-test@example.com" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.name", "roots test" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(tmp.dir, &.{ "git", "add", "README" });
-    try runGit(tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    var repo = try ts.GitTestRepo.init(io);
+    defer repo.deinit();
+    const tmp = repo.tmp;
+    try ts.runGit(tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -579,7 +557,7 @@ test "tree: a start dir with no repository up to the ceiling makes \"main\" the 
     }
 
     // The ceiling itself is examined: the same search finds a repository initialised there.
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
+    try ts.runGit(tmp.dir, io, &.{ "git", "init", "-q" });
     {
         var r = try Resolver.initCeiling(gpa, io, inner, root);
         defer r.deinit();
@@ -594,7 +572,7 @@ test "tree: initCeiling normalizes a trailing slash on the ceiling instead of si
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
+    try ts.runGit(tmp.dir, io, &.{ "git", "init", "-q" });
     try tmp.dir.createDirPath(io, "inner");
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);

@@ -1175,26 +1175,6 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
 const testing = std.testing;
 const ts = @import("test_support");
 
-/// Copies the real `sleep` binary into `tmp` under a per-call unique basename
-/// (`wbtest-sleep-<hex>`) and returns its absolute path (caller-owned). Used instead of spawning
-/// the SYSTEM `sleep` directly wherever a test needs an EXACT name-match count: two nearly
-/// back-to-back `/proc` scans for a system-wide name like "sleep" can disagree on a shared dev
-/// host that has its own background `sleep` churn (measured live, 2026-09-15: 5 vs 4 matches
-/// between `killByName`'s own two internal reads a moment apart) -- a name nothing else on the
-/// host can possibly share removes the race (and the test-skips-when-busy escape hatch) entirely.
-fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    const bytes = (try readWholeFile(gpa, io, ts.sleep_exe_path, 8 << 20)) orelse return error.SleepBinaryNotFound;
-    defer gpa.free(bytes);
-    const name = try gpa.print("wbtest-sleep-{d}-{d}{s}", .{ selfPid(), Io.Timestamp.now(io, .awake).nanoseconds, ts.exe_suffix });
-    defer gpa.free(name);
-    var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
-    defer f.close(io);
-    try f.writeStreamingAll(io, bytes);
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    return Io.Dir.path.join(gpa, &.{ dir_path, name });
-}
-
 test "isPatternShaped refuses glob/path/regex-shaped names and accepts a plain basename" {
     try testing.expect(isPatternShaped("qemu-system-*"));
     try testing.expect(isPatternShaped("a/b"));
@@ -1258,7 +1238,7 @@ test "killByName: an exact count signals through pidfd_send_signal and reports e
     // the exact-count assertion below cannot race against unrelated "sleep" churn the way matching
     // the real system-wide name did (measured live, 2026-09-15: 5 vs 4 between two nearly
     // simultaneous /proc scans on this shared dev host).
-    const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
+    const unique_path = try ts.uniqueSleepCopyPath(gpa, io, &tmp);
     defer gpa.free(unique_path);
     const unique_name = Io.Dir.path.basename(unique_path);
 
@@ -1290,7 +1270,7 @@ test "killByName: more matches than one call can wait on is refused before anyth
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
+    const unique_path = try ts.uniqueSleepCopyPath(gpa, io, &tmp);
     defer gpa.free(unique_path);
     const unique_name = Io.Dir.path.basename(unique_path);
 
@@ -1356,7 +1336,7 @@ test "killByName: a match that fails openCheckedPidfd (pid 1) refuses atomically
     try testing.expect(res.outcome == .refused);
 }
 
-test "killByName: an exactly-asserted count signals the match, and waitDeadline observes the exit" {
+test "killPid signals a listed process and waitDeadline observes the exit" {
     const gpa = testing.allocator;
     const io = testing.io;
 

@@ -271,54 +271,7 @@ pub fn main(init: std.process.Init) !void {
 const testing = std.testing;
 const ts = @import("test_support");
 
-fn runGitTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
-    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
-    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer testing.allocator.free(r.stdout);
-    defer testing.allocator.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) {
-        std.debug.print("git command failed (argv[0..2] {s} {s}): {s}\n", .{ argv[0], if (argv.len > 1) argv[1] else "", r.stderr });
-        return error.GitCommandFailed;
-    }
-}
-
-const TestRepo = struct {
-    tmp: testing.TmpDir,
-
-    fn init(io: Io) !TestRepo {
-        var tmp = testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        try runGitTest(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
-        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.email", "doclint-test@example.com" });
-        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.name", "doclint test" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
-        try runGitTest(tmp.dir, io, &.{ "git", "add", "README" });
-        try runGitTest(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
-        return .{ .tmp = tmp };
-    }
-
-    fn deinit(self: *TestRepo) void {
-        self.tmp.cleanup();
-    }
-
-    fn commitFiles(self: *TestRepo, io: Io, files: []const struct { path: []const u8, data: []const u8 }, message: []const u8) !void {
-        for (files) |f| {
-            if (Io.Dir.path.dirname(f.path)) |dir| {
-                self.tmp.dir.createDir(io, dir, .default_dir) catch |err| switch (err) {
-                    error.PathAlreadyExists => {},
-                    else => return err,
-                };
-            }
-            try self.tmp.dir.writeFile(io, .{ .sub_path = f.path, .data = f.data });
-            try runGitTest(self.tmp.dir, io, &.{ "git", "add", f.path });
-        }
-        try runGitTest(self.tmp.dir, io, &.{ "git", "commit", "-q", "-m", message });
-    }
-};
+const TestRepo = ts.GitTestRepo;
 
 test "linux-reach: a raw std.os.linux outside the layer is reported with file:line; the layer, the allowlist and a clean tree are not" {
     const io = testing.io;

@@ -604,23 +604,6 @@ pub const tool_table = [_]mcp.Tool(Ctx){
 const testing = std.testing;
 const ts = @import("test_support");
 
-/// Copies the real `sleep` binary into `tmp` under a per-call unique basename so an exact
-/// name-match count can never collide with anything else on a shared host (proc.zig's own copy of
-/// this same helper: nothing here can import a `proc.zig` test-only function, and it is not worth
-/// making `pub` for production callers that will never need it).
-fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    const bytes = (try proc.readWholeFile(gpa, io, ts.sleep_exe_path, 8 << 20)) orelse return error.SleepBinaryNotFound;
-    defer gpa.free(bytes);
-    const name = try gpa.print("wbtest-sleep-{d}-{d}{s}", .{ proc.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds, ts.exe_suffix });
-    defer gpa.free(name);
-    var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
-    defer f.close(io);
-    try f.writeStreamingAll(io, bytes);
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-    return Io.Dir.path.join(gpa, &.{ dir_path, name });
-}
-
 test "tool_table: one entry per docs/server.md 'Process and host reads' row" {
     try testing.expectEqual(@as(usize, 4), tool_table.len);
     const names = [_][]const u8{ "process_list", "process_kill", "system_status", "disk_usage" };
@@ -920,7 +903,7 @@ test "processKill: name form with an exact count kills and reports still_running
     // A uniquely-named copy of `sleep`: nothing else on the host can ever share this basename, so
     // the exact-count assertion cannot race against unrelated "sleep" churn (measured live,
     // 2026-09-15, on this shared dev host).
-    const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
+    const unique_path = try ts.uniqueSleepCopyPath(gpa, io, &tmp);
     defer gpa.free(unique_path);
     const unique_name = try arena.dupe(u8, Io.Dir.path.basename(unique_path));
 

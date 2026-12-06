@@ -1836,34 +1836,14 @@ pub const tool_table = [_]mcp.Tool(Ctx){
 const testing = std.testing;
 const ts = @import("test_support");
 
-fn runGitTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
-    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
-    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer testing.allocator.free(r.stdout);
-    defer testing.allocator.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) {
-        std.debug.print("git command failed (argv len {d}): {s}\n", .{ argv.len, r.stderr });
-        return error.GitCommandFailed;
-    }
-}
-
 const TestRepo = struct {
     tmp: testing.TmpDir,
     root: []const u8,
 
     fn init(gpa: Allocator, io: Io) !TestRepo {
-        var tmp = testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        try runGitTest(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
-        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.email", "git-tools-test@example.com" });
-        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.name", "git tools test" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
-        try runGitTest(tmp.dir, io, &.{ "git", "add", "README" });
-        try runGitTest(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
+        var repo = try ts.GitTestRepo.init(io);
+        errdefer repo.deinit();
+        const tmp = repo.tmp;
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
         const root = try gpa.dupe(u8, buf[0..n]);
@@ -1880,8 +1860,8 @@ const TestRepo = struct {
     fn addBareRemote(self: *TestRepo, gpa: Allocator, io: Io, name: []const u8) ![]const u8 {
         const bare_path = try Io.Dir.path.join(gpa, &.{ self.root, ".git", "test-remote.git" });
         errdefer gpa.free(bare_path);
-        try runGitTest(self.tmp.dir, io, &.{ "git", "init", "-q", "--bare", bare_path });
-        try runGitTest(self.tmp.dir, io, &.{ "git", "remote", "add", name, bare_path });
+        try ts.runGit(self.tmp.dir, io, &.{ "git", "init", "-q", "--bare", bare_path });
+        try ts.runGit(self.tmp.dir, io, &.{ "git", "remote", "add", name, bare_path });
         return bare_path;
     }
 
@@ -1890,7 +1870,7 @@ const TestRepo = struct {
         const sub = try std.mem.print(&buf, ".git/hooks/{s}", .{name});
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = script });
         // Git for Windows runs a hook by its shebang, whatever its mode; there is no chmod to run.
-        if (!ts.is_windows) try runGitTest(self.tmp.dir, io, &.{ "chmod", "+x", sub });
+        if (!ts.is_windows) try ts.runGit(self.tmp.dir, io, &.{ "chmod", "+x", sub });
     }
 
     fn removeHook(self: *TestRepo, io: Io, name: []const u8) !void {
@@ -1959,7 +1939,7 @@ test "validateRoot: a main checkout is ok; a subdirectory is refused naming the 
 
     var bare = testing.tmpDir(.{});
     defer bare.cleanup();
-    try runGitTest(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
+    try ts.runGit(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try bare.dir.realPath(io, &buf);
     try testing.expect((try validateRoot(gpa, io, arena, buf[0..n])) != null);
@@ -1970,7 +1950,7 @@ test "validateRoot: a linked worktree validates; a plain non-git directory is re
     const io = testing.io;
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane", "wt/lane" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane", "wt/lane" });
     const wt = try Io.Dir.path.join(gpa, &.{ repo.root, "wt", "lane" });
     defer gpa.free(wt);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1996,12 +1976,12 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     defer repo.deinit(gpa);
 
     // MERGE: two branches editing the same line -> a real conflicted merge in progress.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "main change\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
     const merge_argv = [_][]const u8{ "git", "merge", "-q", "--no-edit", "feature" };
     const merge_r = try std.process.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(merge_r.stdout);
@@ -2012,7 +1992,7 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     try testing.expectEqual(InProgress.merge, status1.ok.in_progress);
     try testing.expect(status1.ok.unmerged.len >= 1);
 
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "merge", "--abort" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "merge", "--abort" });
 
     // CHERRY-PICK: pick a commit that conflicts with the current tree.
     // No `--no-commit`: that flag suppresses the sequencer's own CHERRY_PICK_HEAD bookkeeping even
@@ -2025,7 +2005,7 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     const status2 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status2 == .ok);
     try testing.expectEqual(InProgress.cherry_pick, status2.ok.in_progress);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "cherry-pick", "--abort" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "cherry-pick", "--abort" });
 
     // REBASE: rebase main onto feature, which conflicts.
     const rb_argv = [_][]const u8{ "git", "rebase", "feature" };
@@ -2035,7 +2015,7 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     const status3 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status3 == .ok);
     try testing.expectEqual(InProgress.rebase, status3.ok.in_progress);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "rebase", "--abort" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "rebase", "--abort" });
 
     const status4 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status4 == .ok);
@@ -2103,7 +2083,7 @@ test "git_commit: a stray staged file refuses and lists the difference" {
     defer repo.deinit(gpa);
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "stray.txt", .data = "stray\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "stray.txt" }); // staged by "another agent"
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "stray.txt" }); // staged by "another agent"
 
     const result = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} });
     try testing.expect(result == .refused);
@@ -2126,12 +2106,12 @@ test "git_commit: a merge commit's staged set (the resolution) is exactly its ow
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "main change\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
     const merge_argv = [_][]const u8{ "git", "merge", "-q", "--no-edit", "feature" };
     const merge_r = try std.process.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(merge_r.stdout);
@@ -2331,7 +2311,7 @@ test "git_push: a detached HEAD is refused" {
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--detach", "HEAD" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--detach", "HEAD" });
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
     try testing.expect(result == .refused);
     try testing.expect(std.mem.find(u8, result.refused.detail, "detached") != null);
@@ -2362,12 +2342,12 @@ test "git_push: end-to-end against a real bare 'remote' repo pushed to by file p
 
     var bare = testing.tmpDir(.{});
     defer bare.cleanup();
-    try runGitTest(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
+    try ts.runGit(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try bare.dir.realPath(io, &buf);
     const bare_path = try gpa.dupe(u8, buf[0..n]);
     defer gpa.free(bare_path);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", bare_path });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", bare_path });
 
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
     try testing.expect(result == .ok);
@@ -2412,9 +2392,9 @@ test "gitLog/gitDiff/gitShow/gitRevParse/gitBranchList/gitWorktreeList/gitMergeB
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
 
     const log = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10 }, null);
     try testing.expect(log == .ok);
@@ -2433,7 +2413,7 @@ test "gitLog/gitDiff/gitShow/gitRevParse/gitBranchList/gitWorktreeList/gitMergeB
     try testing.expect(branches == .ok);
     try testing.expect(branches.ok.len >= 2);
 
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane2", "wt/lane2" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane2", "wt/lane2" });
     const worktrees = try gitWorktreeList(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(worktrees == .ok);
     try testing.expectEqual(@as(usize, 2), worktrees.ok.len);
@@ -2458,9 +2438,9 @@ test "A1: a rev is never an option -- '--output=<file>' through every rev-taking
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
 
     var victim_dir = testing.tmpDir(.{});
     defer victim_dir.cleanup();
@@ -2510,7 +2490,7 @@ test "A1: git_push refuses a remote spelled as an option even when it is configu
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
     // `git remote add` refuses the name, but a config section is not validated the same way.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "remote.--receive-pack=touch pwned.url", "/nonexistent" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "remote.--receive-pack=touch pwned.url", "/nonexistent" });
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"--receive-pack=touch pwned"} });
     try testing.expect(result == .refused);
     try testing.expect(std.mem.find(u8, result.refused.detail, "never an option") != null);
@@ -2528,10 +2508,10 @@ test "A6: a staged rename cannot fold a stray deletion into git_commit's asserte
     defer repo.deinit(gpa);
     const body = "line one of a file long enough for rename detection\nline two\nline three\nline four\n";
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "old.txt", .data = body });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "old.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "old" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "old.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "old" });
 
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "rm", "-q", "old.txt" }); // "another agent"'s staged deletion
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "rm", "-q", "old.txt" }); // "another agent"'s staged deletion
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "new.txt", .data = body });
 
     const result = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "add new", .paths = &.{"new.txt"} });
@@ -2773,10 +2753,10 @@ test "A17: git_push runs the repository's core.sshCommand with batch mode append
     // A fake `ssh` that records its argv and fails the connection.
     try repo.tmp.dir.createDirPath(io, ".git/fakebin");
     try repo.tmp.dir.writeFile(io, .{ .sub_path = ".git/fakebin/ssh", .data = "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/argv\"\nexit 255\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "chmod", "+x", ".git/fakebin/ssh" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "chmod", "+x", ".git/fakebin/ssh" });
     const fake = try arena.print("{s}/.git/fakebin/ssh -F marker-config", .{repo.root});
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "core.sshCommand", fake });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", "ssh://example.invalid/repo.git" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "core.sshCommand", fake });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", "ssh://example.invalid/repo.git" });
 
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
     try testing.expect(result == .refused);
@@ -2875,8 +2855,8 @@ test "git_diff/git_show truncation: never splits a UTF-8 character, and output f
     defer gpa.free(big);
     @memset(big, 'x');
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "u.txt", "big.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "files" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "u.txt", "big.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "files" });
 
     const u = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "u.txt", .max_bytes = 2 }, null);
     try testing.expect(u == .ok);
@@ -2933,8 +2913,8 @@ test "01M2JST7B: git_show mode:file carries exact bytes (utf8 or base64); a non-
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "pic.png", .data = png_header });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "latin1.txt", .data = latin1_text });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9.txt", .data = utf8_text });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "pic.png", "latin1.txt", "caf\xc3\xa9.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "fixtures" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "pic.png", "latin1.txt", "caf\xc3\xa9.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "fixtures" });
 
     // A PNG header: base64, decoding to the exact committed bytes.
     const png = try resultJson(arena, handler("git_show", read_ann, gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png" }, &cancel));
@@ -2995,9 +2975,9 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     // encoding header is itself read as Latin-1 into UTF-8 -- measured), so a repository configured
     // for a Latin-1 log prints a UTF-8 subject as Latin-1 bytes.
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "n.txt", .data = "n\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "n.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "subj caf\xc3\xa9" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "i18n.logOutputEncoding", "ISO-8859-1" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "n.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "subj caf\xc3\xa9" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "i18n.logOutputEncoding", "ISO-8859-1" });
     const log = try resultJson(arena, handler("git_log", read_ann, gitLog).call(.{}, gpa, io, arena, .{ .root = repo.root, .max_count = 2 }, &cancel));
     const newest = log.array.items[0];
     try testing.expectEqualStrings("subj caf\u{FFFD}", jsonGet(newest, "subject").string);
@@ -3014,7 +2994,7 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     try testing.expect(!jsonGet(clean_status, "lossy").bool);
 
     // git_branch_list: git's ref-name rules allow a non-UTF-8 byte.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "branch", "caf\xe9" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "branch", "caf\xe9" });
     const branches = try resultJson(arena, handler("git_branch_list", read_ann, gitBranchList).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     var saw_lossy = false;
     var saw_clean = false;
@@ -3025,12 +3005,12 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     try testing.expect(saw_lossy and saw_clean);
 
     // git_worktree_list: a linked worktree at a Latin-1 path; the main checkout is the paired positive.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt-caf\xe9" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt-caf\xe9" });
     const worktrees = try resultJson(arena, handler("git_worktree_list", read_ann, gitWorktreeList).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     try testing.expect(!jsonGet(worktrees.array.items[0], "lossy").bool);
     try testing.expect(std.mem.endsWith(u8, jsonGet(worktrees.array.items[1], "path").string, "/wt-caf\u{FFFD}"));
     try testing.expect(jsonGet(worktrees.array.items[1], "lossy").bool);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "remove", "wt-caf\xe9" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "remove", "wt-caf\xe9" });
 
     // git_add: every staged entry is listed, including a Latin-1 path beside a UTF-8 one.
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "st-caf\xe9.txt", .data = "a\n" });
@@ -3045,11 +3025,11 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     }
     try testing.expectEqual(@as(usize, 2), staged.array.items.len);
     try testing.expectEqual(@as(usize, 1), staged_lossy);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "staged" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "staged" });
 
     // git_diff files: a rename is its two paths (`--numstat -z`), not one "old => new" string.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "mv", "README", "README.md" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "rename" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "mv", "README", "README.md" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "rename" });
     const renamed = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD" }, null);
     try testing.expect(renamed == .ok);
     try testing.expectEqual(@as(usize, 1), renamed.ok.files.len);
@@ -3287,8 +3267,8 @@ test "git_merge_base: a rev that does not resolve is refused; unrelated roots ar
     try testing.expect(typo == .refused);
     try testing.expect(std.mem.find(u8, typo.refused.detail, "no-such-branch") != null);
 
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--orphan", "other" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "--allow-empty", "-m", "unrelated root" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--orphan", "other" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "--allow-empty", "-m", "unrelated root" });
     const unrelated = try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = "main", .b = "other" }, null);
     try testing.expect(unrelated == .ok);
     try testing.expect(unrelated.ok.merge_base == null);
@@ -3322,7 +3302,7 @@ test "git_log: a commit body holding the old separators is one entry, and rev wi
     defer repo.deinit(gpa);
     const body = "subject line\n\nfake\x1e0000000000000000000000000000000000000000\x1fforged\x1e";
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "msg.txt", .data = body });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "--allow-empty", "-F", "msg.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "--allow-empty", "-F", "msg.txt" });
 
     const log = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .bodies = true }, null);
     try testing.expect(log == .ok);
@@ -3347,8 +3327,8 @@ test "git_show: mode stat is numstat records with verbatim paths, never git's qu
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9.txt", .data = "one\ntwo\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "--", "caf\xc3\xa9.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "add cafe" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "--", "caf\xc3\xa9.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "add cafe" });
     const shown = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .stat }, null);
     try testing.expect(shown == .ok);
     try testing.expectEqual(@as(usize, 1), shown.ok.stat.?.len);
@@ -3390,7 +3370,7 @@ test "a cancelled git read ends its blocked git child and group within the cance
         .data = "#!/bin/sh\ncut -d' ' -f5 /proc/$$/stat > pgid.tmp && mv pgid.tmp pgid\nsleep 30\n",
         .flags = .{ .permissions = .executable_file },
     });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "core.fsmonitor", hook });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "core.fsmonitor", hook });
 
     // Cancels once the hook is running, so git is provably blocked when the cancel lands.
     const Probe = struct {
@@ -3413,7 +3393,7 @@ test "a cancelled git read ends its blocked git child and group within the cance
     try testing.expect(try ts.groupGoneWithin(io, leader, 30_000));
 
     // Paired positive: the same repo with the hook removed answers a status, so the bound above was the cancel.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "--unset", "core.fsmonitor" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "--unset", "core.fsmonitor" });
     var live: mcp.Cancel = .{};
     const ok = handler("git_status", read_ann, gitStatus).call(.{}, gpa, io, arena, .{ .root = repo.root }, &live);
     try testing.expect(!ok.is_error);
