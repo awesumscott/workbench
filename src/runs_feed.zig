@@ -12,8 +12,14 @@
 //! from the last `seq` you saw is idempotent, so a too-old cursor costs only duplicate frames, never
 //! a missed one).
 //!
-//! The server never reads a message FROM the client after the handshake -- the cursor travels in
-//! the URL, and a feed that only ever writes has nothing a client could tell it.
+//! A run whose shim died without recording an exit can never produce a terminal frame: once a pass
+//! finds nothing new for a run in that state, the socket is closed with code 1011 (server error) --
+//! not 1000, which means the run finished.
+//!
+//! The server never interprets a message FROM the client after the handshake -- the cursor travels
+//! in the URL, and a feed that only ever writes has nothing a client could tell it. It does wait on
+//! the socket between passes, so that anything arriving (a close frame) or the peer going away ends
+//! the connection instead of leaving a task polling for nobody.
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,31 +28,39 @@ const http = std.http;
 const Allocator = std.mem.Allocator;
 const record = @import("runs_record.zig");
 const reads = @import("runs_read.zig");
+const platform = @import("platform");
 
 pub const FeedServer = struct {
     allocator: Allocator,
     io: Io,
+    /// Owned copies: the server outlives whatever buffers its caller started it from.
     root: []const u8,
     repo_key: []const u8,
     tcp: net.Server,
     accept_future: Io.Future(void),
     conns: Io.Group,
+    /// Connections whose handler has not returned yet.
+    open_conns: std.atomic.Value(u32) = .init(0),
 
-    /// Binds an ephemeral port on 127.0.0.1 and starts accepting connections. `root`/`repo_key` are
-    /// borrowed for the server's lifetime (the caller must outlive `stop`).
+    /// Binds an ephemeral port on 127.0.0.1 and starts accepting connections. Free with `deinit`.
     pub fn start(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8) !*FeedServer {
         const self = try allocator.create(FeedServer);
         errdefer allocator.destroy(self);
+        const root_copy = try allocator.dupe(u8, root);
+        errdefer allocator.free(root_copy);
+        const key_copy = try allocator.dupe(u8, repo_key);
+        errdefer allocator.free(key_copy);
         var addr = try net.IpAddress.parseIp4("127.0.0.1", 0);
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .root = root,
-            .repo_key = repo_key,
+            .root = root_copy,
+            .repo_key = key_copy,
             .tcp = try addr.listen(io, .{ .reuse_address = true, .mode = .stream }),
             .accept_future = undefined,
             .conns = .init,
         };
+        errdefer self.tcp.deinit(io);
         self.accept_future = try io.concurrent(acceptLoop, .{self});
         return self;
     }
@@ -55,21 +69,27 @@ pub const FeedServer = struct {
         return self.tcp.socket.address.getPort();
     }
 
+    /// How many connections are being served right now.
+    pub fn openConnections(self: *FeedServer) u32 {
+        return self.open_conns.load(.acquire);
+    }
+
     /// Builds `ws://127.0.0.1:<port>/runs/<run_id>/feed?after=<seq>`, caller-owned.
     pub fn feedUrl(self: *FeedServer, allocator: Allocator, run_id: []const u8, after: u64) ![]u8 {
         return allocator.print("ws://127.0.0.1:{d}/runs/{s}/feed?after={d}", .{ self.port(), run_id, after });
     }
 
-    /// Stops accepting new connections, cancels every open one, and closes the listening socket.
-    /// Blocks until every task the server owns has actually stopped -- safe to call right before
-    /// process exit with nothing left running.
-    pub fn stop(self: *FeedServer) void {
-        self.conns.cancel(self.io);
+    /// Stops accepting, cancels every open connection, closes the listening socket and frees the
+    /// server. Blocks until every task the server owns has actually stopped -- safe to call right
+    /// before process exit with nothing left running.
+    pub fn deinit(self: *FeedServer) void {
+        // The accept loop first: it is what adds to `conns`, so once it has stopped nothing can be
+        // accepted between the group's cancel and the free below.
         _ = self.accept_future.cancel(self.io);
+        self.conns.cancel(self.io);
         self.tcp.deinit(self.io);
-    }
-
-    pub fn destroy(self: *FeedServer) void {
+        self.allocator.free(self.root);
+        self.allocator.free(self.repo_key);
         self.allocator.destroy(self);
     }
 };
@@ -77,7 +97,9 @@ pub const FeedServer = struct {
 fn acceptLoop(fs: *FeedServer) void {
     while (true) {
         var stream = fs.tcp.accept(fs.io) catch return;
+        _ = fs.open_conns.fetchAdd(1, .acq_rel);
         fs.conns.concurrent(fs.io, handleConn, .{ fs, stream }) catch {
+            _ = fs.open_conns.fetchSub(1, .acq_rel);
             stream.close(fs.io);
             continue;
         };
@@ -108,12 +130,13 @@ fn parseTarget(target: []const u8) ?Target {
     const suffix = "/feed";
     if (!std.mem.endsWith(u8, rest, suffix)) return null;
     const run_id = rest[0 .. rest.len - suffix.len];
-    if (run_id.len == 0) return null;
+    if (!record.validRunId(run_id)) return null;
     return .{ .run_id = run_id, .after = after };
 }
 
 fn handleConn(fs: *FeedServer, stream_in: net.Stream) void {
     var stream = stream_in;
+    defer _ = fs.open_conns.fetchSub(1, .acq_rel);
     defer stream.close(fs.io);
 
     var recv_buf: [8192]u8 = undefined;
@@ -133,24 +156,47 @@ fn handleConn(fs: *FeedServer, stream_in: net.Stream) void {
     var ws = request.respondWebSocket(.{ .key = key }) catch return;
     ws.flush() catch return;
 
-    serveEvents(fs, &ws, target) catch {};
+    serveEvents(fs, &ws, &stream.socket, target) catch {};
 }
 
-fn sendClose(ws: *http.Server.WebSocket) void {
+/// Close codes (RFC 6455 s7.4.1): 1000 is the run finishing, 1011 is the server giving up on it.
+const close_finished: u16 = 1000;
+const close_server_error: u16 = 1011;
+
+fn sendClose(ws: *http.Server.WebSocket, code: u16) void {
     var close_payload: [2]u8 = undefined;
-    std.mem.writeInt(u16, &close_payload, 1000, .big);
+    std.mem.writeInt(u16, &close_payload, code, .big);
     ws.writeMessage(&close_payload, .connection_close) catch {};
 }
 
-fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, target: Target) !void {
+const poll_ms = 50;
+
+/// Waits up to `poll_ms` for the client to say anything. True when it did, or went away: the
+/// connection is over either way, since a client of this feed has nothing to send but a close.
+///
+/// `platform.socketReadTimeout` is the bounded read that works on both platforms (std's timed
+/// `net_read` answers `ConcurrencyUnavailable` on Windows). Only a timeout means the client is
+/// still there; a failed wait or read ends the connection as well. A cancellation is one-shot, so
+/// it is returned, never folded into the answer.
+fn clientDone(fs: *FeedServer, socket: *const net.Socket) error{Canceled}!bool {
+    var sink: [64]u8 = undefined;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(poll_ms), .clock = .awake } };
+    return switch (try platform.socketReadTimeout(fs.io, socket, &sink, timeout)) {
+        .timed_out => false,
+        .data, .closed, .failed => true,
+    };
+}
+
+fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, socket: *const net.Socket, target: Target) !void {
     var cursor = target.after;
-    const dir_path = try Io.Dir.path.join(fs.allocator, &.{ fs.root, fs.repo_key, target.run_id });
+    var ended_seen = false;
+    const dir_path = try record.runDirPath(fs.allocator, fs.root, fs.repo_key, target.run_id);
     defer fs.allocator.free(dir_path);
 
     while (true) {
         var dir = try Io.Dir.openDirAbsolute(fs.io, dir_path, .{});
+        defer dir.close(fs.io);
         const events = try reads.readAllEvents(fs.allocator, fs.io, dir);
-        dir.close(fs.io);
         defer fs.allocator.free(events);
 
         var sent_terminal = false;
@@ -166,7 +212,7 @@ fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, target: Target) !voi
             }
         }
         if (sent_terminal) {
-            sendClose(ws);
+            sendClose(ws, close_finished);
             return;
         }
         // Nothing new to send THIS pass. If the run already reached its terminal event at or
@@ -175,9 +221,29 @@ fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, target: Target) !voi
         // that already happened. This is the ONLY case where a close does not need a fresh terminal
         // frame of its own: the cursor already covers one.
         if (events.len != 0 and events[events.len - 1].terminal and events[events.len - 1].seq <= cursor) {
-            sendClose(ws);
+            sendClose(ws, close_finished);
             return;
         }
-        try Io.sleep(fs.io, .fromMilliseconds(50), .awake);
+        switch (try reads.deriveState(fs.allocator, fs.io, dir)) {
+            // A run whose shim is gone and which recorded no exit will never append another event.
+            .crashed => {
+                sendClose(ws, close_server_error);
+                return;
+            },
+            // The shim appends the terminal event BEFORE it writes `exit.json`, so everything it
+            // will ever write is on disk once `exit.json` is: the pass after the one that first saw
+            // it is complete, and if that finds no terminal event there never will be one (the log
+            // is marked `events_incomplete`, or its last append failed).
+            .exited, .cancelled => {
+                if (ended_seen) {
+                    sendClose(ws, close_server_error);
+                    return;
+                }
+                ended_seen = true;
+                continue;
+            },
+            .starting, .running => {},
+        }
+        if (try clientDone(fs, socket)) return;
     }
 }

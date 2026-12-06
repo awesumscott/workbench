@@ -206,8 +206,10 @@ in-flight calls are tracked in one group. What this server adds:
   reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled. Each line is
   parsed once, into the call's own arena, and every later stage reads that value. A refusal that echoes a
   received string or number cuts it at 64 bytes. Running out of memory on one line costs that line,
-  never the server: a line carrying an `"id"` is answered -32603 with a null id, and a line without one (a
-  notification) is not answered, and reading continues. It is never reported as a parse error.
+  never the server: a line with a top-level `"id"` is answered -32603 with a null id, and a notification is not
+  answered, and reading continues. This covers a line too large to buffer, which is skipped to its
+  newline: if the part buffered shows no decision (it is cut off before its top-level keys end), the line
+  is answered, since it may be a request. It is never reported as a parse error.
 - **The tool table is the schema.** Each workbench tool declares an argument struct; `tools/list` derives
   its JSON Schema from that type at comptime (a field without a default is required), and a call parses
   into it with unknown fields refused, so validation and schema cannot disagree. The schema also states
@@ -300,7 +302,7 @@ because one source file may belong to only one module.
 | Atomic path operations | `rename` (with `noreplace`), `renameExchange`, `recoverExchange`, `hardLink`, `syncDir` | `renameat2` (the exchange is `RENAME_EXCHANGE`: atomic, so `recoverExchange` has nothing to do), `linkat`, `fsync` on the directory | `MoveFileExW` with write-through, `CreateHardLinkW` (std 0.17.1 has no Windows `Dir.hardLink`: it answers `OperationUnsupported`). **No atomic exchange**: `renameExchange` is three renames through a hard link (`a` exists throughout, `b` is absent between the second and third, its content parked at `b.exchange`) and `recoverExchange` finishes a crash there; a running image can be renamed or have one of several names replaced, never replaced or deleted whole (see "Registration, install and updates"). A filesystem with no hard links (a `\\wsl.localhost` share, FAT) is refused as `HardLinksUnsupported`, and the exchange as `ExchangeUnsupported`, changing nothing |
 | Host status | `loadAverage`, `uptimeSeconds`, `memInfo`, `fsStats` | `/proc`, `statfs` | `GetTickCount64`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`; **no load average**, so `system_status.load` is null |
 | Waiting on a file | `Watcher` | inotify | `ReadDirectoryChangesW`, one overlapped request per watched directory (up to 32) completing into one manual-reset event that `Watcher.handle()` returns, so `waitHandles` waits on it as on the inotify fd. Like inotify it watches the file's parent directory and shares one watch per directory. `.appears` also wakes on a delete or rename-away (the filter cannot tell), and the directory is not watched recursively. Stopping, widening or tearing down a watch cancels its request and then polls its own `OVERLAPPED` until the kernel has completed it (`GetOverlappedResult` without wait answering other than `ERROR_IO_INCOMPLETE`), because the event the requests share can already be set by another watch and a waiting `GetOverlappedResult` would return with the cancel still pending. A directory that cannot be watched is refused (-1) and the condition polls: one that does not exist, past 32 directories, or on a filesystem with no change notification (a `\\wsl.localhost` share answers `ERROR_INVALID_FUNCTION`; the twin of the Linux `/mnt/` refusal) |
-| Reading a socket with a bound | `socketReadTimeout` | `poll`, `read` | `IOCTL_AFD_POLL` with the kernel's own timeout, then a stream `net_read`. std's `Socket.receiveTimeout` is a timed batch operation, and its Windows backend refuses a timed `net_receive` as `ConcurrencyUnavailable` (it never starts the read), so a bounded read through std never delivers; `SO_RCVTIMEO` is not involved, and `ws2_32` calls fail with `WSAENOTSOCK` because std's socket is a bare `\\Device\\Afd` endpoint |
+| Reading a socket with a bound | `socketReadTimeout` (returns `SocketRead`: `data`, `timed_out`, `closed` -- a read of 0, a reset or, on Windows, the AFD disconnect/abort/local-close/connect-fail events -- or `failed`; `error.Canceled` is the call's own error, never a tag, since a cancellation is one-shot) | `poll`, `read` | `IOCTL_AFD_POLL` with the kernel's own timeout, then a stream `net_read`. std's `Socket.receiveTimeout` is a timed batch operation, and its Windows backend refuses a timed `net_receive` as `ConcurrencyUnavailable` (it never starts the read), so a bounded read through std never delivers; `SO_RCVTIMEO` is not involved, and `ws2_32` calls fail with `WSAENOTSOCK` because std's socket is a bare `\\Device\\Afd` endpoint |
 | This process | `selfPid`, `selfUid`, `selfExePath`, `pinSelfImage`, `openSelfImage`, `environBlock`, `seedUserEnvironment` | `getpid`, `/proc/self/exe` (so `openSelfImage` follows the inode and `pinSelfImage` does nothing), `/proc/self/environ`; `seedUserEnvironment` does nothing (interop supplies the Windows default environment) | `GetCurrentProcessId`, the executable path (the name it STARTED from), `GetEnvironmentStringsW`; `pinSelfImage` keeps a handle to the image's file, opened by file id at startup, and `openSelfImage` is `ReOpenFile` of it; `seedUserEnvironment` is `CreateEnvironmentBlock` for the process token |
 | Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
 
@@ -598,7 +600,7 @@ Writes:
   process's `git add` during the hook would ride along. Hooks inherit the private index, so a hook that
   stages lands in the commit; after every commit the verb compares the commit's parent with the HEAD it
   asserted against and its change set with `paths`, and reports a mismatch with the landed sha, since the
-  commit cannot be taken back. A failure of any read after `git commit` ran is likewise a refusal carrying HEAD before and after, with the private index published, so the real index never disagrees with a landed commit; if that publish itself fails the refusal says so ("publishing the index failed") and the real index is stale.
+  commit cannot be taken back. A failure of any read after `git commit` ran is likewise a refusal carrying HEAD before and after, with the private index published, so the real index never disagrees with a landed commit; if that publish itself fails the refusal says so ("publishing the index failed, the real index is stale").
 - **The message goes in a private file** beside the private index (`git commit -F <file>`; never stdin, which git does not read until after the pre-commit hook, so a message and a hook's output past a pipe buffer would block all three processes with no deadline running), with `--cleanup=whitespace` so a Markdown `#` line
   survives. There is no `-m`, no `--no-verify`, no `--amend`; hooks run. `refuse_trailers` keys match as
   git matches trailer keys: case-insensitively, with whitespace allowed before the colon.
@@ -893,16 +895,25 @@ branch `runs-module`): `src/runs.zig` and its five files, exported as the `runs`
 repository key are parameters on every call.
 
 - **`runs_record.zig`** -- the on-disk run record's shape and `start`. A run lives at
-  `<root>/<repo_key>/<run_id>/run.json` (immutable: argv, cwd, an env-name *summary* -- the KEYS a
-  caller's `env` set, never values, since a run record is read back with no particular trust
+  `<root>/<repo_key>/<run_id>/run.json` (immutable: argv, cwd, an env-name *summary* -- the NAMES of a
+  caller's `env` entries (`[]const struct{ name, value }`; a name that is empty or holds `=` or NUL is refused
+  with `InvalidEnvName` before anything is created), never values, since a run record is read back with no particular trust
   relationship to whatever secrets might be in an environment -- `created_ms`, `repo_key`,
   `format_version`), `events.jsonl`, `exit.json`, a reserved `result.json` slot for a consumer's own
-  structured result, `lock`, `logs/{stdout,stderr}.log`, and the cancel pair `process.json` /
-  `cancel.json` (`runs_cancel.zig`, below). `start(allocator, io, .{root, repo_key,
+  structured result, `lock`, `logs/{stdout,stderr}.log`, `spawned.json` (below), and the cancel pair
+  `process.json` / `cancel.json` (`runs_cancel.zig`, below). A run id is one path segment: every entry
+  point that joins one into a path (`status`, `log`, `wait`, `cancel`, the feed's URL) refuses an empty
+  id, one holding `/`, `\` or NUL, `.`, and any holding `..` (`InvalidRunId`; the feed serves nothing
+  for it). `start(allocator, io, .{root, repo_key,
   argv, cwd, env, shim_exe, shim_prefix_args})` creates that directory, writes `run.json`, and spawns
-  `shim_exe shim_prefix_args... <dir>` DETACHED in its own process group (`.pgid = 0`), returning
+  `shim_exe shim_prefix_args... <dir>` DETACHED in its own process group (`.pgid = platform.own_group`), returning
   `{run_id, dir, pid, shim_start_time}` as soon as the shim process exists -- it does not wait for the
-  shim to acquire its lock or for the run to finish. `shim_start_time` is the shim's own `/proc` start
+  shim to acquire its lock or for the run to finish. A failure before the spawn removes the run
+  directory it created, so no run is left for `list` to show as crashed; nothing after the spawn can
+  fail (the start time and `spawned.json` are best effort), because an error there would report a
+  failed start for a run that is running. Right after the spawn `start` writes `spawned.json` (the
+  shim's pid and start time), which is what lets a reader tell a shim that has not taken its lock yet
+  from one that died first (`runs_read.zig`). `shim_start_time` is the shim's own `/proc` start
   time, read right after `spawn` returns, so a caller that watches the shim before its lock exists
   anchors identity at spawn rather than at its own first poll, and a pid reused in between cannot pass
   as the shim (`null` when `/proc/<pid>/stat` could not be read at that instant -- either the shim had
@@ -942,25 +953,44 @@ repository key are parameters on every call.
   right now", with no `/proc` start-time comparison and no pid-reuse hazard. The run's command is
   spawned with stdout/stderr redirected straight to the log files by the OS at spawn time
   (`SpawnOptions.StdIo.file`), not a manual pipe-and-pump loop. The command leads its own process
-  group (`.pgid = 0`); right after spawning it the shim writes `process.json` (its own pid and the
+  group (`.pgid = platform.own_group`); right after spawning it the shim writes `process.json` (its own pid and the
   command's, which is the group id, each with its `/proc` start time from `proc.startTime`), then
   waits on a pidfd (`proc.waitDeadlineCancelable`) rather than a blocking `wait`, so it notices a
-  `cancel.json` request on `proc`'s cancel tick. Two events are appended to
+  `cancel.json` request on `proc`'s cancel tick. **A cancel drains the whole group, whichever way the
+  leader ends**: a leader that dies of the canceller's SIGTERM before the shim has seen the request is
+  followed by the same grace, a wait for the rest of the group and a SIGKILL of whatever ignored the
+  TERM (a QEMU under a make) as a leader still running when the shim sees the request. Between
+  `start` returning and the shim's lock there is a window of an exec plus runtime start-up
+  (milliseconds, longer on Windows), which `spawned.json` makes visible as `starting`. Two events are appended to
   `events.jsonl` per run: `started`, then exactly one terminal event (`exited` / `signalled` /
   `unknown` / `spawn_failed` / `cancelled`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
   exit_code, signal}`, `kind` a Zig enum (`runs.Kind`) rather than a string, which sidesteps the
   string-lifetime hazard of the JSON parser's default `.alloc_if_needed` (a short-lived read buffer
   freed out from under an unparsed string reference) rather than requiring every caller to remember
-  `.alloc_always`.
+  `.alloc_always`. The terminal event is appended BEFORE `exit.json` is written, so once `exit.json` exists
+  nothing more will be written to the log: a feed that finds `exit.json` and still no terminal event
+  (the terminal append failed, `exit.json`'s `events_incomplete`) closes with 1011 instead of polling.
+  An append that fails part way (ENOSPC) is cut back to the offset it started at
+  (`setLength`) and consumes no `seq`, so the next append overwrites the torn bytes and the file holds
+  whole lines plus at most an unterminated tail; a cut-back that itself fails stops further appends and
+  sets `exit.json`'s `events_incomplete`. A garbled line in the middle of the file is never skipped:
+  readers still fail on it.
 - **`runs_read.zig`** -- `list(allocator, io, root, repo_key)`, `status(...)`, `log(...,
   stream: .stdout|.stderr, from, max_bytes)`, `wait(..., after_seq, wait_s)`. State is derived, never
   stored: `exit.json` present -> `.cancelled` when its kind is `cancelled`, else `.exited`; absent
-  and the lock is free (a non-blocking `tryLock` probe, immediately released) -> `.crashed`; absent
-  and the lock is held -> `.running`. `status` also reports `cancel_requested` (`cancel.json`
+  and the lock is held -> `.running`; absent with the lock free or not yet created (a non-blocking
+  `tryLock` probe, immediately released, with `exit.json` read again after it so a shim finishing in
+  between is not called crashed) -> `.starting` when `spawned.json`'s pid is still a process with the
+  recorded start time, else `.crashed`. `RunStatus.state` is a union over those tags whose `.exited`
+  and `.cancelled` carry the run's `ExitInfo` (`readExitInfo` returns `?ExitInfo`; it holds no text).
+  `events.jsonl` is read as its `\n`-terminated lines only: an unterminated last line (an append in
+  flight, or one that died of ENOSPC) is not an event yet and no longer fails `status`, `wait`, the
+  feed and `cancel` for that run. `status` also reports `cancel_requested` (`cancel.json`
   exists), which is how a run inside its cancel grace shows. `wait` polls
   `events.jsonl` on a short fixed interval (50 ms) up to `wait_s` and returns the events with
   `seq > after_seq`, or `timed_out: true` with none.
-- **`runs_feed.zig`** -- `FeedServer.start(allocator, io, root, repo_key)` binds an ephemeral loopback
+- **`runs_feed.zig`** -- `FeedServer.start(allocator, io, root, repo_key)` (which copies `root` and
+  `repo_key`; one `deinit()` stops and frees) binds an ephemeral loopback
   port and serves `GET /runs/<run_id>/feed?after=<seq>` as a WebSocket
   (`std.http.Server.Request.upgradeRequested` / `respondWebSocket` / `WebSocket.writeMessage`, Zig's
   own `std/http/Server.zig`, the same API `zig build --webui`'s server uses -- `std.Build.WebServer` in
@@ -970,14 +1000,18 @@ repository key are parameters on every call.
   the run is finished**; the server then closes the socket with code 1000. A reconnect whose cursor is
   already at or past the terminal event gets no frames and an immediate close, rather than a poll that
   can never find anything new -- the one case a close needs no terminal frame of its own, because the
-  cursor already covers one. Any OTHER close carries no such meaning, and replay from any cursor is
+  cursor already covers one. A run whose shim died without recording an exit can never produce a
+  terminal frame, so once a pass finds nothing new for a crashed run the socket closes with 1011 (not
+  1000, which means finished); between passes the connection waits on the socket, so a client that
+  disconnects ends it and the run's own end is not needed to free it (the wait is `platform.socketReadTimeout`, so this holds on Windows too; a client that sends anything ends the connection). `deinit` cancels the accept loop
+  before the open connections, so a connection accepted in between cannot outlive the free. Any OTHER close carries no such meaning, and replay from any cursor is
   idempotent, so a re-arm after a lost socket (a `ws` watch's 30-minute lifetime, 01M2HJC49) loses
   nothing.
 - **`runs_cancel.zig`** -- `cancel(allocator, io, root, repo_key, run_id, .{grace_ms, wait_ms})` stops
   a live run from any process, with no control channel to its shim. **A pid is used to signal, never
   to decide liveness, and is trusted only beside its start time.** An ended run returns
   `already_terminal` with its exit record and is not touched; a run whose shim died is `crashed`; a
-  run without `process.json` yet is `not_started`. Otherwise both recorded identities are verified
+  run whose shim has not yet taken its lock (`starting`) or recorded `process.json` is `not_started`. Otherwise both recorded identities are verified
   with `proc.openCheckedPidfd` (pidfd opened first, `/proc` read after, the pidfd confirmed still
   unreadable), so a pid that exited and was reused is `refused` (`start_time_mismatch`,
   `no_such_process`, `other_uid`, ...) with nothing written or signalled. Then `cancel.json` is
@@ -1004,7 +1038,7 @@ consequences are 01M2HQBYF.
 **Built on `proc`.** The shim's wait (`waitDeadlineCancelable`, `waitDeadline`), the recorded start
 times (`startTime`) and the cancel's identity check (`openCheckedPidfd`) are `proc`'s, imported rather
 than duplicated. The two spawns (`runs_record.start`'s detached shim, the shim's command) stay
-`std.process.spawn`, because both need `.pgid = 0` and output to files, which `proc.SpawnOptions`
+`std.process.spawn`, because both need `.pgid = platform.own_group` and output to files, which `proc.SpawnOptions`
 does not carry.
 
 The measured push facts (Monitor accepts `ws://127.0.0.1`; a `ws` watch lives 30 minutes, 01M2GTT47 and

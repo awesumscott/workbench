@@ -32,7 +32,7 @@ fn waitForState(root: []const u8, repo_key: []const u8, run_id: []const u8, want
     const deadline_ns = start_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
     while (true) {
         var st = try runs.status(gpa, io, root, repo_key, run_id);
-        const got = st.state;
+        const got = std.meta.activeTag(st.state);
         st.deinit(gpa);
         if (got == want) return;
         if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) return error.TimedOut;
@@ -53,12 +53,16 @@ var started: [64]struct { pid: platform.Pid, start_time: ?u64 } = undefined;
 var started_len: usize = 0;
 
 fn startTest(root: []const u8, argv: []const []const u8) !runs.StartResult {
+    return startShim(root, argv, build_options.test_shim_path, &.{"run"});
+}
+
+fn startShim(root: []const u8, argv: []const []const u8, shim_exe: []const u8, shim_prefix_args: []const []const u8) !runs.StartResult {
     const r = try runs.start(gpa, io, .{
         .root = root,
         .repo_key = "t",
         .argv = argv,
-        .shim_exe = build_options.test_shim_path,
-        .shim_prefix_args = &.{"run"},
+        .shim_exe = shim_exe,
+        .shim_prefix_args = shim_prefix_args,
     });
     if (started_len >= started.len) return error.TooManyShimsStarted; // raise `started` with the test count
     started[started_len] = .{ .pid = r.pid, .start_time = r.shim_start_time };
@@ -80,10 +84,8 @@ test "a run that exits 0 produces exit.json and a terminal event" {
 
     var st = try runs.status(gpa, io, root, "t", result.run_id);
     defer st.deinit(gpa);
-    try std.testing.expectEqual(runs.RunState.exited, st.state);
-    try std.testing.expect(st.exit != null);
-    try std.testing.expectEqual(runs.Kind.exited, st.exit.?.value.kind);
-    try std.testing.expectEqual(@as(?u8, 0), st.exit.?.value.exit_code);
+    try std.testing.expectEqual(runs.Kind.exited, st.state.exited.kind);
+    try std.testing.expectEqual(@as(?u8, 0), st.state.exited.exit_code);
 
     var run_dir = try Io.Dir.openDirAbsolute(io, result.dir, .{});
     defer run_dir.close(io);
@@ -136,8 +138,8 @@ test "a run that exits non-zero records its exit code" {
 
     var st = try runs.status(gpa, io, root, "t", result.run_id);
     defer st.deinit(gpa);
-    try std.testing.expectEqual(runs.Kind.exited, st.exit.?.value.kind);
-    try std.testing.expectEqual(@as(?u8, 7), st.exit.?.value.exit_code);
+    try std.testing.expectEqual(runs.Kind.exited, st.state.exited.kind);
+    try std.testing.expectEqual(@as(?u8, 7), st.state.exited.exit_code);
 }
 
 test "a killed shim leaves the lock free; status reports crashed with no exit.json" {
@@ -161,8 +163,7 @@ test "a killed shim leaves the lock free; status reports crashed with no exit.js
 
     var st = try runs.status(gpa, io, root, "t", result.run_id);
     defer st.deinit(gpa);
-    try std.testing.expectEqual(runs.RunState.crashed, st.state);
-    try std.testing.expect(st.exit == null);
+    try std.testing.expectEqual(runs.RunState.crashed, std.meta.activeTag(st.state));
 }
 
 test "run_wait returns only events past the cursor, and times out with nothing new" {
@@ -210,6 +211,155 @@ test "run_log tails a run's stdout by byte offset" {
     try std.testing.expectEqual(@as(usize, 0), chunk2.data.len);
 }
 
+test "a spawn failure records its exit kind and a terminal event" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, &.{"/nonexistent/workbench-runs-test-command"});
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .exited, 5000);
+
+    var st = try runs.status(gpa, io, root, "t", result.run_id);
+    defer st.deinit(gpa);
+    try std.testing.expectEqual(runs.Kind.spawn_failed, st.state.exited.kind);
+
+    var run_dir = try Io.Dir.openDirAbsolute(io, result.dir, .{});
+    defer run_dir.close(io);
+    const events = try runs.read.readAllEvents(gpa, io, run_dir);
+    defer gpa.free(events);
+    try std.testing.expectEqual(@as(usize, 2), events.len);
+    try std.testing.expectEqual(runs.Kind.started, events[0].kind);
+    try std.testing.expectEqual(runs.Kind.spawn_failed, events[1].kind);
+    try std.testing.expect(events[1].terminal);
+}
+
+test "start: a shim that cannot be spawned leaves no run directory behind" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    try std.testing.expect(std.meta.isError(runs.start(gpa, io, .{
+        .root = root,
+        .repo_key = "t",
+        .argv = ts.true_argv,
+        .shim_exe = "/nonexistent/workbench-runs-test-shim",
+    })));
+    // Nothing for `list` to show as crashed for ever.
+    const listed = try runs.list(gpa, io, root, "t");
+    defer gpa.free(listed);
+    try std.testing.expectEqual(@as(usize, 0), listed.len);
+
+    // An env entry the environment cannot carry is refused before anything is created.
+    try std.testing.expectError(error.InvalidEnvName, runs.start(gpa, io, .{
+        .root = root,
+        .repo_key = "t",
+        .argv = ts.true_argv,
+        .env = &.{.{ .name = "A=B", .value = "x" }},
+        .shim_exe = build_options.test_shim_path,
+        .shim_prefix_args = &.{"run"},
+    }));
+    const listed2 = try runs.list(gpa, io, root, "t");
+    defer gpa.free(listed2);
+    try std.testing.expectEqual(@as(usize, 0), listed2.len);
+}
+
+test "a run id is one path segment: status, log, wait and cancel refuse anything else" {
+    for ([_][]const u8{ "", "..", ".", "a/b", "a\\b", "../x", "x..y", "a\x00b" }) |bad| {
+        try std.testing.expect(!runs.record.validRunId(bad));
+        try std.testing.expectError(error.InvalidRunId, runs.status(gpa, io, "/nonexistent", "t", bad));
+        try std.testing.expectError(error.InvalidRunId, runs.log(gpa, io, "/nonexistent", "t", bad, .stdout, 0, 1));
+        try std.testing.expectError(error.InvalidRunId, runs.wait(gpa, io, "/nonexistent", "t", bad, 0, 0));
+        try std.testing.expectError(error.InvalidRunId, runs.cancel(gpa, io, "/nonexistent", "t", bad, .{}));
+    }
+    try std.testing.expect(runs.record.validRunId("1700000000123-0a1b2c3d"));
+}
+
+test "a torn last event line is not an event: readers return the complete ones and status neither errors nor leaks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    try tmp.dir.createDirPath(io, "t/r1");
+    var dir = try tmp.dir.openDir(io, "t/r1", .{});
+    defer dir.close(io);
+    try runs.record.writeRunRecord(gpa, io, dir, .{ .repo_key = "t", .argv = &.{"x"}, .created_ms = 1 });
+    try dir.writeFile(io, .{ .sub_path = "events.jsonl", .data =
+        \\{"seq":1,"ts_ms":5,"kind":"started","terminal":false,"exit_code":null,"signal":null}
+        \\{"seq":2,"ts_ms":6,"kind":"exited","terminal":true,"exit_code":0,"signal":null}
+        \\{"seq":3,"ts_ms":7,"ki
+    });
+
+    const events = try runs.read.readAllEvents(gpa, io, dir);
+    defer gpa.free(events);
+    try std.testing.expectEqual(@as(usize, 2), events.len);
+    try std.testing.expectEqual(@as(u64, 2), events[1].seq);
+
+    var st = try runs.status(gpa, io, root, "t", "r1");
+    defer st.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 2), st.last_seq);
+    // No lock, no exit.json, no spawned.json: nothing ever started it.
+    try std.testing.expectEqual(runs.RunState.crashed, std.meta.activeTag(st.state));
+
+    const wr = try runs.wait(gpa, io, root, "t", "r1", 1, 1);
+    defer gpa.free(wr.events);
+    try std.testing.expectEqual(@as(usize, 1), wr.events.len);
+}
+
+test "a run is .starting, not crashed, between start returning and the shim's lock; cancel then says not_started" {
+    // The delay needs `sh`: it holds the shim back by a second, then execs it as the same process.
+    if (ts.is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startShim(root, ts.true_argv, "sh", &.{ "-c", "sleep 1; exec \"$0\" run \"$1\"", build_options.test_shim_path });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+
+    {
+        var st = try runs.status(gpa, io, root, "t", result.run_id);
+        defer st.deinit(gpa);
+        try std.testing.expectEqual(runs.RunState.starting, std.meta.activeTag(st.state));
+    }
+    const listed = try runs.list(gpa, io, root, "t");
+    defer {
+        for (listed) |r| gpa.free(r.run_id);
+        gpa.free(listed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqual(runs.RunState.starting, listed[0].state);
+    try std.testing.expect((try runs.cancel(gpa, io, root, "t", result.run_id, .{})) == .not_started);
+    try std.testing.expect(!try fileExists(result.dir, "cancel.json"));
+
+    // The run proceeds normally once the shim is up.
+    try waitForState(root, "t", result.run_id, .exited, 10_000);
+}
+
+test "a shim that dies before it locks reads crashed, not starting" {
+    if (ts.is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startShim(root, ts.true_argv, "sh", &.{ "-c", "sleep 30", "x" });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    {
+        var st = try runs.status(gpa, io, root, "t", result.run_id);
+        defer st.deinit(gpa);
+        try std.testing.expectEqual(runs.RunState.starting, std.meta.activeTag(st.state));
+    }
+    try killShim(result.pid);
+    try waitForState(root, "t", result.run_id, .crashed, 5000);
+}
+
 // ---- feed ---------------------------------------------------------------------------------------
 
 const wsc = @import("runs_ws_test_client.zig");
@@ -226,10 +376,7 @@ test "feed replay: after=0 gets everything, a cursor past the terminal closes at
     try waitForState(root, "t", result.run_id, .exited, 5000);
 
     var fs = try runs.FeedServer.start(gpa, io, root, "t");
-    defer {
-        fs.stop();
-        fs.destroy();
-    }
+    defer fs.deinit();
 
     {
         const events = try wsc.collect(gpa, io, fs.port(), result.run_id, 0);
@@ -254,6 +401,135 @@ test "feed replay: after=0 gets everything, a cursor past the terminal closes at
         try std.testing.expect(events[0].terminal);
         try std.testing.expectEqual(@as(u64, 2), events[0].seq);
     }
+}
+
+test "feed: a run whose shim died with no exit closes with 1011, and a URL naming another repo's run is not served" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, ts.sleepArgv(1));
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .running, 5000);
+    try killShim(result.pid);
+    try waitForState(root, "t", result.run_id, .crashed, 5000);
+
+    var fs = try runs.FeedServer.start(gpa, io, root, "t");
+    defer fs.deinit();
+
+    const got = try wsc.collectClose(gpa, io, fs.port(), result.run_id, 0);
+    defer wsc.free(gpa, got.events);
+    try std.testing.expectEqual(@as(usize, 1), got.events.len);
+    try std.testing.expectEqual(runs.Kind.started, got.events[0].kind);
+    try std.testing.expectEqual(@as(?u16, 1011), got.close_code);
+
+    // The run id is joined into a path: `../t/<id>` from another repo key would reach this run, and
+    // `<root>/other` must exist for that path to resolve at all, or the test proves nothing.
+    try tmp.dir.createDirPath(io, "other");
+    var other = try runs.FeedServer.start(gpa, io, root, "other");
+    defer other.deinit();
+    const via = try std.fmt.allocPrint(gpa, "../t/{s}", .{result.run_id});
+    defer gpa.free(via);
+    const refused = try wsc.collectClose(gpa, io, other.port(), via, 0);
+    defer wsc.free(gpa, refused.events);
+    try std.testing.expectEqual(@as(usize, 0), refused.events.len);
+    try std.testing.expectEqual(@as(?u16, null), refused.close_code);
+}
+
+test "feed: a client that disconnects from a live run ends its connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, ts.sleepArgv(3));
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .running, 5000);
+
+    var fs = try runs.FeedServer.start(gpa, io, root, "t");
+    defer fs.deinit();
+
+    {
+        var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", fs.port());
+        var stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var send_buf: [512]u8 = undefined;
+        var w = stream.writer(io, &send_buf);
+        const path = try std.fmt.allocPrint(gpa, "GET /runs/{s}/feed?after=0 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", .{result.run_id});
+        defer gpa.free(path);
+        try w.interface.writeAll(path);
+        try w.interface.flush();
+        var tries: u32 = 0;
+        while (fs.openConnections() == 0 and tries < 200) : (tries += 1) try Io.sleep(io, .fromMilliseconds(10), .awake);
+        try std.testing.expectEqual(@as(u32, 1), fs.openConnections());
+    }
+    // The client is gone and the run is still going: the connection must not wait for the run.
+    var tries: u32 = 0;
+    while (fs.openConnections() != 0 and tries < 100) : (tries += 1) try Io.sleep(io, .fromMilliseconds(20), .awake);
+    try std.testing.expectEqual(@as(u32, 0), fs.openConnections());
+    try waitForState(root, "t", result.run_id, .exited, 10_000);
+}
+
+// A SMOKE test, not a reproduction: the accept/cancel race it guards (a connection accepted between
+// the group's cancel and the free) has no hook to hold it open, so this only makes the interleaving
+// likely across 20 rounds. A regression shows as a crash or a leak report, not on every run.
+test "feed: smoke -- deinit while clients are connecting frees everything and awaits every task" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, ts.true_argv);
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .exited, 5000);
+
+    const Client = struct {
+        fn run(port: u16, run_id: []const u8, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
+                const evs = wsc.collect(gpa, io, port, run_id, 0) catch continue;
+                wsc.free(gpa, evs);
+            }
+        }
+    };
+    var round: u32 = 0;
+    while (round < 20) : (round += 1) {
+        var fs = try runs.FeedServer.start(gpa, io, root, "t");
+        var stop: std.atomic.Value(bool) = .init(false);
+        const t = try std.Thread.spawn(.{}, Client.run, .{ fs.port(), result.run_id, &stop });
+        try Io.sleep(io, .fromMilliseconds(5), .awake);
+        fs.deinit();
+        stop.store(true, .release);
+        t.join();
+    }
+}
+
+test "feed: a run with exit.json and no terminal event closes with 1011 rather than polling for one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    try tmp.dir.createDirPath(io, "t/r1");
+    var dir = try tmp.dir.openDir(io, "t/r1", .{});
+    defer dir.close(io);
+    try runs.record.writeRunRecord(gpa, io, dir, .{ .repo_key = "t", .argv = &.{"x"}, .created_ms = 1 });
+    try dir.writeFile(io, .{ .sub_path = "events.jsonl", .data =
+        \\{"seq":1,"ts_ms":5,"kind":"started","terminal":false,"exit_code":null,"signal":null}
+        \\
+    });
+    // The shim's terminal append failed and was cut back: it says so and the run is over.
+    try runs.record.writeJsonFileAtomic(gpa, io, dir, "exit.json", runs.ExitInfo{ .kind = .exited, .exit_code = 0, .finished_ms = 6, .events_incomplete = true });
+
+    var fs = try runs.FeedServer.start(gpa, io, root, "t");
+    defer fs.deinit();
+    const got = try wsc.collectClose(gpa, io, fs.port(), "r1", 0);
+    defer wsc.free(gpa, got.events);
+    try std.testing.expectEqual(@as(usize, 1), got.events.len);
+    try std.testing.expectEqual(@as(?u16, 1011), got.close_code);
 }
 
 // ---- cancel -------------------------------------------------------------------------------------
@@ -377,7 +653,7 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
 
     var st = try runs.status(gpa, io, root, "t", result.run_id);
     defer st.deinit(gpa);
-    try std.testing.expectEqual(runs.RunState.cancelled, st.state);
+    try std.testing.expectEqual(runs.RunState.cancelled, std.meta.activeTag(st.state));
     try std.testing.expect(st.cancel_requested);
 
     var run_dir = try Io.Dir.openDirAbsolute(io, result.dir, .{});
@@ -448,7 +724,7 @@ test "cancel: a recorded identity that no longer matches is refused, and nothing
     {
         var st = try runs.status(gpa, io, root, "t", result.run_id);
         defer st.deinit(gpa);
-        try std.testing.expectEqual(runs.RunState.running, st.state);
+        try std.testing.expectEqual(runs.RunState.running, std.meta.activeTag(st.state));
     }
 
     // Paired positive: the true identity is accepted and ends the run.
@@ -475,7 +751,7 @@ test "cancel: an exited run is a no-op reported as already_terminal; a crashed r
     {
         var st = try runs.status(gpa, io, root, "t", done.run_id);
         defer st.deinit(gpa);
-        try std.testing.expectEqual(runs.RunState.exited, st.state);
+        try std.testing.expectEqual(runs.RunState.exited, std.meta.activeTag(st.state));
     }
 
     const killed = try startTest(root, ts.sleepArgv(1));
@@ -485,6 +761,106 @@ test "cancel: an exited run is a no-op reported as already_terminal; a crashed r
     try killShim(killed.pid);
     try waitForState(root, "t", killed.run_id, .crashed, 5000);
     try std.testing.expect((try runs.cancel(gpa, io, root, "t", killed.run_id, .{})) == .crashed);
+}
+
+test "cancel: a leader that dies of SIGTERM does not spare a group member that ignores it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const script = try gpa.print("(trap '' TERM; sleep 30) & echo $! > {s}/bg.pid; wait", .{root});
+    defer gpa.free(script);
+    const result = try startTest(root, &.{ "sh", "-c", script });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .running, 5000);
+    _ = try waitForIdentity(result.dir, 5000);
+
+    var bg_pid: proc.Pid = 0;
+    var tries: u32 = 0;
+    while (tries < 500 and bg_pid == 0) : (tries += 1) {
+        if (tmp.dir.readFileAlloc(io, "bg.pid", gpa, .limited(64))) |text| {
+            defer gpa.free(text);
+            const trimmed = std.mem.trim(u8, text, " \n");
+            if (trimmed.len != 0) bg_pid = try std.fmt.parseInt(proc.Pid, trimmed, 10);
+        } else |_| {}
+        if (bg_pid == 0) try Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(bg_pid > 1);
+    // The member has to have installed its ignore before the TERM, or this proves nothing.
+    try Io.sleep(io, .fromMilliseconds(100), .awake);
+
+    const start_ns = Io.Timestamp.now(io, .awake).nanoseconds;
+    const outcome = try runs.cancel(gpa, io, root, "t", result.run_id, .{ .grace_ms = 300, .wait_ms = 10_000 });
+    const elapsed_ms = @divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - start_ns, std.time.ns_per_ms);
+    try std.testing.expectEqual(runs.Kind.cancelled, (try terminalOf(outcome)).kind);
+    // The shim held the terminal record back for the grace, then SIGKILLed the member.
+    try std.testing.expect(elapsed_ms >= 300);
+    const bg_gone = switch (try proc.waitPidExit(io, bg_pid, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } })) {
+        .exited, .no_such_process => true,
+        .timed_out => false,
+    };
+    if (!bg_gone) {
+        // Do not leave it running for 30 s.
+        const h = try platform.openHandle(bg_pid);
+        defer platform.closeHandle(h);
+        _ = platform.signal(h, .kill);
+    }
+    try std.testing.expect(bg_gone);
+}
+
+test "cancel: already_requested, own_process_group and identity_unrecorded are refused with nothing signalled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, ts.sleepArgv(30));
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .running, 5000);
+    const real = try waitForIdentity(result.dir, 5000);
+
+    var no_leader = real;
+    no_leader.leader_start_time = null;
+    try rewriteIdentity(result.dir, no_leader);
+    try std.testing.expectEqual(runs.CancelRefusal.identity_unrecorded, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
+    var no_shim = real;
+    no_shim.shim_start_time = null;
+    try rewriteIdentity(result.dir, no_shim);
+    try std.testing.expectEqual(runs.CancelRefusal.identity_unrecorded, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
+
+    if (builtin.os.tag == .linux) {
+        // The caller's own group: signalling it would signal the caller. Its id is field 5 of
+        // /proc/self/stat (after the parenthesised name, which may itself hold spaces).
+        // (procfs reports size 0, so `readFileAlloc` would return nothing.)
+        var stat_file = try Io.Dir.openFileAbsolute(io, "/proc/self/stat", .{});
+        defer stat_file.close(io);
+        var stat_buf: [1024]u8 = undefined;
+        const stat = stat_buf[0..try stat_file.readPositionalAll(io, &stat_buf, 0)];
+        var fields = std.mem.tokenizeScalar(u8, stat[std.mem.findScalarLast(u8, stat, ')').? + 1 ..], ' ');
+        _ = fields.next(); // state
+        _ = fields.next(); // ppid
+        var own = real;
+        own.pgid = try std.fmt.parseInt(i32, fields.next().?, 10);
+        try std.testing.expect(platform.ownGroupIs(own.pgid));
+        try rewriteIdentity(result.dir, own);
+        try std.testing.expectEqual(runs.CancelRefusal.own_process_group, try refusalOf(try runs.cancel(gpa, io, root, "t", result.run_id, .{})));
+    }
+    try std.testing.expect(!try fileExists(result.dir, "cancel.json"));
+    try rewriteIdentity(result.dir, real);
+
+    // A request already on disk wins over everything after the status read.
+    {
+        var run_dir = try Io.Dir.openDirAbsolute(io, result.dir, .{});
+        defer run_dir.close(io);
+        try runs.record.writeJsonFileAtomic(gpa, io, run_dir, "cancel.json", runs.CancelRequest{ .requested_ms = 1, .grace_ms = 200 });
+    }
+    try std.testing.expect((try runs.cancel(gpa, io, root, "t", result.run_id, .{})) == .already_requested);
+    // The shim saw the file and ends the run on its own account.
+    try waitForState(root, "t", result.run_id, .cancelled, 10_000);
 }
 
 test "writeJsonFileAtomic: refuses a second write to the same path, leaves no temp file, and returns (rather than spins) in a directory deleted while open" {

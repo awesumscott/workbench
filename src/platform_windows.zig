@@ -84,7 +84,10 @@ const AfdPollInfo = extern struct {
     exclusive: u32,
     handle: extern struct { handle: Handle, events: u32, status: i32 },
 };
-const AFD_POLL_READABLE: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x100;
+const AFD_POLL_RECEIVE: u32 = 0x1 | 0x2;
+/// DISCONNECT, ABORT, LOCAL_CLOSE, CONNECT_FAIL: the peer is gone.
+const AFD_POLL_CLOSED: u32 = 0x8 | 0x10 | 0x20 | 0x100;
+const AFD_POLL_READABLE: u32 = AFD_POLL_RECEIVE | AFD_POLL_CLOSED;
 
 const ProcessEntry = extern struct {
     dwSize: DWORD,
@@ -940,9 +943,9 @@ pub fn ownGroupIs(pgid: Pid) bool {
 /// `ws2_32` rejects (`WSAENOTSOCK`, measured). The bound is therefore the AFD poll std itself
 /// would issue, `IOCTL_AFD_POLL` with the kernel's own timeout, followed by a stream `net_read`
 /// that finds the data already there.
-pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) ?usize {
+pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) error{Canceled}!P.SocketRead {
     const ms = P.timeoutMs(io, timeout.toDeadline(io));
-    const event = CreateEventW(null, 0, 0, null) orelse return null;
+    const event = CreateEventW(null, 0, 0, null) orelse return .{ .failed = error.SystemResources };
     defer _ = CloseHandle(event);
     var info = AfdPollInfo{
         // Negative is relative, in 100 ns; the maximum is "never".
@@ -955,16 +958,26 @@ pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeou
     const rc = windows.ntdll.NtDeviceIoControlFile(socket.handle, event, null, null, &iosb, windows.IOCTL.AFD.POLL, &info, @sizeOf(AfdPollInfo), &info, @sizeOf(AfdPollInfo));
     if (rc == .PENDING) {
         // The kernel completes the poll at its own timeout, so this wait is bounded by `ms`.
-        if (WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0) return null;
-    } else if (rc != .SUCCESS) return null;
-    if (iosb.u.Status != .SUCCESS or info.handle_count == 0 or info.handle.events == 0) return null;
+        if (WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0) return .{ .failed = error.Unexpected };
+    } else if (rc != .SUCCESS) return .{ .failed = error.Unexpected };
+    // The kernel's own timeout completes the poll with STATUS_TIMEOUT or with no handle ready.
+    if (iosb.u.Status == .TIMEOUT) return .timed_out;
+    if (iosb.u.Status != .SUCCESS) return .{ .failed = error.Unexpected };
+    if (info.handle_count == 0 or info.handle.events == 0) return .timed_out;
+    // Data first: a peer that sent and then closed reports both, and the data is still to be read.
+    if (info.handle.events & AFD_POLL_RECEIVE == 0) return .closed;
     // The data is already there, so this read returns at once. (`Socket.receive` is the datagram
     // call and answers a stream socket `INVALID_PARAMETER`; `net_read` is the stream one.)
     var bufs = [1][]u8{buf};
-    const res = io.operate(.{ .net_read = .{ .socket_handle = socket.handle, .data = &bufs } }) catch return null;
-    const got = res.net_read catch return null;
-    if (got.data_len == 0) return null;
-    return got.data_len;
+    const res = io.operate(.{ .net_read = .{ .socket_handle = socket.handle, .data = &bufs } }) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
+    };
+    const got = res.net_read catch |e| switch (e) {
+        error.ConnectionResetByPeer => return .closed,
+        else => return .{ .failed = e },
+    };
+    if (got.data_len == 0) return .closed;
+    return .{ .data = got.data_len };
 }
 
 // ── files ────────────────────────────────────────────────────────────────────────────────────────

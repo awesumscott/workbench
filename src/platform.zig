@@ -385,8 +385,20 @@ pub const killGroupOfChild = impl.killGroupOfChild;
 pub const ownGroupIs = impl.ownGroupIs;
 
 // Sockets.
-/// Reads up to `buf.len` bytes from a connected stream socket, waiting at most `timeout`; null when
-/// nothing arrived in time or the read failed.
+/// What `socketReadTimeout` found.
+pub const SocketRead = union(enum) {
+    /// This many bytes (never 0) were read into the buffer.
+    data: usize,
+    /// Nothing arrived within the timeout, and the peer is still there.
+    timed_out,
+    /// The peer closed the connection (a read of 0 bytes, a reset, a hangup or an abort).
+    closed,
+    /// The wait or the read failed for any other reason (never `Canceled`: that is the call's error).
+    failed: anyerror,
+};
+/// Reads up to `buf.len` bytes from a connected stream socket, waiting at most `timeout`. `Canceled`
+/// is the one error it returns, because an `Io` cancellation is one-shot and a caller that folded it
+/// into a result would consume it.
 pub const socketReadTimeout = impl.socketReadTimeout;
 
 // Files.
@@ -754,7 +766,7 @@ test "fileId: one file has one id; two files have two" {
     try testing.expect(fileId(s1) != fileId(s2));
 }
 
-test "socketReadTimeout: nothing to read times out, data arrives, a closed peer reads as null" {
+test "socketReadTimeout: nothing to read is timed_out, data is data, a closed peer is closed" {
     const io = testing.io;
     var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try addr.listen(io, .{});
@@ -767,7 +779,7 @@ test "socketReadTimeout: nothing to read times out, data arrives, a closed peer 
     const long: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
     const t0 = Io.Timestamp.now(io, .awake);
-    try testing.expect(socketReadTimeout(io, &client.socket, &buf, short) == null);
+    try testing.expect((try socketReadTimeout(io, &client.socket, &buf, short)) == .timed_out);
     const waited = t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
     try testing.expect(waited >= 100 and waited < 3000);
 
@@ -775,11 +787,14 @@ test "socketReadTimeout: nothing to read times out, data arrives, a closed peer 
     var w = peer.writer(io, &wbuf);
     try w.interface.writeAll("hi");
     try w.interface.flush();
-    const n = socketReadTimeout(io, &client.socket, &buf, long) orelse return error.NoData;
+    const n = switch (try socketReadTimeout(io, &client.socket, &buf, long)) {
+        .data => |n| n,
+        else => return error.NoData,
+    };
     try testing.expectEqualStrings("hi", buf[0..n]);
 
     peer.close(io);
-    try testing.expect(socketReadTimeout(io, &client.socket, &buf, long) == null);
+    try testing.expect((try socketReadTimeout(io, &client.socket, &buf, long)) == .closed);
 }
 
 test "process table: this process is listed with its stable start time; a pid that names nothing is absent" {
