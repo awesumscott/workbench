@@ -320,7 +320,10 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
                 }
                 return err;
             };
-            try bufs.put(gpa, file, loaded);
+            bufs.put(gpa, file, loaded) catch |put_err| {
+                gpa.free(loaded);
+                return put_err;
+            };
             break :got loaded;
         };
         // A regex is compiled once per edit and shared by the count and the rewrite below.
@@ -523,21 +526,39 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
     const expanded: Plan = .{ .edits = expansion.edits.items };
 
     var empty_globs: std.ArrayList(EmptyGlob) = .empty;
+    errdefer empty_globs.deinit(gpa);
     for (expansion.empty.items) |pat| try empty_globs.append(gpa, .{ .pattern = pat });
 
     var outcomes: []Outcome = &.{};
+    errdefer gpa.free(outcomes);
     var vres: ValidateResult = .{ .ok = true, .files = .empty };
     if (expanded.edits.len != 0) {
         outcomes = try gpa.alloc(Outcome, expanded.edits.len);
         vres = try validate(io, gpa, dir, expanded, outcomes);
     }
-    const all_ok = expansion.empty.items.len == 0 and vres.ok;
-
-    if (!all_ok or opts.dry_run) {
-        // Refused, or a dry run that WOULD have applied cleanly -- either way nothing is written,
-        // so the validated-but-unused per-file buffers are freed here rather than handed back.
+    // The validated per-file buffers are only ever needed up to the last write; whatever the path out
+    // of here -- refusal, dry run, success, an error -- they are freed exactly once.
+    defer {
         for (vres.files.items) |fr| gpa.free(fr.data);
         vres.files.deinit(gpa);
+    }
+    const all_ok = expansion.empty.items.len == 0 and vres.ok;
+
+    // Two names in the plan that are one real file (a symlink and its target, `a` and `d/../a`) are
+    // refused -- for a dry run too, which must not say ok to a plan the real apply refuses.
+    if (all_ok) if (try findAlias(io, gpa, dir, vres.files.items)) |alias| {
+        return .{
+            .ok = false,
+            .dry_run = opts.dry_run,
+            .outcomes = outcomes,
+            .empty_globs = try empty_globs.toOwnedSlice(gpa),
+            .files_written = &.{},
+            .stage_failed = alias,
+        };
+    };
+
+    if (!all_ok or opts.dry_run) {
+        // Refused, or a dry run that WOULD have applied cleanly -- either way nothing is written.
         return .{
             .ok = all_ok,
             .dry_run = opts.dry_run,
@@ -548,48 +569,40 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
     }
 
     // TWO PHASES. Phase 1 stages a temp (created, written, chmodded) for EVERY file; any failure --
-    // read-only file or directory, no space, anything -- deletes every temp and refuses the whole plan
-    // with nothing written. Phase 2 only renames, so a rename failure is the one thing that can leave
-    // a partial tree.
+    // read-only file or directory, no space, out of memory, anything -- deletes every temp and refuses
+    // the whole plan with nothing written. Phase 2 only renames, so a rename failure is the one thing
+    // that can leave a partial tree.
     //
-    // Everything that can fail on memory is allocated BEFORE the first rename: an OOM after file 1
-    // was replaced would lose the report of it.
+    // Every list phase 2 appends to is sized BEFORE the first rename, so the loop itself cannot fail
+    // on memory. What allocates after it is the final exact-size `toOwnedSlice` of each list: on a full
+    // success that allocates nothing (the list is already full); after a failure it shrinks an existing
+    // allocation, which an allocator does in place. It is a `try`, not a fallback to a wrong-sized
+    // slice, so the only way to lose the report is an allocator that fails a shrink.
     const nfiles = vres.files.items.len;
     const empty_slice = try empty_globs.toOwnedSlice(gpa);
+    errdefer gpa.free(empty_slice);
     var staged: std.ArrayList(Staged) = .empty;
     defer staged.deinit(gpa);
     try staged.ensureTotalCapacityPrecise(gpa, nfiles);
     var leftovers: std.ArrayList([]const u8) = .empty;
+    defer leftovers.deinit(gpa);
     try leftovers.ensureTotalCapacityPrecise(gpa, nfiles);
     var written: std.ArrayList([]const u8) = .empty;
+    defer written.deinit(gpa);
     try written.ensureTotalCapacityPrecise(gpa, nfiles);
 
-    // Real paths of the files staged so far: two literal names for one real file are refused (see
-    // `WriteError.AliasedTarget`). Freed at the end of the call.
-    var reals: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var it = reals.keyIterator();
-        while (it.next()) |k| gpa.free(k.*);
-        reals.deinit(gpa);
-    }
     var stage_failure: ?WriteFailure = null;
     for (vres.files.items) |fr| {
-        defer gpa.free(fr.data);
-        if (stage_failure != null) continue;
+        if (stage_failure != null) break;
         var left: ?[]const u8 = null;
-        if (claimRealPath(io, gpa, dir, fr.file, &reals)) |_| {} else |err| {
-            stage_failure = .{ .file = fr.file, .err = err };
-            continue;
-        }
         const st = stageFile(io, gpa, dir, fr.file, fr.data, &left) catch |err| {
             // Out of memory is a stage failure like any other: the temps made so far are removed
             // below and any that cannot be are reported, never dropped.
             stage_failure = .{ .file = fr.file, .err = err, .leftover_temp = left };
-            continue;
+            break;
         };
         staged.appendAssumeCapacity(st);
     }
-    vres.files.deinit(gpa);
     if (stage_failure != null) {
         for (staged.items) |st| discardStaged(io, gpa, st, &leftovers);
         return .{
@@ -620,16 +633,14 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
         gpa.free(st.tmp);
         gpa.free(st.path);
     }
+    const files_written = try written.toOwnedSlice(gpa);
+    errdefer gpa.free(files_written);
     return .{
         .ok = failure == null,
         .dry_run = false,
         .outcomes = outcomes,
         .empty_globs = empty_slice,
-        // Exactly sized, so `deinit` frees what was allocated. When every file was written the list is
-        // already full and this allocates nothing; after a failure it SHRINKS an existing allocation,
-        // which an allocator does in place -- there is no fallback to a wrong-sized slice, and the error
-        // is propagated rather than swallowed.
-        .files_written = try written.toOwnedSlice(gpa),
+        .files_written = files_written,
         .write_failed = failure,
         .leftover_temps = try leftovers.toOwnedSlice(gpa),
     };
@@ -830,16 +841,33 @@ fn discardStaged(io: Io, gpa: Allocator, st: Staged, leftovers: *std.ArrayList([
     gpa.free(st.path);
 }
 
-/// Record `sub_path`'s real path in `reals`, or fail with `AliasedTarget` if another name of this plan
-/// already resolved to it. The key is `gpa`'s and is freed by the caller with the map.
-fn claimRealPath(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, reals: *std.StringHashMapUnmanaged(void)) StageError!void {
-    const real = try dir.realPathFileAlloc(io, sub_path, gpa);
-    errdefer gpa.free(real);
-    const key = try gpa.dupe(u8, real);
-    gpa.free(real);
-    errdefer gpa.free(key);
-    const gop = try reals.getOrPut(gpa, key);
-    if (gop.found_existing) return error.AliasedTarget;
+/// The first file of `files` whose real path an earlier one already resolved to, as the refusal to
+/// report (`AliasedTarget`); a real-path failure is reported the same way. See
+/// `WriteError.AliasedTarget`. Allocates only transiently.
+fn findAlias(io: Io, gpa: Allocator, dir: Io.Dir, files: []const FileResult) Allocator.Error!?WriteFailure {
+    var reals: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = reals.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        reals.deinit(gpa);
+    }
+    for (files) |fr| {
+        const real = dir.realPathFileAlloc(io, fr.file, gpa) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| return .{ .file = fr.file, .err = e },
+        };
+        defer gpa.free(real);
+        const key = try gpa.dupe(u8, real);
+        const gop = reals.getOrPut(gpa, key) catch |err| {
+            gpa.free(key);
+            return err;
+        };
+        if (gop.found_existing) {
+            gpa.free(key);
+            return .{ .file = fr.file, .err = error.AliasedTarget };
+        }
+    }
+    return null;
 }
 
 /// Phase 1 of a replace: check the target is writable, then create a fresh temp in the target's own
@@ -2703,6 +2731,15 @@ test "apply: a symlink and its target in one plan are refused, not staged twice 
     try testing.expectEqual(error.AliasedTarget, res.stage_failed.?.err);
     try testing.expectEqualStrings("one two", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
 
+    // A dry run must not say ok to a plan the real apply refuses.
+    const dry = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "one", .replace = "1" },
+        .{ .target = .{ .file = "link.txt" }, .find = "two", .replace = "2" },
+    } }, .{ .dry_run = true });
+    try testing.expect(!dry.ok);
+    try testing.expect(dry.dry_run);
+    try testing.expectEqual(error.AliasedTarget, dry.stage_failed.?.err);
+
     // The same file by a different spelling.
     const res2 = try apply(io, gpa, tmp.dir, .{ .edits = &.{
         .{ .target = .{ .file = "a.txt" }, .find = "one", .replace = "1" },
@@ -2710,6 +2747,32 @@ test "apply: a symlink and its target in one plan are refused, not staged twice 
     } }, .{});
     try testing.expectEqual(error.AliasedTarget, res2.stage_failed.?.err);
     try testing.expectEqualStrings("one two", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+}
+
+fn applyUnderFailingAllocator(gpa: Allocator) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "foo b" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "b.txt" }, .find = "foo", .replace = "bar" },
+    } }, .{});
+    defer res.deinit(gpa);
+    // Out of memory while staging is reported as a stage failure, with nothing written; the sweep
+    // wants it as the OutOfMemory it is.
+    if (res.stage_failed) |sf| {
+        try testing.expectEqual(@as(usize, 0), res.files_written.len);
+        if (sf.err == error.OutOfMemory) return error.OutOfMemory;
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(res.ok);
+    try testing.expectEqual(@as(usize, 2), res.files_written.len);
+}
+
+test "apply: no leaks and no swallowed failures under any single allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, applyUnderFailingAllocator, .{});
 }
 
 test "apply: a temp that cannot be removed is reported in leftover_temps and write_failed.leftover_temp" {
