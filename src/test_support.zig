@@ -70,6 +70,17 @@ pub fn exitArgv(comptime code: u8) []const []const u8 {
     return &.{ "sh", "-c", std.fmt.comptimePrint("exit {d}", .{code}) };
 }
 
+/// A FIFO at `abs_path` (`mknod(2)`; `Io.Dir` has no wrapper). Windows has none, so a test that wants one skips.
+pub fn mkfifo(abs_path: []const u8) !void {
+    if (is_windows) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var buf = try std.posix.toPosixPath(abs_path);
+    switch (std.posix.errno(linux.mknod(&buf, linux.S.IFIFO | 0o600, 0))) {
+        .SUCCESS => {},
+        else => |e| return std.posix.unexpectedErrno(e),
+    }
+}
+
 /// Creating a symlink on Windows needs `SeCreateSymbolicLinkPrivilege` (an elevated shell or
 /// Developer Mode); a test that cannot get one skips rather than failing for the environment.
 pub fn skipIfNoSymlink(err: anyerror) anyerror {
