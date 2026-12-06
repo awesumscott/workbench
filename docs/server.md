@@ -543,7 +543,7 @@ repository while the root check looked at another. Batch mode is appended to the
 run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
 substituted for it, and only when that program is `ssh`. Every git invocation is bounded at 60 s
 (`git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s at 900 s (below). A call
-that outlives its bound has its whole process group killed, so a hook git started ends with it. The group is killed before the output
+that outlives its bound, or whose read is cancelled (checked every 100 ms; every git read passes the call's cancellation, a write or `git_push` runs to completion), has its whole process group ended, so a hook git started ends with it. The group is ended before the output
 is taken, and the pipe reads still pending are drained first: on Windows the kernel owns a read's buffer until it completes, and
 freeing it earlier made the bytes the dying git or hook wrote next a write after free. Output is read from porcelain and `-z` formats
 only. A failure that is not a refusal answers `git_<tool> failed: <error name>`; a `git_add`/`git_unstage` whose final `git status` fails is a refusal, never an empty staged list.
