@@ -509,6 +509,11 @@ pub fn childPid(id: std.process.Child.Id) Pid {
     return id;
 }
 
+/// The child `spawnGroupLeader` started with `.pgid = own_group` already leads its group.
+pub fn formGroup(id: std.process.Child.Id) Pid {
+    return id;
+}
+
 pub fn openChildHandle(id: std.process.Child.Id) OpenError!Handle {
     return openHandle(id);
 }

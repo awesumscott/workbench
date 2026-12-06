@@ -113,7 +113,7 @@ pub const max_timeout_s: f64 = 900;
 /// resolves promptly.
 const poll_interval_ms: i64 = 20;
 /// The longest a `wait` holding a cancellation token blocks between checks of it.
-const cancel_check_ms: i64 = 100;
+const cancel_check_ms = proc.cancel_check_ms;
 
 /// `any_of`'s member cap: every member may hold a pidfd, and each is one more fd in the shared
 /// `poll(2)` and one more watch. An implementation choice, not a measured need; raise it by

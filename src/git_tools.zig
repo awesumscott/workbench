@@ -424,76 +424,29 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
         if (ssh_owned) |s| try env.put("GIT_SSH_COMMAND", s);
     }
 
-    var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .cwd = .{ .path = root_abs },
-        .environ_map = &env,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = platform.own_group, // its own group, so a timeout reaches the hooks git spawned
-    });
-    // Right after the spawn, never later: on Windows the first `childPid` call is what forms the
-    // child's group (a Job Object), so a call made at the deadline would form it around git alone and
-    // leave the hook it already started outside it.
-    const pgid = platform.childPid(child.id.?);
-    defer {
-        platform.terminateGroup(pgid);
-        child.kill(io); // a no-op once reaped
-    }
-
-    var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
-    var mr: Io.File.MultiReader = undefined;
-    mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer proc.deinitReads(io, &mr);
-    const out_r = mr.reader(0);
-    const err_r = mr.reader(1);
-
     // Clamped before the float->int conversion: an out-of-range f64 would panic in @intFromFloat.
     const ms: i64 = @intFromFloat(std.math.clamp(opts.timeout_s * 1000.0, 0, 86_400_000));
-    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(io);
+    // SIGTERM, not SIGKILL, for the group (a git releases its locks on it); the group's own hooks are in it.
+    const run = try proc.runCaptured(gpa, io, argv.items, .{
+        .cwd = root_abs,
+        .env = &env,
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },
+        .stdout = if (opts.stdout_cap) |cap| .{ .head = cap } else .{ .fail = stdout_hard_limit },
+        .stderr = .{ .tail = stderr_keep },
+        .end = .terminate,
+    });
+    errdefer run.deinit(gpa);
 
-    var kept_stdout: ?[]u8 = null;
-    errdefer if (kept_stdout) |k| gpa.free(k);
-    var timed_out = false;
-    while (true) {
-        mr.fill(64, deadline) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.Timeout => {
-                timed_out = true;
-                break;
-            },
-            else => |e| return e,
-        };
-        if (opts.stdout_cap) |cap| {
-            if (kept_stdout == null and out_r.bufferedLen() > cap) kept_stdout = try gpa.dupe(u8, out_r.buffered()[0..cap]);
-            if (kept_stdout != null) out_r.tossBuffered();
-        } else if (out_r.bufferedLen() > stdout_hard_limit) return error.StreamTooLong;
-        if (err_r.bufferedLen() > stderr_keep) err_r.toss(err_r.bufferedLen() - stderr_keep);
-    }
-    if (!timed_out) try mr.checkAnyError();
-    // A timeout leaves a read pending on each pipe; `proc.settleReads` finishes them before
-    // `toOwnedSlice` below frees the buffers they aim at (`deinitReads` cancels too, but only after).
-    if (timed_out) proc.settleReads(io, &mr, pgid, .terminate);
-
-    const term: GitRunResult.Term = if (timed_out) .timed_out else switch (try child.wait(io)) {
+    const term: GitRunResult.Term = if (run.timed_out) .timed_out else switch (run.term.?) {
         .exited => |c| .{ .exited = c },
         .signal, .stopped => |sig| .{ .signal = @intCast(@backingInt(sig)) },
         .unknown => return error.UnknownTermination,
     };
-
-    const truncated = kept_stdout != null;
-    const stdout_slice: []u8 = if (kept_stdout) |k| blk: {
-        kept_stdout = null;
-        break :blk k;
-    } else try mr.toOwnedSlice(0);
-    errdefer gpa.free(stdout_slice);
-    const stderr_slice = try mr.toOwnedSlice(1);
     return .{
         .term = term,
-        .stdout = stdout_slice,
-        .stderr = stderr_slice,
-        .truncated = truncated,
+        .stdout = run.stdout,
+        .stderr = run.stderr,
+        .truncated = run.stdout_dropped > 0,
     };
 }
 

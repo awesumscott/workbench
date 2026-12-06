@@ -79,24 +79,24 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
     var stderr_f = try dir.createFile(io, "logs/stderr.log", .{});
     defer stderr_f.close(io);
 
-    var child = std.process.spawn(io, .{
+    var spawned = platform.spawnGroupLeader(io, .{
         .argv = rec.argv,
         .cwd = if (rec.cwd) |c| .{ .path = c } else .inherit,
         .stdin = .ignore,
         .stdout = .{ .file = stdout_f },
         .stderr = .{ .file = stderr_f },
-        .pgid = platform.own_group,
     }) catch |err| {
         try finish(allocator, io, dir, &log, .{ .kind = .spawn_failed, .finished_ms = record.nowMs(io) });
         return err;
     };
+    const leader = spawned.leader;
 
     // Failing to record the identity must not abandon the command: the run still completes and
     // records its exit, and the error is returned after that. A run without `process.json` cannot
     // be cancelled (`runs_cancel` reports `not_started`), which is the whole cost.
-    const identity_result = writeProcessIdentity(allocator, io, dir, platform.childPid(child.id.?));
+    const identity_result = writeProcessIdentity(allocator, io, dir, leader.pid());
 
-    const waited = try waitWithCancel(allocator, io, dir, &child);
+    const waited = try waitWithCancel(allocator, io, dir, &spawned.child, leader);
     const finished_ms = record.nowMs(io);
 
     var exit_info: record.ExitInfo = switch (waited.term) {
@@ -151,8 +151,7 @@ fn cancelRequested(io: Io, dir: Io.Dir) bool {
 const CancelProbe = struct {
     io: Io,
     dir: Io.Dir,
-    fn isRequested(ctx: ?*anyopaque) bool {
-        const self: *CancelProbe = @ptrCast(@alignCast(ctx.?));
+    pub fn isRequested(self: *const CancelProbe) bool {
         return cancelRequested(self.io, self.dir);
     }
 };
@@ -164,11 +163,9 @@ const CancelProbe = struct {
 /// that exits on SIGTERM does not wait for the QEMU it started. That holds for a leader that dies
 /// of the canceller's SIGTERM before this process sees the request as much as for one that is
 /// still running when it does.
-fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process.Child) !Waited {
-    // Before the wait: a reaped child's id is gone, and the group is named by the leader's pid.
-    const pgid = platform.childPid(child.id.?);
-    var probe: CancelProbe = .{ .io = io, .dir = dir };
-    const first = try proc.waitDeadlineCancelable(child, io, .none, .{ .ctx = &probe, .isRequested = CancelProbe.isRequested });
+fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process.Child, leader: platform.GroupLeader) !Waited {
+    const probe: CancelProbe = .{ .io = io, .dir = dir };
+    const first = try proc.waitDeadlineCancelable(child, io, .none, .of(&probe));
     // A request that lands between the command's exit and this read still counts: the canceller
     // verified a live run and signalled it, and a caller asked for `cancelled`. The leader dying of
     // that very SIGTERM is the usual way to get here, and its group is not necessarily gone.
@@ -189,7 +186,7 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
             break :blk switch (try proc.waitDeadline(child, io, grace)) {
                 .term => |t| t,
                 .timed_out => b: {
-                    platform.killGroupOfChild(pgid);
+                    platform.killGroupOfChild(leader.pid());
                     break :b try child.wait(io);
                 },
             };
@@ -197,9 +194,9 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
     };
     // The leader is reaped now. A process group id stays allocated while any member of the group
     // remains, so `kill(-pgid)` below still names this group and no other.
-    while (platform.groupAlive(pgid)) {
+    while (platform.groupAlive(leader.pid())) {
         if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) {
-            platform.killGroup(pgid);
+            platform.killGroup(leader.pid());
             break;
         }
         try Io.sleep(io, .fromMilliseconds(20), .awake);

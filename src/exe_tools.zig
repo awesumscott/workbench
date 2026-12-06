@@ -317,13 +317,6 @@ fn tasklistQuery(_: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8,
 
 // ---- the tool ------------------------------------------------------------------------------------
 
-const CancelAdapter = struct {
-    fn isRequested(ctx: ?*anyopaque) bool {
-        const c: *const mcp.Cancel = @ptrCast(@alignCast(ctx.?));
-        return c.isRequested();
-    }
-};
-
 fn elapsedMs(from: Io.Timestamp, io: Io) i64 {
     return from.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 }
@@ -354,7 +347,7 @@ fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRu
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         .stdout_limit = .limited(pa.stdout_max_bytes),
         .stderr_limit = .limited(pa.stdout_max_bytes),
-        .cancel = .{ .ctx = @constCast(cancel), .isRequested = CancelAdapter.isRequested },
+        .cancel = .of(cancel),
     }) catch |e| switch (e) {
         error.OutOfMemory => return mcp.Outcome.err("oom"),
         error.ExeNotAbsolute => return mcp.Outcome.err("exe must be an absolute path"),
@@ -374,7 +367,7 @@ fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRu
     var still_running: []i64 = &.{};
     defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
-        var group: GroupQuery = .{ .leader = result.group_leader };
+        var group: GroupQuery = .{ .leader = result.group_leader.pid() };
         still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), groupOrImageQuery, &group, settle_budget_ms);
     }
 
@@ -594,7 +587,7 @@ test "01M2JST7B: exe_run's code-page stdout is a lossy JSON string; UTF-8 output
     var env_names = [_][]const u8{"FOO"};
     const Run = struct {
         fn make(stdout: []const u8, stderr: []const u8, truncated: bool, env: [][]const u8) proc.WindowsRunResult {
-            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env };
+            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env, .group_leader = platform.GroupLeader.fromPid(1234).? };
         }
     };
 

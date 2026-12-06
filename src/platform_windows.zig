@@ -658,6 +658,12 @@ pub fn childPid(id: std.process.Child.Id) Pid {
     return @intCast(GetProcessId(id));
 }
 
+/// Forms the child's group (`ensureJob`) and names its leader: `spawnGroupLeader`'s second half.
+pub fn formGroup(id: std.process.Child.Id) Pid {
+    ensureJob(id);
+    return @intCast(GetProcessId(id));
+}
+
 pub fn openChildHandle(id: std.process.Child.Id) OpenError!Handle {
     ensureJob(id);
     return id;

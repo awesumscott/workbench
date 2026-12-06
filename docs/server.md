@@ -327,8 +327,12 @@ the pipe therefore waited out its whole life (20 s against a 20 s `ping`; 29 s f
 `sleep 30`), and it was not the `NtCancelIoFileEx` that is slow: issued on the same pending read it completes it as
 `CANCELLED` in under a millisecond. `MultiReader.deinit` cancels the same way, so every early return from a read loop
 had the stall. `proc.cancelReads` queues a no-op APC on the thread first (`platform.wakeBatchCancel`, only when the batch has a
-pending read) so the sleep returns at once, and every `MultiReader` user (`runWindowsExe`, `git_tools`, `install`'s bounded
-build, `bin_inspect`, `selftest`) tears down through `proc.deinitReads`. This holds with no group to kill (a full 64-slot
+pending read) so the sleep returns at once, and every `MultiReader` user tears down through `proc.deinitReads`. They are all one function,
+`proc.runCaptured` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`, `selftest`): spawn as a group
+leader, read each stream under a policy (`discard`, `head`, `stop`, `tail`, `fail`) to one fixed deadline, poll the cancel
+every 100 ms (`proc.Tick`), bound the wait after EOF by the same deadline (EOF is not an exit), and end the group on EVERY
+way out, an error included, so a build's compiler children and a child that closed its stdio and left a descendant never
+outlive the call. This holds with no group to kill (a full 64-slot
 registry leaves the child leading nothing, so `killGroup` by pid is a no-op). A timeout, a cancel or a byte limit also ends the
 child's group first (`proc.settleReads`, the child spawned as a group leader on Linux, a Job Object on Windows), because the
 stop must end the child anyway, and cancels the pending reads BEFORE the output slices are taken: the kernel owns a pending
@@ -803,13 +807,14 @@ program string -- there is no field anywhere that is "the rest of the command li
 | `readelf` | `path`; `view: header \| sections \| symbols \| program_headers` (`-h`/`-S`/`-s`/`-l`, always `-W`); `demangle` | one fixed view -- never a free-form flag |
 | `addr2line` | `path`; `addresses` (at least one, at most 256); `functions` (default true, `-f`); `inlines` (`-i`); `demangle` | resolves each address to function/file:line |
 
-Result: `{exit_code, stdout, stderr, truncated, timed_out, lossy}`. `path` is absolute per variant, per
+Result: `{exit_code, stdout, stderr, truncated, timed_out, cancelled, lossy}`. `path` is absolute per variant, per
 the Paths table above. `timeout_s` is required, capped at 900 s; `max_bytes` (default 8 MiB, capped at
 64 MiB) bounds `stdout` and `stderr` independently and truncates rather than failing -- the default is
 larger than `exe_run`'s 1 MiB because the audited use (a whole-ELF `objdump -d` scan for a stack-frame
 sweep, `01M2F8E60`/`01M2MBGSZ`) runs naturally bigger than a captured process stream. A timeout is
-data (`timed_out: true`), never an error, matching `wait`/`exe_run`; a timed-out run carries no
-partial output.
+data (`timed_out: true`), never an error, matching `wait`/`exe_run`, and a timed-out run keeps the
+output read so far, as `git_*` and `exe_run` do. A cancelled call ends the tool the same way
+(`cancelled: true`); either way the tool's whole process group is ended, so neither outlives the call.
 
 - **Not `exe_run` for Linux.** Workbench's own self-red-team killed "`exe_run` of any executable" by
   name ("`exe_run` on an ELF is a generic command runner"), and Scott separately ruled (01M2HQBJW

@@ -58,9 +58,47 @@ pub const max_wait_handles = 256;
 
 /// `spawn`'s `.pgid` value that starts the child as the leader of a NEW process group, or null where
 /// the platform has no such spawn option. Null does not mean "no group": Windows forms the group (a Job
-/// Object) after the spawn, in the first `childPid`/`openChildHandle` call for the child, so a caller
-/// passes this value to `spawn` and calls `childPid` right after, on both platforms.
+/// Object) after the spawn. Only `spawnGroupLeader` and the detached `runs` start use it directly.
 pub const own_group: ?std.posix.pid_t = impl.own_group;
+
+/// The leader of a process group workbench itself formed: the pid of a child that `spawnGroupLeader`
+/// started as the head of its own group (Linux: a new process group; Windows: a Job Object formed in
+/// the same call). It is not a bare `Pid` so a group primitive cannot be handed a pid that leads no
+/// group of ours: on Linux `kill(-0)` is the caller's own group and `kill(-1)` is everything the
+/// caller may signal, and on Windows a pid with no job is a stranger. The only ways to hold one are
+/// `spawnGroupLeader` and `GroupLeader.fromPid` (which refuses pid <= 1).
+pub const GroupLeader = enum(Pid) {
+    _,
+
+    /// The leader's pid, for a record that names it (`process.json`) or a report.
+    pub fn pid(self: GroupLeader) Pid {
+        return @backingInt(self);
+    }
+
+    /// A leader named only by a pid read back from somewhere (a test, a record). Null for pid <= 1:
+    /// those name no group a caller may end.
+    pub fn fromPid(p: Pid) ?GroupLeader {
+        if (p <= 1) return null;
+        return @fromBackingInt(@intCast(p));
+    }
+};
+
+/// A child started as the leader of its own group, and the group's name.
+pub const GroupSpawn = struct {
+    child: std.process.Child,
+    leader: GroupLeader,
+};
+
+/// Spawns `opts.argv` as the leader of a NEW process group and forms the group's kill handle in the same
+/// call: `.pgid = own_group` on Linux, a Job Object assigned right after the spawn on Windows, so a
+/// descendant the child starts from then on is in the group. `opts.pgid` is overwritten. This is the one
+/// way a group comes into being; every group primitive takes the `GroupLeader` it returns.
+pub fn spawnGroupLeader(io: Io, opts: std.process.SpawnOptions) !GroupSpawn {
+    var o = opts;
+    o.pgid = own_group;
+    const child = try std.process.spawn(io, o);
+    return .{ .child = child, .leader = @fromBackingInt(@intCast(impl.formGroup(child.id.?))) };
+}
 
 pub const Load = struct { one: f64, five: f64, fifteen: f64 };
 

@@ -124,86 +124,42 @@ fn checkResponses(gpa: Allocator, output: []const u8) ?SelftestResult {
     return null;
 }
 
-fn deadlineIn(io: Io, ms: i64) Io.Timeout {
-    return (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(io);
-}
-
 /// The most output the serve leg reads: two response lines, the tool list included, fit far inside.
 const max_serve_output: usize = 16 * 1024 * 1024;
 
 /// Spawns `binary_path serve`, sends `initialize` and `tools/list`, closes stdin, and checks both
 /// answered sanely. Responses can arrive in either order (the loop dispatches each call
-/// concurrently), so this matches by JSON-RPC `id` rather than assuming send order.
+/// concurrently), so this matches by JSON-RPC `id` rather than assuming send order. A correct server
+/// exits on its own once stdin is closed; one that does not is a failure too.
 fn serveLeg(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !?SelftestResult {
-    var child = std.process.spawn(io, .{
-        .argv = &.{ binary_path, "serve" },
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    }) catch |e| return failAlloc(gpa, "could not spawn '{s} serve': {s}", .{ binary_path, @errorName(e) });
-    defer child.kill(io); // a no-op once reaped; kills a child abandoned on any failure path
-
-    const deadline = deadlineIn(io, opts.timeout_ms);
-    {
-        var stdin_buf: [4096]u8 = undefined;
-        var in_w = child.stdin.?.writerStreaming(io, &stdin_buf);
-        // A child that exits without reading gives a broken pipe: that is its failure to report,
-        // which the output check below does, so a write error is not returned early here.
-        in_w.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n") catch {};
-        in_w.interface.flush() catch {};
-        child.stdin.?.close(io);
-        child.stdin = null;
+    const res = proc.runCaptured(gpa, io, &.{ binary_path, "serve" }, .{
+        .input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(opts.timeout_ms), .clock = .awake } },
+        .stdout = .{ .stop = max_serve_output },
+    }) catch |e| return failAlloc(gpa, "could not run '{s} serve': {s}", .{ binary_path, @errorName(e) });
+    defer res.deinit(gpa);
+    if (res.timed_out) {
+        // Answered but never exited, or never answered: the output says which.
+        if (std.mem.count(u8, res.stdout, "\n") < 2)
+            return failAlloc(gpa, "'{s} serve' did not answer within {d} ms", .{ binary_path, opts.timeout_ms });
+        if (checkResponses(gpa, res.stdout)) |failure| return failure;
+        return failAlloc(gpa, "'{s} serve' did not exit at end of input within {d} ms", .{ binary_path, opts.timeout_ms });
     }
-
-    var mr_buffer: Io.File.MultiReader.Buffer(1) = undefined;
-    var mr: Io.File.MultiReader = undefined;
-    mr.init(gpa, io, mr_buffer.toStreams(), &.{child.stdout.?});
-    defer proc.deinitReads(io, &mr);
-    const stdout_r = mr.reader(0);
-    while (true) {
-        if (std.mem.count(u8, stdout_r.buffered(), "\n") >= 2) break;
-        if (stdout_r.buffered().len > max_serve_output) return failAlloc(gpa, "serve printed over {d} bytes without two response lines", .{max_serve_output});
-        mr.fill(4096, deadline) catch |err| switch (err) {
-            error.EndOfStream => break, // checked below: fewer than two lines is a failure
-            error.Timeout => return failAlloc(gpa, "'{s} serve' did not answer within {d} ms", .{ binary_path, opts.timeout_ms }),
-            else => |e| return failAlloc(gpa, "reading '{s} serve' output: {s}", .{ binary_path, @errorName(e) }),
-        };
-    }
-    if (checkResponses(gpa, stdout_r.buffered())) |failure| return failure;
-
-    // stdin is closed, so a correct server exits on its own; one that does not is a failure too.
-    switch (try proc.waitDeadline(&child, io, deadline)) {
-        .timed_out => return failAlloc(gpa, "'{s} serve' did not exit at end of input within {d} ms", .{ binary_path, opts.timeout_ms }),
-        .term => {},
-    }
+    if (res.stdout_dropped > 0) return failAlloc(gpa, "serve printed over {d} bytes without two response lines", .{max_serve_output});
+    if (checkResponses(gpa, res.stdout)) |failure| return failure;
     return null;
 }
 
 /// Spawns `binary_path scope-check`, feeds it `case.hook_input`, and checks its exit code.
 fn scopeLeg(gpa: Allocator, io: Io, binary_path: []const u8, case: ScopeCase, opts: Options) !?SelftestResult {
-    var child = std.process.spawn(io, .{
-        .argv = &.{ binary_path, "scope-check" },
-        .stdin = .pipe,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch |e| return failAlloc(gpa, "could not spawn '{s} scope-check': {s}", .{ binary_path, @errorName(e) });
-    defer child.kill(io);
-
-    const deadline = deadlineIn(io, opts.timeout_ms);
-    {
-        var sc_buf: [512]u8 = undefined;
-        var sc_w = child.stdin.?.writerStreaming(io, &sc_buf);
-        sc_w.interface.writeAll(case.hook_input) catch {};
-        sc_w.interface.flush() catch {};
-        child.stdin.?.close(io);
-        child.stdin = null;
-    }
-    const term = switch (try proc.waitDeadline(&child, io, deadline)) {
-        .timed_out => return failAlloc(gpa, "'{s} scope-check' did not exit within {d} ms", .{ binary_path, opts.timeout_ms }),
-        .term => |t| t,
-    };
-    const code: u8 = switch (term) {
+    const res = proc.runCaptured(gpa, io, &.{ binary_path, "scope-check" }, .{
+        .input = case.hook_input,
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(opts.timeout_ms), .clock = .awake } },
+    }) catch |e| return failAlloc(gpa, "could not run '{s} scope-check': {s}", .{ binary_path, @errorName(e) });
+    defer res.deinit(gpa);
+    if (res.timed_out) return failAlloc(gpa, "'{s} scope-check' did not exit within {d} ms", .{ binary_path, opts.timeout_ms });
+    const code: u8 = switch (res.term.?) {
         .exited => |c| c,
         else => 255,
     };
