@@ -18,10 +18,15 @@
 //!                     see `runs_shim.zig` for why this -- not a pid -- is the liveness signal.
 //!   events.jsonl  -- append-only, one JSON object per line, monotonic `seq` (`runs_record.Event`).
 //!   exit.json     -- written once, atomically (temp + rename), by the shim itself when its child
-//!                     exits normally. Absent + lock free = crashed (`runs_read.zig`).
+//!                     exits normally. Absent + lock free + no live shim = crashed (`runs_read.zig`).
 //!   process.json  -- written once, atomically, by the shim right after it spawns the command:
 //!                     `ProcessIdentity`, the pids and `/proc` start times `runs_cancel.zig` checks
 //!                     before it signals anything. Never a liveness signal (that stays the lock).
+//!   spawned.json  -- written once, atomically, by `start` itself right after it spawns the shim:
+//!                     `SpawnedShim`, the shim's pid and `/proc` start time. It is what lets
+//!                     `runs_read` tell a shim that has not taken its lock yet (`.starting`) from
+//!                     one that died before it did (`.crashed`). Never a liveness signal once the
+//!                     lock exists.
 //!   cancel.json   -- written once, atomically and exclusively, by `runs_cancel.cancel`:
 //!                     `CancelRequest`. Its presence is what makes the shim record `cancelled`
 //!                     and escalate to SIGKILL after the request's grace.
@@ -31,10 +36,15 @@
 //!                     spawn time (no manual pump loop).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const proc = @import("proc");
 const platform = @import("platform");
+
+/// Test-only: makes the `spawned.json` write fail. `void` outside tests, so production carries no seam.
+pub var test_announce_delay_ms: if (builtin.is_test) u32 else void = if (builtin.is_test) 1500 else {};
+pub var test_fail_spawned_write: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 pub const format_version: u32 = 1;
 
@@ -48,8 +58,8 @@ pub const RunRecord = struct {
     /// The NAMES of environment variables this run's command needs set, not their values: a run
     /// record is read back by callers with no particular trust relationship to whatever secrets
     /// might be in the environment, so `run.json` never carries a value, only which keys were
-    /// part of the caller's explicit environment (`StartOptions.env` full entries, "KEY=VALUE",
-    /// are used to build the child's actual environment at spawn time and are never persisted).
+    /// part of the caller's explicit environment (`StartOptions.env`'s entries are used to build
+    /// the child's actual environment at spawn time and their values are never persisted).
     env_names: []const []const u8 = &.{},
     created_ms: i64,
 };
@@ -75,6 +85,9 @@ pub const Kind = enum {
     signalled,
     unknown,
     spawn_failed,
+    /// `start` never announced the shim (its stdin closed without the go-byte, after `spawned.json` was
+    /// written or failed), so the shim ended the run without launching the command.
+    not_announced,
     /// The command ended after a `cancel.json` request, however it ended; `exit_code`/`signal`
     /// still say how (a command that ignored SIGTERM shows the shim's SIGKILL).
     cancelled,
@@ -94,6 +107,13 @@ pub const ExitInfo = struct {
     exit_code: ?u8 = null,
     signal: ?u32 = null,
     finished_ms: i64,
+    /// An `events.jsonl` append failed part way and the file could not be cut back to its last
+    /// whole line, so the shim stopped appending: the log ends before the run does and holds no
+    /// terminal event.
+    events_incomplete: bool = false,
+    /// A cancel request was seen but `cancel.json` could not be read or parsed, so the grace was the
+    /// default, not the caller's.
+    cancel_request_unreadable: bool = false,
 };
 
 /// The processes a run consists of, as `process.json` records them. Not part of `RunRecord`:
@@ -112,6 +132,14 @@ pub const ProcessIdentity = struct {
     leader_start_time: ?u64,
 };
 
+/// `spawned.json`: the shim `start` just spawned, by pid and `/proc` start time (`proc.startTime`).
+/// A null start time is never treated as a match, so a shim whose identity could not be read at
+/// spawn is not recognised as `.starting`.
+pub const SpawnedShim = struct {
+    shim_pid: platform.Pid,
+    shim_start_time: ?u64,
+};
+
 /// `cancel.json`: a request to cancel, written by `runs_cancel.cancel` after it has verified the
 /// run's identity and before it signals. `grace_ms` is how long the shim waits, after first
 /// observing the request, before it sends SIGKILL to the whole process group.
@@ -122,6 +150,10 @@ pub const CancelRequest = struct {
 
 pub fn readProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir) !?ProcessIdentity {
     return readSmallJson(ProcessIdentity, allocator, io, dir, "process.json");
+}
+
+pub fn readSpawnedShim(allocator: Allocator, io: Io, dir: Io.Dir) !?SpawnedShim {
+    return readSmallJson(SpawnedShim, allocator, io, dir, "spawned.json");
 }
 
 pub fn readCancelRequest(allocator: Allocator, io: Io, dir: Io.Dir) !?CancelRequest {
@@ -142,6 +174,8 @@ fn readSmallJson(comptime T: type, allocator: Allocator, io: Io, dir: Io.Dir, su
     return parsed.value;
 }
 
+pub const EnvVar = struct { name: []const u8, value: []const u8 };
+
 pub const StartOptions = struct {
     /// Absolute path to the record root (a cache directory the caller owns).
     root: []const u8,
@@ -151,11 +185,12 @@ pub const StartOptions = struct {
     argv: []const []const u8,
     /// Absolute path, or null to inherit.
     cwd: ?[]const u8 = null,
-    /// Full "KEY=VALUE" entries for the child's environment. Empty means inherit the shim's own
-    /// environment unchanged; a non-empty list REPLACES it (this module does not support adding a
-    /// handful of vars on top of an inherited environment -- a caller that wants that composes the
-    /// full list itself).
-    env: []const []const u8 = &.{},
+    /// The child's environment. Empty means inherit the shim's own environment unchanged; a
+    /// non-empty list REPLACES it (this module does not support adding a handful of vars on top of
+    /// an inherited environment -- a caller that wants that composes the full list itself). A name
+    /// that is empty or holds `=` or a NUL byte is refused (`error.InvalidEnvName`) before anything
+    /// is created.
+    env: []const EnvVar = &.{},
     /// The host binary to re-invoke in "run" mode -- an absolute path to the same binary whose
     /// `main` dispatches to `runs_shim.runMain` when given `shim_run_arg` followed by the run
     /// directory.
@@ -183,7 +218,21 @@ pub const StartResult = struct {
     shim_start_time: ?u64,
 };
 
-fn runDirPath(allocator: Allocator, root: []const u8, repo_key: []const u8, run_id: []const u8) ![]u8 {
+/// Whether `id` is one path segment a run directory can be named by: not empty, no separator, no
+/// NUL, no `..` (and not `.`). Every entry point that joins a caller- or URL-supplied run id into a
+/// path checks this first (`checkRunId`).
+pub fn validRunId(id: []const u8) bool {
+    if (id.len == 0) return false;
+    if (std.mem.findAny(u8, id, "/\\\x00") != null) return false;
+    if (std.mem.eql(u8, id, ".")) return false;
+    return std.mem.find(u8, id, "..") == null;
+}
+
+pub fn checkRunId(id: []const u8) error{InvalidRunId}!void {
+    if (!validRunId(id)) return error.InvalidRunId;
+}
+
+pub fn runDirPath(allocator: Allocator, root: []const u8, repo_key: []const u8, run_id: []const u8) ![]u8 {
     return Io.Dir.path.join(allocator, &.{ root, repo_key, run_id });
 }
 
@@ -196,7 +245,7 @@ fn generateRunId(allocator: Allocator, io: Io, created_ms: i64) ![]u8 {
     return allocator.print("{d}-{x:0>8}", .{ created_ms, rand });
 }
 
-fn nowMs(io: Io) i64 {
+pub fn nowMs(io: Io) i64 {
     return Io.Timestamp.now(io, .real).toMilliseconds();
 }
 
@@ -437,37 +486,45 @@ pub fn assertTextFree(comptime T: type) void {
     }
 }
 
-pub fn readExitInfo(allocator: Allocator, io: Io, dir: Io.Dir) !?std.json.Parsed(ExitInfo) {
-    const text = dir.readFileAlloc(io, "exit.json", allocator, .limited(1 << 16)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer allocator.free(text);
-    return try std.json.parseFromSlice(ExitInfo, allocator, text, .{});
+/// `exit.json`, or null when the run has not written it. `ExitInfo` holds no text, so nothing is
+/// owned past the call.
+pub fn readExitInfo(allocator: Allocator, io: Io, dir: Io.Dir) !?ExitInfo {
+    return readSmallJson(ExitInfo, allocator, io, dir, "exit.json");
 }
 
 /// Creates `<root>/<repo_key>/<run_id>/` (with `logs/`), writes `run.json`, then spawns the shim
-/// (`shim_exe shim_prefix_args... <dir>`) DETACHED, in its own new process group (`.pgid = platform.own_group`, where the platform has one) so a
-/// signal to the caller's process group -- a shell's Ctrl-C, a build tool's job control -- cannot
-/// reach it. Returns as soon as the shim process exists; it does not wait for the shim to acquire
-/// its lock (a tiny, inherent window -- see `runs_shim.zig`'s doc comment) or for the run's command
-/// to finish.
+/// (`shim_exe shim_prefix_args... <dir>`) DETACHED, in its own new process group (`.pgid =
+/// platform.own_group`, where the platform has one) so a signal to the caller's process group -- a
+/// shell's Ctrl-C, a build tool's job control -- cannot reach it. Returns as soon as the shim
+/// process exists and `spawned.json` names it; it does not wait for the shim to acquire its lock
+/// (a window of an exec plus runtime start-up -- see `runs_shim.zig`, and `runs_read.RunState.starting`
+/// for what a reader sees in it) or for the run's command to finish.
+///
+/// Every failure before the spawn removes the run directory it created, so `list` never shows a
+/// run that no shim was ever started for. The shim start time is best effort (null reads as "no
+/// match"); `spawned.json` is not: when it cannot be written the shim is killed and the start fails
+/// with that error and the run directory removed, because a run that nothing names would read
+/// `.crashed` while it runs.
 ///
 /// The spawned shim process is reaped by a detached raw thread so it never becomes a zombie; that
 /// thread's only job is `Child.wait`, and it discards the result -- the run's true outcome is
 /// `exit.json` and the lock, written and released by the shim itself, never this parent's wait.
 pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
+    for (opts.env) |e| {
+        if (e.name.len == 0 or std.mem.findAny(u8, e.name, "=\x00") != null) return error.InvalidEnvName;
+    }
+
     const created_ms = nowMs(io);
     const run_id = try generateRunId(allocator, io, created_ms);
     errdefer allocator.free(run_id);
     const dir_path = try runDirPath(allocator, opts.root, opts.repo_key, run_id);
     errdefer allocator.free(dir_path);
 
-    try Io.Dir.createDirPath(.cwd(), io, opts.root);
-    const repo_dir_path = try Io.Dir.path.join(allocator, &.{ opts.root, opts.repo_key });
-    defer allocator.free(repo_dir_path);
-    try Io.Dir.createDirPath(.cwd(), io, repo_dir_path);
+    // One call creates `root` and `repo_key` too.
     try Io.Dir.createDirPath(.cwd(), io, dir_path);
+    // Declared before `dir` so it runs after `dir.close`: a handle held open would make the delete
+    // fail on Windows.
+    errdefer Io.Dir.cwd().deleteTree(io, dir_path) catch {};
 
     var dir = try Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
@@ -475,10 +532,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
 
     var env_names = try allocator.alloc([]const u8, opts.env.len);
     defer allocator.free(env_names);
-    for (opts.env, 0..) |kv, i| {
-        const eq = std.mem.findScalar(u8, kv, '=') orelse kv.len;
-        env_names[i] = kv[0..eq];
-    }
+    for (opts.env, 0..) |e, i| env_names[i] = e.name;
 
     const record: RunRecord = .{
         .repo_key = opts.repo_key,
@@ -499,30 +553,59 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     defer if (env_map) |*m| m.deinit();
     if (opts.env.len != 0) {
         env_map = std.process.Environ.Map.init(allocator);
-        for (opts.env) |kv| {
-            const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
-            try env_map.?.put(kv[0..eq], kv[eq + 1 ..]);
-        }
+        for (opts.env) |e| try env_map.?.put(e.name, e.value);
     }
 
     var child = try std.process.spawn(io, .{
         .argv = shim_argv.items,
         .cwd = .inherit,
         .environ_map = if (env_map) |*m| m else null,
-        .stdin = .ignore,
+        // The announcement pipe: the shim launches its command only on the go-byte below.
+        .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
         .pgid = platform.own_group,
     });
+    // From here the shim runs unannounced until `spawned.json` exists. A failure to write it kills the
+    // shim (below) and removes the run, so the caller sees a failed start, never a run nothing can find.
+    // Past the write nothing can fail, and the `deleteTree` above can no longer run on a directory
+    // that is the shim's now (the shim launches nothing until the write is done).
 
     const pid = platform.childPid(child.id.?);
     // Read BEFORE the reaper thread is even spawned: the tightest this parent can get to the
     // instant `spawn` handed back a live pid, so a caller anchoring identity to this value leaves
     // the smallest possible window for that pid to be reused by an unrelated process before the
-    // caller's own first observation of it (see `StartResult.shim_start_time`). An allocator
-    // failure here is a real error; a pid already gone or an unreadable `/proc` is not -- both
-    // read as null, which the doc above says every caller must treat as "no match".
-    const shim_start_time = try proc.startTime(allocator, io, pid);
+    // caller's own first observation of it (see `StartResult.shim_start_time`). A pid already
+    // gone, an unreadable `/proc` or an allocator failure all read as null, which the doc above
+    // says every caller must treat as "no match".
+    const shim_start_time = proc.startTime(allocator, io, pid) catch null;
+
+    const announced = blk: {
+        if (comptime builtin.is_test) {
+            if (test_fail_spawned_write) {
+                // Long enough that a shim which did not wait for the go-byte would have launched.
+                Io.sleep(io, .fromMilliseconds(test_announce_delay_ms), .awake) catch {};
+                break :blk error.InjectedFault;
+            }
+        }
+        writeJsonFileAtomic(allocator, io, dir, "spawned.json", SpawnedShim{
+            .shim_pid = pid,
+            .shim_start_time = shim_start_time,
+        }) catch |e| break :blk e;
+        // The go-byte: the shim launches the command on it.
+        child.stdin.?.writeStreamingAll(io, &.{1}) catch |e| break :blk e;
+        break :blk {};
+    };
+    // The pipe closes either way; without the byte the shim records `not_announced` on its own.
+    child.stdin.?.close(io);
+    child.stdin = null;
+    announced catch |e| {
+        // Nothing names this shim, so a reader would find the run `.crashed` while it ran. The shim has
+        // launched nothing (it needs the go-byte), so killing it orphans nothing; the errdefers then
+        // remove the run directory.
+        child.kill(io);
+        return e;
+    };
 
     const reaper = struct {
         fn run(c: std.process.Child, i: Io) void {
@@ -544,6 +627,33 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
 // ── the run record's byte-exact codec ────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const ts = @import("test_support");
+
+test "start: a spawned.json that cannot be written fails the start, kills the shim and removes the run directory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    test_fail_spawned_write = true;
+    defer test_fail_spawned_write = false;
+    // A stand-in shim that outlives the call unless it is killed.
+    try testing.expectError(error.InjectedFault, start(gpa, io, .{
+        .root = root,
+        .repo_key = "k",
+        .argv = &.{"true"},
+        .shim_exe = ts.sleep_exe_path,
+        .shim_prefix_args = &.{"30"},
+    }));
+    var key_dir = try tmp.dir.openDir(io, "k", .{ .iterate = true });
+    defer key_dir.close(io);
+    var it = key_dir.iterate();
+    try testing.expect(try it.next(io) == null); // no run directory left behind
+}
 
 test "run.json: every non-UTF-8 string round-trips byte-identically, carried as standard base64 with its discriminator beside it" {
     const gpa = testing.allocator;

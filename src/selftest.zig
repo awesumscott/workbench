@@ -26,6 +26,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const registry = @import("registry.zig");
 const scope = @import("scope.zig");
@@ -39,24 +40,20 @@ pub const Options = struct {
 };
 
 /// The canned scope-check cases, shared by the spawned and in-process legs so the two can never
-/// check different things. `hook_input` is exactly what a PreToolUse hook delivers on stdin.
-const ScopeCase = struct { hook_input: []const u8, tool_name: []const u8, want_exit: u8 };
+/// check different things. The hook input is built from `tool_name` by `hookInput`.
+const ScopeCase = struct {
+    tool_name: []const u8,
+    want_exit: u8,
+
+    /// Exactly what a PreToolUse hook delivers on stdin.
+    fn hookInput(comptime self: ScopeCase) []const u8 {
+        return "{\"tool_name\":\"" ++ self.tool_name ++ "\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n";
+    }
+};
 const scope_cases = [_]ScopeCase{
-    .{
-        .hook_input = "{\"tool_name\":\"server_install\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n",
-        .tool_name = "server_install",
-        .want_exit = 2,
-    },
-    .{
-        .hook_input = "{\"tool_name\":\"mcp__workbench__server_install\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n",
-        .tool_name = "mcp__workbench__server_install",
-        .want_exit = 2,
-    },
-    .{
-        .hook_input = "{\"tool_name\":\"mcp__workbench__server_info\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n",
-        .tool_name = "mcp__workbench__server_info",
-        .want_exit = 0,
-    },
+    .{ .tool_name = "server_install", .want_exit = 2 },
+    .{ .tool_name = "mcp__workbench__server_install", .want_exit = 2 },
+    .{ .tool_name = "mcp__workbench__server_info", .want_exit = 0 },
 };
 
 /// A failure whose detail is allocated from `gpa`. (It used to be formatted into a stack buffer
@@ -72,7 +69,7 @@ fn checkScopeDecisions(gpa: Allocator, io: Io) ?SelftestResult {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for (scope_cases) |c| {
-        const decision = scope.decide(arena, io, c.tool_name, .null, true);
+        const decision = scope.decide(arena, io, c.tool_name, .null, "selftest", .{});
         const got: u8 = if (decision == .deny) 2 else 0;
         if (got != c.want_exit)
             return failAlloc(gpa, "canned scope-check: a subagent's {s} expected exit {d}, got {d}", .{ c.tool_name, c.want_exit, got });
@@ -102,8 +99,18 @@ fn hasResultKey(gpa: Allocator, line: []const u8, key: []const u8) bool {
     return result.object.get(key) != null;
 }
 
-/// Checks the initialize (id 1) and tools/list (id 2) responses among newline-separated `output`.
-fn checkResponses(gpa: Allocator, output: []const u8) ?SelftestResult {
+/// What `scanResponses` found among the output lines.
+const Responses = union(enum) {
+    /// Both responses arrived and are well formed.
+    complete,
+    /// A response arrived with the wrong content; its failure.
+    bad: SelftestResult,
+    /// A response is missing; which ones were seen.
+    missing: struct { init: bool, list: bool },
+};
+
+/// Matches the initialize (id 1) and tools/list (id 2) responses, by id, among newline-separated `output`.
+fn scanResponses(gpa: Allocator, output: []const u8) Responses {
     var saw_init = false;
     var saw_list = false;
     var it = std.mem.splitScalar(u8, output, '\n');
@@ -111,20 +118,28 @@ fn checkResponses(gpa: Allocator, output: []const u8) ?SelftestResult {
         if (line.len == 0) continue;
         const id = responseId(gpa, line) orelse continue;
         if (id == 1) {
-            if (!hasResultKey(gpa, line, "serverInfo")) return failAlloc(gpa, "initialize response missing serverInfo: {s}", .{line});
+            if (!hasResultKey(gpa, line, "serverInfo")) return .{ .bad = failAlloc(gpa, "initialize response missing serverInfo: {s}", .{line}) };
             saw_init = true;
         } else if (id == 2) {
-            if (!hasResultKey(gpa, line, "tools")) return failAlloc(gpa, "tools/list response missing tools: {s}", .{line});
+            if (!hasResultKey(gpa, line, "tools")) return .{ .bad = failAlloc(gpa, "tools/list response missing tools: {s}", .{line}) };
             saw_list = true;
         }
     }
-    if (!saw_init or !saw_list)
-        return failAlloc(gpa, "did not see both initialize and tools/list responses (initialize: {}, tools/list: {})", .{ saw_init, saw_list });
-    return null;
+    if (!saw_init or !saw_list) return .{ .missing = .{ .init = saw_init, .list = saw_list } };
+    return .complete;
 }
 
-fn deadlineIn(io: Io, ms: i64) Io.Timeout {
-    return (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(io);
+fn missingResponses(gpa: Allocator, init: bool, list: bool) SelftestResult {
+    return failAlloc(gpa, "did not see both initialize and tools/list responses (initialize: {}, tools/list: {})", .{ init, list });
+}
+
+/// The failure for `output`, or null when both responses are present and sane.
+fn checkResponses(gpa: Allocator, output: []const u8) ?SelftestResult {
+    return switch (scanResponses(gpa, output)) {
+        .complete => null,
+        .bad => |failure| failure,
+        .missing => |m| missingResponses(gpa, m.init, m.list),
+    };
 }
 
 /// The most output the serve leg reads: two response lines, the tool list included, fit far inside.
@@ -132,77 +147,44 @@ const max_serve_output: usize = 16 * 1024 * 1024;
 
 /// Spawns `binary_path serve`, sends `initialize` and `tools/list`, closes stdin, and checks both
 /// answered sanely. Responses can arrive in either order (the loop dispatches each call
-/// concurrently), so this matches by JSON-RPC `id` rather than assuming send order.
+/// concurrently), so this matches by JSON-RPC `id` rather than assuming send order. A correct server
+/// exits on its own once stdin is closed; one that does not is a failure too.
 fn serveLeg(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !?SelftestResult {
-    var child = std.process.spawn(io, .{
-        .argv = &.{ binary_path, "serve" },
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    }) catch |e| return failAlloc(gpa, "could not spawn '{s} serve': {s}", .{ binary_path, @errorName(e) });
-    defer child.kill(io); // a no-op once reaped; kills a child abandoned on any failure path
-
-    const deadline = deadlineIn(io, opts.timeout_ms);
-    {
-        var stdin_buf: [4096]u8 = undefined;
-        var in_w = child.stdin.?.writerStreaming(io, &stdin_buf);
-        // A child that exits without reading gives a broken pipe: that is its failure to report,
-        // which the output check below does, so a write error is not returned early here.
-        in_w.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n") catch {};
-        in_w.interface.flush() catch {};
-        child.stdin.?.close(io);
-        child.stdin = null;
+    const res = proc.runCaptured(gpa, io, &.{ binary_path, "serve" }, .{
+        .input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(opts.timeout_ms), .clock = .awake } },
+        .stdout = .{ .stop = max_serve_output },
+    }) catch |e| return failAlloc(gpa, "could not run '{s} serve': {s}", .{ binary_path, @errorName(e) });
+    defer res.deinit(gpa);
+    if (res.timed_out) {
+        // A response with the wrong content is that failure. Otherwise the output says whether the
+        // build never answered (neither id seen), answered in part, or answered and never exited.
+        switch (scanResponses(gpa, res.stdout)) {
+            .bad => |failure| return failure,
+            .missing => |m| {
+                if (!m.init and !m.list)
+                    return failAlloc(gpa, "'{s} serve' did not answer within {d} ms", .{ binary_path, opts.timeout_ms });
+                return missingResponses(gpa, m.init, m.list);
+            },
+            .complete => {},
+        }
+        return failAlloc(gpa, "'{s} serve' did not exit at end of input within {d} ms", .{ binary_path, opts.timeout_ms });
     }
-
-    var mr_buffer: Io.File.MultiReader.Buffer(1) = undefined;
-    var mr: Io.File.MultiReader = undefined;
-    mr.init(gpa, io, mr_buffer.toStreams(), &.{child.stdout.?});
-    defer proc.deinitReads(io, &mr);
-    const stdout_r = mr.reader(0);
-    while (true) {
-        if (std.mem.count(u8, stdout_r.buffered(), "\n") >= 2) break;
-        if (stdout_r.buffered().len > max_serve_output) return failAlloc(gpa, "serve printed over {d} bytes without two response lines", .{max_serve_output});
-        mr.fill(4096, deadline) catch |err| switch (err) {
-            error.EndOfStream => break, // checked below: fewer than two lines is a failure
-            error.Timeout => return failAlloc(gpa, "'{s} serve' did not answer within {d} ms", .{ binary_path, opts.timeout_ms }),
-            else => |e| return failAlloc(gpa, "reading '{s} serve' output: {s}", .{ binary_path, @errorName(e) }),
-        };
-    }
-    if (checkResponses(gpa, stdout_r.buffered())) |failure| return failure;
-
-    // stdin is closed, so a correct server exits on its own; one that does not is a failure too.
-    switch (try proc.waitDeadline(&child, io, deadline)) {
-        .timed_out => return failAlloc(gpa, "'{s} serve' did not exit at end of input within {d} ms", .{ binary_path, opts.timeout_ms }),
-        .term => {},
-    }
+    if (res.stdout_dropped > 0) return failAlloc(gpa, "serve printed over {d} bytes without two response lines", .{max_serve_output});
+    if (checkResponses(gpa, res.stdout)) |failure| return failure;
     return null;
 }
 
-/// Spawns `binary_path scope-check`, feeds it `case.hook_input`, and checks its exit code.
-fn scopeLeg(gpa: Allocator, io: Io, binary_path: []const u8, case: ScopeCase, opts: Options) !?SelftestResult {
-    var child = std.process.spawn(io, .{
-        .argv = &.{ binary_path, "scope-check" },
-        .stdin = .pipe,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch |e| return failAlloc(gpa, "could not spawn '{s} scope-check': {s}", .{ binary_path, @errorName(e) });
-    defer child.kill(io);
-
-    const deadline = deadlineIn(io, opts.timeout_ms);
-    {
-        var sc_buf: [512]u8 = undefined;
-        var sc_w = child.stdin.?.writerStreaming(io, &sc_buf);
-        sc_w.interface.writeAll(case.hook_input) catch {};
-        sc_w.interface.flush() catch {};
-        child.stdin.?.close(io);
-        child.stdin = null;
-    }
-    const term = switch (try proc.waitDeadline(&child, io, deadline)) {
-        .timed_out => return failAlloc(gpa, "'{s} scope-check' did not exit within {d} ms", .{ binary_path, opts.timeout_ms }),
-        .term => |t| t,
-    };
-    const code: u8 = switch (term) {
+/// Spawns `binary_path scope-check`, feeds it `case.hookInput()`, and checks its exit code.
+fn scopeLeg(gpa: Allocator, io: Io, binary_path: []const u8, comptime case: ScopeCase, opts: Options) !?SelftestResult {
+    const res = proc.runCaptured(gpa, io, &.{ binary_path, "scope-check" }, .{
+        .input = case.hookInput(),
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(opts.timeout_ms), .clock = .awake } },
+    }) catch |e| return failAlloc(gpa, "could not run '{s} scope-check': {s}", .{ binary_path, @errorName(e) });
+    defer res.deinit(gpa);
+    if (res.timed_out) return failAlloc(gpa, "'{s} scope-check' did not exit within {d} ms", .{ binary_path, opts.timeout_ms });
+    const code: u8 = switch (res.term.?) {
         .exited => |c| c,
         else => 255,
     };
@@ -213,14 +195,14 @@ fn scopeLeg(gpa: Allocator, io: Io, binary_path: []const u8, case: ScopeCase, op
 
 fn runAgainstBinary(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !SelftestResult {
     if (try serveLeg(gpa, io, binary_path, opts)) |failure| return failure;
-    for (scope_cases) |c| if (try scopeLeg(gpa, io, binary_path, c, opts)) |failure| return failure;
+    inline for (scope_cases) |c| if (try scopeLeg(gpa, io, binary_path, c, opts)) |failure| return failure;
     return .{ .ok = true, .detail = "initialize, tools/list and the canned scope-checks (a denied and an allowed subagent call) all passed" };
 }
 
 fn runInProcess(gpa: Allocator, io: Io) !SelftestResult {
     if (checkScopeDecisions(gpa, io)) |failure| return failure;
 
-    var srv = mcp.Server(void).init(gpa, io, {}, registry.tool_table, "workbench", "in-process-selftest");
+    var srv = mcp.Server(Ctx).init(gpa, io, .{}, registry.tool_table, "workbench", "in-process-selftest");
     defer srv.deinit();
     const input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
@@ -229,7 +211,7 @@ fn runInProcess(gpa: Allocator, io: Io) !SelftestResult {
     defer writer.deinit();
     try srv.serve(&reader, &writer.writer);
 
-    if (checkResponses(gpa, writer.written())) |failure| return .{ .ok = false, .detail = failure.detail };
+    if (checkResponses(gpa, writer.written())) |failure| return failure;
     return .{ .ok = true, .detail = "in-process initialize, tools/list and the canned scope-checks all passed" };
 }
 
@@ -336,6 +318,41 @@ test "selftest: a staged binary that crashes, prints a non-object line, or hangs
     const res = try runWith(arena, io, good, opts);
     if (!res.ok) std.debug.print("well-behaved fake failed: {s}\n", .{res.detail});
     try testing.expect(res.ok);
+}
+
+test "selftest: a notification line before the responses passes; a timeout with one response and a notification is judged by the ids seen" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opts: Options = .{ .timeout_ms = 8000 };
+
+    const notified = try fakeBinary(arena, io, tmp.dir, "notified",
+        \\if [ "$1" = serve ]; then
+        \\  cat >/dev/null
+        \\  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/message","params":{}}' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}' '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fake"}}}'
+        \\  exit 0
+        \\fi
+        \\
+    ++ good_scope);
+    const ok = try runWith(arena, io, notified, opts);
+    if (!ok.ok) std.debug.print("notification before the responses failed: {s}\n", .{ok.detail});
+    try testing.expect(ok.ok);
+
+    // A notification and one response, then a hang: two lines, but only one response id.
+    const half = try fakeBinary(arena, io, tmp.dir, "half", "printf '%s\\n' '{\"method\":\"x\"}' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{}}}'; exec sleep 30");
+    const bad = try runWith(arena, io, half, .{ .timeout_ms = 4000 });
+    try testing.expect(!bad.ok);
+    try testing.expect(std.mem.find(u8, bad.detail, "initialize: true, tools/list: false") != null);
+
+    // A malformed response and then a hang is reported as the malformed response.
+    const wrong = try fakeBinary(arena, io, tmp.dir, "wrong", "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; exec sleep 30");
+    const wrong_res = try runWith(arena, io, wrong, .{ .timeout_ms = 4000 });
+    try testing.expect(!wrong_res.ok);
+    try testing.expect(std.mem.find(u8, wrong_res.detail, "missing serverInfo") != null);
 }
 
 test "selftest: a staged build whose scope-check denies everything FAILS; one whose prefix stripping regressed FAILS; the correct one passes (review A22)" {

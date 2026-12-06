@@ -33,8 +33,9 @@ const Io = std.Io;
 const mcp = @import("mcp");
 const edt = @import("edt");
 const roots = @import("roots");
+const platform = @import("platform");
 const config = @import("config");
-const server_tools = @import("server_tools.zig");
+const Ctx = @import("ctx").Ctx;
 
 // ---- the exclude-config seam (docs/server.md "Config": `edt.exclude`) --------------------------
 //
@@ -57,59 +58,60 @@ const server_tools = @import("server_tools.zig");
 pub const ExcludeSet = struct {
     excludes: []const []const u8,
     /// The config file(s) THIS load actually read (present, whether or not it parsed) -- fed to
-    /// `server_tools.recordConfigFilesRead` so `server_info` can report it. Empty when no config
+    /// `config.recordConfigFilesRead` so `server_info` can report it. Empty when no config
     /// file exists at all (a plain "no project facts" case, `docs/server.md`'s own wording).
     files_read: []const []const u8,
 };
 
-pub const ExcludeProblem = struct { file: []const u8, key: []const u8, detail: []const u8 };
-
 pub const ExcludeLoadResult = union(enum) {
     ok: ExcludeSet,
-    invalid: ExcludeProblem,
+    /// A `.workbench.json` that is present but malformed.
+    invalid: config.ConfigProblem,
+    /// The root's config could not be located or read at all (an I/O error, not a config problem);
+    /// carries the error name.
+    unreadable: []const u8,
 };
 
-pub const ExcludeLoader = *const fn (io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult;
+pub const ExcludeLoader = *const fn (io: Io, gpa: Allocator, dir: Io.Dir) Allocator.Error!ExcludeLoadResult;
 
-fn fileExists(io: Io, path: []const u8) bool {
-    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
-    return true;
-}
-
-fn oneFile(gpa: Allocator, path: []const u8) []const []const u8 {
-    const arr = gpa.alloc([]const u8, 1) catch return &.{};
+fn oneFile(gpa: Allocator, path: []const u8) Allocator.Error![]const []const u8 {
+    const arr = try gpa.alloc([]const u8, 1);
     arr[0] = path;
     return arr;
 }
 
-fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult {
+fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) Allocator.Error!ExcludeLoadResult {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const n = dir.realPath(io, &buf) catch |e| return .{ .invalid = .{ .file = "", .key = "", .detail = @errorName(e) } };
+    const n = dir.realPath(io, &buf) catch |e| return .{ .unreadable = @errorName(e) };
     const root_real = buf[0..n];
 
-    const tree_top = (config.findWorkTreeTop(io, gpa, root_real) catch |e|
-        return .{ .invalid = .{ .file = "", .key = "", .detail = @errorName(e) } }) orelse root_real;
+    const tree_top = (config.findWorkTreeTop(io, root_real) catch |e|
+        return .{ .unreadable = @errorName(e) }) orelse root_real;
 
-    const workbench_path = Io.Dir.path.join(gpa, &.{ tree_top, config.project_config_filename }) catch
-        return .{ .invalid = .{ .file = "", .key = "", .detail = "oom" } };
+    const workbench_path = try Io.Dir.path.join(gpa, &.{ tree_top, config.project_config_filename });
 
     // No `.workbench.json` at the discovered tree top: no project facts at all (never a fallback to
     // a lone `.edt-exclude.json` -- the hard cutover above).
-    if (!fileExists(io, workbench_path)) return .{ .ok = .{ .excludes = &.{}, .files_read = &.{} } };
+    if (!platform.fileExists(io, workbench_path)) return .{ .ok = .{ .excludes = &.{}, .files_read = &.{} } };
 
-    const result = config.loadProjectConfig(io, gpa, tree_top) catch |e|
-        return .{ .invalid = .{ .file = workbench_path, .key = "", .detail = @errorName(e) } };
+    const result = config.loadProjectConfig(io, gpa, tree_top) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .unreadable = @errorName(e) },
+    };
     switch (result) {
-        .invalid => |p| return .{ .invalid = .{ .file = p.file, .key = p.key, .detail = p.detail } },
+        .invalid => |p| return .{ .invalid = p },
         .ok => |c| {
-            const rebased = config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real) catch
-                return .{ .invalid = .{ .file = workbench_path, .key = "edt.exclude", .detail = "oom" } };
-            return .{ .ok = .{ .excludes = rebased, .files_read = oneFile(gpa, workbench_path) } };
+            const rebased = config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Both paths come from realPath, so this cannot happen; it is still a refusal, not UB.
+                error.RelativePath => return .{ .unreadable = @errorName(e) },
+            };
+            return .{ .ok = .{ .excludes = rebased, .files_read = try oneFile(gpa, workbench_path) } };
         },
     }
 }
 
-pub var extra_excludes_loader: ExcludeLoader = configExcludes;
+pub const extra_excludes_loader: ExcludeLoader = configExcludes;
 
 // ---- shared plumbing ----------------------------------------------------------------------------
 
@@ -123,11 +125,13 @@ fn errFmt(arena: Allocator, comptime fmt: []const u8, args: anytype) mcp.Outcome
     return mcp.Outcome.err(text);
 }
 
-/// `root` must be absolute and resolve to an existing directory (docs/server.md's edt_* row:
-/// "any directory"). `roots.resolveRoot` itself never refuses; the absolute/exists check is here.
+/// `root` must be absolute (docs/server.md's edt_* row: "any directory"); `roots.resolveRoot`
+/// answers `error.RelativePath` for one that is not, which the callers map to `RootNotAbsolute`.
 fn resolveEdtRoot(io: Io, gpa: Allocator, root: []const u8) ![]const u8 {
-    if (!Io.Dir.path.isAbsolute(root)) return error.RootNotAbsolute;
-    return roots.resolveRoot(io, gpa, root);
+    return roots.resolveRoot(io, gpa, root) catch |e| switch (e) {
+        error.RelativePath => error.RootNotAbsolute,
+        else => e,
+    };
 }
 
 /// One `file`/`glob` field's refusal message, or null if clean. `check_symlink_escape` is true only
@@ -136,9 +140,18 @@ fn checkRelPath(arena: Allocator, io: Io, root_real: []const u8, value: []const 
     if (value.len == 0) return null;
     if (Io.Dir.path.isAbsolute(value))
         return try arena.print("{s}: an absolute path is refused; it must be relative to root", .{field});
-    var it = std.mem.splitScalar(u8, value, '/');
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+    // A `file` is opened through the OS, which splits on the platform's separators; a `glob` is
+    // matched by edt's own splitter, which treats `\` as a separator on every platform.
+    if (check_symlink_escape) {
+        var it = std.mem.splitAny(u8, value, roots.path_seps);
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+        }
+    } else {
+        var it: edt.edit.SegIter = .{ .rest = value };
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+        }
     }
     if (!check_symlink_escape) return null;
     const joined = try Io.Dir.path.join(arena, &.{ root_real, value });
@@ -162,18 +175,20 @@ fn openRootDir(io: Io, root_real: []const u8) !Io.Dir {
 }
 
 /// Loads the exclude set for `dir` (a root already opened by the caller) and records which config
-/// file(s) it read against `root_real` (`server_tools.recordConfigFilesRead`, its own fixed
+/// file(s) it read against `root_real` (`config.recordConfigFilesRead`, its own fixed
 /// allocator -- this record outlives any one call, so it is never `arena`- or `gpa`-owned by a
 /// particular handler invocation). A config PROBLEM (a `.workbench.json` present but malformed)
 /// comes back as `.refused`, a ready-to-return tool refusal naming the file and key (docs/server.md
 /// "Config": "a hard error naming the file and the key") -- never silently treated as "no excludes".
 fn loadExcludesOrRefuse(io: Io, arena: Allocator, root_real: []const u8, dir: Io.Dir) union(enum) { ok: []const []const u8, refused: mcp.Outcome } {
-    return switch (extra_excludes_loader(io, arena, dir)) {
+    const loaded = extra_excludes_loader(io, arena, dir) catch return .{ .refused = mcp.Outcome.err("oom") };
+    return switch (loaded) {
         .ok => |set| blk: {
-            server_tools.recordConfigFilesRead(io, root_real, set.files_read);
+            config.recordConfigFilesRead(io, root_real, set.files_read);
             break :blk .{ .ok = set.excludes };
         },
-        .invalid => |p| .{ .refused = errFmt(arena, "config {s} (key '{s}'): {s}", .{ p.file, p.key, p.detail }) },
+        .invalid => |p| .{ .refused = errFmt(arena, "{f}", .{p}) },
+        .unreadable => |name| .{ .refused = errFmt(arena, "cannot read the project config for root '{s}': {s}", .{ root_real, name }) },
     };
 }
 
@@ -197,7 +212,7 @@ pub const ApplyArgs = struct {
     dry_run: bool = false,
 };
 
-fn edtApplyHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ApplyArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtApplyHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ApplyArgs, _: *const mcp.Cancel) mcp.Outcome {
     // Every allocation below uses `arena` (freed with the call, per `mcp.zig`'s per-call arena),
     // never `gpa` (the server's own persistent allocator) -- `edt.apply`'s result is used only to
     // build this call's JSON text and would otherwise leak one allocation per call for the life of
@@ -212,7 +227,9 @@ fn edtApplyHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Appl
         if (glob_msg) |m| return mcp.Outcome.err(m);
     }
     const edits = arena.alloc(edt.Edit, args.edits.len) catch return mcp.Outcome.err("oom");
-    for (args.edits, 0..) |e, i| edits[i] = .{ .file = e.file, .glob = e.glob, .op = e.op, .find = e.find, .until = e.until, .replace = e.replace, .count = e.count };
+    for (args.edits, edits) |e, *out| {
+        out.* = edt.edit.editOf(.{ .file = e.file, .glob = e.glob, .op = e.op, .find = e.find, .until = e.until, .replace = e.replace, .count = e.count }) catch |err| return errFmt(arena, "edt_apply: {s}", .{@errorName(err)});
+    }
 
     var dir = openRootDir(io, root_real) catch return mcp.Outcome.err("edt_apply: cannot open root directory");
     defer dir.close(io);
@@ -272,9 +289,9 @@ fn runSimple(io: Io, arena: Allocator, root: []const u8, file: ?[]const u8, glob
     return jsonOk(arena, res);
 }
 
-fn simpleHandler(comptime op: edt.SimpleOp) fn (void, Allocator, Io, Allocator, SimpleArgs, *const mcp.Cancel) mcp.Outcome {
+fn simpleHandler(comptime op: edt.SimpleOp) fn (Ctx, Allocator, Io, Allocator, SimpleArgs, *const mcp.Cancel) mcp.Outcome {
     return struct {
-        fn call(_: void, gpa: Allocator, io: Io, arena: Allocator, args: SimpleArgs, _: *const mcp.Cancel) mcp.Outcome {
+        fn call(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: SimpleArgs, _: *const mcp.Cancel) mcp.Outcome {
             _ = gpa;
             return runSimple(io, arena, args.root, args.file, args.glob, args.find, null, args.to, args.count, args.dry_run, op);
         }
@@ -294,7 +311,7 @@ pub const ReplaceBetweenArgs = struct {
     dry_run: bool = false,
 };
 
-fn edtReplaceBetweenHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ReplaceBetweenArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtReplaceBetweenHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ReplaceBetweenArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     return runSimple(io, arena, args.root, args.file, args.glob, args.find, args.until, args.to, args.count, args.dry_run, .replace_between);
 }
@@ -310,7 +327,7 @@ pub const AppendArgs = struct {
     dry_run: bool = false,
 };
 
-fn edtAppendHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: AppendArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtAppendHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: AppendArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     return runSimple(io, arena, args.root, args.file, args.glob, null, null, args.to, null, args.dry_run, .append);
 }
@@ -327,7 +344,7 @@ pub const ConflictListArgs = struct {
 
 const CountMismatchJson = struct { found: usize, wanted: usize };
 
-fn edtConflictListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ConflictListArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtConflictListHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ConflictListArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     const root_real = resolveEdtRoot(io, arena, args.root) catch |e| return errFmt(arena, "root: {s}", .{@errorName(e)});
     const msg = checkRelPath(arena, io, root_real, args.file, "file", true) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
@@ -347,17 +364,21 @@ pub const ConflictResolveArgs = struct {
     root: []const u8,
     file: []const u8,
     hunk: ?usize = null,
-    keep: ?edt.Keep = null,
+    keep: ?edt.KeepSide = null,
     flip: bool = false,
     count: ?usize = null,
     dry_run: bool = false,
 };
 
-fn edtConflictResolveHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ConflictResolveArgs, _: *const mcp.Cancel) mcp.Outcome {
+fn edtConflictResolveHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ConflictResolveArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     const root_real = resolveEdtRoot(io, arena, args.root) catch |e| return errFmt(arena, "root: {s}", .{@errorName(e)});
     const msg = checkRelPath(arena, io, root_real, args.file, "file", true) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
     if (msg) |m| return mcp.Outcome.err(m);
+
+    // `flip` only means something under `keep: both`; the typed API makes that unrepresentable, so the
+    // refusal is made here, where the two arguments are still separate.
+    const keep = edt.edit.keepOf(args.keep, args.flip) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
 
     var dir = openRootDir(io, root_real) catch return mcp.Outcome.err("cannot open root directory");
     defer dir.close(io);
@@ -365,8 +386,7 @@ fn edtConflictResolveHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, 
     const res = edt.conflictResolve(io, arena, dir, .{
         .file = args.file,
         .hunk = args.hunk,
-        .keep = args.keep,
-        .flip = args.flip,
+        .keep = keep,
         .count = args.count,
         .dry_run = args.dry_run,
     }) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
@@ -374,19 +394,20 @@ fn edtConflictResolveHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, 
         .resolved => |r| jsonOk(arena, r),
         .count_mismatch => |cm| jsonErr(arena, cm),
         .hunk_out_of_range => |ho| jsonErr(arena, ho),
+        .write_failed => |wf| jsonErr(arena, wf),
     };
 }
 
 // ---- the tool table -------------------------------------------------------------------------
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, ApplyArgs, "edt_apply", edt.helpFor("apply").?, .{ .is_write = true }, edtApplyHandler),
-    mcp.def(void, SimpleArgs, "edt_replace", edt.helpFor("replace").?, .{ .is_write = true }, simpleHandler(.replace)),
-    mcp.def(void, SimpleArgs, "edt_regex", edt.helpFor("regex").?, .{ .is_write = true }, simpleHandler(.regex)),
-    mcp.def(void, ReplaceBetweenArgs, "edt_replace_between", edt.helpFor("replace_between").?, .{ .is_write = true }, edtReplaceBetweenHandler),
-    mcp.def(void, AppendArgs, "edt_append", edt.helpFor("append").?, .{ .is_write = true }, edtAppendHandler),
-    mcp.def(void, ConflictListArgs, "edt_conflict_list", edt.helpFor("conflict").?, .{ .read_only = true }, edtConflictListHandler),
-    mcp.def(void, ConflictResolveArgs, "edt_conflict_resolve", edt.helpFor("conflict").?, .{ .is_write = true }, edtConflictResolveHandler),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, ApplyArgs, "edt_apply", edt.helpFor("apply").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtApplyHandler),
+    mcp.def(Ctx, SimpleArgs, "edt_replace", edt.helpFor("replace").?, .{ .cancel = .runs_to_completion, .lock = .root }, simpleHandler(.replace)),
+    mcp.def(Ctx, SimpleArgs, "edt_regex", edt.helpFor("regex").?, .{ .cancel = .runs_to_completion, .lock = .root }, simpleHandler(.regex)),
+    mcp.def(Ctx, ReplaceBetweenArgs, "edt_replace_between", edt.helpFor("replace_between").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtReplaceBetweenHandler),
+    mcp.def(Ctx, AppendArgs, "edt_append", edt.helpFor("append").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtAppendHandler),
+    mcp.def(Ctx, ConflictListArgs, "edt_conflict_list", edt.helpFor("conflict").?, .{ .read_only = true }, edtConflictListHandler),
+    mcp.def(Ctx, ConflictResolveArgs, "edt_conflict_resolve", edt.helpFor("conflict").?, .{ .cancel = .runs_to_completion, .lock = .root }, edtConflictResolveHandler),
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -402,7 +423,7 @@ const ts = @import("test_support");
 // from verb to tool and the declared differences, as data:
 //   * every tool adds `root` (docs/server.md "Paths": the explicit-root rule);
 //   * `apply`'s `plan` (a file path) is `edits` (the plan's edit objects inline), and each
-//     `EditIn` carries `edt.Edit`'s fields exactly, with `count` required;
+//     `EditIn` carries `edt.PlanEdit`'s fields exactly, with `count` required;
 //   * `count` is required over MCP where the verb has it optional -- except `conflict`, whose
 //     `count` is an optional assertion on both surfaces;
 //   * `conflict` splits into `edt_conflict_list`/`edt_conflict_resolve`: `mode` becomes the tool's
@@ -461,7 +482,7 @@ fn kindMatches(kind: edt.edit.ParamKind, comptime T: type) bool {
         .string => Inner == []const u8,
         .usize => Inner == usize,
         .bool => Inner == bool,
-        .keep_enum => Inner == edt.Keep,
+        .keep_enum => Inner == edt.KeepSide,
         .conflict_mode => false, // never a field: it is the tool identity
     };
 }
@@ -516,6 +537,42 @@ fn checkToolParity(comptime p: ToolParity) !void {
     if (p.diff.rename_from) |from| if (paramIn(spec, from) == null) return parityFail("{s}: declared rename {s} is not a param of {s}", .{ p.tool, from, p.verb });
 }
 
+test "configExcludes: invalid JSON in .workbench.json renders without an empty-key clause" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = config.project_config_filename, .data = "{ not json" });
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const res = try configExcludes(io, arena, tmp.dir);
+    try testing.expect(res == .invalid);
+    try testing.expect(res.invalid.key == null);
+    const text = try arena.print("{f}", .{res.invalid});
+    try testing.expect(std.mem.find(u8, text, "(key") == null);
+    try testing.expect(std.mem.find(u8, text, "invalid JSON") != null);
+}
+
+test "configExcludes: a .workbench.json that cannot be read is unreadable (AccessDenied), never read as no project file" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root reads a 000 file
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = config.project_config_filename, .data = "{\"edt\": {\"exclude\": [\"build/\"]}}" });
+    try tmp.dir.setFilePermissions(io, config.project_config_filename, @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, config.project_config_filename, @fromBackingInt(@intCast(0o644)), .{}) catch {};
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const res = try configExcludes(io, arena_state.allocator(), tmp.dir);
+    try testing.expect(res == .unreadable);
+    try testing.expectEqualStrings("AccessDenied", res.unreadable);
+}
+
 test "edt_tools: every verb_table verb has a tool, every tool is a verb's, and each tool's params equal its verb's apart from the declared differences (review-2 A30)" {
     // Every verb has at least one tool.
     for (edt.verb_table) |v| {
@@ -541,8 +598,8 @@ test "edt_tools: every verb_table verb has a tool, every tool is a verb's, and e
     }
 }
 
-test "edt_tools: EditIn carries edt.Edit's fields exactly, with count made required (the declared inline-plan difference)" {
-    const edit_info = @typeInfo(edt.Edit).@"struct";
+test "edt_tools: EditIn carries edt.PlanEdit's fields exactly, with count made required (the declared inline-plan difference)" {
+    const edit_info = @typeInfo(edt.PlanEdit).@"struct";
     const in_info = @typeInfo(EditIn).@"struct";
     try testing.expectEqual(edit_info.field_names.len, in_info.field_names.len);
     inline for (edit_info.field_names, edit_info.field_types, edit_info.field_attrs, in_info.field_names, in_info.field_types, in_info.field_attrs) |ef_name, EF, ef_attrs, inf_name, INF, inf_attrs| {
@@ -764,9 +821,9 @@ test "edt_tools: the doc parity checker fails a table that drifts from the tools
         // A tool with no row.
         .{ .from = "| `edt_replace`, `edt_regex` |", .to = "| `edt_replace` |" },
         // A row for a tool that does not exist.
-        .{ .from = "| `edt_replace_between` |", .to = "| `edt_replace_between`, `edt_frobnicate` |" },
+        .{ .from = "| `edt_replace_between` | `root`", .to = "| `edt_replace_between`, `edt_frobnicate` | `root`" },
         // A tool in two rows.
-        .{ .from = "| `edt_conflict_list` |", .to = "| `edt_conflict_list`, `edt_append` |" },
+        .{ .from = "| `edt_conflict_list` | `root`", .to = "| `edt_conflict_list`, `edt_append` | `root`" },
     };
     for (drifts) |d| {
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, server_md, d.from));
@@ -812,10 +869,10 @@ test "edt_tools: a final-component symlink leaving root is refused and its targe
 
     // Every file-taking write tool refuses the escaping link before `edt` ever opens it.
     const outs = [_]mcp.Outcome{
-        edtApplyHandler({}, gpa, io, arena, .{ .root = root, .edits = &.{.{ .file = "docs/x.md", .find = "ours", .replace = "PWNED", .count = 1 }} }, undefined),
+        edtApplyHandler(.{}, gpa, io, arena, .{ .root = root, .edits = &.{.{ .file = "docs/x.md", .find = "ours", .replace = "PWNED", .count = 1 }} }, undefined),
         runSimple(io, arena, root, "docs/x.md", null, "ours", null, "PWNED", 1, false, .replace),
         runSimple(io, arena, root, "docs/x.md", null, null, null, "PWNED", null, false, .append),
-        edtConflictResolveHandler({}, gpa, io, arena, .{ .root = root, .file = "docs/x.md", .hunk = 0, .keep = .head }, undefined),
+        edtConflictResolveHandler(.{}, gpa, io, arena, .{ .root = root, .file = "docs/x.md", .hunk = 0, .keep = .head }, undefined),
     };
     for (outs) |out| {
         try testing.expect(out.is_error);
@@ -857,6 +914,45 @@ fn existsNoFollowAbs(io: Io, base: []const u8, rel: []const u8) !bool {
     return true;
 }
 
+test "edt_tools: a glob with a '..' segment (either separator on Windows) or an absolute glob is refused, and a relative root is RootNotAbsolute" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello" });
+
+    const sep = Io.Dir.path.sep_str;
+    const abs_glob = if (ts.is_windows) "C:\\Windows\\*.ini" else "/etc/*.conf";
+    for ([_]struct { glob: []const u8, says: []const u8 }{
+        .{ .glob = "../*.txt", .says = ".." },
+        .{ .glob = "sub/../../*.txt", .says = ".." },
+        .{ .glob = ".." ++ sep ++ "*.txt", .says = ".." },
+        .{ .glob = "sub" ++ sep ++ ".." ++ sep ++ ".." ++ sep ++ "*.txt", .says = ".." },
+        .{ .glob = abs_glob, .says = "absolute" },
+        // `\` separates a glob's segments on every platform, so these are `..` on Linux too.
+        .{ .glob = "..\\x\\*.md", .says = ".." },
+        .{ .glob = "sub\\..\\..\\*.md", .says = ".." },
+    }) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .glob = c.glob, .find = "hello", .replace = "bye", .count = 1 }} }, undefined);
+        try testing.expect(out.is_error);
+        if (std.mem.find(u8, out.text, c.says) == null) {
+            std.debug.print("glob '{s}' refused with: {s}\n", .{ c.glob, out.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = "rel/dir", .edits = &.{.{ .file = "a.txt", .find = "hello", .replace = "bye", .count = 1 }} }, undefined);
+    try testing.expect(out.is_error);
+    try testing.expect(std.mem.find(u8, out.text, "RootNotAbsolute") != null);
+}
+
 test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean call under testing.tmpDir applies" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -875,7 +971,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "/etc/passwd", .find = "x", .replace = "y", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "/etc/passwd", .find = "x", .replace = "y", .count = 1 }} }, undefined);
         try testing.expect(out.is_error);
         try testing.expect(std.mem.find(u8, out.text, "absolute") != null);
     }
@@ -883,7 +979,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "../escape.txt", .find = "x", .replace = "y", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "../escape.txt", .find = "x", .replace = "y", .count = 1 }} }, undefined);
         try testing.expect(out.is_error);
         try testing.expect(std.mem.find(u8, out.text, "..") != null);
     }
@@ -891,7 +987,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "world", .replace = "there", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "world", .replace = "there", .count = 1 }} }, undefined);
         try testing.expect(!out.is_error);
         const content = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(4096));
         defer gpa.free(content);
@@ -901,7 +997,7 @@ test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean 
     {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "nonexistent", .replace = "y", .count = 1 }} }, undefined);
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "nonexistent", .replace = "y", .count = 1 }} }, undefined);
         try testing.expect(out.is_error);
         const content = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(4096));
         defer gpa.free(content);
@@ -930,15 +1026,15 @@ test "edt_tools: edt_conflict_list/resolve round-trip on a real conflicted file"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const list_out = edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined);
+    const list_out = edtConflictListHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined);
     try testing.expect(!list_out.is_error);
     try testing.expect(std.mem.find(u8, list_out.text, "\"hunks\"") != null);
 
     // Wrong count assertion is refused.
-    const mismatch = edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt", .count = 2 }, undefined);
+    const mismatch = edtConflictListHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt", .count = 2 }, undefined);
     try testing.expect(mismatch.is_error);
 
-    const resolve_out = edtConflictResolveHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt", .hunk = 0, .keep = .head }, undefined);
+    const resolve_out = edtConflictResolveHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt", .hunk = 0, .keep = .head }, undefined);
     try testing.expect(!resolve_out.is_error);
     const content = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
     defer gpa.free(content);
@@ -964,7 +1060,7 @@ test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file nam
     // cut landing inside a euro sign.
     const long_side = &(@as([67]u8, @splat('x')) ++ "\xe2\x82\xac".* ++ @as([10]u8, @splat('y')));
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "<<<<<<< HEAD\ncaf\xe9\n=======\ntheirs\n>>>>>>> b\nmid\n<<<<<<< HEAD\n" ++ long_side ++ "\n=======\ncaf\xc3\xa9\n>>>>>>> b\n" });
-    const list = try std.json.parseFromSliceLeaky(std.json.Value, arena, edtConflictListHandler({}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined).text, .{});
+    const list = try std.json.parseFromSliceLeaky(std.json.Value, arena, edtConflictListHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt" }, undefined).text, .{});
     const hunks = list.object.get("hunks").?.array.items;
     // (A preview collapses each newline run to one space, so a one-line side ends in a space.)
     try testing.expectEqualStrings("caf\u{FFFD} ", hunks[0].object.get("head_preview").?.string);
@@ -1070,7 +1166,7 @@ test "edt_tools: a malformed .workbench.json refuses the call, naming the file a
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    const out = edtApplyHandler({}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "hello", .replace = "hi", .count = 1 }} }, undefined);
+    const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .file = "a.txt", .find = "hello", .replace = "hi", .count = 1 }} }, undefined);
     try testing.expect(out.is_error);
     try testing.expect(std.mem.find(u8, out.text, ".workbench.json") != null);
     try testing.expect(std.mem.find(u8, out.text, "edt.exclude") != null);

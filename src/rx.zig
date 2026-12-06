@@ -8,8 +8,12 @@
 //! surprises. They are left out on evidence, not on taste.
 //!
 //! WHAT IS SUPPORTED: literals, `.`, `[...]` classes (ranges, `^` negation), the quantifiers `*`,
-//! `+`, `?` (greedy), the anchors `^` and `$`, and the escapes `\d \D \w \W \s \S` plus `\<any>` for
-//! a literal metacharacter.
+//! `+`, `?` (greedy), the anchors `^` and `$`, and the escapes `\d \D \w \W \s \S \n \t` (inside a
+//! class too) plus `\<punctuation>` for a literal metacharacter. Any other alphanumeric escape
+//! (`\b`, `\1`, `\x`...) is refused, never read as the bare letter.
+//!
+//! A search is bounded by a step budget (`Budget`): a pattern that would run away on a large input
+//! fails with `TooComplex` instead of hanging the caller.
 //!
 //! WHAT IS REFUSED, LOUDLY: `(`, `)`, `|`, `{`, and backreferences. A pattern using them is an ERROR,
 //! never a silent mis-parse -- if the engine quietly treated `(ab)+` as a literal paren the caller
@@ -21,7 +25,25 @@ const std = @import("std");
 
 pub const Error = error{
     UnsupportedPattern, // groups / alternation / {m,n} -- refused, never guessed at
-    BadPattern, // malformed class, dangling escape, quantifier with nothing to repeat
+    BadPattern, // malformed class, reversed range, dangling escape, quantifier with nothing to repeat
+    TooComplex, // the step budget ran out: the pattern is pathological for this input
+};
+
+/// How many matcher steps one search may take before it is refused.
+pub const default_budget: usize = 1 << 28;
+
+/// A countdown of matcher steps, shared by every `find` of one logical operation (a `count`, an edit's
+/// rewrite loop) so the bound holds for the whole operation, not per call.
+pub const Budget = struct {
+    left: usize = default_budget,
+
+    fn spend(b: *Budget, n: usize) Error!void {
+        if (n > b.left) {
+            b.left = 0;
+            return Error.TooComplex;
+        }
+        b.left -= n;
+    }
 };
 
 const Piece = struct {
@@ -70,8 +92,11 @@ pub fn compile(gpa: std.mem.Allocator, pat: []const u8) (Error || error{OutOfMem
     }
     var end = pat.len;
     if (end > i and pat[end - 1] == '$') {
-        // A trailing `$` is an anchor unless it was escaped (`\$`).
-        if (!(end - 1 > i and pat[end - 2] == '\\')) {
+        // A trailing `$` is an anchor unless an ODD run of backslashes precedes it (`\$` is a literal
+        // dollar, `\\$` is a literal backslash then the anchor).
+        var bs: usize = 0;
+        while (end - 1 - bs > i and pat[end - 2 - bs] == '\\') bs += 1;
+        if (bs % 2 == 0) {
             aend = true;
             end -= 1;
         }
@@ -97,15 +122,24 @@ pub fn compile(gpa: std.mem.Allocator, pat: []const u8) (Error || error{OutOfMem
                 var any_member = false;
                 while (i < end and pat[i] != ']') {
                     if (pat[i] == '\\' and i + 1 < end) {
-                        classEscape(pat[i + 1], &p.set, false);
-                        // A non-class escape (\., \-) is just that literal byte.
-                        if (pat[i + 1] != 'd' and pat[i + 1] != 'w' and pat[i + 1] != 's')
-                            p.set[pat[i + 1]] = true;
+                        const e = pat[i + 1];
+                        switch (e) {
+                            'd', 'w', 's' => classEscape(e, &p.set, false),
+                            'D', 'W', 'S' => classEscape(e + 32, &p.set, true),
+                            'n' => p.set['\n'] = true,
+                            't' => p.set['\t'] = true,
+                            else => {
+                                // Only punctuation escapes as itself (\., \-, \]); \b, \1 ... are refused.
+                                if (std.ascii.isAlphanumeric(e)) return Error.UnsupportedPattern;
+                                p.set[e] = true;
+                            },
+                        }
                         i += 2;
                         any_member = true;
                         continue;
                     }
                     if (i + 2 < end and pat[i + 1] == '-' and pat[i + 2] != ']') {
+                        if (pat[i] > pat[i + 2]) return Error.BadPattern;
                         var b: usize = pat[i];
                         while (b <= pat[i + 2]) : (b += 1) p.set[b] = true;
                         i += 3;
@@ -142,7 +176,10 @@ pub fn compile(gpa: std.mem.Allocator, pat: []const u8) (Error || error{OutOfMem
                     't' => {
                         p.ch = '\t';
                     },
-                    else => p.ch = e,
+                    else => {
+                        if (std.ascii.isAlphanumeric(e)) return Error.UnsupportedPattern;
+                        p.ch = e;
+                    },
                 }
                 i += 1;
             },
@@ -183,8 +220,10 @@ fn pieceMatches(p: Piece, b: u8) bool {
 }
 
 /// Backtracking match of `pieces[pi..]` against `hay[hi..]`. Returns the END offset of the match, or
-/// null. Greedy quantifiers try the longest run first and give back one at a time.
-fn matchHere(re: Regex, pieces: []const Piece, pi: usize, hay: []const u8, hi: usize) ?usize {
+/// null. Greedy quantifiers try the longest run first and give back one at a time. Every call and
+/// every byte a quantifier scans is charged to `budget`.
+fn matchHere(re: Regex, pieces: []const Piece, pi: usize, hay: []const u8, hi: usize, budget: *Budget) Error!?usize {
+    try budget.spend(1);
     if (pi == pieces.len) {
         if (re.anchored_end and hi != hay.len) return null;
         return hi;
@@ -192,24 +231,25 @@ fn matchHere(re: Regex, pieces: []const Piece, pi: usize, hay: []const u8, hi: u
     const p = pieces[pi];
     switch (p.quant) {
         .one => {
-            if (hi < hay.len and pieceMatches(p, hay[hi])) return matchHere(re, pieces, pi + 1, hay, hi + 1);
+            if (hi < hay.len and pieceMatches(p, hay[hi])) return matchHere(re, pieces, pi + 1, hay, hi + 1, budget);
             return null;
         },
         .question => {
             if (hi < hay.len and pieceMatches(p, hay[hi])) {
-                if (matchHere(re, pieces, pi + 1, hay, hi + 1)) |e| return e;
+                if (try matchHere(re, pieces, pi + 1, hay, hi + 1, budget)) |e| return e;
             }
-            return matchHere(re, pieces, pi + 1, hay, hi);
+            return matchHere(re, pieces, pi + 1, hay, hi, budget);
         },
         .star, .plus => {
             var n: usize = 0;
             while (hi + n < hay.len and pieceMatches(p, hay[hi + n])) n += 1;
+            try budget.spend(n);
             const min: usize = if (p.quant == .plus) 1 else 0;
             while (n + 1 > min) : (n -= 1) {
-                if (matchHere(re, pieces, pi + 1, hay, hi + n)) |e| return e;
+                if (try matchHere(re, pieces, pi + 1, hay, hi + n, budget)) |e| return e;
                 if (n == 0) break;
             }
-            if (min == 0) return matchHere(re, pieces, pi + 1, hay, hi);
+            if (min == 0) return matchHere(re, pieces, pi + 1, hay, hi, budget);
             return null;
         },
     }
@@ -217,25 +257,33 @@ fn matchHere(re: Regex, pieces: []const Piece, pi: usize, hay: []const u8, hi: u
 
 pub const Match = struct { start: usize, end: usize };
 
-/// First match at or after `from`. Honors `^` by only trying offset 0 (or a line start is NOT
-/// supported -- `^` here means start-of-INPUT, and the caller feeds it whole-file text).
-pub fn find(re: Regex, hay: []const u8, from: usize) ?Match {
+/// First match at or after `from`, charging `budget`. Honors `^` by only trying offset 0 (or a line
+/// start is NOT supported -- `^` here means start-of-INPUT, and the caller feeds it whole-file text).
+pub fn findWithin(re: Regex, hay: []const u8, from: usize, budget: *Budget) Error!?Match {
     var s = from;
     while (s <= hay.len) : (s += 1) {
         if (re.anchored_start and s != 0) return null;
-        if (matchHere(re, re.pieces, 0, hay, s)) |e| return .{ .start = s, .end = e };
+        if (try matchHere(re, re.pieces, 0, hay, s, budget)) |e| return .{ .start = s, .end = e };
         if (re.anchored_start) return null;
     }
     return null;
 }
 
+/// `findWithin` with a fresh default budget.
+pub fn find(re: Regex, hay: []const u8, from: usize) Error!?Match {
+    var b: Budget = .{};
+    return findWithin(re, hay, from, &b);
+}
+
 /// Count NON-OVERLAPPING matches. A zero-width match advances by one so this always terminates --
-/// without that, a pattern like `a*` would spin forever at a non-'a' byte.
-pub fn count(re: Regex, hay: []const u8) usize {
+/// without that, a pattern like `a*` would spin forever at a non-'a' byte. The whole count shares
+/// one budget.
+pub fn count(re: Regex, hay: []const u8) Error!usize {
+    var b: Budget = .{};
     var n: usize = 0;
     var i: usize = 0;
     while (i <= hay.len) {
-        const m = find(re, hay, i) orelse break;
+        const m = (try findWithin(re, hay, i, &b)) orelse break;
         n += 1;
         i = if (m.end > m.start) m.end else m.start + 1;
     }
@@ -265,40 +313,40 @@ test "literals, dot, quantifiers, classes, anchors" {
     {
         var re = try compile(gpa, "a+b");
         defer re.deinit(gpa);
-        try testing.expectEqual(@as(usize, 2), count(re, "aab xx ab"));
-        try testing.expect(find(re, "zzz", 0) == null);
+        try testing.expectEqual(@as(usize, 2), try count(re, "aab xx ab"));
+        try testing.expect((try find(re, "zzz", 0)) == null);
     }
     {
         var re = try compile(gpa, "f.o");
         defer re.deinit(gpa);
-        try testing.expectEqual(@as(usize, 2), count(re, "foo fxo"));
+        try testing.expectEqual(@as(usize, 2), try count(re, "foo fxo"));
     }
     {
         var re = try compile(gpa, "[0-9]+");
         defer re.deinit(gpa);
-        try testing.expectEqual(@as(usize, 2), count(re, "ab12cd345"));
+        try testing.expectEqual(@as(usize, 2), try count(re, "ab12cd345"));
     }
     {
         var re = try compile(gpa, "[^0-9]+");
         defer re.deinit(gpa);
-        try testing.expectEqual(@as(usize, 2), count(re, "ab12cd"));
+        try testing.expectEqual(@as(usize, 2), try count(re, "ab12cd"));
     }
     {
         var re = try compile(gpa, "^ok");
         defer re.deinit(gpa);
-        try testing.expectEqual(@as(usize, 1), count(re, "ok yes"));
-        try testing.expectEqual(@as(usize, 0), count(re, "no ok"));
+        try testing.expectEqual(@as(usize, 1), try count(re, "ok yes"));
+        try testing.expectEqual(@as(usize, 0), try count(re, "no ok"));
     }
     {
         var re = try compile(gpa, "end$");
         defer re.deinit(gpa);
-        try testing.expectEqual(@as(usize, 1), count(re, "the end"));
-        try testing.expectEqual(@as(usize, 0), count(re, "end of it"));
+        try testing.expectEqual(@as(usize, 1), try count(re, "the end"));
+        try testing.expectEqual(@as(usize, 0), try count(re, "end of it"));
     }
     {
         var re = try compile(gpa, "a\\d\\w");
         defer re.deinit(gpa);
-        try testing.expectEqual(@as(usize, 1), count(re, "xx a1z yy"));
+        try testing.expectEqual(@as(usize, 1), try count(re, "xx a1z yy"));
     }
 }
 
@@ -307,5 +355,87 @@ test "count terminates on a zero-width-capable pattern" {
     var re = try compile(gpa, "a*");
     defer re.deinit(gpa);
     // Without the zero-width advance this loops forever; the assertion is really "this returns".
-    try testing.expect(count(re, "bbb") > 0);
+    try testing.expect((try count(re, "bbb")) > 0);
+}
+
+test "[^\\n] inside a class is newline, so it stops at a line end" {
+    const gpa = testing.allocator;
+    var re = try compile(gpa, "[^\\n]+");
+    defer re.deinit(gpa);
+    const m = (try find(re, "abc\ndef", 0)).?;
+    try testing.expectEqual(@as(usize, 3), m.end);
+    try testing.expectEqual(@as(usize, 2), try count(re, "abc\ndef"));
+    // The old reading was "anything but the letter n".
+    try testing.expectEqual(@as(usize, 1), try count(re, "nnn"));
+}
+
+test "[\\s] equals \\s, [\\D] and [\\W] are the negated classes, [\\t] is a tab" {
+    const gpa = testing.allocator;
+    var a = try compile(gpa, "[\\s]");
+    defer a.deinit(gpa);
+    var b = try compile(gpa, "\\s");
+    defer b.deinit(gpa);
+    try testing.expect(std.mem.eql(bool, &a.pieces[0].set, &b.pieces[0].set));
+    var d = try compile(gpa, "[\\D]+");
+    defer d.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), try count(d, "ab1cd"));
+    var w = try compile(gpa, "[\\W]");
+    defer w.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), try count(w, "a b"));
+    var t = try compile(gpa, "[\\t]");
+    defer t.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), try count(t, "ttt"));
+    try testing.expectEqual(@as(usize, 1), try count(t, "a\tb"));
+    var lit = try compile(gpa, "[\\]\\-]+");
+    defer lit.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), try count(lit, "x]-]y"));
+}
+
+test "alphanumeric escapes other than d w s D W S n t are refused, in and out of a class" {
+    const gpa = testing.allocator;
+    try testing.expectError(Error.UnsupportedPattern, compile(gpa, "(\\1)"));
+    try testing.expectError(Error.UnsupportedPattern, compile(gpa, "a\\1"));
+    try testing.expectError(Error.UnsupportedPattern, compile(gpa, "\\bfoo"));
+    try testing.expectError(Error.UnsupportedPattern, compile(gpa, "[\\b]"));
+    try testing.expectError(Error.UnsupportedPattern, compile(gpa, "[\\1]"));
+    var dot = try compile(gpa, "a\\.b");
+    defer dot.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), try count(dot, "a.b axb"));
+}
+
+test "a trailing `$` is an anchor after an even run of backslashes, a literal after an odd run" {
+    const gpa = testing.allocator;
+    var anchored = try compile(gpa, "a\\\\$");
+    defer anchored.deinit(gpa);
+    try testing.expect(anchored.anchored_end);
+    try testing.expectEqual(@as(usize, 1), try count(anchored, "xa\\"));
+    try testing.expectEqual(@as(usize, 0), try count(anchored, "xa\\ "));
+    var lit = try compile(gpa, "a\\$");
+    defer lit.deinit(gpa);
+    try testing.expect(!lit.anchored_end);
+    try testing.expectEqual(@as(usize, 1), try count(lit, "a$ b"));
+    var lit3 = try compile(gpa, "a\\\\\\$");
+    defer lit3.deinit(gpa);
+    try testing.expect(!lit3.anchored_end);
+}
+
+test "a reversed class range is a BadPattern" {
+    try testing.expectError(Error.BadPattern, compile(testing.allocator, "[z-a]"));
+    var ok = try compile(testing.allocator, "[a-z]");
+    ok.deinit(testing.allocator);
+}
+
+test "a pathological pattern on a large input is refused within the budget" {
+    const gpa = testing.allocator;
+    const hay = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(hay);
+    @memset(hay, 'a');
+    var re = try compile(gpa, "[^;]*NOPE");
+    defer re.deinit(gpa);
+    try testing.expectError(Error.TooComplex, count(re, hay));
+    try testing.expectError(Error.TooComplex, find(re, hay, 0));
+    // An ordinary search of the same input is unaffected.
+    var ok = try compile(gpa, "a+");
+    defer ok.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), try count(ok, hay));
 }

@@ -6,7 +6,8 @@
 //! command's pid (= the group id) and the shim's pid, each beside its `/proc` start time. A cancel:
 //!
 //!   1. reads the run's state; a terminal run is a no-op (`already_terminal`), a crashed one is
-//!      reported as such, and a run whose shim has not yet recorded `process.json` is `not_started`;
+//!      reported as such, and a run whose shim has not yet recorded `process.json`, or has not yet
+//!      taken its lock, is `not_started`;
 //!   2. verifies BOTH recorded identities through `proc.openCheckedPidfd` -- pidfd opened first,
 //!      `/proc` read after, the pidfd then confirmed still unreadable -- so a pid that has exited
 //!      and been reused by an unrelated process is refused (`refused`), and nothing is signalled;
@@ -53,7 +54,7 @@ pub const Refusal = enum {
 };
 
 pub const Signalled = struct {
-    /// False when the group leader exited between the identity check and the send (`ESRCH`). The
+    /// False when the group leader exited between the identity check and the send (`SignalError.gone`). The
     /// request is written either way, so the run still records `cancelled`.
     delivered: bool,
     /// The terminal record, if the shim wrote it within `wait_ms`.
@@ -68,16 +69,18 @@ pub const CancelOutcome = union(enum) {
     already_requested,
     /// The shim died without recording an exit; there is no live shim to record a cancel.
     crashed,
-    /// The shim holds its lock but has not yet recorded `process.json`; retry.
+    /// The shim has not yet recorded `process.json` -- it has not taken its lock (`RunState.starting`)
+    /// or has not spawned the command; retry.
     not_started,
     refused: Refusal,
-    /// `pidfd_send_signal` failed with this errno. The request stands, so the shim still sends
+    /// The signal could not be delivered, for this reason (`platform.SignalError`). The request stands, so the shim still sends
     /// SIGKILL once the grace ends.
-    send_failed: platform.E,
+    send_failed: platform.SignalError,
 };
 
 pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8, run_id: []const u8, opts: CancelOptions) !CancelOutcome {
-    const dir_path = try Io.Dir.path.join(allocator, &.{ root, repo_key, run_id });
+    try record.checkRunId(run_id);
+    const dir_path = try record.runDirPath(allocator, root, repo_key, run_id);
     defer allocator.free(dir_path);
     var dir = try Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
@@ -86,8 +89,9 @@ pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
         var st = try read.status(allocator, io, root, repo_key, run_id);
         defer st.deinit(allocator);
         switch (st.state) {
-            .exited, .cancelled => return .{ .already_terminal = st.exit.?.value },
+            .exited, .cancelled => |exit| return .{ .already_terminal = exit },
             .crashed => return .crashed,
+            .starting => return .not_started,
             .running => {},
         }
         if (st.cancel_requested) return .already_requested;
@@ -107,7 +111,7 @@ pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
     defer platform.closeHandle(leader_fd);
 
     record.writeJsonFileAtomic(allocator, io, dir, "cancel.json", record.CancelRequest{
-        .requested_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
+        .requested_ms = record.nowMs(io),
         .grace_ms = opts.grace_ms,
     }) catch |e| switch (e) {
         error.PathAlreadyExists => return .already_requested,
@@ -116,7 +120,7 @@ pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
 
     var delivered = true;
     if (platform.signalGroup(leader_fd, .term)) |e| switch (e) {
-        .SRCH => delivered = false,
+        .gone => delivered = false,
         else => return .{ .send_failed = e },
     };
 
@@ -136,10 +140,7 @@ fn refusalOrTerminal(allocator: Allocator, io: Io, dir: Io.Dir, err: anyerror) !
         else => return err,
     };
     if (refusal == .no_such_process) {
-        if (try record.readExitInfo(allocator, io, dir)) |parsed| {
-            defer parsed.deinit();
-            return .{ .already_terminal = parsed.value };
-        }
+        if (try record.readExitInfo(allocator, io, dir)) |exit| return .{ .already_terminal = exit };
     }
     return .{ .refused = refusal };
 }
@@ -147,10 +148,7 @@ fn refusalOrTerminal(allocator: Allocator, io: Io, dir: Io.Dir, err: anyerror) !
 fn waitTerminal(allocator: Allocator, io: Io, dir: Io.Dir, wait_ms: u32) !?record.ExitInfo {
     const deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, wait_ms) * std.time.ns_per_ms;
     while (true) {
-        if (try record.readExitInfo(allocator, io, dir)) |parsed| {
-            defer parsed.deinit();
-            return parsed.value;
-        }
+        if (try record.readExitInfo(allocator, io, dir)) |exit| return exit;
         if (Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) return null;
         try Io.sleep(io, .fromMilliseconds(20), .awake);
     }

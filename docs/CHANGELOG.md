@@ -1,5 +1,55 @@
 # Changelog
 
+## 2026-12-06
+
+- **workbench 2.0.0: the whole-tree review** (trk arc `01M945E8J`, 12 tasks; docs/server.md "Migrating to 2.0.0").
+  A six-lane read of all of `src/` was filed as an arc and landed in 12 lanes, each checked by a batch review.
+  - *Bugs fixed:*
+    - edt regex:
+      - `[^\n]` and the other class escapes match what they say;
+      - `\b` and `\1` are refused;
+      - a step budget refuses runaway patterns, which are refused in `edt_*` and in `wait`'s `file_line`.
+    - edt conflicts:
+      - diff3 conflicts never write their base;
+      - conflict markers must be whole tokens.
+    - edt apply:
+      - is two-phase (every temp staged before any rename), so a foreseeable failure writes nothing;
+      - two names for one real file are refused;
+      - exit 3 means a write failed after something was replaced.
+    - runs:
+      - cancel drains group members that ignore SIGTERM;
+      - `cancel` right after `start` is `not_started`;
+      - a torn event append is cut back;
+      - the shim launches its command only after `start` announces it;
+      - feed shutdown, disconnects and crashed runs are handled.
+    - git:
+      - `git_commit` passes its message as a file, so a chatty hook can no longer deadlock it;
+      - a commit that landed is always reported with its sha;
+      - `merge_base` refuses a bad revision;
+      - `log` and `show` use `-z` formats;
+      - reads are cancelable.
+    - mcp:
+      - `server_install` and `git_push` run to completion;
+      - each request line is parsed once;
+      - u64 arguments above 2^63 parse;
+      - running out of memory costs a line, never the server.
+    - Config is read strictly on every path.
+    - One process-run loop (`proc.runCaptured`) ends the child's process group on every exit path.
+    - On Windows:
+      - globs and path checks split on `\`;
+      - directory links are removed and copied correctly;
+      - `wait` works on an elevated process.
+    - Errors that were swallowed now propagate: disk walks, file waits, the watcher on OOM, `.git` stats and `index.lock` removal.
+  - *API hardening:*
+    - `cancel`/`lock` annotations with a compile-time root check;
+    - `platform.GroupLeader`;
+    - every platform primitive declared with its full type and a named error set;
+    - test seams are `void` outside tests.
+  - *Derived, not declared:* one constant per limit, and docs/server.md "Per-tool facts" and "Server facts" tables checked against the code by `tool_facts.zig`.
+  - *Build:* `zig build check` compiles every Windows test artifact.
+  - *Breaking:* `mcp`, `proc`, `runs`, `edt`, `install` and `roots` APIs, plus the `process_kill` arguments, `git_show` `stat`, and edt exit codes (see the migration paragraph). Enix's `enixdev` picks this up when it re-pins.
+- **docs/upstream/zig-0.17.1-windows-std.md** gains std bugs 6-8: `Permissions.readOnly` doesn't compile, `setFilePermissions` panics, and `Stat.permissions` is always the default on Windows.
+
 ## 2026-12-03
 
 - **workbench 1.0.0: `server_install` works on native Windows** (trk `01M8YTDC9`; docs/server.md "Registration,

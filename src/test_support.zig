@@ -10,8 +10,20 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const platform = @import("platform");
+const testing = std.testing;
 
 pub const is_windows = builtin.os.tag == .windows;
+
+/// Polls a group until nothing is left in it, for at most `ms` (a killed member is gone once its reaper
+/// has run). False when something is still alive after that.
+pub fn groupGoneWithin(io: Io, leader: platform.GroupLeader, ms: i64) !bool {
+    var waited: i64 = 0;
+    while (platform.groupAlive(leader)) : (waited += 20) {
+        if (waited >= ms) return false;
+        try Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
+    return true;
+}
 
 /// argv of a child that lives about `secs` seconds and prints nothing. Windows has no `sleep`:
 /// `ping -n N` waits N-1 seconds between its N echoes, and `timeout` refuses a redirected stdin.
@@ -59,6 +71,17 @@ pub fn exitArgv(comptime code: u8) []const []const u8 {
     return &.{ "sh", "-c", std.fmt.comptimePrint("exit {d}", .{code}) };
 }
 
+/// A FIFO at `abs_path` (`mknod(2)`; `Io.Dir` has no wrapper). Windows has none, so a test that wants one skips.
+pub fn mkfifo(abs_path: []const u8) !void {
+    if (is_windows) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var buf = try std.posix.toPosixPath(abs_path);
+    switch (std.posix.errno(linux.mknod(&buf, linux.S.IFIFO | 0o600, 0))) {
+        .SUCCESS => {},
+        else => |e| return std.posix.unexpectedErrno(e),
+    }
+}
+
 /// Creating a symlink on Windows needs `SeCreateSymbolicLinkPrivilege` (an elevated shell or
 /// Developer Mode); a test that cannot get one skips rather than failing for the environment.
 pub fn skipIfNoSymlink(err: anyerror) anyerror {
@@ -74,6 +97,22 @@ pub fn symLinkAbsolute(io: Io, target: []const u8, link: []const u8, flags: Io.D
 /// `cwd().symLink` that skips the test where Windows withholds the privilege.
 pub fn symLink(io: Io, target: []const u8, link: []const u8, flags: Io.Dir.SymLinkFlags) !void {
     Io.Dir.cwd().symLink(io, target, link, flags) catch |e| return skipIfNoSymlink(e);
+}
+
+/// A link at `link_abs` to the directory `rel_target` names (relative to `link_abs`'s own directory),
+/// that a test can follow without privilege: a symlink on POSIX; on Windows a junction (`mklink /J`),
+/// which needs no `SeCreateSymbolicLinkPrivilege` and takes an absolute target, so `rel_target` is
+/// resolved here. Skips where `cmd.exe` cannot make one (a `\\wsl.localhost` working directory).
+pub fn dirLink(io: Io, rel_target: []const u8, link_abs: []const u8) !void {
+    if (!is_windows) return symLink(io, rel_target, link_abs, .{ .is_directory = true });
+    const gpa = std.testing.allocator;
+    const parent = Io.Dir.path.dirname(link_abs) orelse return error.SkipZigTest;
+    const target = try Io.Dir.path.resolveAlloc(gpa, &.{ parent, rel_target });
+    defer gpa.free(target);
+    const r = try std.process.run(gpa, io, .{ .argv = &.{ system32("cmd.exe"), "/c", "mklink", "/J", link_abs, target } });
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
 }
 
 /// Skips on Windows when `dir` is a UNC path (`\\wsl.localhost\...`), which is where a checkout lives
@@ -149,3 +188,73 @@ pub const ScratchDir = struct {
         gpa.free(self.root);
     }
 };
+
+/// Runs `argv` with `dir` as cwd and fails with `error.GitCommandFailed` (printing stderr) on a
+/// non-zero exit. Skips under a UNC checkout, where Git for Windows cannot run.
+pub fn runGit(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
+    try skipIfUnc(io, dir);
+    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    defer testing.allocator.free(r.stdout);
+    defer testing.allocator.free(r.stderr);
+    const ok = switch (r.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("git command failed (argv len {d}): {s}\n", .{ argv.len, r.stderr });
+        return error.GitCommandFailed;
+    }
+}
+
+/// A throwaway repository on `main` with one commit (`README`) and a test identity.
+pub const GitTestRepo = struct {
+    tmp: testing.TmpDir,
+
+    pub fn init(io: Io) !GitTestRepo {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try runGit(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
+        try runGit(tmp.dir, io, &.{ "git", "config", "user.email", "workbench-test@example.com" });
+        try runGit(tmp.dir, io, &.{ "git", "config", "user.name", "workbench test" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
+        try runGit(tmp.dir, io, &.{ "git", "add", "README" });
+        try runGit(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
+        return .{ .tmp = tmp };
+    }
+
+    pub fn deinit(self: *GitTestRepo) void {
+        self.tmp.cleanup();
+    }
+
+    /// Writes each file (creating its parent directory), stages it and commits them together.
+    pub fn commitFiles(self: *GitTestRepo, io: Io, files: []const struct { path: []const u8, data: []const u8 }, message: []const u8) !void {
+        for (files) |f| {
+            if (Io.Dir.path.dirname(f.path)) |dir| {
+                self.tmp.dir.createDir(io, dir, .default_dir) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+            }
+            try self.tmp.dir.writeFile(io, .{ .sub_path = f.path, .data = f.data });
+            try runGit(self.tmp.dir, io, &.{ "git", "add", f.path });
+        }
+        try runGit(self.tmp.dir, io, &.{ "git", "commit", "-q", "-m", message });
+    }
+};
+
+/// Copies the real `sleep` binary into `tmp` under a per-call unique basename, so an exact
+/// process-name match count can never collide with another process on a shared host (two `/proc`
+/// scans for a name like "sleep" can disagree when the host has its own background `sleep` churn).
+/// Returns the copy's absolute path; the caller frees it.
+pub fn uniqueSleepCopyPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
+    const bytes = (try platform.readWholeFile(gpa, io, sleep_exe_path, 8 << 20)) orelse return error.SleepBinaryNotFound;
+    defer gpa.free(bytes);
+    const name = try std.fmt.allocPrint(gpa, "wbtest-sleep-{d}-{d}{s}", .{ platform.selfPid(), Io.Timestamp.now(io, .awake).nanoseconds, exe_suffix });
+    defer gpa.free(name);
+    var f = try tmp.dir.createFile(io, name, .{ .permissions = .executable_file });
+    defer f.close(io);
+    try f.writeStreamingAll(io, bytes);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+    return Io.Dir.path.join(gpa, &.{ dir_path, name });
+}

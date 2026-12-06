@@ -71,20 +71,20 @@ const proc = @import("proc");
 const config = @import("config");
 const platform = @import("platform");
 
-/// The caller's home directory, absolute -- the same seam `scratch_tools.zig`'s own `home_dir` is
-/// (`workbench_main.zig`'s `main` sets it once from `platform.homeDir`; every test here instead
-/// points it at a `testing.tmpDir` fixture, so no test run ever resolves against the real
+/// The home directory is `Ctx.home`, the same seam `scratch_tools.zig` reads (`workbench_main.zig`'s
+/// `main` resolves it once from `platform.homeDir`; every test here instead passes a `Ctx` naming a
+/// `testing.tmpDir` fixture, so no test run ever resolves against the real
 /// `~/.config/workbench/config.json`). Null when the environment names none: `exe_run` then refuses,
 /// since the allowlist's host half cannot be located.
-pub var home_dir: ?[]const u8 = null;
-
-/// `docs/server.md`: "every `timeout_s` is required, and is capped at 900 s, the measured
-/// survivable stdio call (01M2GTT47)".
-pub const max_timeout_s: f64 = 900;
+const Ctx = @import("ctx").Ctx;
 
 /// Default stdout/stderr capture bound when the caller does not name one -- `proc.runWindowsExe`'s
 /// own default.
-const default_stdout_max_bytes: usize = 1 << 20;
+pub const default_stdout_max_bytes: usize = 1 << 20;
+comptime {
+    // The description and docs/server.md state it in whole MiB.
+    std.debug.assert(default_stdout_max_bytes % (1 << 20) == 0);
+}
 
 pub const ExeRunResult = struct {
     /// Null when the process never actually exited within this call (`timed_out`, `cancelled`, or
@@ -172,17 +172,9 @@ const Validated = struct {
 
 const ValidateOutcome = union(enum) { ok: Validated, refused: []const u8 };
 
-/// True if `key` is safe to cross into the Windows environment -- the SAME shape
-/// `proc.runWindowsExe` itself enforces (review finding 9); checked again here, as an
-/// argument-shape refusal, so the message can name the field directly.
-fn validEnvKey(key: []const u8) bool {
-    if (key.len == 0) return false;
-    for (key) |c| switch (c) {
-        '=', ':', '/', 0 => return false,
-        else => {},
-    };
-    return true;
-}
+/// What this host calls a native absolute path: refusals name it so a Windows host is not told to
+/// supply a Linux path.
+const abs_path_noun = if (builtin.os.tag == .windows) "an absolute Windows path" else "an absolute Linux path";
 
 fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
     return .{ .refused = try arena.print(fmt, args) };
@@ -190,36 +182,36 @@ fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.E
 
 /// Every refusal the `ExeRunArgs` type cannot express, each naming the JSON path it is about in the
 /// strict parser's own `<path>: <message>` form: an absolute `exe`, `cwd` and `path` value; an env
-/// key that is valid and not `WSLENV`; `timeout_s` within 0..900; a positive `stdout_max_bytes`.
+/// key that is valid and not `WSLENV`; `timeout_s` within 0..`proc.max_timeout_s`; a positive `stdout_max_bytes`.
 fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
-    if (!Io.Dir.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be an absolute Linux path", .{});
+    if (!Io.Dir.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be {s}", .{abs_path_noun});
 
     const args = try arena.alloc(proc.PathArg, a.args.len);
     for (a.args, args, 0..) |in, *out, i| switch (in) {
         .text => |t| out.* = .{ .text = t },
         .path => |p| {
-            if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "args[{d}].path: must be an absolute Linux path", .{i});
+            if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "args[{d}].path: must be {s}", .{ i, abs_path_noun });
             out.* = .{ .path = p };
         },
     };
 
-    if (a.cwd) |c| if (!Io.Dir.path.isAbsolute(c)) return refuse(arena, "cwd: must be an absolute Linux path", .{});
+    if (a.cwd) |c| if (!Io.Dir.path.isAbsolute(c)) return refuse(arena, "cwd: must be {s}", .{abs_path_noun});
 
     const env = try arena.alloc(proc.EnvEntry, a.env.len);
     for (a.env, env, 0..) |in, *out, i| {
         if (std.ascii.eqlIgnoreCase(in.key, "WSLENV")) return refuse(arena, "env[{d}].key: WSLENV is reserved; the server composes it itself from every env key", .{i});
-        if (!validEnvKey(in.key)) return refuse(arena, "env[{d}].key: must be non-empty and free of '=', ':', '/', and NUL", .{i});
+        if (!proc.validEnvKey(in.key)) return refuse(arena, "env[{d}].key: must be non-empty and free of '=', ':', '/', and NUL", .{i});
         switch (in.value) {
             .text => |t| out.* = .{ .key = in.key, .value = t, .is_path = false },
             .path => |p| {
-                if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "env[{d}].value.path: must be an absolute Linux path", .{i});
+                if (!Io.Dir.path.isAbsolute(p)) return refuse(arena, "env[{d}].value.path: must be {s}", .{ i, abs_path_noun });
                 out.* = .{ .key = in.key, .value = p, .is_path = true };
             },
         }
     }
 
     if (!(a.timeout_s >= 0)) return refuse(arena, "timeout_s: must not be negative", .{});
-    if (a.timeout_s > max_timeout_s) return refuse(arena, "timeout_s: exceeds the 900 s cap", .{});
+    if (a.timeout_s > proc.max_timeout_s) return refuse(arena, "timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s});
     if (a.stdout_max_bytes == 0) return refuse(arena, "stdout_max_bytes: must be positive", .{});
 
     return .{ .ok = .{ .exe = a.exe, .args = args, .cwd = a.cwd, .env = env, .timeout_s = a.timeout_s, .stdout_max_bytes = a.stdout_max_bytes } };
@@ -229,13 +221,13 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
 
 /// The whole settle window's budget: every `tasklist.exe` run and every pause between them fits
 /// inside it, so a timed-out or cancelled call returns at most this long after its own bound
-/// (wave-2 review A28: five checks of up to 10 s each could add ~51 s past the 900 s cap).
-const settle_budget_ms: i64 = 5000;
+/// (wave-2 review A28: five checks of up to 10 s each could add ~51 s past the `proc.max_timeout_s` cap).
+pub const settle_budget_ms: i64 = 5000;
 const settle_attempts: usize = 5;
 const settle_pause_ms: i64 = 200;
 
 /// The query's context for a run: the group its child led.
-const GroupQuery = struct { leader: platform.Pid };
+const GroupQuery = struct { leader: platform.GroupLeader };
 
 /// The run's own group when the platform can list one (native Windows: the child's Job Object, so an
 /// unrelated process of the same image is never reported); else `tasklistQuery` by image name, the
@@ -317,18 +309,11 @@ fn tasklistQuery(_: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8,
 
 // ---- the tool ------------------------------------------------------------------------------------
 
-const CancelAdapter = struct {
-    fn isRequested(ctx: ?*anyopaque) bool {
-        const c: *const mcp.Cancel = @ptrCast(@alignCast(ctx.?));
-        return c.isRequested();
-    }
-};
-
 fn elapsedMs(from: Io.Timestamp, io: Io) i64 {
     return from.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 }
 
-fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRunArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRunArgs, cancel: *const mcp.Cancel) mcp.Outcome {
     const validated = validate(arena, args) catch return mcp.Outcome.err("oom");
     const pa = switch (validated) {
         .refused => |msg| return mcp.Outcome.err(msg),
@@ -339,9 +324,18 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     // restart needed after an edit" rule, the same one `config.scratchRootsFor` already follows) --
     // never a caller-facing parameter, exactly as `scratch.zig`'s scratch roots are config, not an
     // argument, so an unlisted `exe` cannot be walked around by simply asking for it differently.
-    const home = home_dir orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
-    const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home) catch return mcp.Outcome.err("exe_run: could not read config");
-    defer config.freeExeAllowlist(gpa, allowlist);
+    const home = ctx.home orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
+    const allowlist = switch (config.exeAllowlistFor(io, gpa, pa.exe, home) catch |e| switch (e) {
+        error.OutOfMemory => return mcp.Outcome.err("oom"),
+        else => return mcp.Outcome.err(arena.print("exe_run: could not read config: {s}", .{@errorName(e)}) catch return mcp.Outcome.err("oom")),
+    }) {
+        .ok => |list| list,
+        .invalid => |p| {
+            defer p.deinit(gpa);
+            return mcp.Outcome.err(arena.print("exe_run: {f}", .{p}) catch return mcp.Outcome.err("oom"));
+        },
+    };
+    defer config.freeStrings(gpa, allowlist);
 
     const start = Io.Timestamp.now(io, .awake);
     const timeout_ms: i64 = @intFromFloat(@round(pa.timeout_s * 1000.0));
@@ -354,7 +348,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         .stdout_limit = .limited(pa.stdout_max_bytes),
         .stderr_limit = .limited(pa.stdout_max_bytes),
-        .cancel = .{ .ctx = @constCast(cancel), .isRequested = CancelAdapter.isRequested },
+        .cancel = .of(cancel),
     }) catch |e| switch (e) {
         error.OutOfMemory => return mcp.Outcome.err("oom"),
         error.ExeNotAbsolute => return mcp.Outcome.err("exe must be an absolute path"),
@@ -370,25 +364,26 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     defer gpa.free(result.env_passed);
+    defer gpa.free(result.image_name);
 
     var still_running: []i64 = &.{};
     defer gpa.free(still_running);
     if (result.timed_out or result.cancelled) {
         var group: GroupQuery = .{ .leader = result.group_leader };
-        still_running = stillRunningWindowsPidsSettled(gpa, io, Io.Dir.path.basename(pa.exe), groupOrImageQuery, &group, settle_budget_ms);
+        still_running = stillRunningWindowsPidsSettled(gpa, io, result.image_name, groupOrImageQuery, &group, settle_budget_ms);
     }
 
     const text = resultText(arena, result, pa.stdout_max_bytes, elapsedMs(start, io), still_running) catch return mcp.Outcome.err("oom");
     return mcp.Outcome.ok(text);
 }
 
-pub const tool_table = [_]mcp.Tool(void){
+pub const tool_table = [_]mcp.Tool(Ctx){
     mcp.def(
-        void,
+        Ctx,
         ExeRunArgs,
         "exe_run",
-        "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The program starts from the user's default Windows environment with `env` ([{key, value}]) layered on top; the server's own environment never crosses. `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
-        .{ .read_only = false, .destructive = false, .is_write = false },
+        std.fmt.comptimePrint("Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {{\"path\": \"<absolute Linux path>\"}} translated by wslpath -w; nothing else is ever translated. The program starts from the user's default Windows environment with `env` ([{{key, value}}]) layered on top; the server's own environment never crosses. `timeout_s` is required and capped at {d}; `stdout_max_bytes` caps stdout and stderr each (default {d} MiB).", .{ proc.max_timeout_s, default_stdout_max_bytes >> 20 }),
+        .{ .read_only = false, .destructive = false },
         exeRunHandler,
     ),
 };
@@ -463,8 +458,8 @@ test "exe_run args: exe and timeout_s are required" {
 }
 
 test "exe_run args: exe and cwd must be absolute" {
-    try expectRefused("{\"exe\": \"x.exe\", \"timeout_s\": 5}", "exe: must be an absolute Linux path");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"cwd\": \"rel\", \"timeout_s\": 5}", "cwd: must be an absolute Linux path");
+    try expectRefused("{\"exe\": \"x.exe\", \"timeout_s\": 5}", "exe: must be " ++ abs_path_noun);
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"cwd\": \"rel\", \"timeout_s\": 5}", "cwd: must be " ++ abs_path_noun);
 }
 
 test "exe_run args: an args entry is a string or {path: ...} only -- never a bare-looking-like-a-path string inferred" {
@@ -485,7 +480,7 @@ test "exe_run args: an args entry is a string or {path: ...} only -- never a bar
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [42], \"timeout_s\": 5}", "args[0]: expected a string, or an object with exactly one key, one of \"path\", got 42");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"file\": \"/tmp\"}], \"timeout_s\": 5}", "args[0].file: unknown variant tag; expected one of \"path\"");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [\"a\", {\"path\": \"/tmp\", \"x\": 1}], \"timeout_s\": 5}", "args[1]: expected exactly one variant key, one of \"path\", got 2 keys");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"path\": \"relative\"}], \"timeout_s\": 5}", "args[0].path: must be an absolute Linux path");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"args\": [{\"path\": \"relative\"}], \"timeout_s\": 5}", "args[0].path: must be " ++ abs_path_noun);
 }
 
 test "exe_run args: a caller WSLENV key is refused, in any case" {
@@ -496,7 +491,7 @@ test "exe_run args: a caller WSLENV key is refused, in any case" {
 test "exe_run args: an env entry's value is a string or {path: ...}, required, and an invalid key is refused" {
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"FOO\"}], \"timeout_s\": 5}", "env[0].value: missing required field");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"A=B\", \"value\": \"v\"}], \"timeout_s\": 5}", "env[0].key: must be non-empty and free of '=', ':', '/', and NUL");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"P\", \"value\": {\"path\": \"rel\"}}], \"timeout_s\": 5}", "env[0].value.path: must be an absolute Linux path");
+    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"P\", \"value\": {\"path\": \"rel\"}}], \"timeout_s\": 5}", "env[0].value.path: must be " ++ abs_path_noun);
     // The pre-union shape, {key, path}, is refused by name rather than read as a missing value.
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"env\": [{\"key\": \"BAZ\", \"path\": \"/tmp\"}], \"timeout_s\": 5}", "env[0].path: unknown field");
 
@@ -513,7 +508,7 @@ test "exe_run args: an env entry's value is a string or {path: ...}, required, a
 
 test "exe_run args: timeout_s bounds and stdout_max_bytes validation" {
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": -1}", "timeout_s: must not be negative");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 901}", "timeout_s: exceeds the 900 s cap");
+    try expectRefused(std.fmt.comptimePrint("{{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": {d}}}", .{proc.max_timeout_s + 1}), std.fmt.comptimePrint("timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s}));
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": \"5\"}", "timeout_s: expected a number, got \"5\"");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": 0}", "stdout_max_bytes: must be positive");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": -1}", "stdout_max_bytes: out of range for usize: got -1");
@@ -522,7 +517,7 @@ test "exe_run args: timeout_s bounds and stdout_max_bytes validation" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const res = try resolveArgs(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 900, \"stdout_max_bytes\": 4096}");
+    const res = try resolveArgs(arena, std.fmt.comptimePrint("{{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": {d}, \"stdout_max_bytes\": 4096}}", .{proc.max_timeout_s}));
     try testing.expect(res == .ok);
     try testing.expectEqual(@as(usize, 4096), res.ok.stdout_max_bytes);
     const defaulted = try resolveArgs(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 0}");
@@ -539,8 +534,8 @@ fn realWindowsExe(io: Io) ?[]const u8 {
 /// A fixture `$HOME` whose `~/.config/workbench/config.json` allowlists exactly `entries` (absolute
 /// paths) for `exe_run` -- the same host-config shape `scratch.zig`'s own `setupTestEnv` uses for
 /// scratch roots (`config.zig`, "Config"). Every test that drives the handler needs SOME absolute
-/// `home_dir` even when it does not care about the allowlist result: with none (`null`) the handler
-/// refuses before reaching anything the test is about. Caller sets `home_dir` to the returned `home`, restores it,
+/// `Ctx.home` even when it does not care about the allowlist result: with none (`null`) the handler
+/// refuses before reaching anything the test is about. Caller passes the returned `home` in its `Ctx`,
 /// frees `home`, and `cleanup()`s the returned tmp dir.
 fn allowlistHome(gpa: Allocator, io: Io, entries: []const []const u8) !struct { tmp: std.testing.TmpDir, home: []const u8 } {
     var tmp = testing.tmpDir(.{});
@@ -566,9 +561,6 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     var fx = try allowlistHome(gpa, io, &.{exe});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -580,7 +572,7 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(!is_error);
 
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
@@ -597,7 +589,7 @@ test "01M2JST7B: exe_run's code-page stdout is a lossy JSON string; UTF-8 output
     var env_names = [_][]const u8{"FOO"};
     const Run = struct {
         fn make(stdout: []const u8, stderr: []const u8, truncated: bool, env: [][]const u8) proc.WindowsRunResult {
-            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env };
+            return .{ .term = .{ .exited = 0 }, .stdout = @constCast(stdout), .stderr = @constCast(stderr), .timed_out = false, .truncated = truncated, .env_passed = env, .image_name = @constCast("x.exe"), .group_leader = platform.GroupLeader.fromPid(1234).? };
         }
     };
 
@@ -626,9 +618,6 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     var fx = try allowlistHome(gpa, io, &.{});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -648,7 +637,7 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
     try testing.expect(out.items.len > 0);
 }
@@ -659,9 +648,6 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     var fx = try allowlistHome(gpa, io, &.{});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -681,9 +667,60 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
     try testing.expect(std.mem.find(u8, out.items, "not on the configured allowlist") != null);
+}
+
+test "exe_run: a typo'd key in the host or the project config is refused naming the file and the key, never a bare could-not-read" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { in_host: bool, body: []const u8, key: []const u8 };
+    const cases = [_]Case{
+        .{ .in_host = true, .body = "{\"exes\": [\"/x.exe\"]}", .key = "exes" },
+        .{ .in_host = false, .body = "{\"exes\": [\"x.exe\"]}", .key = "exes" },
+    };
+    for (cases) |c| {
+        var fx = try allowlistHome(gpa, io, &.{});
+        defer fx.tmp.cleanup();
+        defer gpa.free(fx.home);
+        try fx.tmp.dir.createDir(io, ".git", .default_dir);
+        try fx.tmp.dir.writeFile(io, .{ .sub_path = if (c.in_host) ".config/workbench/config.json" else ".workbench.json", .data = c.body });
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const exe = try Io.Dir.path.join(arena, &.{ fx.home, "x.exe" });
+        const json_text = try arena.print("{{\"exe\": {f}, \"timeout_s\": 5}}", .{std.json.fmt(exe, .{})});
+        const args_json = try parseObj(arena, json_text);
+
+        var cancel: mcp.Cancel = .{};
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
+        try testing.expect(is_error);
+        try testing.expect(std.mem.find(u8, out.items, if (c.in_host) "config.json" else ".workbench.json") != null);
+        try testing.expect(std.mem.find(u8, out.items, "(key 'exes')") != null);
+    }
+}
+
+test "exe_run: an allocation failure while reading the config is reported as oom, never as a config problem" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try allowlistHome(gpa, io, &.{});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const exe = try Io.Dir.path.join(arena, &.{ fx.home, "x.exe" });
+    const args: ExeRunArgs = .{ .exe = exe, .timeout_s = 5 };
+
+    var cancel: mcp.Cancel = .{};
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const out = exeRunHandler(.{ .home = fx.home }, failing.allocator(), io, arena, args, &cancel);
+    try testing.expect(out.is_error);
+    try testing.expectEqualStrings("oom", out.text);
 }
 
 test "exe_run: bounded with timed_out, and the underlying Windows process is confirmed gone (measured, not assumed)" {
@@ -715,9 +752,6 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     var fx = try allowlistHome(gpa, io, &.{exe});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     const json_text = try arena.print("{{\"exe\": {f}, \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{std.json.fmt(exe, .{})});
     const args_json = try parseObj(arena, json_text);
@@ -725,7 +759,7 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(!is_error);
 
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
@@ -752,9 +786,6 @@ test "exe_run natively: an unrelated process of the same image is never listed a
     var fx = try allowlistHome(gpa, io, &.{real});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     // The stranger: the very same image, alive for the whole call, in no job of ours.
     var stranger = try std.process.spawn(io, .{ .argv = &.{ ping, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
@@ -766,7 +797,7 @@ test "exe_run natively: an unrelated process of the same image is never listed a
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     const start = Io.Timestamp.now(io, .awake);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     const wall_ms = elapsedMs(start, io);
     try testing.expect(!is_error);
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
@@ -785,14 +816,14 @@ test "groupOrImageQuery natively answers from the run's job: exactly its own pro
     const argv = [_][]const u8{ ping, "-n", "30", "127.0.0.1" };
     var stranger = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer stranger.kill(io);
-    var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
-    defer child.kill(io);
-    var group: GroupQuery = .{ .leader = platform.childPid(child.id.?) };
+    var spawned = try platform.spawnGroupLeader(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer spawned.child.kill(io);
+    var group: GroupQuery = .{ .leader = spawned.leader };
 
     // By image name this would list both pings; the job lists only ours.
     const live = groupOrImageQuery(&group, gpa, io, "PING.EXE", 5000).?;
     defer gpa.free(live);
-    try testing.expectEqualSlices(i64, &.{group.leader}, live);
+    try testing.expectEqualSlices(i64, &.{group.leader.pid()}, live);
 
     platform.killGroup(group.leader);
     var tries: usize = 0;

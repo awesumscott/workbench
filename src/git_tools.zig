@@ -44,8 +44,8 @@
 //!
 //! **`git_commit`'s `paths` is an assertion, not a filter** (`docs/server.md`): stage `paths`, then
 //! require the resulting staged set to equal `paths` exactly (order-independent, `--no-renames` so a
-//! rename cannot fold a stray deletion into an asserted path), then commit the index over stdin with
-//! `--cleanup=whitespace`. No `-m`, `--no-verify`, or `--amend` is ever constructible -- there is no
+//! rename cannot fold a stray deletion into an asserted path), then commit the index with the message in a
+//! private file (`-F <file>`, never stdin) and `--cleanup=whitespace`. No `-m`, `--no-verify`, or `--amend` is ever constructible -- there is no
 //! code path that appends any of the three. The stage/assert/commit sequence runs against a PRIVATE
 //! index (`GIT_INDEX_FILE`) while this call holds the real index's `index.lock` -- the shape git's
 //! own `commit --only` uses -- so no other process can stage between the assertion and the commit
@@ -63,6 +63,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const roots = @import("roots");
 const config = @import("config");
 const proc = @import("proc");
@@ -103,13 +104,7 @@ const jsonErr = mcp.jsonErr;
 // ── root validation (docs/server.md "Paths": the git_* row) ───────────────────────────────────────
 
 fn hasDotGitEntry(io: Io, abs: []const u8) !bool {
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const dotgit = std.mem.print(&buf, "{s}/.git", .{abs}) catch return error.NameTooLong;
-    _ = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch |e| switch (e) {
-        error.FileNotFound, error.NotDir => return false,
-        else => return e,
-    };
-    return true;
+    return try roots.dotGitKind(io, abs) != null;
 }
 
 /// A directory looks like a BARE repository iff it has `HEAD` (a regular file), `objects/`, and
@@ -132,35 +127,26 @@ fn isBareRepo(gpa: Allocator, io: Io, abs: []const u8) !bool {
 }
 
 fn containsDotGitSegment(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
+    var it = std.mem.splitAny(u8, path, roots.path_seps);
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, ".git")) return true;
     }
     return false;
 }
 
-pub const RootCheck = union(enum) { ok, refused: []const u8 };
-
-/// Moves `validateRoot`'s gpa-owned refusal text onto the arena (it was previously duped and the
-/// gpa original leaked on every refused root).
-fn rootRefused(gpa: Allocator, arena: Allocator, detail: []const u8) !Refused {
-    defer gpa.free(detail);
-    return refusedStatic(try arena.dupe(u8, detail));
-}
-
-/// Validates `root_abs` per `docs/server.md`'s git_* Paths row. Returns an ALLOCATED refusal
-/// string (gpa-owned; caller frees) naming the true top level when `root_abs` is a subdirectory of
-/// one.
-pub fn validateRoot(gpa: Allocator, io: Io, root_abs: []const u8) !RootCheck {
-    if (!Io.Dir.path.isAbsolute(root_abs)) return .{ .refused = try gpa.dupe(u8, "root must be an absolute path") };
+/// Validates `root_abs` per `docs/server.md`'s git_* Paths row: null when it is the top level of a
+/// git work tree, else the refusal, arena-owned, naming the true top level when `root_abs` is a
+/// subdirectory of one.
+pub fn validateRoot(gpa: Allocator, io: Io, arena: Allocator, root_abs: []const u8) !?Refused {
+    if (!Io.Dir.path.isAbsolute(root_abs)) return refusedStatic("root must be an absolute path");
 
     const st = Io.Dir.cwd().statFile(io, root_abs, .{ .follow_symlinks = true }) catch |e| switch (e) {
-        error.FileNotFound, error.NotDir => return .{ .refused = try gpa.dupe(u8, "root does not exist") },
+        error.FileNotFound, error.NotDir => return refusedStatic("root does not exist"),
         else => return e,
     };
-    if (st.kind != .directory) return .{ .refused = try gpa.dupe(u8, "root is not a directory") };
+    if (st.kind != .directory) return refusedStatic("root is not a directory");
 
-    if (containsDotGitSegment(root_abs)) return .{ .refused = try gpa.dupe(u8, "root lies inside a .git directory") };
+    if (containsDotGitSegment(root_abs)) return refusedStatic("root lies inside a .git directory");
 
     if (try hasDotGitEntry(io, root_abs)) {
         // root_abs has its own .git entry: validate it as main / a linked worktree / a submodule by
@@ -173,27 +159,22 @@ pub fn validateRoot(gpa: Allocator, io: Io, root_abs: []const u8) !RootCheck {
         var r = try roots.Resolver.init(gpa, io, real_root);
         defer r.deinit();
 
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
         var msg: std.ArrayList(u8) = .empty;
         _ = r.resolve(arena, io, real_root, &msg) catch {
-            return .{ .refused = try gpa.print("root '{s}' is not a valid git work tree top: {s}", .{ root_abs, msg.items }) };
+            return try refusedFmt(arena, "root '{s}' is not a valid git work tree top: {s}", .{ root_abs, msg.items });
         };
-        return .ok;
+        return null;
     }
 
-    if (try isBareRepo(gpa, io, root_abs)) {
-        return .{ .refused = try gpa.dupe(u8, "root is a bare repository") };
-    }
+    if (try isBareRepo(gpa, io, root_abs)) return refusedStatic("root is a bare repository");
 
     // No .git of its own: either a subdirectory of an existing work tree (name the true top level),
     // or not inside a git repository at all.
-    if (try config.findWorkTreeTop(io, gpa, root_abs)) |top| {
-        // `top` borrows root_abs's own bytes (findWorkTreeTop never allocates) -- nothing to free.
-        return .{ .refused = try gpa.print("root '{s}' is not the top level of its work tree; the top level is '{s}'", .{ root_abs, top }) };
+    if (try config.findWorkTreeTop(io, root_abs)) |top| {
+        // `top` borrows root_abs's own bytes -- nothing to free.
+        return try refusedFmt(arena, "root '{s}' is not the top level of its work tree; the top level is '{s}'", .{ root_abs, top });
     }
-    return .{ .refused = try gpa.dupe(u8, "root is not a git work tree") };
+    return refusedStatic("root is not a git work tree");
 }
 
 // ── paths validation (docs/server.md "Paths": paths relative to root) ─────────────────────────────
@@ -206,7 +187,7 @@ fn checkPathEntry(gpa: Allocator, io: Io, root_abs: []const u8, entry: []const u
     if (entry.len == 0) return "a paths entry must not be empty";
     if (Io.Dir.path.isAbsolute(entry)) return "a paths entry must not be absolute";
     if (entry[0] == ':') return "a paths entry must not start with ':' (pathspec magic)";
-    var it = std.mem.splitScalar(u8, entry, '/');
+    var it = std.mem.splitAny(u8, entry, roots.path_seps);
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return "a paths entry must not contain a '..' segment";
     }
@@ -247,19 +228,9 @@ fn refuseRev(arena: Allocator, name: []const u8, rev: []const u8) !?Refused {
 
 pub const EnvKind = enum { read, write };
 
-/// Inherited variables REMOVED before git runs: each one relocates the repository, work tree,
-/// index, object store or discovery bound away from the validated `root` (the location set Enix's
-/// `prove-teeth.py` `_scrubbed_git_env` established, plus `GIT_CEILING_DIRECTORIES`, `GIT_NAMESPACE`,
-/// the receive-hook-only `GIT_QUARANTINE_PATH`, and git's internal `GIT_IMPLICIT_WORK_TREE`), or --
-/// `GIT_CONFIG_PARAMETERS`, which only a parent `git -c` sets -- injects that parent's config (a
-/// `-c core.hooksPath=/dev/null` would silently skip every hook `git_commit` promises to run). A
-/// server launched from inside a git hook or `git rebase --exec` inherits exactly these.
-pub const scrubbed_git_env = [_][]const u8{
-    "GIT_DIR",                 "GIT_WORK_TREE",         "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",          "GIT_OBJECT_DIRECTORY",  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CEILING_DIRECTORIES", "GIT_NAMESPACE",         "GIT_QUARANTINE_PATH",
-    "GIT_IMPLICIT_WORK_TREE",  "GIT_CONFIG_PARAMETERS",
-};
+/// Inherited variables REMOVED before git runs live in `git_env.scrubbed_git_env`, shared with the
+/// `source_commit` build helper.
+const git_env = @import("git_env");
 
 fn buildEnv(gpa: Allocator, io: Io, kind: EnvKind) !std.process.Environ.Map {
     // Inherit the CURRENT process environment (PATH, HOME, SSH_AUTH_SOCK, credential-helper
@@ -294,7 +265,7 @@ fn buildEnvFrom(gpa: Allocator, inherited: ?[]const u8, kind: EnvKind) !std.proc
             try map.put(entry[0..eq], entry[eq + 1 ..]);
         }
     }
-    for (scrubbed_git_env) |key| _ = map.swapRemove(key);
+    for (git_env.scrubbed_git_env) |key| _ = map.swapRemove(key);
 
     try map.put("GIT_LITERAL_PATHSPECS", "1");
     try map.put("GIT_TERMINAL_PROMPT", "0");
@@ -343,15 +314,33 @@ fn isSshProgram(program: []const u8) bool {
 // ── running git by argv ────────────────────────────────────────────────────────────────────────────
 
 pub const GitRunResult = struct {
-    /// git's exit code; `-1` when `timed_out` (the process group was killed, no status observed).
-    exit_code: i32,
+    /// How git ended: its exit code, the signal that ended (or stopped) it, or `timed_out` -- the
+    /// deadline passed before git closed its output and its process group was killed (no status
+    /// was observed).
+    term: Term,
     stdout: []const u8,
     stderr: []const u8,
-    /// The deadline passed before git closed its output; its process group was killed.
-    timed_out: bool = false,
-    /// `stdout` was cut at `RunOpts.stdout_cap` (the rest was read and discarded, so `exit_code`
+    /// `stdout` was cut at `RunOpts.stdout_cap` (the rest was read and discarded, so `term`
     /// is still git's own).
     truncated: bool = false,
+
+    pub const Term = union(enum) { exited: i32, signal: u32, timed_out };
+
+    pub fn timedOut(self: GitRunResult) bool {
+        return self.term == .timed_out;
+    }
+
+    pub fn exitedWith(self: GitRunResult, code: i32) bool {
+        return switch (self.term) {
+            .exited => |c| c == code,
+            else => false,
+        };
+    }
+
+    /// git exited with status 0.
+    pub fn ok(self: GitRunResult) bool {
+        return self.exitedWith(0);
+    }
 
     pub fn deinit(self: GitRunResult, gpa: Allocator) void {
         gpa.free(self.stdout);
@@ -361,14 +350,14 @@ pub const GitRunResult = struct {
 
 /// The per-attempt timeout for one `git` invocation (every read, and each `git_push` attempt), as
 /// `docs/server.md`'s git section states. An implementation choice, not a measured bound, like
-/// `host_tools.zig`'s `max_disk_usage_depth`.
+/// `host_tools.zig`'s `max_disk_usage_list_depth`.
 pub const default_timeout_s: f64 = 60;
 
 /// `git commit`'s own bound: it runs the project's hooks, which may legitimately take minutes (a
 /// test-running pre-commit), so the 60 s read bound would kill real commits. It is still finite
-/// because a write holds the per-root lock and is not cancelable; the family-wide 900 s cap
+/// because a write holds the per-root lock and is not cancelable; the family-wide cap
 /// `wait`/`exe_run` use.
-pub const commit_timeout_s: f64 = 900;
+pub const commit_timeout_s: f64 = proc.max_timeout_s;
 
 /// Retained stdout for a call with no `stdout_cap`: past it the call fails (`error.StreamTooLong`)
 /// rather than returning a silently partial parse input.
@@ -379,22 +368,21 @@ const stderr_keep: usize = 4 << 20;
 const RunOpts = struct {
     kind: EnvKind = .read,
     timeout_s: f64 = default_timeout_s,
-    /// Written in full and closed before output is read (`git commit -F -` reads all of stdin
-    /// before writing anything, and a message is far below a pipe buffer).
-    stdin: ?[]const u8 = null,
     /// Keep at most this many stdout bytes and report `truncated` instead of failing.
     stdout_cap: ?usize = null,
     /// `GIT_INDEX_FILE` for this one invocation (`gitCommit`'s private index).
     index_file: ?[]const u8 = null,
     /// Append SSH batch mode (`batchSshCommand`) given the root's `core.sshCommand`.
     ssh_batch: ?struct { core_ssh_command: ?[]const u8 } = null,
+    /// A reader's cancellation: the git child and its group are ended and the run fails with `error.Cancelled`.
+    cancel: ?proc.CancelCheck = null,
 };
 
 /// `runGitOpts` with the default options, failing (`error.Timeout`) when the deadline passes -- the
 /// shape every read wants.
-fn runGit(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []const u8, kind: EnvKind, timeout_s: f64) !GitRunResult {
-    const r = try runGitOpts(gpa, io, root_abs, args, .{ .kind = kind, .timeout_s = timeout_s });
-    if (r.timed_out) {
+fn runGit(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []const u8, kind: EnvKind, timeout_s: f64, cancel: ?proc.CancelCheck) !GitRunResult {
+    const r = try runGitOpts(gpa, io, root_abs, args, .{ .kind = kind, .timeout_s = timeout_s, .cancel = cancel });
+    if (r.timedOut()) {
         r.deinit(gpa);
         return error.Timeout;
     }
@@ -405,7 +393,7 @@ fn runGit(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []const u8
 /// WHOLE group is killed (SIGTERM, then SIGCONT so a stopped member can act on it) before git itself
 /// is reaped: a hook git spawned is in that group, so neither a slow hook nor a hook holding the
 /// output pipes can keep the call (or the per-root lock a write holds) open past its bound. Output
-/// already read is returned with `timed_out`, never discarded.
+/// already read is returned with `term == .timed_out`, never discarded.
 fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []const u8, opts: RunOpts) !GitRunResult {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
@@ -422,84 +410,33 @@ fn runGitOpts(gpa: Allocator, io: Io, root_abs: []const u8, args: []const []cons
         if (ssh_owned) |s| try env.put("GIT_SSH_COMMAND", s);
     }
 
-    var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .cwd = .{ .path = root_abs },
-        .environ_map = &env,
-        .stdin = if (opts.stdin != null) .pipe else .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = platform.own_group, // its own group, so a timeout reaches the hooks git spawned
-    });
-    // Right after the spawn, never later: on Windows the first `childPid` call is what forms the
-    // child's group (a Job Object), so a call made at the deadline would form it around git alone and
-    // leave the hook it already started outside it.
-    const pgid = platform.childPid(child.id.?);
-    defer {
-        platform.terminateGroup(pgid);
-        child.kill(io); // a no-op once reaped
-    }
-
-    if (opts.stdin) |data| if (child.stdin) |w| {
-        // A git that exits without reading stdin (an early refusal) closes the pipe; its stderr
-        // says why, so a broken pipe here is not the call's error.
-        w.writeStreamingAll(io, data) catch |e| switch (e) {
-            error.BrokenPipe => {},
-            else => return e,
-        };
-        w.close(io);
-        child.stdin = null;
-    };
-
-    var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
-    var mr: Io.File.MultiReader = undefined;
-    mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer proc.deinitReads(io, &mr);
-    const out_r = mr.reader(0);
-    const err_r = mr.reader(1);
-
     // Clamped before the float->int conversion: an out-of-range f64 would panic in @intFromFloat.
     const ms: i64 = @intFromFloat(std.math.clamp(opts.timeout_s * 1000.0, 0, 86_400_000));
-    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(io);
+    // SIGTERM, not SIGKILL, for the group (a git releases its locks on it); the group's own hooks are in it.
+    const run = try proc.runCaptured(gpa, io, argv.items, .{
+        .cwd = root_abs,
+        .env = &env,
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },
+        .stdout = if (opts.stdout_cap) |cap| .{ .head = cap } else .{ .fail = stdout_hard_limit },
+        .stderr = .{ .tail = stderr_keep },
+        .end = .terminate,
+        .cancel = opts.cancel,
+    });
+    errdefer run.deinit(gpa);
 
-    var kept_stdout: ?[]u8 = null;
-    errdefer if (kept_stdout) |k| gpa.free(k);
-    var timed_out = false;
-    while (true) {
-        mr.fill(64, deadline) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.Timeout => {
-                timed_out = true;
-                break;
-            },
-            else => |e| return e,
-        };
-        if (opts.stdout_cap) |cap| {
-            if (kept_stdout == null and out_r.bufferedLen() > cap) kept_stdout = try gpa.dupe(u8, out_r.buffered()[0..cap]);
-            if (kept_stdout != null) out_r.tossBuffered();
-        } else if (out_r.bufferedLen() > stdout_hard_limit) return error.StreamTooLong;
-        if (err_r.bufferedLen() > stderr_keep) err_r.toss(err_r.bufferedLen() - stderr_keep);
-    }
-    if (!timed_out) try mr.checkAnyError();
-    // A timeout leaves a read pending on each pipe; `proc.settleReads` finishes them before
-    // `toOwnedSlice` below frees the buffers they aim at (`deinitReads` cancels too, but only after).
-    if (timed_out) proc.settleReads(io, &mr, pgid, .terminate);
-
-    const exit_code: i32 = if (timed_out) -1 else termExitCode(try child.wait(io));
-
-    const truncated = kept_stdout != null;
-    const stdout_slice: []u8 = if (kept_stdout) |k| blk: {
-        kept_stdout = null;
-        break :blk k;
-    } else try mr.toOwnedSlice(0);
-    errdefer gpa.free(stdout_slice);
-    const stderr_slice = try mr.toOwnedSlice(1);
+    // A cancelled read is an error, not a result: only a read passes a cancel, and its caller has no use for
+    // what git had printed. (A push passes none, so its `Term` switch never sees this.)
+    if (run.cancelled) return error.Cancelled;
+    const term: GitRunResult.Term = if (run.timed_out) .timed_out else switch (run.term.?) {
+        .exited => |c| .{ .exited = c },
+        .signal, .stopped => |sig| .{ .signal = @intCast(@backingInt(sig)) },
+        .unknown => return error.UnknownTermination,
+    };
     return .{
-        .exit_code = exit_code,
-        .stdout = stdout_slice,
-        .stderr = stderr_slice,
-        .timed_out = timed_out,
-        .truncated = truncated,
+        .term = term,
+        .stdout = run.stdout,
+        .stderr = run.stderr,
+        .truncated = run.stdout_dropped > 0,
     };
 }
 
@@ -509,11 +446,11 @@ const Capped = union(enum) { ok: struct { raw: []const u8, more: bool }, failed:
 /// past the bound is cut rather than a failure however large it is. `raw` holds up to 4 bytes past
 /// `max_bytes`, so the cut (`textCut`, `fileContent`) can see whether it lands inside a character;
 /// `more` says git printed past even that. Results are arena-owned.
-fn runCapped(gpa: Allocator, io: Io, arena: Allocator, root_abs: []const u8, args: []const []const u8, max_bytes: u32) !Capped {
-    const r = try runGitOpts(gpa, io, root_abs, args, .{ .stdout_cap = @as(usize, max_bytes) + 4 });
+fn runCapped(gpa: Allocator, io: Io, arena: Allocator, root_abs: []const u8, args: []const []const u8, max_bytes: u32, cancel: ?proc.CancelCheck) !Capped {
+    const r = try runGitOpts(gpa, io, root_abs, args, .{ .stdout_cap = @as(usize, max_bytes) + 4, .cancel = cancel });
     defer r.deinit(gpa);
-    if (r.timed_out) return error.Timeout;
-    if (r.exit_code != 0) return .{ .failed = try arena.dupe(u8, r.stderr) };
+    if (r.timedOut()) return error.Timeout;
+    if (!r.ok()) return .{ .failed = try arena.dupe(u8, r.stderr) };
     return .{ .ok = .{ .raw = try arena.dupe(u8, r.stdout), .more = r.truncated } };
 }
 
@@ -543,14 +480,6 @@ fn fileContent(arena: Allocator, raw: []const u8, more: bool, max_bytes: u32) !F
     const as_text = mcp.utf8Prefix(raw, max);
     if (std.unicode.utf8ValidateSlice(as_text)) return .{ .text = as_text, .encoding = .utf8, .truncated = true };
     return .{ .text = try mcp.base64Encode(arena, raw[0 .. max - max % 3]), .encoding = .base64, .truncated = true };
-}
-
-fn termExitCode(term: std.process.Child.Term) i32 {
-    return switch (term) {
-        .exited => |c| c,
-        .signal => |s| -@as(i32, @intCast(@backingInt(s))),
-        .stopped, .unknown => -1,
-    };
 }
 
 // ── reads ──────────────────────────────────────────────────────────────────────────────────────────
@@ -583,35 +512,40 @@ pub const StatusResult = struct {
     lossy: bool = false,
 };
 
-fn gitDir(gpa: Allocator, io: Io, root_abs: []const u8) ![]const u8 {
-    const r = try runGit(gpa, io, root_abs, &.{ "rev-parse", "--git-dir" }, .read, default_timeout_s);
+fn gitDir(gpa: Allocator, io: Io, root_abs: []const u8, cancel: ?proc.CancelCheck) ![]const u8 {
+    const r = try runGit(gpa, io, root_abs, &.{ "rev-parse", "--git-dir" }, .read, default_timeout_s, cancel);
     defer r.deinit(gpa);
     const trimmed = std.mem.trim(u8, r.stdout, " \t\r\n");
-    if (r.exit_code != 0 or trimmed.len == 0) return error.GitDirUnavailable;
+    if (!r.ok() or trimmed.len == 0) return error.GitDirUnavailable;
     if (Io.Dir.path.isAbsolute(trimmed)) return gpa.dupe(u8, trimmed);
     return Io.Dir.path.join(gpa, &.{ root_abs, trimmed });
 }
 
-fn fileExists(io: Io, abs: []const u8) bool {
-    _ = Io.Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch return false;
-    return true;
+fn detectInProgress(gpa: Allocator, io: Io, root_abs: []const u8, cancel: ?proc.CancelCheck) !InProgress {
+    // Only "this is not a git dir" is `.none`; a timeout, a cancel or an OOM is not a clean repository.
+    const gd = gitDir(gpa, io, root_abs, cancel) catch |e| switch (e) {
+        error.GitDirUnavailable => return .none,
+        else => return e,
+    };
+    defer gpa.free(gd);
+    return inProgressIn(gpa, io, gd);
 }
 
-fn detectInProgress(gpa: Allocator, io: Io, root_abs: []const u8) !InProgress {
-    const gd = gitDir(gpa, io, root_abs) catch return .none;
-    defer gpa.free(gd);
-    const check = struct {
-        fn has(a: Allocator, iox: Io, dir: []const u8, name: []const u8) bool {
-            const p = Io.Dir.path.join(a, &.{ dir, name }) catch return false;
+/// Which operation the markers in git dir `gd` say is in progress.
+fn inProgressIn(gpa: Allocator, io: Io, gd: []const u8) !InProgress {
+    // A stat that fails any way but "not there" (AccessDenied, I/O) is an error, never a marker's presence.
+    const has = struct {
+        fn f(a: Allocator, iox: Io, dir: []const u8, name: []const u8) !bool {
+            const p = try Io.Dir.path.join(a, &.{ dir, name });
             defer a.free(p);
-            return fileExists(iox, p);
+            return platform.pathExists(iox, p);
         }
-    };
-    if (check.has(gpa, io, gd, "MERGE_HEAD")) return .merge;
-    if (check.has(gpa, io, gd, "CHERRY_PICK_HEAD")) return .cherry_pick;
-    if (check.has(gpa, io, gd, "REVERT_HEAD")) return .revert;
-    if (check.has(gpa, io, gd, "rebase-merge") or check.has(gpa, io, gd, "rebase-apply")) return .rebase;
-    if (check.has(gpa, io, gd, "BISECT_LOG")) return .bisect;
+    }.f;
+    if (try has(gpa, io, gd, "MERGE_HEAD")) return .merge;
+    if (try has(gpa, io, gd, "CHERRY_PICK_HEAD")) return .cherry_pick;
+    if (try has(gpa, io, gd, "REVERT_HEAD")) return .revert;
+    if (try has(gpa, io, gd, "rebase-merge") or try has(gpa, io, gd, "rebase-apply")) return .rebase;
+    if (try has(gpa, io, gd, "BISECT_LOG")) return .bisect;
     return .none;
 }
 
@@ -633,7 +567,7 @@ fn splitFieldsN(n: usize, line: []const u8) ?StatusFields {
     return .{ .fields = fields, .rest = rest };
 }
 
-fn parseStatusZ(gpa: Allocator, arena: Allocator, output: []const u8) !StatusResult {
+fn parseStatusZ(arena: Allocator, output: []const u8) !StatusResult {
     var branch: ?[]const u8 = null;
     var head: ?[]const u8 = null;
     var upstream: ?[]const u8 = null;
@@ -641,7 +575,6 @@ fn parseStatusZ(gpa: Allocator, arena: Allocator, output: []const u8) !StatusRes
     var behind: u32 = 0;
     var entries: std.ArrayList(StatusEntry) = .empty;
     var unmerged: std.ArrayList([]const u8) = .empty;
-    _ = gpa;
 
     var it = std.mem.splitScalar(u8, output, 0);
     while (it.next()) |tok| {
@@ -692,11 +625,8 @@ fn parseStatusZ(gpa: Allocator, arena: Allocator, output: []const u8) !StatusRes
     };
 }
 
-pub fn gitStatus(gpa: Allocator, io: Io, arena: Allocator, args: StatusArgs) !Outcome(StatusResult) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+pub fn gitStatus(gpa: Allocator, io: Io, arena: Allocator, args: StatusArgs, cancel: ?proc.CancelCheck) !Outcome(StatusResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (try checkPathEntries(gpa, io, args.root, args.paths, false)) |bad|
         return .{ .refused = try refusedFmt(arena, "paths entry '{s}': {s}", .{ bad.path, bad.reason }) };
 
@@ -707,21 +637,13 @@ pub fn gitStatus(gpa: Allocator, io: Io, arena: Allocator, args: StatusArgs) !Ou
         try git_args.append(gpa, "--");
         try git_args.appendSlice(gpa, args.paths);
     }
-    const r = try runGit(gpa, io, args.root, git_args.items, .read, default_timeout_s);
+    const r = try runGit(gpa, io, args.root, git_args.items, .read, default_timeout_s, cancel);
     defer r.deinit(gpa);
-    if (r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git status failed: {s}", .{r.stderr}) };
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git status failed: {s}", .{r.stderr}) };
 
-    var result = try parseStatusZ(gpa, arena, r.stdout);
-    result.in_progress = try detectInProgress(gpa, io, args.root);
+    var result = try parseStatusZ(arena, r.stdout);
+    result.in_progress = try detectInProgress(gpa, io, args.root, cancel);
     return .{ .ok = result };
-}
-
-fn gitStatusHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: StatusArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitStatus(gpa, io, arena, args) catch return mcp.Outcome.err("git_status failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
 }
 
 pub const LogArgs = struct {
@@ -747,29 +669,27 @@ pub const LogEntry = struct {
     lossy: bool = false,
 };
 
-const log_sep = "\x1f"; // unit separator: never legitimately present in a subject/author line
-const log_end = "\x1e"; // record separator
+/// `git log -z` with `%x00` between fields: a NUL is the one byte a commit message cannot hold, so
+/// no author, subject or body can fabricate a field or a record. Every record is this many fields.
+const log_fields = 6;
 
-pub fn gitLog(gpa: Allocator, io: Io, arena: Allocator, args: LogArgs) !Outcome([]LogEntry) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+pub fn gitLog(gpa: Allocator, io: Io, arena: Allocator, args: LogArgs, cancel: ?proc.CancelCheck) !Outcome([]LogEntry) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (try checkPathEntries(gpa, io, args.root, args.paths, false)) |bad|
         return .{ .refused = try refusedFmt(arena, "paths entry '{s}': {s}", .{ bad.path, bad.reason }) };
     if (args.max_count == 0) return .{ .refused = refusedStatic("max_count must be at least 1") };
+    if (args.range != null and args.rev != null) return .{ .refused = refusedStatic("rev and range cannot be combined") };
     if (args.range) |rg| if (try refuseRev(arena, "range", rg)) |r| return .{ .refused = r };
     if (args.rev) |rv| if (try refuseRev(arena, "rev", rv)) |r| return .{ .refused = r };
     const capped = @min(args.max_count, 10_000);
 
     var git_args: std.ArrayList([]const u8) = .empty;
     defer git_args.deinit(gpa);
-    try git_args.appendSlice(gpa, &.{"log"});
+    try git_args.appendSlice(gpa, &.{ "log", "-z" });
     const n_arg = try gpa.print("-n{d}", .{capped});
     defer gpa.free(n_arg);
     try git_args.append(gpa, n_arg);
-    const fmt_arg = "--format=%H" ++ log_sep ++ "%P" ++ log_sep ++ "%an <%ae>" ++ log_sep ++ "%aI" ++ log_sep ++ "%s" ++ log_sep ++ "%b" ++ log_end;
-    try git_args.append(gpa, fmt_arg);
+    try git_args.append(gpa, "--format=%H%x00%P%x00%an <%ae>%x00%aI%x00%s%x00%b");
     if (args.grep) |g| {
         try git_args.append(gpa, "-i");
         try git_args.append(gpa, try arena.print("--grep={s}", .{g}));
@@ -785,46 +705,35 @@ pub fn gitLog(gpa: Allocator, io: Io, arena: Allocator, args: LogArgs) !Outcome(
         try git_args.appendSlice(gpa, args.paths);
     }
 
-    const r = try runGit(gpa, io, args.root, git_args.items, .read, default_timeout_s);
+    const r = try runGit(gpa, io, args.root, git_args.items, .read, default_timeout_s, cancel);
     defer r.deinit(gpa);
-    if (r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git log failed: {s}", .{r.stderr}) };
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git log failed: {s}", .{r.stderr}) };
+
+    // `-z` ends every record with a NUL, so the split's last token is the empty remainder.
+    var tokens = std.mem.splitScalar(u8, r.stdout, 0);
+    var all: std.ArrayList([]const u8) = .empty;
+    defer all.deinit(gpa);
+    while (tokens.next()) |t| try all.append(gpa, t);
+    if (all.items.len != 0 and all.items[all.items.len - 1].len == 0) _ = all.pop();
+    if (all.items.len % log_fields != 0) return .{ .refused = refusedStatic("git log output is malformed: a record does not have its fields") };
 
     var out: std.ArrayList(LogEntry) = .empty;
-    var records = std.mem.splitSequence(u8, r.stdout, log_end);
-    while (records.next()) |rec_raw| {
-        const rec = std.mem.trim(u8, rec_raw, "\n");
-        if (rec.len == 0) continue;
-        var fields = std.mem.splitSequence(u8, rec, log_sep);
-        const sha = fields.next() orelse continue;
-        const parents_str = fields.next() orelse "";
-        const author = fields.next() orelse "";
-        const date = fields.next() orelse "";
-        const subject = fields.next() orelse "";
-        const body_raw = fields.next() orelse "";
-        const body = std.mem.trim(u8, body_raw, "\n");
-
+    var i: usize = 0;
+    while (i < all.items.len) : (i += log_fields) {
+        const f = all.items[i..][0..log_fields];
         var parents: std.ArrayList([]const u8) = .empty;
-        var pit = std.mem.tokenizeScalar(u8, parents_str, ' ');
+        var pit = std.mem.tokenizeScalar(u8, f[1], ' ');
         while (pit.next()) |p| try parents.append(arena, try arena.dupe(u8, p));
-
         try out.append(arena, .{
-            .sha = try arena.dupe(u8, sha),
+            .sha = try arena.dupe(u8, f[0]),
             .parents = parents.items,
-            .author = try arena.dupe(u8, author),
-            .author_date = try arena.dupe(u8, date),
-            .subject = try arena.dupe(u8, subject),
-            .body = if (args.bodies) try arena.dupe(u8, body) else null,
+            .author = try arena.dupe(u8, f[2]),
+            .author_date = try arena.dupe(u8, f[3]),
+            .subject = try arena.dupe(u8, f[4]),
+            .body = if (args.bodies) try arena.dupe(u8, std.mem.trim(u8, f[5], "\n")) else null,
         });
     }
     return .{ .ok = out.items };
-}
-
-fn gitLogHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: LogArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitLog(gpa, io, arena, args) catch return mcp.Outcome.err("git_log failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
 }
 
 pub const DiffArgs = struct {
@@ -855,11 +764,8 @@ pub const DiffResult = struct {
     lossy: bool = false,
 };
 
-pub fn gitDiff(gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs) !Outcome(DiffResult) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+pub fn gitDiff(gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs, cancel: ?proc.CancelCheck) !Outcome(DiffResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (try checkPathEntries(gpa, io, args.root, args.paths, false)) |bad|
         return .{ .refused = try refusedFmt(arena, "paths entry '{s}': {s}", .{ bad.path, bad.reason }) };
     if (args.staged and (args.from != null or args.to != null))
@@ -886,16 +792,16 @@ pub fn gitDiff(gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs) !Outcom
     // `-z`: paths verbatim, never C-quoted (without it git prints a non-ASCII name as
     // `"caf\303\251.txt"`, quotes included), and a rename as its own two paths.
     try stat_args.insertSlice(gpa, 1, &.{ "--numstat", "-z" });
-    const stat_r = try runGit(gpa, io, args.root, stat_args.items, .read, default_timeout_s);
+    const stat_r = try runGit(gpa, io, args.root, stat_args.items, .read, default_timeout_s, cancel);
     defer stat_r.deinit(gpa);
-    if (stat_r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git diff failed: {s}", .{stat_r.stderr}) };
+    if (!stat_r.ok()) return .{ .refused = try refusedFmt(arena, "git diff failed: {s}", .{stat_r.stderr}) };
 
     const files = try parseNumstatZ(arena, stat_r.stdout);
 
     var patch: ?[]const u8 = null;
     var truncated = false;
     if (args.mode == .patch) {
-        const capped = try runCapped(gpa, io, arena, args.root, git_args.items, args.max_bytes);
+        const capped = try runCapped(gpa, io, arena, args.root, git_args.items, args.max_bytes, cancel);
         switch (capped) {
             .failed => |stderr| return .{ .refused = try refusedFmt(arena, "git diff failed: {s}", .{stderr}) },
             .ok => |c| {
@@ -937,14 +843,6 @@ fn parseNumstatZ(arena: Allocator, output: []const u8) ![]const DiffFile {
     return files.items;
 }
 
-fn gitDiffHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: DiffArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitDiff(gpa, io, arena, args) catch return mcp.Outcome.err("git_diff failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
-}
-
 pub const ShowArgs = struct {
     root: []const u8,
     rev: []const u8,
@@ -958,7 +856,8 @@ pub const ShowResult = struct {
     author: []const u8,
     author_date: []const u8,
     subject: []const u8,
-    stat: ?[]const u8 = null,
+    /// `mode: stat`: the commit's files, as `git_diff` reports them (`--numstat -z`, paths verbatim).
+    stat: ?[]const DiffFile = null,
     patch: ?[]const u8 = null,
     /// `mode: file` only: the file's bytes, always a JSON string, carried as `encoding` says.
     file: ?[]const u8 = null,
@@ -971,21 +870,18 @@ pub const ShowResult = struct {
     lossy: bool = false,
 };
 
-pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs) !Outcome(ShowResult) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs, cancel: ?proc.CancelCheck) !Outcome(ShowResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (args.mode == .file and args.path == null) return .{ .refused = refusedStatic("mode:file requires path") };
     if (args.path) |p| if (try checkPathEntry(gpa, io, args.root, p, false)) |reason|
         return .{ .refused = try refusedFmt(arena, "path '{s}': {s}", .{ p, reason }) };
     if (try refuseRev(arena, "rev", args.rev)) |r| return .{ .refused = r };
 
-    const meta_fmt = "%H" ++ log_sep ++ "%an <%ae>" ++ log_sep ++ "%aI" ++ log_sep ++ "%s";
-    const meta_r = try runGit(gpa, io, args.root, &.{ "show", "-s", "--format=" ++ meta_fmt, "--end-of-options", args.rev }, .read, default_timeout_s);
+    const meta_fmt = "%H%x00%an <%ae>%x00%aI%x00%s";
+    const meta_r = try runGit(gpa, io, args.root, &.{ "show", "-s", "-z", "--format=" ++ meta_fmt, "--end-of-options", args.rev }, .read, default_timeout_s, cancel);
     defer meta_r.deinit(gpa);
-    if (meta_r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{meta_r.stderr}) };
-    var mfields = std.mem.splitSequence(u8, std.mem.trim(u8, meta_r.stdout, "\n"), log_sep);
+    if (!meta_r.ok()) return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{meta_r.stderr}) };
+    var mfields = std.mem.splitScalar(u8, meta_r.stdout, 0);
     const sha = try arena.dupe(u8, mfields.next() orelse "");
     const author = try arena.dupe(u8, mfields.next() orelse "");
     const date = try arena.dupe(u8, mfields.next() orelse "");
@@ -995,12 +891,12 @@ pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs) !Outcom
 
     switch (args.mode) {
         .stat => {
-            const r = try runGit(gpa, io, args.root, &.{ "show", "--stat", "--format=", "--end-of-options", args.rev }, .read, default_timeout_s);
+            const r = try runGit(gpa, io, args.root, &.{ "show", "--numstat", "-z", "--format=", "--end-of-options", args.rev }, .read, default_timeout_s, cancel);
             defer r.deinit(gpa);
-            if (r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{r.stderr}) };
-            result.stat = try arena.dupe(u8, r.stdout);
+            if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{r.stderr}) };
+            result.stat = try parseNumstatZ(arena, r.stdout);
         },
-        .patch => switch (try runCapped(gpa, io, arena, args.root, &.{ "show", "--format=", "--end-of-options", args.rev }, args.max_bytes)) {
+        .patch => switch (try runCapped(gpa, io, arena, args.root, &.{ "show", "--format=", "--end-of-options", args.rev }, args.max_bytes, cancel)) {
             .failed => |stderr| return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{stderr}) },
             .ok => |c| {
                 const cut = textCut(c.raw, c.more, args.max_bytes);
@@ -1011,7 +907,7 @@ pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs) !Outcom
         .file => {
             const spec = try gpa.print("{s}:{s}", .{ args.rev, args.path.? });
             defer gpa.free(spec);
-            switch (try runCapped(gpa, io, arena, args.root, &.{ "show", "--end-of-options", spec }, args.max_bytes)) {
+            switch (try runCapped(gpa, io, arena, args.root, &.{ "show", "--end-of-options", spec }, args.max_bytes, cancel)) {
                 .failed => |stderr| return .{ .refused = try refusedFmt(arena, "git show failed: {s}", .{stderr}) },
                 .ok => |c| {
                     const content = try fileContent(arena, c.raw, c.more, args.max_bytes);
@@ -1025,39 +921,20 @@ pub fn gitShow(gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs) !Outcom
     return .{ .ok = result };
 }
 
-fn gitShowHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ShowArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitShow(gpa, io, arena, args) catch return mcp.Outcome.err("git_show failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
-}
-
 pub const RevParseArgs = struct { root: []const u8, revs: []const []const u8 };
 pub const RevParseEntry = struct { rev: []const u8, sha: ?[]const u8 };
 
-pub fn gitRevParse(gpa: Allocator, io: Io, arena: Allocator, args: RevParseArgs) !Outcome([]RevParseEntry) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+pub fn gitRevParse(gpa: Allocator, io: Io, arena: Allocator, args: RevParseArgs, cancel: ?proc.CancelCheck) !Outcome([]RevParseEntry) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     for (args.revs) |rev| if (try refuseRev(arena, "revs entry", rev)) |r| return .{ .refused = r };
     var out = try arena.alloc(RevParseEntry, args.revs.len);
     for (args.revs, 0..) |rev, i| {
-        const r = try runGit(gpa, io, args.root, &.{ "rev-parse", "--verify", "-q", "--end-of-options", rev }, .read, default_timeout_s);
+        const r = try runGit(gpa, io, args.root, &.{ "rev-parse", "--verify", "-q", "--end-of-options", rev }, .read, default_timeout_s, cancel);
         defer r.deinit(gpa);
         const sha = std.mem.trim(u8, r.stdout, " \t\r\n");
-        out[i] = .{ .rev = try arena.dupe(u8, rev), .sha = if (r.exit_code == 0 and sha.len != 0) try arena.dupe(u8, sha) else null };
+        out[i] = .{ .rev = try arena.dupe(u8, rev), .sha = if (r.ok() and sha.len != 0) try arena.dupe(u8, sha) else null };
     }
     return .{ .ok = out };
-}
-
-fn gitRevParseHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: RevParseArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitRevParse(gpa, io, arena, args) catch return mcp.Outcome.err("git_rev_parse failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
 }
 
 pub const BranchListArgs = struct { root: []const u8, remote: bool = false };
@@ -1065,25 +942,23 @@ pub const BranchListArgs = struct { root: []const u8, remote: bool = false };
 /// in place of each invalid sequence.
 pub const BranchEntry = struct { name: []const u8, sha: []const u8, upstream: ?[]const u8, ahead: u32, behind: u32, lossy: bool = false };
 
-pub fn gitBranchList(gpa: Allocator, io: Io, arena: Allocator, args: BranchListArgs) !Outcome([]BranchEntry) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
-    const fmt = "%(refname:short)" ++ log_sep ++ "%(objectname)" ++ log_sep ++ "%(upstream:short)" ++ log_sep ++ "%(upstream:track)";
+pub fn gitBranchList(gpa: Allocator, io: Io, arena: Allocator, args: BranchListArgs, cancel: ?proc.CancelCheck) !Outcome([]BranchEntry) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    // A ref name cannot hold a control character, so `%00` between fields is unambiguous.
+    const fmt = "%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)";
     var git_args: std.ArrayList([]const u8) = .empty;
     defer git_args.deinit(gpa);
     try git_args.appendSlice(gpa, &.{ "for-each-ref", "--format=" ++ fmt });
     try git_args.append(gpa, if (args.remote) "refs/remotes" else "refs/heads");
-    const r = try runGit(gpa, io, args.root, git_args.items, .read, default_timeout_s);
+    const r = try runGit(gpa, io, args.root, git_args.items, .read, default_timeout_s, cancel);
     defer r.deinit(gpa);
-    if (r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git for-each-ref failed: {s}", .{r.stderr}) };
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git for-each-ref failed: {s}", .{r.stderr}) };
 
     var out: std.ArrayList(BranchEntry) = .empty;
     var lines = std.mem.splitScalar(u8, r.stdout, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        var f = std.mem.splitSequence(u8, line, log_sep);
+        var f = std.mem.splitScalar(u8, line, 0);
         const name = f.next() orelse continue;
         const sha = f.next() orelse continue;
         const upstream_raw = f.next() orelse "";
@@ -1110,26 +985,15 @@ pub fn gitBranchList(gpa: Allocator, io: Io, arena: Allocator, args: BranchListA
     return .{ .ok = out.items };
 }
 
-fn gitBranchListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: BranchListArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitBranchList(gpa, io, arena, args) catch return mcp.Outcome.err("git_branch_list failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
-}
-
 pub const WorktreeListArgs = struct { root: []const u8 };
 /// `lossy`: the path or branch was not valid UTF-8 and has U+FFFD in place of each invalid sequence.
 pub const WorktreeEntry = struct { path: []const u8, head: ?[]const u8, branch: ?[]const u8, locked: bool, prunable: bool, lossy: bool = false };
 
-pub fn gitWorktreeList(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeListArgs) !Outcome([]WorktreeEntry) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
-    const r = try runGit(gpa, io, args.root, &.{ "worktree", "list", "--porcelain" }, .read, default_timeout_s);
+pub fn gitWorktreeList(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeListArgs, cancel: ?proc.CancelCheck) !Outcome([]WorktreeEntry) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    const r = try runGit(gpa, io, args.root, &.{ "worktree", "list", "--porcelain" }, .read, default_timeout_s, cancel);
     defer r.deinit(gpa);
-    if (r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git worktree list failed: {s}", .{r.stderr}) };
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git worktree list failed: {s}", .{r.stderr}) };
 
     var out: std.ArrayList(WorktreeEntry) = .empty;
     var cur: WorktreeEntry = .{ .path = "", .head = null, .branch = null, .locked = false, .prunable = false };
@@ -1161,46 +1025,32 @@ pub fn gitWorktreeList(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeL
     return .{ .ok = out.items };
 }
 
-fn gitWorktreeListHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: WorktreeListArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitWorktreeList(gpa, io, arena, args) catch return mcp.Outcome.err("git_worktree_list failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
-}
-
 pub const MergeBaseArgs = struct { root: []const u8, a: []const u8, b: []const u8 };
 pub const MergeBaseResult = struct { merge_base: ?[]const u8, a_is_ancestor_of_b: bool, b_is_ancestor_of_a: bool };
 
-pub fn gitMergeBase(gpa: Allocator, io: Io, arena: Allocator, args: MergeBaseArgs) !Outcome(MergeBaseResult) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+pub fn gitMergeBase(gpa: Allocator, io: Io, arena: Allocator, args: MergeBaseArgs, cancel: ?proc.CancelCheck) !Outcome(MergeBaseResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (try refuseRev(arena, "a", args.a)) |r| return .{ .refused = r };
     if (try refuseRev(arena, "b", args.b)) |r| return .{ .refused = r };
-    const mb = try runGit(gpa, io, args.root, &.{ "merge-base", "--end-of-options", args.a, args.b }, .read, default_timeout_s);
+    // Exit 1 is git's answer "no merge base" / "not an ancestor"; any other status (128 for a rev that
+    // does not resolve) is the call failing, not an answer.
+    const mb = try runGit(gpa, io, args.root, &.{ "merge-base", "--end-of-options", args.a, args.b }, .read, default_timeout_s, cancel);
     defer mb.deinit(gpa);
-    const merge_base: ?[]const u8 = if (mb.exit_code == 0) try arena.dupe(u8, std.mem.trim(u8, mb.stdout, " \t\r\n")) else null;
+    if (!mb.ok() and !mb.exitedWith(1)) return .{ .refused = try refusedFmt(arena, "git merge-base failed: {s}", .{mb.stderr}) };
+    const merge_base: ?[]const u8 = if (mb.ok()) try arena.dupe(u8, std.mem.trim(u8, mb.stdout, " \t\r\n")) else null;
 
-    const a_anc = try runGit(gpa, io, args.root, &.{ "merge-base", "--is-ancestor", "--end-of-options", args.a, args.b }, .read, default_timeout_s);
+    const a_anc = try runGit(gpa, io, args.root, &.{ "merge-base", "--is-ancestor", "--end-of-options", args.a, args.b }, .read, default_timeout_s, cancel);
     defer a_anc.deinit(gpa);
-    const b_anc = try runGit(gpa, io, args.root, &.{ "merge-base", "--is-ancestor", "--end-of-options", args.b, args.a }, .read, default_timeout_s);
+    if (!a_anc.ok() and !a_anc.exitedWith(1)) return .{ .refused = try refusedFmt(arena, "git merge-base failed: {s}", .{a_anc.stderr}) };
+    const b_anc = try runGit(gpa, io, args.root, &.{ "merge-base", "--is-ancestor", "--end-of-options", args.b, args.a }, .read, default_timeout_s, cancel);
     defer b_anc.deinit(gpa);
+    if (!b_anc.ok() and !b_anc.exitedWith(1)) return .{ .refused = try refusedFmt(arena, "git merge-base failed: {s}", .{b_anc.stderr}) };
 
     return .{ .ok = .{
         .merge_base = merge_base,
-        .a_is_ancestor_of_b = a_anc.exit_code == 0,
-        .b_is_ancestor_of_a = b_anc.exit_code == 0,
+        .a_is_ancestor_of_b = a_anc.ok(),
+        .b_is_ancestor_of_a = b_anc.ok(),
     } };
-}
-
-fn gitMergeBaseHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: MergeBaseArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitMergeBase(gpa, io, arena, args) catch return mcp.Outcome.err("git_merge_base failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
 }
 
 // ── writes ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1212,8 +1062,8 @@ fn gitMergeBaseHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: 
 fn stagedPaths(gpa: Allocator, io: Io, root_abs: []const u8, index_file: ?[]const u8) !std.ArrayList([]const u8) {
     const r = try runGitOpts(gpa, io, root_abs, &.{ "diff", "--cached", "--no-renames", "--name-only", "-z" }, .{ .index_file = index_file });
     defer r.deinit(gpa);
-    if (r.timed_out) return error.Timeout;
-    if (r.exit_code != 0) return error.GitDiffFailed;
+    if (r.timedOut()) return error.Timeout;
+    if (!r.ok()) return error.GitDiffFailed;
     return splitZOwned(gpa, r.stdout);
 }
 
@@ -1243,31 +1093,24 @@ pub const AddArgs = struct { root: []const u8, paths: []const []const u8 };
 /// U+FFFD in place of each invalid sequence.
 pub const StagedEntry = struct { path: []const u8, index: u8, lossy: bool = false };
 
-fn stagedEntries(gpa: Allocator, arena: Allocator, io: Io, root_abs: []const u8) ![]StagedEntry {
+/// The entries the index stages, read from the same porcelain-v2 parse `git_status` uses. Untracked
+/// (`?`) and unmerged (`U`) entries are not staged changes. A failed status is a refusal, never `[]`.
+fn stagedEntries(gpa: Allocator, arena: Allocator, io: Io, root_abs: []const u8) !Outcome([]StagedEntry) {
     // `--no-renames` for the same reason as `stagedPaths`: a staged deletion is its own entry.
-    const r = try runGit(gpa, io, root_abs, &.{ "status", "--porcelain=v2", "--no-renames", "-z" }, .read, default_timeout_s);
+    const r = try runGit(gpa, io, root_abs, &.{ "status", "--porcelain=v2", "--no-renames", "-z" }, .read, default_timeout_s, null);
     defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git status failed: {s}", .{r.stderr}) };
+    const status = try parseStatusZ(arena, r.stdout);
     var out: std.ArrayList(StagedEntry) = .empty;
-    var it = std.mem.splitScalar(u8, r.stdout, 0);
-    while (it.next()) |tok| {
-        if (tok.len == 0) continue;
-        if (std.mem.startsWith(u8, tok, "1 ") or std.mem.startsWith(u8, tok, "2 ")) {
-            const nfields: usize = if (tok[0] == '1') 7 else 8;
-            const parsed = splitFieldsN(nfields, tok[2..]) orelse continue;
-            if (tok[0] == '2') _ = it.next(); // skip origPath token
-            if (parsed.fields[0][0] != '.') {
-                try out.append(arena, .{ .path = try arena.dupe(u8, parsed.rest), .index = parsed.fields[0][0] });
-            }
-        }
+    for (status.entries) |e| {
+        if (e.index == '.' or e.index == '?' or e.index == 'U') continue;
+        try out.append(arena, .{ .path = e.path, .index = e.index });
     }
-    return out.items;
+    return .{ .ok = out.items };
 }
 
 pub fn gitAdd(gpa: Allocator, io: Io, arena: Allocator, args: AddArgs) !Outcome([]StagedEntry) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (args.paths.len == 0) return .{ .refused = refusedStatic("paths must be non-empty") };
     for (args.paths) |p| if (std.mem.eql(u8, p, ".")) return .{ .refused = refusedStatic("refusing to add '.'") };
     if (try checkPathEntries(gpa, io, args.root, args.paths, true)) |bad|
@@ -1277,11 +1120,11 @@ pub fn gitAdd(gpa: Allocator, io: Io, arena: Allocator, args: AddArgs) !Outcome(
     for (args.paths) |p| {
         const joined = try Io.Dir.path.join(gpa, &.{ args.root, p });
         defer gpa.free(joined);
-        const exists = fileExists(io, joined);
+        const exists = platform.fileExists(io, joined);
         if (!exists) {
-            const tracked = try runGit(gpa, io, args.root, &.{ "ls-files", "--error-unmatch", "--", p }, .read, default_timeout_s);
+            const tracked = try runGit(gpa, io, args.root, &.{ "ls-files", "--error-unmatch", "--", p }, .read, default_timeout_s, null);
             defer tracked.deinit(gpa);
-            if (tracked.exit_code != 0) return .{ .refused = try refusedFmt(arena, "'{s}' is neither present nor tracked", .{p}) };
+            if (!tracked.ok()) return .{ .refused = try refusedFmt(arena, "'{s}' is neither present nor tracked", .{p}) };
         }
     }
 
@@ -1290,28 +1133,17 @@ pub fn gitAdd(gpa: Allocator, io: Io, arena: Allocator, args: AddArgs) !Outcome(
     try git_args.appendSlice(gpa, &.{"add"});
     try git_args.append(gpa, "--");
     try git_args.appendSlice(gpa, args.paths);
-    const r = try runGit(gpa, io, args.root, git_args.items, .write, default_timeout_s);
+    const r = try runGit(gpa, io, args.root, git_args.items, .write, default_timeout_s, null);
     defer r.deinit(gpa);
-    if (r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git add failed: {s}", .{r.stderr}) };
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git add failed: {s}", .{r.stderr}) };
 
-    return .{ .ok = try stagedEntries(gpa, arena, io, args.root) };
-}
-
-fn gitAddHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: AddArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitAdd(gpa, io, arena, args) catch return mcp.Outcome.err("git_add failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
+    return stagedEntries(gpa, arena, io, args.root);
 }
 
 pub const UnstageArgs = struct { root: []const u8, paths: []const []const u8 };
 
 pub fn gitUnstage(gpa: Allocator, io: Io, arena: Allocator, args: UnstageArgs) !Outcome([]StagedEntry) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (args.paths.len == 0) return .{ .refused = refusedStatic("paths must be non-empty") };
     for (args.paths) |p| if (std.mem.eql(u8, p, ".")) return .{ .refused = refusedStatic("refusing to unstage '.'") };
     if (try checkPathEntries(gpa, io, args.root, args.paths, false)) |bad|
@@ -1321,25 +1153,27 @@ pub fn gitUnstage(gpa: Allocator, io: Io, arena: Allocator, args: UnstageArgs) !
     defer git_args.deinit(gpa);
     try git_args.appendSlice(gpa, &.{ "restore", "--staged", "--" });
     try git_args.appendSlice(gpa, args.paths);
-    const r = try runGit(gpa, io, args.root, git_args.items, .write, default_timeout_s);
+    const r = try runGit(gpa, io, args.root, git_args.items, .write, default_timeout_s, null);
     defer r.deinit(gpa);
-    if (r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git restore --staged failed: {s}", .{r.stderr}) };
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git restore --staged failed: {s}", .{r.stderr}) };
 
-    return .{ .ok = try stagedEntries(gpa, arena, io, args.root) };
-}
-
-fn gitUnstageHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: UnstageArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitUnstage(gpa, io, arena, args) catch return mcp.Outcome.err("git_unstage failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
+    return stagedEntries(gpa, arena, io, args.root);
 }
 
 pub const CommitArgs = struct { root: []const u8, message: []const u8, paths: []const []const u8 };
 /// `lossy`: the branch name was not valid UTF-8 and has U+FFFD in place of each invalid sequence
 /// (`paths` are the caller's own, and JSON strings are always UTF-8).
-pub const CommitResult = struct { sha: []const u8, branch: ?[]const u8, paths: []const []const u8, lossy: bool = false };
+///
+/// `leftover_lock` and `leftover_lock_error`: the commit is done but its `index.lock` could not be removed;
+/// the path to delete by hand, and why the delete failed. Null on a clean exit.
+pub const CommitResult = struct {
+    sha: []const u8,
+    branch: ?[]const u8,
+    paths: []const []const u8,
+    lossy: bool = false,
+    leftover_lock: ?[]const u8 = null,
+    leftover_lock_error: ?[]const u8 = null,
+};
 
 /// A trailer key is present in `message` iff some line reads `<Key>:` with the key matched the way
 /// git's own trailer parser matches it: case-insensitively, and with whitespace allowed before the
@@ -1360,16 +1194,29 @@ fn messageHasTrailer(message: []const u8, key: []const u8) bool {
 }
 
 pub fn gitCommit(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs) !Outcome(CommitResult) {
-    return gitCommitBounded(gpa, io, arena, args, commit_timeout_s);
+    return gitCommitBounded(gpa, io, arena, args, .{});
 }
 
-/// `gitCommit` with an explicit bound on the `git commit` invocation itself (tests exercise the
-/// timeout path with a short one).
-fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, timeout_s: f64) !Outcome(CommitResult) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+/// Seams `gitCommit` fixes and tests move.
+/// Test-only fault injection; an empty struct outside tests, so production carries no seam.
+const Inject = if (builtin.is_test) struct {
+    /// Raised right after `git commit` ran, standing in for a failing read after the commit landed.
+    post_commit_fault: ?anyerror = null,
+    /// Raised by the index publish on the post-landing error path.
+    publish_fault: ?anyerror = null,
+    /// Raised in place of removing the index lock once the call is done.
+    lock_delete_fault: ?anyerror = null,
+} else struct {};
+
+const CommitOpts = struct {
+    /// The bound on the `git commit` invocation itself (tests exercise the timeout path with a short
+    /// one, and bound a regression that would otherwise block forever).
+    timeout_s: f64 = commit_timeout_s,
+    inject: Inject = .{},
+};
+
+fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, opts: CommitOpts) !Outcome(CommitResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (args.message.len == 0) return .{ .refused = refusedStatic("message must not be empty") };
     if (args.paths.len == 0) return .{ .refused = refusedStatic("paths must be non-empty") };
     if (try checkPathEntries(gpa, io, args.root, args.paths, true)) |bad|
@@ -1385,7 +1232,7 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
         switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
             .invalid => |p| {
                 defer p.deinit(gpa);
-                return .{ .refused = try refusedFmt(arena, "{s}: {s} ({s})", .{ p.file, p.detail, p.key }) };
+                return .{ .refused = try refusedFmt(arena, "{f}", .{p}) };
             },
             .ok => |c| {
                 defer c.deinit(gpa);
@@ -1407,16 +1254,17 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
     // `commit --only <paths>` uses. Hooks still run, and inherit `GIT_INDEX_FILE`, so a hook that
     // stages (a formatter) stages into the commit, which the post-commit check below reports.
     const index_path = blk: {
-        const r = try runGit(gpa, io, args.root, &.{ "rev-parse", "--path-format=absolute", "--git-path", "index" }, .read, default_timeout_s);
+        const r = try runGit(gpa, io, args.root, &.{ "rev-parse", "--path-format=absolute", "--git-path", "index" }, .read, default_timeout_s, null);
         defer r.deinit(gpa);
         const p = std.mem.trim(u8, r.stdout, " \t\r\n");
-        if (r.exit_code != 0 or !Io.Dir.path.isAbsolute(p))
+        if (!r.ok() or !Io.Dir.path.isAbsolute(p))
             return .{ .refused = try refusedFmt(arena, "cannot locate this work tree's index: {s}", .{r.stderr}) };
         break :blk try arena.dupe(u8, p);
     };
     const lock_path = try arena.print("{s}.lock", .{index_path});
     const private_path = try arena.print("{s}.workbench-commit", .{index_path});
     const private_lock_path = try arena.print("{s}.lock", .{private_path});
+    const message_path = try arena.print("{s}.workbench-commit-msg", .{index_path});
 
     const cwd = Io.Dir.cwd();
     const lock_file = cwd.createFile(io, lock_path, .{ .exclusive = true }) catch |e| switch (e) {
@@ -1428,14 +1276,61 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
         else => return e,
     };
     lock_file.close(io);
-    defer cwd.deleteFile(io, lock_path) catch {};
 
-    // A leftover private index from a crashed call is stale by definition; start from the real one.
-    for ([_][]const u8{ private_path, private_lock_path }) |p| cwd.deleteFile(io, p) catch |e| switch (e) {
+    const outcome = commitUnderLock(gpa, io, arena, args, opts, index_path, private_path, private_lock_path, message_path) catch |e| {
+        // The call ends in an error either way; a lock that cannot then be removed must still be said.
+        if (removeIndexLock(io, lock_path, opts)) |lock_err| return .{ .refused = try refusedFmt(
+            arena,
+            "{s}; and the index lock '{s}' could not be removed ({s}): delete it by hand",
+            .{ @errorName(e), lock_path, @errorName(lock_err) },
+        ) };
+        return e;
+    };
+    if (removeIndexLock(io, lock_path, opts)) |lock_err| return switch (outcome) {
+        .ok => |r| blk: {
+            var with_lock = r;
+            with_lock.leftover_lock = lock_path;
+            with_lock.leftover_lock_error = @errorName(lock_err);
+            break :blk .{ .ok = with_lock };
+        },
+        .refused => |r| .{ .refused = .{
+            .detail = try arena.print("{s}; the index lock '{s}' could not be removed ({s}): delete it by hand", .{ r.detail, lock_path, @errorName(lock_err) }),
+            .lossy = r.lossy,
+        } },
+    };
+    return outcome;
+}
+
+/// Removes the index lock this call took; the error when that fails (a missing lock is gone, not an error).
+fn removeIndexLock(io: Io, lock_path: []const u8, opts: CommitOpts) ?anyerror {
+    if (builtin.is_test) if (opts.inject.lock_delete_fault) |e| return e;
+    Io.Dir.cwd().deleteFile(io, lock_path) catch |e| switch (e) {
         error.FileNotFound => {},
         else => return e,
     };
-    defer for ([_][]const u8{ private_path, private_lock_path }) |p| cwd.deleteFile(io, p) catch {};
+    return null;
+}
+
+/// Everything after the real index's lock is held; the caller removes the lock whatever this returns.
+fn commitUnderLock(
+    gpa: Allocator,
+    io: Io,
+    arena: Allocator,
+    args: CommitArgs,
+    opts: CommitOpts,
+    index_path: []const u8,
+    private_path: []const u8,
+    private_lock_path: []const u8,
+    message_path: []const u8,
+) !Outcome(CommitResult) {
+    const cwd = Io.Dir.cwd();
+
+    // A leftover private index from a crashed call is stale by definition; start from the real one.
+    for ([_][]const u8{ private_path, private_lock_path, message_path }) |p| cwd.deleteFile(io, p) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    };
+    defer for ([_][]const u8{ private_path, private_lock_path, message_path }) |p| cwd.deleteFile(io, p) catch {};
     Io.Dir.copyFileAbsolute(index_path, private_path, io, .{}) catch |e| switch (e) {
         error.FileNotFound => {}, // no index yet: `git add` creates the private one
         else => return e,
@@ -1453,18 +1348,18 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
     for (args.paths) |p| {
         const joined = try Io.Dir.path.join(gpa, &.{ args.root, p });
         defer gpa.free(joined);
-        if (!fileExists(io, joined)) {
+        if (!platform.fileExists(io, joined)) {
             const tracked = try runGitOpts(gpa, io, args.root, &.{ "ls-files", "--error-unmatch", "--", p }, .{ .index_file = private_path });
             defer tracked.deinit(gpa);
-            if (tracked.exit_code != 0) continue;
+            if (!tracked.ok()) continue;
         }
         try add_args.append(gpa, p);
     }
     if (add_args.items.len > n_fixed) {
         const add_r = try runGitOpts(gpa, io, args.root, add_args.items, .{ .kind = .write, .index_file = private_path });
         defer add_r.deinit(gpa);
-        if (add_r.timed_out) return error.Timeout;
-        if (add_r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "git add failed: {s}", .{add_r.stderr}) };
+        if (add_r.timedOut()) return error.Timeout;
+        if (!add_r.ok()) return .{ .refused = try refusedFmt(arena, "git add failed: {s}", .{add_r.stderr}) };
     }
 
     {
@@ -1479,73 +1374,140 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
     }
 
     const branch: ?[]const u8 = blk: {
-        const r = try runGit(gpa, io, args.root, &.{ "symbolic-ref", "--short", "-q", "HEAD" }, .read, default_timeout_s);
+        const r = try runGit(gpa, io, args.root, &.{ "symbolic-ref", "--short", "-q", "HEAD" }, .read, default_timeout_s, null);
         defer r.deinit(gpa);
-        break :blk if (r.exit_code == 0) try arena.dupe(u8, std.mem.trim(u8, r.stdout, " \t\r\n")) else null;
+        break :blk if (r.ok()) try arena.dupe(u8, std.mem.trim(u8, r.stdout, " \t\r\n")) else null;
     };
     const head_before = try revSha(gpa, io, arena, args.root, "HEAD");
 
-    // The message goes over stdin (`-F -`) with `--cleanup=whitespace`; there is no -m, --no-verify
-    // or --amend anywhere in this argv, and none can be appended by a caller (message/paths are the
-    // only inputs this function accepts).
-    const commit_r = try runGitOpts(gpa, io, args.root, &.{ "commit", "-F", "-", "--cleanup=whitespace" }, .{
-        .kind = .write,
-        .stdin = args.message,
-        .index_file = private_path,
-        .timeout_s = timeout_s,
-    });
-    defer commit_r.deinit(gpa);
-    const head_after = try revSha(gpa, io, arena, args.root, "HEAD");
-    const landed = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
+    // The message goes to a private file beside the private index (`-F <file>`) with
+    // `--cleanup=whitespace`; there is no -m, --no-verify or --amend anywhere in this argv, and none
+    // can be appended by a caller (message/paths are the only inputs this function accepts). Not
+    // stdin: git runs the pre-commit hook BEFORE it reads `-F -`, so a message past the pipe buffer
+    // and a hook printing past its own would block the write, the hook and git on each other with no
+    // deadline yet running, while this call holds the root lock and the index lock.
+    try cwd.writeFile(io, .{ .sub_path = message_path, .data = args.message });
 
-    // The private index is the real index plus this call's staging plus whatever a hook staged, and
-    // (when the commit landed) exactly the new HEAD for `paths`: publish it on every outcome, so the
-    // real index agrees with HEAD after a landed commit and keeps the staging after a declined one.
-    try publishIndex(io, private_path, index_path);
-
-    if (commit_r.timed_out) return .{ .refused = try refusedFmt(
-        arena,
-        "git commit did not finish within {d}s and its process group was killed; HEAD was {s} and is now {s} ({s})",
-        .{ timeout_s, head_before orelse "(none)", head_after orelse "(none)", if (landed) "the commit LANDED" else "no commit landed" },
-    ) };
-    if (commit_r.exit_code != 0) return .{ .refused = try refusedFmt(
-        arena,
-        "git commit failed ({s}): {s}",
-        .{ if (landed) "yet HEAD moved" else "no commit landed", commit_r.stderr },
-    ) };
-    const sha = head_after orelse return .{ .refused = refusedStatic("git commit exited 0 but HEAD does not resolve") };
-    if (!landed) return .{ .refused = try refusedFmt(arena, "git commit exited 0 but HEAD did not move from {s}", .{sha}) };
-
-    // ── Post-commit check: the commit that landed is the one that was asserted ──
-    // The lock rules out other stagers, but not a hook that stages (it inherits the private index)
-    // nor a process that moves the branch ref without the index (`update-ref`). Either would make the
-    // landed commit differ from `paths`; the commit cannot be taken back, so it is REPORTED.
-    const parent = try revSha(gpa, io, arena, args.root, "HEAD^1");
-    if (head_before) |hb| if (parent == null or !std.mem.eql(u8, parent.?, hb)) return .{ .refused = try refusedFmt(
-        arena,
-        "commit {s} landed on parent {s}, not on {s}, the HEAD the staged set was asserted against -- another process moved the branch",
-        .{ sha, parent orelse "(none)", hb },
-    ) };
-    const tree_diff_args: []const []const u8 = if (head_before) |hb|
-        &.{ "diff-tree", "-r", "--no-renames", "--no-commit-id", "--name-only", "-z", hb, sha }
-    else
-        &.{ "diff-tree", "-r", "--root", "--no-renames", "--no-commit-id", "--name-only", "-z", sha };
-    const tree_r = try runGit(gpa, io, args.root, tree_diff_args, .read, default_timeout_s);
-    defer tree_r.deinit(gpa);
-    if (tree_r.exit_code != 0) return .{ .refused = try refusedFmt(arena, "commit {s} landed, but reading its change set failed: {s}", .{ sha, tree_r.stderr }) };
-    var changed = try splitZOwned(gpa, tree_r.stdout);
-    defer freeOwnedStrings(gpa, &changed);
-    if (try pathSetDifference(arena, changed.items, args.paths)) |diff| return .{ .refused = try refusedFmt(
-        arena,
-        "commit {s} landed, but its change set differs from paths (a hook staged or unstaged files) -- extra: [{s}], missing: [{s}]",
-        .{ sha, diff.extra, diff.missing },
-    ) };
-
-    var out_paths = try arena.alloc([]const u8, args.paths.len);
-    for (args.paths, 0..) |p, i| out_paths[i] = try arena.dupe(u8, p);
-
-    return .{ .ok = .{ .sha = sha, .branch = branch, .paths = out_paths } };
+    const landing: Landing = .{
+        .gpa = gpa,
+        .io = io,
+        .arena = arena,
+        .args = args,
+        .opts = opts,
+        .private_path = private_path,
+        .index_path = index_path,
+        .message_path = message_path,
+        .branch = branch,
+        .head_before = head_before,
+    };
+    return landing.run() catch |e| {
+        // Once `git commit` has started the commit may have landed, and the private index (the real
+        // one plus the staging, plus exactly the new HEAD for `paths` when it did) is what the real
+        // index must become: publish it, then report where HEAD is. A bare error here would leave the
+        // index disagreeing with a landed commit and say nothing of its sha.
+        const publish_failure: ?anyerror = blk: {
+            if (builtin.is_test) if (opts.inject.publish_fault) |pe| break :blk pe;
+            publishIndex(io, private_path, index_path) catch |pe| break :blk pe;
+            break :blk null;
+        };
+        const head_after = revSha(gpa, io, arena, args.root, "HEAD") catch null;
+        const landed = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
+        return .{ .refused = try refusedFmt(
+            arena,
+            "git commit failed or was followed by {s}; HEAD was {s} and is now {s} ({s}){s}{s}",
+            .{
+                @errorName(e),
+                head_before orelse "(none)",
+                head_after orelse "(unknown)",
+                if (landed) "the commit LANDED" else "no commit landed",
+                if (publish_failure != null) "; publishing the index failed, the real index is stale: " else "",
+                if (publish_failure) |pe| @errorName(pe) else "",
+            },
+        ) };
+    };
 }
+
+/// Everything from running `git commit` on: any error out of `run` is converted by `gitCommitBounded`
+/// into a refusal that still reports the landed sha.
+const Landing = struct {
+    gpa: Allocator,
+    io: Io,
+    arena: Allocator,
+    args: CommitArgs,
+    opts: CommitOpts,
+    private_path: []const u8,
+    index_path: []const u8,
+    message_path: []const u8,
+    branch: ?[]const u8,
+    head_before: ?[]const u8,
+
+    fn run(self: Landing) !Outcome(CommitResult) {
+        const gpa = self.gpa;
+        const io = self.io;
+        const arena = self.arena;
+        const args = self.args;
+        const head_before = self.head_before;
+        const timeout_s = self.opts.timeout_s;
+
+        const commit_r = try runGitOpts(gpa, io, args.root, &.{ "commit", "-F", self.message_path, "--cleanup=whitespace" }, .{
+            .kind = .write,
+            .index_file = self.private_path,
+            .timeout_s = timeout_s,
+        });
+        defer commit_r.deinit(gpa);
+        if (builtin.is_test) if (self.opts.inject.post_commit_fault) |e| return e;
+        const head_after = try revSha(gpa, io, arena, args.root, "HEAD");
+        const landed = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
+
+        // The private index is the real index plus this call's staging plus whatever a hook staged, and
+        // (when the commit landed) exactly the new HEAD for `paths`: publish it on every outcome, so the
+        // real index agrees with HEAD after a landed commit and keeps the staging after a declined one.
+        try publishIndex(io, self.private_path, self.index_path);
+
+        if (commit_r.timedOut()) return .{ .refused = try refusedFmt(
+            arena,
+            "git commit did not finish within {d}s and its process group was killed; HEAD was {s} and is now {s} ({s})",
+            .{ timeout_s, head_before orelse "(none)", head_after orelse "(none)", if (landed) "the commit LANDED" else "no commit landed" },
+        ) };
+        if (!commit_r.ok()) return .{ .refused = try refusedFmt(
+            arena,
+            "git commit failed ({s}): {s}",
+            .{ if (landed) "yet HEAD moved" else "no commit landed", commit_r.stderr },
+        ) };
+        const sha = head_after orelse return .{ .refused = refusedStatic("git commit exited 0 but HEAD does not resolve") };
+        if (!landed) return .{ .refused = try refusedFmt(arena, "git commit exited 0 but HEAD did not move from {s}", .{sha}) };
+
+        // ── Post-commit check: the commit that landed is the one that was asserted ──
+        // The lock rules out other stagers, but not a hook that stages (it inherits the private index)
+        // nor a process that moves the branch ref without the index (`update-ref`). Either would make the
+        // landed commit differ from `paths`; the commit cannot be taken back, so it is REPORTED.
+        const parent = try revSha(gpa, io, arena, args.root, "HEAD^1");
+        if (head_before) |hb| if (parent == null or !std.mem.eql(u8, parent.?, hb)) return .{ .refused = try refusedFmt(
+            arena,
+            "commit {s} landed on parent {s}, not on {s}, the HEAD the staged set was asserted against -- another process moved the branch",
+            .{ sha, parent orelse "(none)", hb },
+        ) };
+        const tree_diff_args: []const []const u8 = if (head_before) |hb|
+            &.{ "diff-tree", "-r", "--no-renames", "--no-commit-id", "--name-only", "-z", hb, sha }
+        else
+            &.{ "diff-tree", "-r", "--root", "--no-renames", "--no-commit-id", "--name-only", "-z", sha };
+        const tree_r = try runGit(gpa, io, args.root, tree_diff_args, .read, default_timeout_s, null);
+        defer tree_r.deinit(gpa);
+        if (!tree_r.ok()) return .{ .refused = try refusedFmt(arena, "commit {s} landed, but reading its change set failed: {s}", .{ sha, tree_r.stderr }) };
+        var changed = try splitZOwned(gpa, tree_r.stdout);
+        defer freeOwnedStrings(gpa, &changed);
+        if (try pathSetDifference(arena, changed.items, args.paths)) |diff| return .{ .refused = try refusedFmt(
+            arena,
+            "commit {s} landed, but its change set differs from paths (a hook staged or unstaged files) -- extra: [{s}], missing: [{s}]",
+            .{ sha, diff.extra, diff.missing },
+        ) };
+
+        var out_paths = try arena.alloc([]const u8, args.paths.len);
+        for (args.paths, 0..) |p, i| out_paths[i] = try arena.dupe(u8, p);
+
+        return .{ .ok = .{ .sha = sha, .branch = self.branch, .paths = out_paths } };
+    }
+};
 
 /// Replaces the real index with the private one. Called only while this process holds the real
 /// index's `index.lock`, so the rename is the same atomic replacement git's own lockfile commit
@@ -1561,10 +1523,10 @@ fn publishIndex(io: Io, private_path: []const u8, index_path: []const u8) !void 
 /// `rev`'s commit sha, or null when it does not resolve. `rev` is a constant spelling from this
 /// module, never caller input.
 fn revSha(gpa: Allocator, io: Io, arena: Allocator, root_abs: []const u8, comptime rev: []const u8) !?[]const u8 {
-    const r = try runGit(gpa, io, root_abs, &.{ "rev-parse", "-q", "--verify", rev ++ "^{commit}" }, .read, default_timeout_s);
+    const r = try runGit(gpa, io, root_abs, &.{ "rev-parse", "-q", "--verify", rev ++ "^{commit}" }, .read, default_timeout_s, null);
     defer r.deinit(gpa);
     const sha = std.mem.trim(u8, r.stdout, " \t\r\n");
-    return if (r.exit_code == 0 and sha.len != 0) try arena.dupe(u8, sha) else null;
+    return if (r.ok() and sha.len != 0) try arena.dupe(u8, sha) else null;
 }
 
 /// `have` against `want` as sets: null when equal, else the two differences comma-joined.
@@ -1580,14 +1542,6 @@ fn pathSetDifference(arena: Allocator, have: []const []const u8, want: []const [
 fn containsString(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, s)) return true;
     return false;
-}
-
-fn gitCommitHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitCommit(gpa, io, arena, args) catch return mcp.Outcome.err("git_commit failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        .refused => |r| jsonErr(arena, r),
-    };
 }
 
 // ── git_push: classification, retry, and the tool itself ──────────────────────────────────────────
@@ -1713,14 +1667,14 @@ pub const PushRemoteReport = struct {
 /// production code passes one that shells out to `git push`; tests pass a canned-sequence fake with
 /// no process spawned at all, so the loop itself (attempt counting, class-based stop/retry) is
 /// tested independent of git or the network.
-/// `runner.run` transfers ownership of `PushAttempt.stderr` to THIS function on every call (this
+/// The report is built in `arena`. `runner.run` transfers ownership of `PushAttempt.stderr` to THIS function on every call (this
 /// module's own `GitPushRunner`, and every test fake below, gpa-allocate it fresh each attempt) --
 /// each iteration frees the PREVIOUS attempt's stderr before overwriting `last_stderr`, and the
-/// final one is freed once its tail has been copied into the report.
-pub fn runPushWithRetry(gpa: Allocator, io: Io, remote: []const u8, branch: []const u8, retry: config.RemoteRetry, runner: anytype) !PushRemoteReport {
+/// final one is freed on return, once its tail has been copied into the report.
+pub fn runPushWithRetry(gpa: Allocator, arena: Allocator, io: Io, remote: []const u8, branch: []const u8, retry: config.RemoteRetry, runner: anytype) !PushRemoteReport {
     var attempt: u32 = 0;
     var last_stderr: []const u8 = &.{};
-    errdefer gpa.free(last_stderr);
+    defer gpa.free(last_stderr);
     var last_class: PushClass = .unknown;
     // `config.zig` refuses out-of-range values; clamped again here so a `RemoteRetry` built any
     // other way can neither loop unboundedly nor overflow the float->int sleep conversion.
@@ -1740,18 +1694,17 @@ pub fn runPushWithRetry(gpa: Allocator, io: Io, remote: []const u8, branch: []co
             Io.sleep(io, .fromMilliseconds(@intFromFloat(delay_s * 1000.0)), .awake) catch {};
         }
     }
-    defer gpa.free(last_stderr);
     // A tail cut mid-character starts past that character's orphaned continuation bytes, so the cut
     // itself is never reported `lossy`.
     const tail = if (last_stderr.len > 2000) mcp.utf8CutHead(last_stderr[last_stderr.len - 2000 ..]) else last_stderr;
     return .{
-        .remote = try gpa.dupe(u8, remote),
+        .remote = try arena.dupe(u8, remote),
         .ok = last_class == .ok,
         .class = last_class,
         .attempts = attempt,
-        .from = try gpa.print("refs/heads/{s}", .{branch}),
-        .to = try gpa.print("refs/heads/{s}", .{branch}),
-        .stderr_tail = try gpa.dupe(u8, tail),
+        .from = try arena.print("refs/heads/{s}", .{branch}),
+        .to = try arena.print("refs/heads/{s}", .{branch}),
+        .stderr_tail = try arena.dupe(u8, tail),
     };
 }
 
@@ -1780,30 +1733,31 @@ const GitPushRunner = struct {
             .ssh_batch = .{ .core_ssh_command = self.core_ssh_command },
         });
         self.gpa.free(r.stdout);
-        if (r.timed_out) {
-            defer self.gpa.free(r.stderr);
-            return .{
-                .exit_code = -1,
-                .timed_out = true,
-                .stderr = try self.gpa.print("{s}workbench: git push did not finish within {d}s; its process group was killed\n", .{ r.stderr, self.timeout_s }),
-            };
-        }
-        return .{ .exit_code = r.exit_code, .stderr = r.stderr };
+        const exit_code: i32 = switch (r.term) {
+            .exited => |c| c,
+            .signal => |sig| -@as(i32, @intCast(sig)),
+            .timed_out => {
+                defer self.gpa.free(r.stderr);
+                return .{
+                    .exit_code = -1,
+                    .timed_out = true,
+                    .stderr = try self.gpa.print("{s}workbench: git push did not finish within {d}s; its process group was killed\n", .{ r.stderr, self.timeout_s }),
+                };
+            },
+        };
+        return .{ .exit_code = exit_code, .stderr = r.stderr };
     }
 };
 
 pub const PushArgs = struct { root: []const u8, remotes: []const []const u8 = &.{} };
 
 pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcome([]PushRemoteReport) {
-    switch (try validateRoot(gpa, io, args.root)) {
-        .refused => |r| return .{ .refused = try rootRefused(gpa, arena, r) },
-        .ok => {},
-    }
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
 
-    const branch_r = try runGit(gpa, io, args.root, &.{ "symbolic-ref", "--short", "-q", "HEAD" }, .read, default_timeout_s);
+    const branch_r = try runGit(gpa, io, args.root, &.{ "symbolic-ref", "--short", "-q", "HEAD" }, .read, default_timeout_s, null);
     defer branch_r.deinit(gpa);
     const branch = std.mem.trim(u8, branch_r.stdout, " \t\r\n");
-    if (branch_r.exit_code != 0 or branch.len == 0)
+    if (!branch_r.ok() or branch.len == 0)
         return .{ .refused = refusedStatic("refusing to push a detached HEAD") };
     const branch_owned = try arena.dupe(u8, branch);
 
@@ -1817,7 +1771,7 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
         switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
             .invalid => |p| {
                 defer p.deinit(gpa);
-                return .{ .refused = try refusedFmt(arena, "{s}: {s} ({s})", .{ p.file, p.detail, p.key }) };
+                return .{ .refused = try refusedFmt(arena, "{f}", .{p}) };
             },
             .ok => |c| project_cfg = c,
         }
@@ -1834,13 +1788,13 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
     for (remotes) |rm| if (try refuseRev(arena, "remote", rm)) |r| return .{ .refused = r };
 
     const core_ssh_command: ?[]const u8 = blk: {
-        const r = try runGit(gpa, io, args.root, &.{ "config", "--get", "core.sshCommand" }, .read, default_timeout_s);
+        const r = try runGit(gpa, io, args.root, &.{ "config", "--get", "core.sshCommand" }, .read, default_timeout_s, null);
         defer r.deinit(gpa);
         const v = std.mem.trim(u8, r.stdout, "\r\n");
-        break :blk if (r.exit_code == 0 and v.len != 0) try arena.dupe(u8, v) else null;
+        break :blk if (r.ok() and v.len != 0) try arena.dupe(u8, v) else null;
     };
 
-    const configured_r = try runGit(gpa, io, args.root, &.{"remote"}, .read, default_timeout_s);
+    const configured_r = try runGit(gpa, io, args.root, &.{"remote"}, .read, default_timeout_s, null);
     defer configured_r.deinit(gpa);
     var configured: std.ArrayList([]const u8) = .empty;
     defer configured.deinit(gpa);
@@ -1860,20 +1814,8 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
     for (remotes, 0..) |remote, i| {
         const retry: config.RemoteRetry = if (project_cfg) |c| (c.git.push.retryFor(remote) orelse .{}) else .{};
         const runner: GitPushRunner = .{ .gpa = gpa, .io = io, .root = args.root, .remote = remote, .branch = branch_owned, .core_ssh_command = core_ssh_command };
-        const rep = try runPushWithRetry(gpa, io, remote, branch_owned, retry, runner);
-        reports[i] = .{
-            .remote = try arena.dupe(u8, rep.remote),
-            .ok = rep.ok,
-            .class = rep.class,
-            .attempts = rep.attempts,
-            .from = try arena.dupe(u8, rep.from),
-            .to = try arena.dupe(u8, rep.to),
-            .stderr_tail = try arena.dupe(u8, rep.stderr_tail),
-        };
-        gpa.free(rep.remote);
-        gpa.free(rep.from);
-        gpa.free(rep.to);
-        gpa.free(rep.stderr_tail);
+        const rep = try runPushWithRetry(gpa, arena, io, remote, branch_owned, retry, runner);
+        reports[i] = rep;
         if (!rep.ok) any_failed = true;
     }
 
@@ -1887,30 +1829,66 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
     return .{ .ok = reports };
 }
 
-fn gitPushHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: PushArgs, _: *const mcp.Cancel) mcp.Outcome {
-    const result = gitPush(gpa, io, arena, args) catch return mcp.Outcome.err("git_push failed");
-    return switch (result) {
-        .ok => |v| jsonOk(arena, v),
-        // A partial-failure `.refused` carries the per-remote reports inside its detail (`gitPush`).
-        .refused => |r| jsonErr(arena, r),
+/// The `mcp.def` handler of one tool: runs `f` (`fn (gpa, io, arena, args) !Outcome(T)`) and renders its
+/// result. A refusal is `{detail, lossy}`; a failure that is not a refusal names `name` and the error.
+/// (A partial-failure `git_push` refusal carries its per-remote reports inside `detail`.)
+/// A read: cancelable, so its function takes the call's `?proc.CancelCheck` and ends its git child on it.
+const read_ann: mcp.Annotations = .{ .read_only = true };
+/// A write under the per-root lock: runs to completion, so its function takes no cancellation.
+const write_ann: mcp.Annotations = .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root };
+const push_ann: mcp.Annotations = .{ .destructive = true, .cancel = .runs_to_completion };
+
+/// The `tools/call` handler for `f`. `annotations` is the same value the tool's `mcp.def` gets, so the
+/// cancelability the server enforces and the signature `f` must have cannot disagree: a `.cancelable`
+/// tool's `f` takes a trailing `?proc.CancelCheck` (and receives the call's cancellation), a
+/// `.runs_to_completion` tool's `f` takes none.
+fn handler(comptime name: []const u8, comptime annotations: mcp.Annotations, comptime f: anytype) type {
+    const params = @typeInfo(@TypeOf(f)).@"fn".param_types;
+    const Args = params[3].?;
+    const takes_cancel = params.len == 5;
+    if (annotations.cancel == .cancelable and !takes_cancel)
+        @compileError(name ++ " is cancelable but its function takes no `?proc.CancelCheck`: a cancelled call would not end its git child");
+    if (annotations.cancel == .runs_to_completion and takes_cancel)
+        @compileError(name ++ " runs to completion but its function takes a `?proc.CancelCheck` it would never be given");
+    if (takes_cancel and params[4].? != ?proc.CancelCheck)
+        @compileError(name ++ ": the fifth parameter must be `?proc.CancelCheck`");
+    return struct {
+        fn call(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: Args, cancel: *const mcp.Cancel) mcp.Outcome {
+            const result = (if (takes_cancel)
+                f(gpa, io, arena, args, proc.CancelCheck.of(cancel))
+            else
+                f(gpa, io, arena, args)) catch |e| return mcp.Outcome.err(
+                arena.print(name ++ " failed: {s}", .{@errorName(e)}) catch name ++ " failed",
+            );
+            return switch (result) {
+                .ok => |v| jsonOk(arena, v),
+                .refused => |r| jsonErr(arena, r),
+            };
+        }
     };
 }
 
 // ── tool table ─────────────────────────────────────────────────────────────────────────────────────
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", .{ .read_only = true }, gitStatusHandler),
-    mcp.def(void, LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", .{ .read_only = true }, gitLogHandler),
-    mcp.def(void, DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", .{ .read_only = true }, gitDiffHandler),
-    mcp.def(void, ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", .{ .read_only = true }, gitShowHandler),
-    mcp.def(void, RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", .{ .read_only = true }, gitRevParseHandler),
-    mcp.def(void, BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", .{ .read_only = true }, gitBranchListHandler),
-    mcp.def(void, WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", .{ .read_only = true }, gitWorktreeListHandler),
-    mcp.def(void, MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", .{ .read_only = true }, gitMergeBaseHandler),
-    mcp.def(void, AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", .{ .destructive = false, .is_write = true }, gitAddHandler),
-    mcp.def(void, UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", .{ .destructive = false, .is_write = true }, gitUnstageHandler),
-    mcp.def(void, CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits over stdin with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", .{ .destructive = false, .is_write = true }, gitCommitHandler),
-    mcp.def(void, PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", .{ .destructive = true }, gitPushHandler),
+/// One git tool's def. `ann` goes to BOTH `mcp.def` and `handler`, so the cancelability the server enforces
+/// and the signature of `f` are checked against one value.
+fn gitDef(comptime Args: type, comptime name: []const u8, comptime description: []const u8, comptime ann: mcp.Annotations, comptime f: anytype) mcp.Tool(Ctx) {
+    return mcp.def(Ctx, Args, name, description, ann, handler(name, ann, f).call);
+}
+
+pub const tool_table = [_]mcp.Tool(Ctx){
+    gitDef(StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", read_ann, gitStatus),
+    gitDef(LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", read_ann, gitLog),
+    gitDef(DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", read_ann, gitDiff),
+    gitDef(ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", read_ann, gitShow),
+    gitDef(RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", read_ann, gitRevParse),
+    gitDef(BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", read_ann, gitBranchList),
+    gitDef(WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", read_ann, gitWorktreeList),
+    gitDef(MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", read_ann, gitMergeBase),
+    gitDef(AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", write_ann, gitAdd),
+    gitDef(UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", write_ann, gitUnstage),
+    gitDef(CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", write_ann, gitCommit),
+    gitDef(PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", push_ann, gitPush),
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1918,34 +1896,14 @@ pub const tool_table = [_]mcp.Tool(void){
 const testing = std.testing;
 const ts = @import("test_support");
 
-fn runGitTest(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
-    try ts.skipIfUnc(io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
-    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer testing.allocator.free(r.stdout);
-    defer testing.allocator.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) {
-        std.debug.print("git command failed (argv len {d}): {s}\n", .{ argv.len, r.stderr });
-        return error.GitCommandFailed;
-    }
-}
-
 const TestRepo = struct {
     tmp: testing.TmpDir,
     root: []const u8,
 
     fn init(gpa: Allocator, io: Io) !TestRepo {
-        var tmp = testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        try runGitTest(tmp.dir, io, &.{ "git", "init", "-q", "-b", "main" });
-        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.email", "git-tools-test@example.com" });
-        try runGitTest(tmp.dir, io, &.{ "git", "config", "user.name", "git tools test" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "hello\n" });
-        try runGitTest(tmp.dir, io, &.{ "git", "add", "README" });
-        try runGitTest(tmp.dir, io, &.{ "git", "commit", "-q", "-m", "base" });
+        var repo = try ts.GitTestRepo.init(io);
+        errdefer repo.deinit();
+        const tmp = repo.tmp;
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
         const root = try gpa.dupe(u8, buf[0..n]);
@@ -1962,8 +1920,8 @@ const TestRepo = struct {
     fn addBareRemote(self: *TestRepo, gpa: Allocator, io: Io, name: []const u8) ![]const u8 {
         const bare_path = try Io.Dir.path.join(gpa, &.{ self.root, ".git", "test-remote.git" });
         errdefer gpa.free(bare_path);
-        try runGitTest(self.tmp.dir, io, &.{ "git", "init", "-q", "--bare", bare_path });
-        try runGitTest(self.tmp.dir, io, &.{ "git", "remote", "add", name, bare_path });
+        try ts.runGit(self.tmp.dir, io, &.{ "git", "init", "-q", "--bare", bare_path });
+        try ts.runGit(self.tmp.dir, io, &.{ "git", "remote", "add", name, bare_path });
         return bare_path;
     }
 
@@ -1972,7 +1930,7 @@ const TestRepo = struct {
         const sub = try std.mem.print(&buf, ".git/hooks/{s}", .{name});
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = script });
         // Git for Windows runs a hook by its shebang, whatever its mode; there is no chmod to run.
-        if (!ts.is_windows) try runGitTest(self.tmp.dir, io, &.{ "chmod", "+x", sub });
+        if (!ts.is_windows) try ts.runGit(self.tmp.dir, io, &.{ "chmod", "+x", sub });
     }
 
     fn removeHook(self: *TestRepo, io: Io, name: []const u8) !void {
@@ -1982,22 +1940,15 @@ const TestRepo = struct {
 
     /// `git <args>` in this repo; stdout trimmed, gpa-owned. Fails the test on a nonzero exit.
     fn gitOut(self: *TestRepo, gpa: Allocator, io: Io, args: []const []const u8) ![]const u8 {
-        const r = try runGit(gpa, io, self.root, args, .read, default_timeout_s);
+        const r = try runGit(gpa, io, self.root, args, .read, default_timeout_s, null);
         defer r.deinit(gpa);
-        if (r.exit_code != 0) {
+        if (!r.ok()) {
             std.debug.print("git failed: {s}\n", .{r.stderr});
             return error.GitCommandFailed;
         }
         return gpa.dupe(u8, std.mem.trim(u8, r.stdout, " \t\r\n"));
     }
 };
-
-fn freeReport(gpa: Allocator, report: PushRemoteReport) void {
-    gpa.free(report.remote);
-    gpa.free(report.from);
-    gpa.free(report.to);
-    gpa.free(report.stderr_tail);
-}
 
 fn elapsedMs(io: Io, since: Io.Timestamp) i64 {
     return since.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
@@ -2018,6 +1969,24 @@ fn processGone(pid_text: []const u8) !bool {
     return stat.state == 'Z';
 }
 
+test "inProgressIn: a marker that cannot be examined is an error, never a marker's presence" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root searches a 000 directory
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "gd", .default_dir);
+    const gd = try tmp.dir.realPathFileAlloc(io, "gd", gpa);
+    defer gpa.free(gd);
+    try testing.expectEqual(InProgress.none, try inProgressIn(gpa, io, gd));
+    try tmp.dir.writeFile(io, .{ .sub_path = "gd/MERGE_HEAD", .data = "x\n" });
+    try testing.expectEqual(InProgress.merge, try inProgressIn(gpa, io, gd));
+    try tmp.dir.setFilePermissions(io, "gd", @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, "gd", @fromBackingInt(@intCast(0o755)), .{}) catch {};
+    try testing.expectError(error.AccessDenied, inProgressIn(gpa, io, gd));
+}
+
 test "tool_table: one entry per docs/server.md git row" {
     const names = [_][]const u8{
         "git_status",      "git_log",           "git_diff",       "git_show", "git_rev_parse",
@@ -2034,28 +2003,24 @@ test "validateRoot: a main checkout is ok; a subdirectory is refused naming the 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
 
-    try testing.expect((try validateRoot(gpa, io, repo.root)) == .ok);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect((try validateRoot(gpa, io, arena, repo.root)) == null);
 
     try repo.tmp.dir.createDirPath(io, "sub");
     const sub = try Io.Dir.path.join(gpa, &.{ repo.root, "sub" });
     defer gpa.free(sub);
-    switch (try validateRoot(gpa, io, sub)) {
-        .refused => |r| {
-            defer gpa.free(r);
-            try testing.expect(std.mem.find(u8, r, repo.root) != null);
-        },
-        .ok => return error.TestUnexpectedResult,
-    }
+    const sub_refusal = (try validateRoot(gpa, io, arena, sub)) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, sub_refusal.detail, repo.root) != null);
 
     var bare = testing.tmpDir(.{});
     defer bare.cleanup();
-    try runGitTest(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
+    try ts.runGit(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try bare.dir.realPath(io, &buf);
-    switch (try validateRoot(gpa, io, buf[0..n])) {
-        .refused => |r| gpa.free(r),
-        .ok => return error.TestUnexpectedResult,
-    }
+    try testing.expect((try validateRoot(gpa, io, arena, buf[0..n])) != null);
 }
 
 test "validateRoot: a linked worktree validates; a plain non-git directory is refused" {
@@ -2063,19 +2028,19 @@ test "validateRoot: a linked worktree validates; a plain non-git directory is re
     const io = testing.io;
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane", "wt/lane" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane", "wt/lane" });
     const wt = try Io.Dir.path.join(gpa, &.{ repo.root, "wt", "lane" });
     defer gpa.free(wt);
-    try testing.expect((try validateRoot(gpa, io, wt)) == .ok);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect((try validateRoot(gpa, io, arena, wt)) == null);
 
     var plain = testing.tmpDir(.{});
     defer plain.cleanup();
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try plain.dir.realPath(io, &buf);
-    switch (try validateRoot(gpa, io, buf[0..n])) {
-        .refused => |r| gpa.free(r),
-        .ok => return error.TestUnexpectedResult,
-    }
+    try testing.expect((try validateRoot(gpa, io, arena, buf[0..n])) != null);
 }
 
 test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
@@ -2089,23 +2054,23 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     defer repo.deinit(gpa);
 
     // MERGE: two branches editing the same line -> a real conflicted merge in progress.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "main change\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
     const merge_argv = [_][]const u8{ "git", "merge", "-q", "--no-edit", "feature" };
     const merge_r = try std.process.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(merge_r.stdout);
     gpa.free(merge_r.stderr);
 
-    const status1 = try gitStatus(gpa, io, arena, .{ .root = repo.root });
+    const status1 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status1 == .ok);
     try testing.expectEqual(InProgress.merge, status1.ok.in_progress);
     try testing.expect(status1.ok.unmerged.len >= 1);
 
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "merge", "--abort" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "merge", "--abort" });
 
     // CHERRY-PICK: pick a commit that conflicts with the current tree.
     // No `--no-commit`: that flag suppresses the sequencer's own CHERRY_PICK_HEAD bookkeeping even
@@ -2115,22 +2080,22 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     const cp_r = try std.process.run(gpa, io, .{ .argv = &cp_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(cp_r.stdout);
     gpa.free(cp_r.stderr);
-    const status2 = try gitStatus(gpa, io, arena, .{ .root = repo.root });
+    const status2 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status2 == .ok);
     try testing.expectEqual(InProgress.cherry_pick, status2.ok.in_progress);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "cherry-pick", "--abort" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "cherry-pick", "--abort" });
 
     // REBASE: rebase main onto feature, which conflicts.
     const rb_argv = [_][]const u8{ "git", "rebase", "feature" };
     const rb_r = try std.process.run(gpa, io, .{ .argv = &rb_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(rb_r.stdout);
     gpa.free(rb_r.stderr);
-    const status3 = try gitStatus(gpa, io, arena, .{ .root = repo.root });
+    const status3 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status3 == .ok);
     try testing.expectEqual(InProgress.rebase, status3.ok.in_progress);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "rebase", "--abort" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "rebase", "--abort" });
 
-    const status4 = try gitStatus(gpa, io, arena, .{ .root = repo.root });
+    const status4 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status4 == .ok);
     try testing.expectEqual(InProgress.none, status4.ok.in_progress);
 }
@@ -2196,7 +2161,7 @@ test "git_commit: a stray staged file refuses and lists the difference" {
     defer repo.deinit(gpa);
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "stray.txt", .data = "stray\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "stray.txt" }); // staged by "another agent"
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "stray.txt" }); // staged by "another agent"
 
     const result = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} });
     try testing.expect(result == .refused);
@@ -2219,12 +2184,12 @@ test "git_commit: a merge commit's staged set (the resolution) is exactly its ow
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "main" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "main change\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
     const merge_argv = [_][]const u8{ "git", "merge", "-q", "--no-edit", "feature" };
     const merge_r = try std.process.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(merge_r.stdout);
@@ -2234,9 +2199,9 @@ test "git_commit: a merge commit's staged set (the resolution) is exactly its ow
     const result = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "resolve merge", .paths = &.{"README"} });
     try testing.expect(result == .ok);
 
-    const parents_r = try runGit(gpa, io, repo.root, &.{ "rev-parse", "HEAD^1", "HEAD^2" }, .read, default_timeout_s);
+    const parents_r = try runGit(gpa, io, repo.root, &.{ "rev-parse", "HEAD^1", "HEAD^2" }, .read, default_timeout_s, null);
     defer parents_r.deinit(gpa);
-    try testing.expectEqual(@as(i32, 0), parents_r.exit_code); // HEAD really is a two-parent merge commit
+    try testing.expect(parents_r.ok()); // HEAD really is a two-parent merge commit
 }
 
 test "git_commit: a refused trailer is refused; an unlisted trailer is not" {
@@ -2285,11 +2250,9 @@ test "git_push: a rejected push is not retried" {
     };
     var calls: u32 = 0;
     const runner: FakeRunner = .{ .gpa = gpa, .calls = &calls };
-    const report = try runPushWithRetry(gpa, io, "origin", "main", .{ .attempts = 5, .retry_on = &.{ .network, .auth } }, runner);
-    defer gpa.free(report.remote);
-    defer gpa.free(report.from);
-    defer gpa.free(report.to);
-    defer gpa.free(report.stderr_tail);
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    const report = try runPushWithRetry(gpa, report_arena.allocator(), io, "origin", "main", .{ .attempts = 5, .retry_on = &.{ .network, .auth } }, runner);
     try testing.expectEqual(@as(u32, 1), calls);
     try testing.expectEqual(PushClass.rejected, report.class);
     try testing.expect(!report.ok);
@@ -2310,11 +2273,9 @@ test "git_push: network failure retries up to attempts, then reports failure" {
     };
     var calls: u32 = 0;
     const runner: FakeRunner = .{ .gpa = gpa, .calls = &calls };
-    const report = try runPushWithRetry(gpa, io, "origin", "main", .{ .attempts = 3, .retry_on = &.{.network}, .delay_s = 0 }, runner);
-    defer gpa.free(report.remote);
-    defer gpa.free(report.from);
-    defer gpa.free(report.to);
-    defer gpa.free(report.stderr_tail);
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    const report = try runPushWithRetry(gpa, report_arena.allocator(), io, "origin", "main", .{ .attempts = 3, .retry_on = &.{.network}, .delay_s = 0 }, runner);
     try testing.expectEqual(@as(u32, 3), calls);
     try testing.expectEqual(PushClass.network, report.class);
     try testing.expect(!report.ok);
@@ -2335,11 +2296,9 @@ test "git_push: a network failure NOT listed in retry_on is not retried" {
     };
     var calls: u32 = 0;
     const runner: FakeRunner = .{ .gpa = gpa, .calls = &calls };
-    const report = try runPushWithRetry(gpa, io, "origin", "main", .{ .attempts = 5, .retry_on = &.{.auth} }, runner);
-    defer gpa.free(report.remote);
-    defer gpa.free(report.from);
-    defer gpa.free(report.to);
-    defer gpa.free(report.stderr_tail);
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    _ = try runPushWithRetry(gpa, report_arena.allocator(), io, "origin", "main", .{ .attempts = 5, .retry_on = &.{.auth} }, runner);
     try testing.expectEqual(@as(u32, 1), calls);
 }
 
@@ -2358,11 +2317,9 @@ test "git_push: succeeds on a later attempt stops the retry loop immediately" {
     };
     var calls: u32 = 0;
     const runner: FakeRunner = .{ .gpa = gpa, .calls = &calls };
-    const report = try runPushWithRetry(gpa, io, "origin", "main", .{ .attempts = 5, .retry_on = &.{.network}, .delay_s = 0 }, runner);
-    defer gpa.free(report.remote);
-    defer gpa.free(report.from);
-    defer gpa.free(report.to);
-    defer gpa.free(report.stderr_tail);
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    const report = try runPushWithRetry(gpa, report_arena.allocator(), io, "origin", "main", .{ .attempts = 5, .retry_on = &.{.network}, .delay_s = 0 }, runner);
     try testing.expectEqual(@as(u32, 2), calls);
     try testing.expect(report.ok);
 }
@@ -2401,8 +2358,9 @@ test "git_push: a real declining pre-push hook that prints network words classif
     try repo.writeHook(io, "pre-push", "#!/bin/sh\necho 'Connection refused' >&2\necho 'Could not resolve host: lint' >&2\nexit 1\n");
 
     const runner: GitPushRunner = .{ .gpa = gpa, .io = io, .root = repo.root, .remote = "origin", .branch = "main", .core_ssh_command = null };
-    const report = try runPushWithRetry(gpa, io, "origin", "main", .{ .attempts = 3, .retry_on = &.{ .network, .auth } }, runner);
-    defer freeReport(gpa, report);
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    const report = try runPushWithRetry(gpa, report_arena.allocator(), io, "origin", "main", .{ .attempts = 3, .retry_on = &.{ .network, .auth } }, runner);
     try testing.expectEqual(PushClass.rejected, report.class);
     try testing.expectEqual(@as(u32, 1), report.attempts);
     try testing.expect(!report.ok);
@@ -2431,7 +2389,7 @@ test "git_push: a detached HEAD is refused" {
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--detach", "HEAD" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--detach", "HEAD" });
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
     try testing.expect(result == .refused);
     try testing.expect(std.mem.find(u8, result.refused.detail, "detached") != null);
@@ -2462,12 +2420,12 @@ test "git_push: end-to-end against a real bare 'remote' repo pushed to by file p
 
     var bare = testing.tmpDir(.{});
     defer bare.cleanup();
-    try runGitTest(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
+    try ts.runGit(bare.dir, io, &.{ "git", "init", "-q", "--bare" });
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try bare.dir.realPath(io, &buf);
     const bare_path = try gpa.dupe(u8, buf[0..n]);
     defer gpa.free(bare_path);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", bare_path });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", bare_path });
 
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
     try testing.expect(result == .ok);
@@ -2476,9 +2434,9 @@ test "git_push: end-to-end against a real bare 'remote' repo pushed to by file p
     try testing.expectEqualStrings("origin", result.ok[0].remote);
 
     // Verify by reading the bare repo's own HEAD-equivalent ref.
-    const rp = try runGit(gpa, io, bare_path, &.{ "rev-parse", "main" }, .read, default_timeout_s);
+    const rp = try runGit(gpa, io, bare_path, &.{ "rev-parse", "main" }, .read, default_timeout_s, null);
     defer rp.deinit(gpa);
-    try testing.expectEqual(@as(i32, 0), rp.exit_code);
+    try testing.expect(rp.ok());
 }
 
 test "git_status: paths filter and gitAdd/gitCommit round-trip smoke test" {
@@ -2492,7 +2450,7 @@ test "git_status: paths filter and gitAdd/gitCommit round-trip smoke test" {
     defer repo.deinit(gpa);
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "x\n" });
 
-    const status = try gitStatus(gpa, io, arena, .{ .root = repo.root });
+    const status = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(status == .ok);
     try testing.expectEqualStrings("main", status.ok.branch.?);
     try testing.expectEqual(InProgress.none, status.ok.in_progress);
@@ -2512,39 +2470,39 @@ test "gitLog/gitDiff/gitShow/gitRevParse/gitBranchList/gitWorktreeList/gitMergeB
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
 
-    const log = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10 });
+    const log = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10 }, null);
     try testing.expect(log == .ok);
     try testing.expect(log.ok.len >= 2);
 
-    const diff = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "main", .to = "feature" });
+    const diff = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "main", .to = "feature" }, null);
     try testing.expect(diff == .ok);
     try testing.expectEqual(@as(usize, 1), diff.ok.files.len);
 
-    const rev = try gitRevParse(gpa, io, arena, .{ .root = repo.root, .revs = &.{ "main", "does-not-exist-rev" } });
+    const rev = try gitRevParse(gpa, io, arena, .{ .root = repo.root, .revs = &.{ "main", "does-not-exist-rev" } }, null);
     try testing.expect(rev == .ok);
     try testing.expect(rev.ok[0].sha != null);
     try testing.expect(rev.ok[1].sha == null);
 
-    const branches = try gitBranchList(gpa, io, arena, .{ .root = repo.root });
+    const branches = try gitBranchList(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(branches == .ok);
     try testing.expect(branches.ok.len >= 2);
 
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane2", "wt/lane2" });
-    const worktrees = try gitWorktreeList(gpa, io, arena, .{ .root = repo.root });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "lane2", "wt/lane2" });
+    const worktrees = try gitWorktreeList(gpa, io, arena, .{ .root = repo.root }, null);
     try testing.expect(worktrees == .ok);
     try testing.expectEqual(@as(usize, 2), worktrees.ok.len);
 
-    const mb = try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = "main", .b = "feature" });
+    const mb = try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = "main", .b = "feature" }, null);
     try testing.expect(mb == .ok);
     try testing.expect(mb.ok.merge_base != null);
     try testing.expect(mb.ok.a_is_ancestor_of_b);
     try testing.expect(!mb.ok.b_is_ancestor_of_a);
 
-    const show = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "feature", .mode = .file, .path = "README" });
+    const show = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "feature", .mode = .file, .path = "README" }, null);
     try testing.expect(show == .ok);
     try testing.expectEqualStrings("feature\n", show.ok.file.?);
 }
@@ -2558,9 +2516,9 @@ test "A1: a rev is never an option -- '--output=<file>' through every rev-taking
 
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "feature" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "feature\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "feature change" });
 
     var victim_dir = testing.tmpDir(.{});
     defer victim_dir.cleanup();
@@ -2569,34 +2527,35 @@ test "A1: a rev is never an option -- '--output=<file>' through every rev-taking
     const vn = try victim_dir.dir.realPath(io, &buf);
     const opt = try arena.print("--output={s}/victim.txt", .{buf[0..vn]});
 
-    try testing.expect((try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .rev = opt })) == .refused);
-    try testing.expect((try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .range = opt })) == .refused);
-    try testing.expect((try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = opt })) == .refused);
-    try testing.expect((try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "main", .to = opt })) == .refused);
-    try testing.expect((try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = opt, .mode = .patch })) == .refused);
+    try testing.expect((try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .rev = opt }, null)) == .refused);
+    try testing.expect((try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .range = opt }, null)) == .refused);
+    try testing.expect((try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = opt }, null)) == .refused);
+    try testing.expect((try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "main", .to = opt }, null)) == .refused);
+    try testing.expect((try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = opt, .mode = .patch }, null)) == .refused);
     for ([_]@TypeOf(@as(ShowArgs, undefined).mode){ .stat, .patch, .file }) |mode|
-        try testing.expect((try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = opt, .mode = mode, .path = "README" })) == .refused);
-    try testing.expect((try gitRevParse(gpa, io, arena, .{ .root = repo.root, .revs = &.{ "main", opt } })) == .refused);
-    try testing.expect((try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = opt, .b = "main" })) == .refused);
-    try testing.expect((try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = "main", .b = opt })) == .refused);
+        try testing.expect((try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = opt, .mode = mode, .path = "README" }, null)) == .refused);
+    try testing.expect((try gitRevParse(gpa, io, arena, .{ .root = repo.root, .revs = &.{ "main", opt } }, null)) == .refused);
+    try testing.expect((try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = opt, .b = "main" }, null)) == .refused);
+    try testing.expect((try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = "main", .b = opt }, null)) == .refused);
 
     const after = try victim_dir.dir.readFileAlloc(io, "victim.txt", gpa, .limited(1024));
     defer gpa.free(after);
     try testing.expectEqualStrings("precious\n", after);
 
     // Paired positive: ordinary revs and ranges through the same argv shapes still resolve.
-    const log = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .range = "main..feature" });
+    const log = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .range = "main..feature" }, null);
     try testing.expect(log == .ok);
     try testing.expectEqual(@as(usize, 1), log.ok.len);
-    const one = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .rev = "main", .paths = &.{"README"} });
+    const one = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .rev = "main", .paths = &.{"README"} }, null);
     try testing.expect(one == .ok);
     try testing.expectEqual(@as(usize, 1), one.ok.len);
-    const patch = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "main", .to = "feature", .mode = .patch });
+    const patch = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "main", .to = "feature", .mode = .patch }, null);
     try testing.expect(patch == .ok);
     try testing.expect(std.mem.find(u8, patch.ok.patch.?, "+feature") != null);
-    const stat = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "feature", .mode = .stat });
+    const stat = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "feature", .mode = .stat }, null);
     try testing.expect(stat == .ok);
-    try testing.expect(std.mem.find(u8, stat.ok.stat.?, "README") != null);
+    try testing.expectEqual(@as(usize, 1), stat.ok.stat.?.len);
+    try testing.expectEqualStrings("README", stat.ok.stat.?[0].path);
 }
 
 test "A1: git_push refuses a remote spelled as an option even when it is configured" {
@@ -2609,7 +2568,7 @@ test "A1: git_push refuses a remote spelled as an option even when it is configu
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
     // `git remote add` refuses the name, but a config section is not validated the same way.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "remote.--receive-pack=touch pwned.url", "/nonexistent" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "remote.--receive-pack=touch pwned.url", "/nonexistent" });
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"--receive-pack=touch pwned"} });
     try testing.expect(result == .refused);
     try testing.expect(std.mem.find(u8, result.refused.detail, "never an option") != null);
@@ -2627,10 +2586,10 @@ test "A6: a staged rename cannot fold a stray deletion into git_commit's asserte
     defer repo.deinit(gpa);
     const body = "line one of a file long enough for rename detection\nline two\nline three\nline four\n";
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "old.txt", .data = body });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "old.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "old" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "old.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "old" });
 
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "rm", "-q", "old.txt" }); // "another agent"'s staged deletion
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "rm", "-q", "old.txt" }); // "another agent"'s staged deletion
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "new.txt", .data = body });
 
     const result = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "add new", .paths = &.{"new.txt"} });
@@ -2659,7 +2618,7 @@ test "A12: the git environment drops every inherited repository-relocating varia
         "GIT_SSH_COMMAND=ssh -i key\x00HOME=/home/u\x00";
     var map = try buildEnvFrom(gpa, inherited, .write);
     defer map.deinit();
-    for (scrubbed_git_env) |key| {
+    for (git_env.scrubbed_git_env) |key| {
         if (map.get(key) != null) {
             std.debug.print("{s} survived the scrub\n", .{key});
             return error.TestUnexpectedResult;
@@ -2701,9 +2660,9 @@ test "A12b: a real git child inherits the server's environment -- the /proc/self
     var repo = try TestRepo.init(gpa, io);
     defer repo.deinit(gpa);
     // A `!` alias runs through /bin/sh with exactly the environment runGitOpts built for git.
-    const r = try runGit(gpa, io, repo.root, &.{ "-c", "alias.envdump=!env -0", "envdump" }, .read, default_timeout_s);
+    const r = try runGit(gpa, io, repo.root, &.{ "-c", "alias.envdump=!env -0", "envdump" }, .read, default_timeout_s, null);
     defer r.deinit(gpa);
-    try testing.expectEqual(@as(i32, 0), r.exit_code);
+    try testing.expect(r.ok());
 
     try testing.expectEqualStrings("inherited-by-git", envBlockGet(r.stdout, "WORKBENCH_GIT_ENV_PROBE") orelse {
         std.debug.print("git child environment lacks the inherited probe:\n{s}\n", .{r.stdout});
@@ -2738,9 +2697,9 @@ test "processGone: a live process is not gone; its unreaped zombie is" {
     const pid_text = try std.mem.print(&buf, "{d}", .{pid});
     try testing.expect(!(try processGone(pid_text)));
 
-    const h = try platform.openHandle(pid);
+    const h = try platform.openHandle(pid, .signal);
     defer platform.closeHandle(h);
-    try testing.expectEqual(@as(?platform.E, null), platform.signal(h, .kill));
+    try testing.expectEqual(@as(?platform.SignalError, null), platform.signal(h, .kill));
     // Not reaped: /proc/<pid> stays, in state Z, until `child.kill` waits it.
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
@@ -2764,8 +2723,9 @@ test "A13: a push attempt that times out is a network attempt -- retried, report
 
     const start = Io.Timestamp.now(io, .awake);
     const runner: GitPushRunner = .{ .gpa = gpa, .io = io, .root = repo.root, .remote = "origin", .branch = "main", .core_ssh_command = null, .timeout_s = 0.5 };
-    const report = try runPushWithRetry(gpa, io, "origin", "main", .{ .attempts = 2, .retry_on = &.{.network} }, runner);
-    defer freeReport(gpa, report);
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    const report = try runPushWithRetry(gpa, report_arena.allocator(), io, "origin", "main", .{ .attempts = 2, .retry_on = &.{.network} }, runner);
     try testing.expect(elapsedMs(io, start) < 15_000);
     try testing.expectEqual(PushClass.network, report.class);
     try testing.expectEqual(@as(u32, 2), report.attempts);
@@ -2787,8 +2747,9 @@ test "A13: a push attempt that times out is a network attempt -- retried, report
     // Paired positive: without the hook the same runner pushes.
     try repo.removeHook(io, "pre-push");
     const ok_runner: GitPushRunner = .{ .gpa = gpa, .io = io, .root = repo.root, .remote = "origin", .branch = "main", .core_ssh_command = null };
-    const ok_report = try runPushWithRetry(gpa, io, "origin", "main", .{}, ok_runner);
-    defer freeReport(gpa, ok_report);
+    var ok_report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer ok_report_arena.deinit();
+    const ok_report = try runPushWithRetry(gpa, ok_report_arena.allocator(), io, "origin", "main", .{}, ok_runner);
     try testing.expect(ok_report.ok);
 }
 
@@ -2807,7 +2768,7 @@ test "A14: a git_commit whose hook outlives the bound is killed with its hook, a
     defer gpa.free(head_before);
 
     const start = Io.Timestamp.now(io, .awake);
-    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, 1);
+    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .timeout_s = 1 });
     try testing.expect(elapsedMs(io, start) < 15_000);
     try testing.expect(result == .refused);
     try testing.expect(std.mem.find(u8, result.refused.detail, "did not finish") != null);
@@ -2823,7 +2784,7 @@ test "A14: a git_commit whose hook outlives the bound is killed with its hook, a
 
     // Paired positive: with the hook gone the same commit lands.
     try repo.removeHook(io, "pre-commit");
-    const ok = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, 30);
+    const ok = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .timeout_s = 30 });
     try testing.expect(ok == .ok);
 }
 
@@ -2870,10 +2831,10 @@ test "A17: git_push runs the repository's core.sshCommand with batch mode append
     // A fake `ssh` that records its argv and fails the connection.
     try repo.tmp.dir.createDirPath(io, ".git/fakebin");
     try repo.tmp.dir.writeFile(io, .{ .sub_path = ".git/fakebin/ssh", .data = "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/argv\"\nexit 255\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "chmod", "+x", ".git/fakebin/ssh" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "chmod", "+x", ".git/fakebin/ssh" });
     const fake = try arena.print("{s}/.git/fakebin/ssh -F marker-config", .{repo.root});
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "core.sshCommand", fake });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", "ssh://example.invalid/repo.git" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "core.sshCommand", fake });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", "ssh://example.invalid/repo.git" });
 
     const result = try gitPush(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
     try testing.expect(result == .refused);
@@ -2940,6 +2901,31 @@ test "A18: a hook that stages into the commit is reported after the commit lands
     try testing.expectEqualStrings("", staged);
 }
 
+test "git_commit: an index.lock that cannot be removed afterwards is reported -- on a landed commit and on an error -- never swallowed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    const landed = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .inject = .{ .lock_delete_fault = error.AccessDenied } });
+    try testing.expect(landed == .ok);
+    try testing.expect(landed.ok.leftover_lock != null);
+    try testing.expect(std.mem.endsWith(u8, landed.ok.leftover_lock.?, ".git/index.lock"));
+    try testing.expectEqualStrings("AccessDenied", landed.ok.leftover_lock_error.?);
+
+    // The same fault after a call that ends in an error: the lock is named in the refusal.
+    try repo.tmp.dir.deleteFile(io, ".git/index.lock");
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "b\n" });
+    const failed = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add b", .paths = &.{"b.txt"} }, .{ .inject = .{ .post_commit_fault = error.InjectedFault, .lock_delete_fault = error.AccessDenied } });
+    try testing.expect(failed == .refused);
+    try testing.expect(std.mem.find(u8, failed.refused.detail, "index lock") != null);
+    try testing.expect(std.mem.find(u8, failed.refused.detail, "InjectedFault") != null);
+}
+
 test "A18: an existing index.lock refuses the commit and is left in place" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2972,26 +2958,26 @@ test "git_diff/git_show truncation: never splits a UTF-8 character, and output f
     defer gpa.free(big);
     @memset(big, 'x');
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "u.txt", "big.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "files" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "u.txt", "big.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "files" });
 
-    const u = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "u.txt", .max_bytes = 2 });
+    const u = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "u.txt", .max_bytes = 2 }, null);
     try testing.expect(u == .ok);
     try testing.expectEqualStrings("a", u.ok.file.?);
     try testing.expect(u.ok.truncated);
 
-    const b = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "big.txt", .max_bytes = 1024 });
+    const b = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "big.txt", .max_bytes = 1024 }, null);
     try testing.expect(b == .ok);
     try testing.expectEqual(@as(usize, 1024), b.ok.file.?.len);
     try testing.expect(b.ok.truncated);
 
-    const d = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .mode = .patch, .max_bytes = 4096 });
+    const d = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .mode = .patch, .max_bytes = 4096 }, null);
     try testing.expect(d == .ok);
     try testing.expect(d.ok.truncated);
     try testing.expect(d.ok.patch.?.len <= 4096);
 
     // Paired positive: output within the bound is whole and not truncated.
-    const whole = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "u.txt" });
+    const whole = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "u.txt" }, null);
     try testing.expect(whole == .ok);
     try testing.expectEqualStrings("a\xc3\xa9\xc3\xa9\n", whole.ok.file.?);
     try testing.expect(!whole.ok.truncated);
@@ -3030,46 +3016,46 @@ test "01M2JST7B: git_show mode:file carries exact bytes (utf8 or base64); a non-
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "pic.png", .data = png_header });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "latin1.txt", .data = latin1_text });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9.txt", .data = utf8_text });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "pic.png", "latin1.txt", "caf\xc3\xa9.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "fixtures" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "pic.png", "latin1.txt", "caf\xc3\xa9.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "fixtures" });
 
     // A PNG header: base64, decoding to the exact committed bytes.
-    const png = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png" }, &cancel));
+    const png = try resultJson(arena, handler("git_show", read_ann, gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png" }, &cancel));
     try testing.expectEqualStrings("base64", jsonGet(png, "encoding").string);
     try testing.expectEqualSlices(u8, png_header, try decodeBase64(arena, jsonGet(png, "file").string));
     try testing.expect(!jsonGet(png, "truncated").bool);
 
     // A Latin-1 file's content is retrieval too: exact, as base64.
-    const lat_file = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "latin1.txt" }, &cancel));
+    const lat_file = try resultJson(arena, handler("git_show", read_ann, gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "latin1.txt" }, &cancel));
     try testing.expectEqualStrings("base64", jsonGet(lat_file, "encoding").string);
     try testing.expectEqualSlices(u8, latin1_text, try decodeBase64(arena, jsonGet(lat_file, "file").string));
 
     // The paired positive: a UTF-8 file is `utf8`, the bytes themselves, and nothing is lossy.
-    const u8file = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "caf\xc3\xa9.txt" }, &cancel));
+    const u8file = try resultJson(arena, handler("git_show", read_ann, gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "caf\xc3\xa9.txt" }, &cancel));
     try testing.expectEqualStrings("utf8", jsonGet(u8file, "encoding").string);
     try testing.expectEqualStrings(utf8_text, jsonGet(u8file, "file").string);
     try testing.expect(!jsonGet(u8file, "lossy").bool);
 
     // max_bytes measures RAW bytes, cut before encoding: base64 on a 3-byte boundary.
-    const cut = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png", .max_bytes = 10 }, &cancel));
+    const cut = try resultJson(arena, handler("git_show", read_ann, gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png", .max_bytes = 10 }, &cancel));
     try testing.expectEqualStrings("base64", jsonGet(cut, "encoding").string);
     try testing.expectEqualSlices(u8, png_header[0..9], try decodeBase64(arena, jsonGet(cut, "file").string));
     try testing.expect(jsonGet(cut, "truncated").bool);
 
     // A Latin-1 patch: a JSON string with U+FFFD in place of each invalid byte, and `lossy: true`.
-    const lat_diff = try resultJson(arena, gitDiffHandler({}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"latin1.txt"}, .mode = .patch }, &cancel));
+    const lat_diff = try resultJson(arena, handler("git_diff", read_ann, gitDiff).call(.{}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"latin1.txt"}, .mode = .patch }, &cancel));
     const lat_patch = jsonGet(lat_diff, "patch");
     try testing.expect(lat_patch == .string);
     try testing.expect(std.mem.find(u8, lat_patch.string, "+caf\u{FFFD} cr\u{FFFD}me br\u{FFFD}l\u{FFFD}e") != null);
     try testing.expect(jsonGet(lat_diff, "lossy").bool);
 
-    const show_patch = try resultJson(arena, gitShowHandler({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .patch }, &cancel));
+    const show_patch = try resultJson(arena, handler("git_show", read_ann, gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .patch }, &cancel));
     try testing.expect(jsonGet(show_patch, "patch") == .string);
     try testing.expect(jsonGet(show_patch, "lossy").bool);
 
     // The paired positive: a UTF-8 patch is the bytes themselves, `lossy: false`, and its path is the
     // name verbatim (`--numstat -z`), not git's C-quoted `"caf\303\251.txt"`.
-    const u8diff = try resultJson(arena, gitDiffHandler({}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"caf\xc3\xa9.txt"}, .mode = .patch }, &cancel));
+    const u8diff = try resultJson(arena, handler("git_diff", read_ann, gitDiff).call(.{}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"caf\xc3\xa9.txt"}, .mode = .patch }, &cancel));
     try testing.expect(std.mem.find(u8, jsonGet(u8diff, "patch").string, "+" ++ utf8_text) != null);
     try testing.expect(!jsonGet(u8diff, "lossy").bool);
     try testing.expectEqualStrings("caf\xc3\xa9.txt", jsonGet(jsonGet(u8diff, "files").array.items[0], "path").string);
@@ -3092,10 +3078,10 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     // encoding header is itself read as Latin-1 into UTF-8 -- measured), so a repository configured
     // for a Latin-1 log prints a UTF-8 subject as Latin-1 bytes.
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "n.txt", .data = "n\n" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "n.txt" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "subj caf\xc3\xa9" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "i18n.logOutputEncoding", "ISO-8859-1" });
-    const log = try resultJson(arena, gitLogHandler({}, gpa, io, arena, .{ .root = repo.root, .max_count = 2 }, &cancel));
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "n.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "subj caf\xc3\xa9" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "i18n.logOutputEncoding", "ISO-8859-1" });
+    const log = try resultJson(arena, handler("git_log", read_ann, gitLog).call(.{}, gpa, io, arena, .{ .root = repo.root, .max_count = 2 }, &cancel));
     const newest = log.array.items[0];
     try testing.expectEqualStrings("subj caf\u{FFFD}", jsonGet(newest, "subject").string);
     try testing.expect(jsonGet(newest, "lossy").bool);
@@ -3103,16 +3089,16 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
 
     // git_status: an untracked Latin-1 file name (porcelain -z prints it raw).
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "lat\xe9.txt", .data = "x\n" });
-    const status = try resultJson(arena, gitStatusHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    const status = try resultJson(arena, handler("git_status", read_ann, gitStatus).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     try testing.expectEqualStrings("lat\u{FFFD}.txt", jsonGet(jsonGet(status, "entries").array.items[0], "path").string);
     try testing.expect(jsonGet(status, "lossy").bool);
     try repo.tmp.dir.deleteFile(io, "lat\xe9.txt");
-    const clean_status = try resultJson(arena, gitStatusHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    const clean_status = try resultJson(arena, handler("git_status", read_ann, gitStatus).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     try testing.expect(!jsonGet(clean_status, "lossy").bool);
 
     // git_branch_list: git's ref-name rules allow a non-UTF-8 byte.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "branch", "caf\xe9" });
-    const branches = try resultJson(arena, gitBranchListHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "branch", "caf\xe9" });
+    const branches = try resultJson(arena, handler("git_branch_list", read_ann, gitBranchList).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     var saw_lossy = false;
     var saw_clean = false;
     for (branches.array.items) |b| {
@@ -3122,17 +3108,17 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     try testing.expect(saw_lossy and saw_clean);
 
     // git_worktree_list: a linked worktree at a Latin-1 path; the main checkout is the paired positive.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt-caf\xe9" });
-    const worktrees = try resultJson(arena, gitWorktreeListHandler({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt-caf\xe9" });
+    const worktrees = try resultJson(arena, handler("git_worktree_list", read_ann, gitWorktreeList).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     try testing.expect(!jsonGet(worktrees.array.items[0], "lossy").bool);
     try testing.expect(std.mem.endsWith(u8, jsonGet(worktrees.array.items[1], "path").string, "/wt-caf\u{FFFD}"));
     try testing.expect(jsonGet(worktrees.array.items[1], "lossy").bool);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "remove", "wt-caf\xe9" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "remove", "wt-caf\xe9" });
 
     // git_add: every staged entry is listed, including a Latin-1 path beside a UTF-8 one.
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "st-caf\xe9.txt", .data = "a\n" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "st-caf\xc3\xa9.txt", .data = "b\n" });
-    const staged = try resultJson(arena, gitAddHandler({}, gpa, io, arena, .{ .root = repo.root, .paths = &.{ "st-caf\xe9.txt", "st-caf\xc3\xa9.txt" } }, &cancel));
+    const staged = try resultJson(arena, handler("git_add", write_ann, gitAdd).call(.{}, gpa, io, arena, .{ .root = repo.root, .paths = &.{ "st-caf\xe9.txt", "st-caf\xc3\xa9.txt" } }, &cancel));
     var staged_lossy: usize = 0;
     for (staged.array.items) |e| {
         if (jsonGet(e, "lossy").bool) {
@@ -3142,12 +3128,12 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     }
     try testing.expectEqual(@as(usize, 2), staged.array.items.len);
     try testing.expectEqual(@as(usize, 1), staged_lossy);
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "staged" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "staged" });
 
     // git_diff files: a rename is its two paths (`--numstat -z`), not one "old => new" string.
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "mv", "README", "README.md" });
-    try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "rename" });
-    const renamed = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "mv", "README", "README.md" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "rename" });
+    const renamed = try gitDiff(gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD" }, null);
     try testing.expect(renamed == .ok);
     try testing.expectEqual(@as(usize, 1), renamed.ok.files.len);
     try testing.expectEqualStrings("README.md", renamed.ok.files[0].path);
@@ -3169,7 +3155,7 @@ test "01M2JST7B: a failed push's per-remote reports, embedded in the refusal tex
     defer gpa.free(bare_path);
 
     try repo.writeHook(io, "pre-push", "#!/bin/sh\nprintf 'refus\\351 par la politique\\n' >&2\nexit 1\n");
-    const latin = gitPushHandler({}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
+    const latin = handler("git_push", push_ann, gitPush).call(.{}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
     try testing.expect(latin.is_error);
     const detail = jsonGet(try resultJson(arena, latin), "detail").string;
     try testing.expect(std.mem.find(u8, detail, "refus\u{FFFD} par la politique") != null);
@@ -3177,7 +3163,7 @@ test "01M2JST7B: a failed push's per-remote reports, embedded in the refusal tex
 
     // The paired positive: the same refusal in UTF-8 is carried as itself and not flagged.
     try repo.writeHook(io, "pre-push", "#!/bin/sh\nprintf 'refus\\303\\251 par la politique\\n' >&2\nexit 1\n");
-    const utf8 = gitPushHandler({}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
+    const utf8 = handler("git_push", push_ann, gitPush).call(.{}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
     const utf8_detail = jsonGet(try resultJson(arena, utf8), "detail").string;
     try testing.expect(std.mem.find(u8, utf8_detail, "refus\xc3\xa9 par la politique") != null);
     try testing.expect(std.mem.find(u8, utf8_detail, "\"lossy\":false") != null);
@@ -3194,8 +3180,9 @@ test "01M2JST7B: a push stderr tail cut mid-character drops the orphaned bytes r
             return .{ .exit_code = 1, .stderr = s };
         }
     };
-    const report = try runPushWithRetry(gpa, testing.io, "origin", "main", .{ .attempts = 1 }, Fake{});
-    defer freeReport(gpa, report);
+    var report_arena = std.heap.ArenaAllocator.init(gpa);
+    defer report_arena.deinit();
+    const report = try runPushWithRetry(gpa, report_arena.allocator(), testing.io, "origin", "main", .{ .attempts = 1 }, Fake{});
     try testing.expectEqual(@as(usize, 1998), report.stderr_tail.len);
     try testing.expect(std.unicode.utf8ValidateSlice(report.stderr_tail));
 }
@@ -3212,14 +3199,49 @@ test "validateRoot: a symlink to a main checkout is that checkout, not a separat
     const link = try Io.Dir.path.join(gpa, &.{ buf[0..n], "main-link" });
     defer gpa.free(link);
     try ts.symLinkAbsolute(io, repo.root, link, .{ .is_directory = true });
-    switch (try validateRoot(gpa, io, link)) {
-        .ok => {},
-        .refused => |r| {
-            defer gpa.free(r);
-            std.debug.print("refused: {s}\n", .{r});
-            return error.TestUnexpectedResult;
-        },
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    if (try validateRoot(gpa, io, arena_state.allocator(), link)) |r| {
+        std.debug.print("refused: {s}\n", .{r.detail});
+        return error.TestUnexpectedResult;
     }
+}
+
+test "validateRoot: a main checkout whose .git is a symlink to a directory validates (Android repo checkouts)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "android");
+    try tmp.dir.createDirPath(io, "store/gitdir");
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const android = try Io.Dir.path.join(gpa, &.{ buf[0..n], "android" });
+    defer gpa.free(android);
+    const link = try Io.Dir.path.join(gpa, &.{ android, ".git" });
+    defer gpa.free(link);
+    try ts.dirLink(io, "../store/gitdir", link);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    if (try validateRoot(gpa, io, arena_state.allocator(), android)) |r| {
+        std.debug.print("refused: {s}\n", .{r.detail});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "containsDotGitSegment and checkPathEntry split on every separator the platform has" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const sep = Io.Dir.path.sep_str;
+    try testing.expect(containsDotGitSegment("/a/.git/b"));
+    try testing.expect(containsDotGitSegment("a" ++ sep ++ ".git" ++ sep ++ "b"));
+    try testing.expect(!containsDotGitSegment("a" ++ sep ++ ".github" ++ sep ++ "b"));
+    for ([_][]const u8{ "a/../b", "a" ++ sep ++ ".." ++ sep ++ "b", ".." ++ sep ++ "x" }) |entry| {
+        const reason = (try checkPathEntry(gpa, io, "/root", entry, false)) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, reason, "'..'") != null);
+    }
+    try testing.expect((try checkPathEntry(gpa, io, "/root", "a" ++ sep ++ "b", false)) == null);
 }
 
 test "a refused root does not leak its refusal text" {
@@ -3233,6 +3255,249 @@ test "a refused root does not leak its refusal text" {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try plain.dir.realPath(io, &buf);
     // testing.allocator fails the test on a leak.
-    try testing.expect((try gitStatus(gpa, io, arena, .{ .root = buf[0..n] })) == .refused);
+    try testing.expect((try gitStatus(gpa, io, arena, .{ .root = buf[0..n] }, null)) == .refused);
     try testing.expect((try gitCommit(gpa, io, arena, .{ .root = buf[0..n], .message = "m", .paths = &.{"x"} })) == .refused);
+}
+
+test "git_commit: a 128 KiB message with a hook printing 128 KiB to stderr lands (the message is a file, not stdin)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    // git runs pre-commit before it reads `-F -`: with the message on stdin, the unread message, the
+    // hook blocked on a full stderr pipe and git waiting for the hook all stopped on each other.
+    // Both sides are 128 KiB, past the 64 KiB Linux pipe buffer. The old stdin write preceded the
+    // deadline, so a regression would hang the suite rather than fail it.
+    try repo.writeHook(io, "pre-commit", "#!/bin/sh\nhead -c 131072 /dev/zero | tr '\\000' x >&2\nexit 0\n");
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    const message = try gpa.alloc(u8, 131072);
+    defer gpa.free(message);
+    @memset(message, 'm');
+    message[message.len - 1] = '\n';
+
+    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = message, .paths = &.{"a.txt"} }, .{ .timeout_s = 30 });
+    switch (result) {
+        .ok => {},
+        .refused => |r| {
+            std.debug.print("refused: {s}\n", .{r.detail});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const body = try repo.gitOut(gpa, io, &.{ "log", "-1", "--format=%B" });
+    defer gpa.free(body);
+    try testing.expectEqual(@as(usize, 131071), body.len); // the message, trimmed of its final newline by gitOut
+    try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.workbench-commit-msg", .{}));
+}
+
+test "git_commit: a failure after the commit landed is a refusal carrying the sha, and the real index matches HEAD" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+
+    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .inject = .{ .post_commit_fault = error.InjectedFault } });
+    try testing.expect(result == .refused);
+    const head = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    try testing.expect(std.mem.find(u8, result.refused.detail, head) != null);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "LANDED") != null);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "InjectedFault") != null);
+    // Not the stale pre-commit index: nothing differs between the index and the new HEAD.
+    const staged = try repo.gitOut(gpa, io, &.{ "diff", "--cached", "--name-only" });
+    defer gpa.free(staged);
+    try testing.expectEqualStrings("", staged);
+    try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.lock", .{}));
+    try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.workbench-commit-msg", .{}));
+}
+
+test "git_commit: a failed index publish after the commit is reported, and the real index is said to be stale" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .inject = .{
+        .post_commit_fault = error.InjectedFault,
+        .publish_fault = error.InjectedPublishFault,
+    } });
+    try testing.expect(result == .refused);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "LANDED") != null);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "publishing the index failed, the real index is stale: InjectedPublishFault") != null);
+}
+
+const FlakyPushRunner = struct {
+    gpa: Allocator,
+
+    fn run(self: FlakyPushRunner, attempt_idx: u32) !PushAttempt {
+        if (attempt_idx < 2) return .{ .exit_code = 128, .stderr = try self.gpa.dupe(u8, "fatal: unable to access 'https://x/': Could not resolve host: x\n") };
+        return .{ .exit_code = 1, .stderr = try self.gpa.dupe(u8, " ! [rejected]        main -> main (non-fast-forward)\n") };
+    }
+};
+
+fn pushReportUnderFailure(gpa: Allocator) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    _ = try runPushWithRetry(gpa, arena_state.allocator(), testing.io, "origin", "main", .{ .attempts = 3, .retry_on = &.{.network}, .delay_s = 0 }, FlakyPushRunner{ .gpa = gpa });
+}
+
+test "runPushWithRetry frees every allocation on every allocation failure (no double free, no leak)" {
+    try testing.checkAllAllocationFailures(testing.allocator, pushReportUnderFailure, .{});
+}
+
+test "git_merge_base: a rev that does not resolve is refused; unrelated roots are null and false" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const typo = try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = "main", .b = "no-such-branch" }, null);
+    try testing.expect(typo == .refused);
+    try testing.expect(std.mem.find(u8, typo.refused.detail, "no-such-branch") != null);
+
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--orphan", "other" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "--allow-empty", "-m", "unrelated root" });
+    const unrelated = try gitMergeBase(gpa, io, arena, .{ .root = repo.root, .a = "main", .b = "other" }, null);
+    try testing.expect(unrelated == .ok);
+    try testing.expect(unrelated.ok.merge_base == null);
+    try testing.expect(!unrelated.ok.a_is_ancestor_of_b);
+    try testing.expect(!unrelated.ok.b_is_ancestor_of_a);
+}
+
+test "git_add: a failed status is a refusal, not an empty staged list" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = ".git/index", .data = "not an index" });
+    const result = try stagedEntries(gpa, arena, io, repo.root);
+    try testing.expect(result == .refused);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "git status failed") != null);
+}
+
+test "git_log: a commit body holding the old separators is one entry, and rev with range is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const body = "subject line\n\nfake\x1e0000000000000000000000000000000000000000\x1fforged\x1e";
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "msg.txt", .data = body });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "--allow-empty", "-F", "msg.txt" });
+
+    const log = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .bodies = true }, null);
+    try testing.expect(log == .ok);
+    try testing.expectEqual(@as(usize, 2), log.ok.len);
+    try testing.expectEqualStrings("subject line", log.ok[0].subject);
+    try testing.expectEqualStrings("fake\x1e0000000000000000000000000000000000000000\x1fforged\x1e", log.ok[0].body.?);
+    try testing.expectEqualStrings("base", log.ok[1].subject);
+    try testing.expectEqual(@as(usize, 40), log.ok[0].sha.len);
+    try testing.expectEqual(@as(usize, 1), log.ok[0].parents.len);
+
+    const both = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .rev = "main", .range = "main~1..main" }, null);
+    try testing.expect(both == .refused);
+}
+
+test "git_show: mode stat is numstat records with verbatim paths, never git's quoted --stat" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "caf\xc3\xa9.txt", .data = "one\ntwo\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "--", "caf\xc3\xa9.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "add cafe" });
+    const shown = try gitShow(gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .stat }, null);
+    try testing.expect(shown == .ok);
+    try testing.expectEqual(@as(usize, 1), shown.ok.stat.?.len);
+    try testing.expectEqualStrings("caf\xc3\xa9.txt", shown.ok.stat.?[0].path);
+    try testing.expectEqual(@as(?u32, 2), shown.ok.stat.?[0].added);
+    try testing.expectEqualStrings("add cafe", shown.ok.subject);
+}
+
+fn failingGitTool(_: Allocator, _: Io, _: Allocator, _: StatusArgs, _: ?proc.CancelCheck) !Outcome(u8) {
+    return error.Boom;
+}
+
+test "a handler's failure names the tool and the error" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var cancel: mcp.Cancel = .{};
+    const out = handler("git_status", read_ann, failingGitTool).call(.{}, gpa, testing.io, arena_state.allocator(), .{ .root = "/x" }, &cancel);
+    try testing.expect(out.is_error);
+    try testing.expectEqualStrings("git_status failed: Boom", out.text);
+}
+
+test "a cancelled git read ends its blocked git child and group within the cancel tick, not at the read's 60 s bound" {
+    // POSIX-only: the blocker is a `#!/bin/sh` fsmonitor hook that sleeps, which `git status` waits on.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+
+    // The hook records its process group (field 5 of /proc/self/stat; its comm has no space), through a
+    // rename so the file is whole or absent, then blocks.
+    const hook = try Io.Dir.path.join(arena, &.{ repo.root, ".git", "block-fsmonitor.sh" });
+    try repo.tmp.dir.writeFile(io, .{
+        .sub_path = ".git/block-fsmonitor.sh",
+        .data = "#!/bin/sh\ncut -d' ' -f5 /proc/$$/stat > pgid.tmp && mv pgid.tmp pgid\nsleep 30\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "core.fsmonitor", hook });
+
+    // Cancels once the hook is running, so git is provably blocked when the cancel lands.
+    const Probe = struct {
+        io: Io,
+        dir: Io.Dir,
+        pub fn isRequested(self: *const @This()) bool {
+            self.dir.access(self.io, "pgid", .{}) catch return false;
+            return true;
+        }
+    };
+    const probe: Probe = .{ .io = io, .dir = repo.tmp.dir };
+    // The hook writes into git's cwd, the repository root.
+    const start = Io.Timestamp.now(io, .awake);
+    try testing.expectError(error.Cancelled, gitStatus(gpa, io, arena, .{ .root = repo.root }, proc.CancelCheck.of(&probe)));
+    try testing.expect(elapsedMs(io, start) < 5_000);
+
+    const text = try repo.tmp.dir.readFileAlloc(io, "pgid", gpa, .limited(64));
+    defer gpa.free(text);
+    const leader = platform.GroupLeader.fromPid(try std.fmt.parseInt(platform.Pid, std.mem.trim(u8, text, " \n"), 10)).?;
+    try testing.expect(try ts.groupGoneWithin(io, leader, 30_000));
+
+    // Paired positive: the same repo with the hook removed answers a status, so the bound above was the cancel.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "--unset", "core.fsmonitor" });
+    var live: mcp.Cancel = .{};
+    const ok = handler("git_status", read_ann, gitStatus).call(.{}, gpa, io, arena, .{ .root = repo.root }, &live);
+    try testing.expect(!ok.is_error);
 }

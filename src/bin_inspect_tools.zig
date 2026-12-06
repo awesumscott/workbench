@@ -26,10 +26,11 @@
 //! `01M2F8E60`/`01M2MBGSZ` -- is naturally bigger than a captured stdout stream.
 //!
 //! **A deadline passing is data, not an error** (`wait`/`exe_run`'s own rule): `timed_out: true`, with
-//! no partial output captured for the timed-out run (the underlying read loop stops rather than
-//! draining further once the clock runs out) -- a caller that hit the bound narrows `symbol`/`section`
-//! (`objdump`) or raises `timeout_s`/`max_bytes` and retries, which for a deterministic, idempotent
-//! read-only inspection costs nothing.
+//! the output read so far (as `git_*` and `exe_run` return theirs) -- a caller that hit the bound narrows
+//! `symbol`/`section` (`objdump`) or raises `timeout_s`/`max_bytes` and retries, which for a
+//! deterministic, idempotent read-only inspection costs nothing. A cancelled call ends the same way
+//! (`cancelled: true`), so a long `objdump` never outlives its caller. Either way the tool's whole
+//! process group is ended (`proc.runCaptured`).
 //!
 //! **The four binaries are looked up by bare name** (`"objdump"`, `"nm"`, `"readelf"`,
 //! `"addr2line"`), exactly the convention `git_tools.zig` already uses for `"git"` -- PATH-resolved by
@@ -41,29 +42,13 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const platform = @import("platform");
 
-pub fn Outcome(comptime Ok: type) type {
-    return union(enum) { ok: Ok, refused: Refused };
-}
-
-pub const Refused = struct { detail: []const u8 };
-
-fn refused(detail: []const u8) Refused {
-    return .{ .detail = detail };
-}
-
-const jsonOk = mcp.jsonOk;
-const jsonErr = mcp.jsonErr;
-
-/// Matches `wait_tools.max_timeout_s`/`exe_tools.max_timeout_s`: the family-wide 900 s cap
-/// (`01M2GTT47`, the measured survivable stdio call).
-pub const max_timeout_s: f64 = 900;
-
 /// A whole-binary `objdump -d` scan (the audited stack-frame-sweep shape) can run several MiB; an
 /// implementation choice, not a measured floor -- raise it by measuring a real call that needed more.
-const default_max_bytes: usize = 8 << 20;
+pub const default_max_bytes: usize = 8 << 20;
 /// A hard ceiling so a caller cannot ask this call to hold an unbounded amount of memory.
 pub const max_max_bytes: usize = 64 << 20;
 /// `addr2line`'s own bound: keeps argv, and this call's own memory use, finite regardless of how many
@@ -132,6 +117,8 @@ pub const BinInspectResult = struct {
     /// `stdout` or `stderr` was cut at `max_bytes` (the rest was read and discarded).
     truncated: bool,
     timed_out: bool,
+    /// The call was cancelled before the tool finished; its group was ended and the output so far is returned.
+    cancelled: bool = false,
     /// `stdout` or `stderr` was not valid UTF-8 and has U+FFFD in place of each invalid sequence
     /// (`mcp.jsonText`).
     lossy: bool = false,
@@ -146,7 +133,34 @@ fn pathOf(tool: BinInspectTool) []const u8 {
     };
 }
 
-const ValidateOutcome = union(enum) { ok: void, refused: []const u8 };
+/// An `addr2line` address, parsed so a flag or an `@file` response-file reference cannot be
+/// represented: binutils expands `@file` and reads a leading `-` as an option, so a raw caller string
+/// in argv could change what runs. Only the `u64` survives, and argv gets it back as `0x<hex>`.
+pub const Address = struct {
+    value: u64,
+
+    /// Hex digits with an optional `0x`/`0X` prefix (addr2line's own reading of a bare number).
+    pub fn parse(text: []const u8) ?Address {
+        const digits = if (text.len >= 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X')) text[2..] else text;
+        if (digits.len == 0) return null;
+        for (digits) |c| if (!std.ascii.isHex(c)) return null;
+        const value = std.fmt.parseInt(u64, digits, 16) catch return null;
+        return .{ .value = value };
+    }
+
+    pub fn format(self: Address, arena: Allocator) Allocator.Error![]const u8 {
+        return arena.print("0x{x}", .{self.value});
+    }
+};
+
+/// A `section` or `symbol` that binutils would read as an option (`-`) or a response file (`@`).
+fn looksLikeOption(s: []const u8) bool {
+    return s.len > 0 and (s[0] == '-' or s[0] == '@');
+}
+
+/// `ok` carries the parsed `addr2line` addresses (empty for every other tool): argv is built from
+/// these, never from the caller's strings.
+const ValidateOutcome = union(enum) { ok: []const Address, refused: []const u8 };
 
 fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
     return .{ .refused = try arena.print(fmt, args) };
@@ -158,29 +172,41 @@ fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutc
     const path = pathOf(args.tool);
     if (!Io.Dir.path.isAbsolute(path)) return refuse(arena, "tool.{s}.path: must be an absolute path", .{@tagName(args.tool)});
 
+    var addresses: []const Address = &.{};
     switch (args.tool) {
         .objdump => |a| {
-            if (a.section) |s| if (s.len == 0) return refuse(arena, "tool.objdump.section: must not be empty", .{});
-            if (a.symbol) |s| if (s.len == 0) return refuse(arena, "tool.objdump.symbol: must not be empty", .{});
+            if (a.section) |s| {
+                if (s.len == 0) return refuse(arena, "tool.objdump.section: must not be empty", .{});
+                if (looksLikeOption(s)) return refuse(arena, "tool.objdump.section: must not start with '-' or '@'", .{});
+            }
+            if (a.symbol) |s| {
+                if (s.len == 0) return refuse(arena, "tool.objdump.symbol: must not be empty", .{});
+                if (looksLikeOption(s)) return refuse(arena, "tool.objdump.symbol: must not start with '-' or '@'", .{});
+            }
         },
         .addr2line => |a| {
             if (a.addresses.len == 0) return refuse(arena, "tool.addr2line.addresses: must contain at least one address", .{});
             if (a.addresses.len > max_addresses) return refuse(arena, "tool.addr2line.addresses: at most {d} addresses", .{max_addresses});
-            for (a.addresses, 0..) |addr, i| if (addr.len == 0) return refuse(arena, "tool.addr2line.addresses[{d}]: must not be empty", .{i});
+            const parsed = try arena.alloc(Address, a.addresses.len);
+            for (a.addresses, parsed, 0..) |addr, *out, i| {
+                if (addr.len == 0) return refuse(arena, "tool.addr2line.addresses[{d}]: must not be empty", .{i});
+                out.* = Address.parse(addr) orelse return refuse(arena, "tool.addr2line.addresses[{d}]: must be a hex address such as 0x401020", .{i});
+            }
+            addresses = parsed;
         },
         .nm, .readelf => {},
     }
 
     if (!(args.timeout_s >= 0)) return refuse(arena, "timeout_s: must not be negative", .{});
-    if (args.timeout_s > max_timeout_s) return refuse(arena, "timeout_s: exceeds the 900 s cap", .{});
+    if (args.timeout_s > proc.max_timeout_s) return refuse(arena, "timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s});
     if (args.max_bytes == 0) return refuse(arena, "max_bytes: must be positive", .{});
     if (args.max_bytes > max_max_bytes) return refuse(arena, "max_bytes: exceeds the {d}-byte cap", .{max_max_bytes});
-    return .{ .ok = {} };
+    return .{ .ok = addresses };
 }
 
 /// The fixed argv for one call -- the union tag alone picks the program; every field below becomes
 /// its own argv element, never text interpolated into a joined command line.
-fn buildArgv(arena: Allocator, tool: BinInspectTool) ![]const []const u8 {
+fn buildArgv(arena: Allocator, tool: BinInspectTool, addresses: []const Address) Allocator.Error![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     switch (tool) {
         .objdump => |a| {
@@ -220,14 +246,13 @@ fn buildArgv(arena: Allocator, tool: BinInspectTool) ![]const []const u8 {
             if (a.functions) try argv.append(arena, "-f");
             if (a.demangle) try argv.append(arena, "-C");
             if (a.inlines) try argv.append(arena, "-i");
-            try argv.appendSlice(arena, a.addresses);
+            for (addresses) |addr| try argv.append(arena, try addr.format(arena));
         },
     }
     return argv.toOwnedSlice(arena);
 }
 
-// ---- running the fixed binary (own MultiReader loop -- same capped-read/timeout-is-data shape as
-// git_tools.zig's runGitOpts, minus the git-specific env/ssh/pgid machinery this tool needs none of) --
+// ---- running the fixed binary (`proc.runCaptured`: capped reads, timeout and cancel are data, the group always ends) --
 
 const RunOutcome = struct {
     exit_code: ?i64,
@@ -235,97 +260,49 @@ const RunOutcome = struct {
     stderr: []u8,
     truncated: bool,
     timed_out: bool,
+    cancelled: bool,
 };
 
-fn runBinutils(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: f64, max_bytes: usize) !RunOutcome {
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = platform.own_group,
-    }) catch |e| switch (e) {
-        error.FileNotFound => return error.FileNotFound,
-        else => return e,
-    };
-    defer child.kill(io);
-    const pgid = platform.childPid(child.id.?); // right after the spawn: on Windows this forms the group
-
-    var mr_buffer: Io.File.MultiReader.Buffer(2) = undefined;
-    var mr: Io.File.MultiReader = undefined;
-    mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer proc.deinitReads(io, &mr);
-    const out_r = mr.reader(0);
-    const err_r = mr.reader(1);
-
+fn runBinutils(gpa: Allocator, io: Io, argv: []const []const u8, timeout_s: f64, max_bytes: usize, cancel: ?proc.CancelCheck) !RunOutcome {
     const ms: i64 = @intFromFloat(std.math.clamp(timeout_s * 1000.0, 0, 86_400_000));
-    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(io);
-
     // Keep at most `max_bytes + 4` of each stream: the +4 lets the caller's `mcp.utf8Prefix` see
     // whether the cut lands inside a character (matching `git_tools.runCapped`'s own padding).
     const cap_each = max_bytes + 4;
-
-    var kept_stdout: ?[]u8 = null;
-    errdefer if (kept_stdout) |k| gpa.free(k);
-    var kept_stderr: ?[]u8 = null;
-    errdefer if (kept_stderr) |k| gpa.free(k);
-    var timed_out = false;
-    while (true) {
-        mr.fill(64, deadline) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.Timeout => {
-                timed_out = true;
-                break;
-            },
-            else => |e| return e,
-        };
-        if (kept_stdout == null and out_r.bufferedLen() > cap_each) kept_stdout = try gpa.dupe(u8, out_r.buffered()[0..cap_each]);
-        if (kept_stdout != null) out_r.tossBuffered();
-        if (kept_stderr == null and err_r.bufferedLen() > cap_each) kept_stderr = try gpa.dupe(u8, err_r.buffered()[0..cap_each]);
-        if (kept_stderr != null) err_r.tossBuffered();
-    }
-    if (!timed_out) try mr.checkAnyError();
-    // A timeout leaves a read pending on each pipe; the group dies and the reads end before
-    // `toOwnedSlice` frees the buffers they aim at (`proc.settleReads`).
-    if (timed_out) proc.settleReads(io, &mr, pgid, .kill);
-
-    const exit_code: ?i64 = if (timed_out) null else switch (try child.wait(io)) {
+    const run = try proc.runCaptured(gpa, io, argv, .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },
+        .stdout = .{ .head = cap_each },
+        .stderr = .{ .head = cap_each },
+        .cancel = cancel,
+    });
+    const exit_code: ?i64 = if (run.term) |t| switch (t) {
         .exited => |c| @as(i64, c),
         else => null,
-    };
-
-    const truncated = kept_stdout != null or kept_stderr != null;
-    const stdout_slice: []u8 = if (kept_stdout) |k| blk: {
-        kept_stdout = null;
-        break :blk k;
-    } else try mr.toOwnedSlice(0);
-    errdefer gpa.free(stdout_slice);
-    const stderr_slice: []u8 = if (kept_stderr) |k| blk: {
-        kept_stderr = null;
-        break :blk k;
-    } else try mr.toOwnedSlice(1);
-
-    return .{ .exit_code = exit_code, .stdout = stdout_slice, .stderr = stderr_slice, .truncated = truncated, .timed_out = timed_out };
+    } else null;
+    return .{ .exit_code = exit_code, .stdout = run.stdout, .stderr = run.stderr, .truncated = run.anyDropped(), .timed_out = run.timed_out, .cancelled = run.cancelled };
 }
 
 fn resultText(arena: Allocator, run: RunOutcome, max_bytes: usize) Allocator.Error![]const u8 {
+    const stdout = mcp.utf8Prefix(run.stdout, max_bytes);
+    const stderr = mcp.utf8Prefix(run.stderr, max_bytes);
     return mcp.jsonText(arena, BinInspectResult{
         .exit_code = run.exit_code,
-        .stdout = mcp.utf8Prefix(run.stdout, max_bytes),
-        .stderr = mcp.utf8Prefix(run.stderr, max_bytes),
-        .truncated = run.truncated,
+        .stdout = stdout,
+        .stderr = stderr,
+        // The read keeps `max_bytes + 4` so the cut can see a character boundary; a stream within that
+        // padding is not flagged by the read, but this cut still dropped its tail.
+        .truncated = run.truncated or stdout.len < run.stdout.len or stderr.len < run.stderr.len,
         .timed_out = run.timed_out,
+        .cancelled = run.cancelled,
     });
 }
 
-fn binInspectHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: BinInspectArgs, cancel: *const mcp.Cancel) mcp.Outcome {
-    _ = cancel; // no cooperative cancellation channel yet; timeout_s still bounds the call
-    switch (validate(arena, args) catch return mcp.Outcome.err("oom")) {
+fn binInspectHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: BinInspectArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+    const addresses = switch (validate(arena, args) catch return mcp.Outcome.err("oom")) {
         .refused => |msg| return mcp.Outcome.err(msg),
-        .ok => {},
-    }
-    const argv = buildArgv(arena, args.tool) catch return mcp.Outcome.err("oom");
-    const run = runBinutils(gpa, io, argv, args.timeout_s, args.max_bytes) catch |e| switch (e) {
+        .ok => |a| a,
+    };
+    const argv = buildArgv(arena, args.tool, addresses) catch return mcp.Outcome.err("oom");
+    const run = runBinutils(gpa, io, argv, args.timeout_s, args.max_bytes, .of(cancel)) catch |e| switch (e) {
         error.FileNotFound => return mcp.Outcome.err("the requested binutils tool is not installed on this host (objdump/nm/readelf/addr2line, resolved via PATH)"),
         error.OutOfMemory => return mcp.Outcome.err("oom"),
         else => return mcp.Outcome.err("bin_inspect failed"),
@@ -337,9 +314,9 @@ fn binInspectHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Bi
     return mcp.Outcome.ok(text);
 }
 
-pub const tool_table = [_]mcp.Tool(void){
+pub const tool_table = [_]mcp.Tool(Ctx){
     mcp.def(
-        void,
+        Ctx,
         BinInspectArgs,
         "bin_inspect",
         "Inspects an ELF binary through one of four fixed, typed system tools -- never a chosen " ++
@@ -349,9 +326,9 @@ pub const tool_table = [_]mcp.Tool(void){
             "compile-time check such as @compileLog for a presence assertion, never this), `readelf` " ++
             "(one fixed `view`: header, sections, symbols, or program_headers), or `addr2line` (resolve " ++
             "one or more `addresses` to function/file:line). Each variant's `path` must be absolute. " ++
-            "`timeout_s` is required and capped at 900 s (a timeout is a result, timed_out:true, never " ++
-            "an error); `max_bytes` bounds stdout and stderr independently and truncates rather than " ++
-            "failing.",
+            std.fmt.comptimePrint("`timeout_s` is required and capped at {d} s (a timeout is a result, timed_out:true, never " ++
+                "an error); `max_bytes` bounds stdout and stderr independently and truncates rather than " ++
+                "failing.", .{proc.max_timeout_s}),
         .{ .read_only = true },
         binInspectHandler,
     ),
@@ -461,7 +438,7 @@ test "bin_inspect args: readelf's view is a closed enum, refused when not one of
 
 test "bin_inspect args: timeout_s and max_bytes bounds" {
     try expectRefused("{\"tool\":{\"nm\":{\"path\":\"/x.elf\"}},\"timeout_s\":-1}", "timeout_s: must not be negative");
-    try expectRefused("{\"tool\":{\"nm\":{\"path\":\"/x.elf\"}},\"timeout_s\":901}", "timeout_s: exceeds the 900 s cap");
+    try expectRefused(std.fmt.comptimePrint("{{\"tool\":{{\"nm\":{{\"path\":\"/x.elf\"}}}},\"timeout_s\":{d}}}", .{proc.max_timeout_s + 1}), std.fmt.comptimePrint("timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s}));
     try expectRefused("{\"tool\":{\"nm\":{\"path\":\"/x.elf\"}},\"timeout_s\":5,\"max_bytes\":0}", "max_bytes: must be positive");
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -471,6 +448,29 @@ test "bin_inspect args: timeout_s and max_bytes bounds" {
         try arena.print("{{\"tool\":{{\"nm\":{{\"path\":\"/x.elf\"}}}},\"timeout_s\":5,\"max_bytes\":{d}}}", .{max_max_bytes + 1}),
         try arena.print("max_bytes: exceeds the {d}-byte cap", .{max_max_bytes}),
     );
+}
+
+test "bin_inspect args: flag and response-file injection through section, symbol and addresses is refused" {
+    try expectRefused("{\"tool\":{\"objdump\":{\"path\":\"/x.elf\",\"section\":\"-x\"}},\"timeout_s\":5}", "tool.objdump.section: must not start with '-' or '@'");
+    try expectRefused("{\"tool\":{\"objdump\":{\"path\":\"/x.elf\",\"symbol\":\"@/x\"}},\"timeout_s\":5}", "tool.objdump.symbol: must not start with '-' or '@'");
+    try expectRefused("{\"tool\":{\"addr2line\":{\"path\":\"/x.elf\",\"addresses\":[\"-e/etc/passwd\"]}},\"timeout_s\":5}", "tool.addr2line.addresses[0]: must be a hex address such as 0x401020");
+    try expectRefused("{\"tool\":{\"addr2line\":{\"path\":\"/x.elf\",\"addresses\":[\"0x1\",\"@/x\"]}},\"timeout_s\":5}", "tool.addr2line.addresses[1]: must be a hex address such as 0x401020");
+    try expectRefused("{\"tool\":{\"addr2line\":{\"path\":\"/x.elf\",\"addresses\":[\"0x\"]}},\"timeout_s\":5}", "tool.addr2line.addresses[0]: must be a hex address such as 0x401020");
+}
+
+test "Address: parses hex with or without 0x and formats back canonically; argv carries only the formatted value" {
+    try testing.expectEqual(@as(u64, 0x401020), Address.parse("0x401020").?.value);
+    try testing.expectEqual(@as(u64, 0x401020), Address.parse("401020").?.value);
+    try testing.expect(Address.parse("0x1g") == null);
+    try testing.expect(Address.parse("0x10000000000000000") == null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool: BinInspectTool = .{ .addr2line = .{ .path = "/x.elf", .addresses = &.{ "0X00ff", "10" }, .functions = false, .demangle = false } };
+    const checked = try validate(arena, .{ .tool = tool, .timeout_s = 1 });
+    const argv = try buildArgv(arena, tool, checked.ok);
+    try testing.expectEqualStrings("0xff", argv[argv.len - 2]);
+    try testing.expectEqualStrings("0x10", argv[argv.len - 1]);
 }
 
 fn objdumpArgs(path: []const u8, timeout_s: f64) BinInspectArgs {
@@ -483,7 +483,7 @@ fn callHandler(arena: Allocator, gpa: Allocator, io: Io, args: BinInspectArgs) !
     defer out.deinit(gpa);
     const argjson = try mcp.jsonText(arena, args);
     const argv = try parseObj(arena, argjson);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, argv, &out, &cancel);
+    const is_error = try tool_table[0].call(.{}, gpa, io, arena, argv, &out, &cancel);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.items, .{});
     return .{ .is_error = is_error, .json = parsed };
 }
@@ -641,7 +641,7 @@ test "runBinutils: a process that outlives the deadline is reported timed_out wi
     // Exercises the runner directly (never reachable through the public bin_inspect handler, whose
     // argv is always one of the four fixed binaries) so the timeout MECHANISM itself has a real
     // failing path to assert on, per docs/debugging.md rule 5.
-    const run = try runBinutils(gpa, io, ts.sleepArgv(5), 0.2, default_max_bytes);
+    const run = try runBinutils(gpa, io, ts.sleepArgv(5), 0.2, default_max_bytes, null);
     defer gpa.free(run.stdout);
     defer gpa.free(run.stderr);
     try testing.expect(run.timed_out);
@@ -652,7 +652,7 @@ test "runBinutils: a timeout with a descendant holding the pipes open returns pr
     const gpa = testing.allocator;
     const io = testing.io;
     const start = Io.Timestamp.now(io, .awake);
-    const run = try runBinutils(gpa, io, ts.descendantArgv(20), 0.5, default_max_bytes);
+    const run = try runBinutils(gpa, io, ts.descendantArgv(20), 0.5, default_max_bytes, null);
     defer gpa.free(run.stdout);
     defer gpa.free(run.stderr);
     try testing.expect(run.timed_out);
@@ -675,4 +675,44 @@ test "bin_inspect: timeout_s bounds a run that would otherwise run long, reporti
     const ok = try callHandler(arena, gpa, io, objdumpArgs(self_exe, 60));
     try testing.expect(!ok.is_error);
     try testing.expect(!ok.json.object.get("timed_out").?.bool);
+}
+
+test "runBinutils: a cancelled call ends the tool and its group at the next tick instead of running to its timeout" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var cancel: mcp.Cancel = .{};
+    cancel.state.store(.stop, .release);
+    const start = Io.Timestamp.now(io, .awake);
+    const run = try runBinutils(gpa, io, ts.sleepArgv(30), proc.max_timeout_s, 1024, .of(&cancel));
+    defer gpa.free(run.stdout);
+    defer gpa.free(run.stderr);
+    try testing.expect(run.cancelled);
+    try testing.expect(!run.timed_out);
+    try testing.expect(run.exit_code == null);
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 5_000);
+}
+
+test "runBinutils: a timeout keeps the output read so far and reports timed_out" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // `sh`
+    const gpa = testing.allocator;
+    const run = try runBinutils(gpa, testing.io, &.{ "sh", "-c", "printf partial; exec sleep 30" }, 1, 1024, null);
+    defer gpa.free(run.stdout);
+    defer gpa.free(run.stderr);
+    try testing.expect(run.timed_out);
+    try testing.expectEqualStrings("partial", run.stdout);
+}
+
+test "resultText: output past max_bytes but inside the read's 4-byte padding is still reported truncated" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The read keeps max_bytes + 4, so these 12 bytes were NOT flagged by it; the cut to 10 dropped two.
+    const text = try resultText(arena, .{ .exit_code = 0, .stdout = @constCast("abcdefghijkl"), .stderr = &.{}, .truncated = false, .timed_out = false, .cancelled = false }, 10);
+    const parsed = try std.json.parseFromSlice(BinInspectResult, arena, text, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings("abcdefghij", parsed.value.stdout);
+    try testing.expect(parsed.value.truncated);
+
+    const whole = try resultText(arena, .{ .exit_code = 0, .stdout = @constCast("abcdefghij"), .stderr = &.{}, .truncated = false, .timed_out = false, .cancelled = false }, 10);
+    const parsed_whole = try std.json.parseFromSlice(BinInspectResult, arena, whole, .{ .ignore_unknown_fields = true });
+    try testing.expect(!parsed_whole.value.truncated);
 }

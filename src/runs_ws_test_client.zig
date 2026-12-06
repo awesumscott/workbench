@@ -15,6 +15,18 @@ const record = @import("runs_record.zig");
 /// handshake, then reads frames until a connection-close frame or the socket ends. Returns every
 /// text frame decoded as an `Event`, in arrival order, caller-owned (free with `free`).
 pub fn collect(allocator: std.mem.Allocator, io: Io, port: u16, run_id: []const u8, after: u64) ![]record.Event {
+    const got = try collectClose(allocator, io, port, run_id, after);
+    return got.events;
+}
+
+pub const Collected = struct {
+    events: []record.Event,
+    /// The code of the close frame that ended the feed; null when the socket ended without one.
+    close_code: ?u16,
+};
+
+/// `collect`, also reporting the close code the server ended the feed with.
+pub fn collectClose(allocator: std.mem.Allocator, io: Io, port: u16, run_id: []const u8, after: u64) !Collected {
     var addr = try net.IpAddress.parseIp4("127.0.0.1", port);
     var stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
@@ -44,7 +56,7 @@ pub fn collect(allocator: std.mem.Allocator, io: Io, port: u16, run_id: []const 
     // what a line-oriented reader wants here.
     while (true) {
         const line = r.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => return &.{},
+            error.EndOfStream => return .{ .events = &.{}, .close_code = null },
             else => return err,
         };
         if (line.len <= 2) break; // "\r\n" alone: the blank line ending the header block
@@ -52,6 +64,7 @@ pub fn collect(allocator: std.mem.Allocator, io: Io, port: u16, run_id: []const 
 
     var events: std.ArrayList(record.Event) = .empty;
     errdefer events.deinit(allocator);
+    var close_code: ?u16 = null;
 
     while (true) {
         const b0 = r.interface.takeByte() catch |err| switch (err) {
@@ -68,14 +81,17 @@ pub fn collect(allocator: std.mem.Allocator, io: Io, port: u16, run_id: []const 
         };
         const payload = if (len == 0) &[_]u8{} else try r.interface.take(@intCast(len));
 
-        if (opcode == 8) break; // connection_close
+        if (opcode == 8) { // connection_close
+            if (payload.len >= 2) close_code = std.mem.readInt(u16, payload[0..2], .big);
+            break;
+        }
         if (opcode != 1) continue; // only text frames carry events
 
         const parsed = try std.json.parseFromSlice(record.Event, allocator, payload, .{});
         defer parsed.deinit();
         try events.append(allocator, parsed.value);
     }
-    return events.toOwnedSlice(allocator);
+    return .{ .events = try events.toOwnedSlice(allocator), .close_code = close_code };
 }
 
 pub fn free(allocator: std.mem.Allocator, events: []record.Event) void {

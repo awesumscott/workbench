@@ -13,6 +13,8 @@
 
 const std = @import("std");
 
+const scrubbed_git_env = @import("git_env").scrubbed_git_env;
+
 pub fn main(init: std.process.Init) !void {
     var out_buf: [128]u8 = undefined;
     var out = std.Io.File.stdout().writer(init.io, &out_buf);
@@ -25,7 +27,11 @@ pub fn main(init: std.process.Init) !void {
 /// report an enclosing repository's commit for a package unpacked inside one.
 fn headCommit(init: std.process.Init) ?[]const u8 {
     std.Io.Dir.cwd().access(init.io, ".git", .{}) catch return null;
-    const result = std.process.run(init.arena.allocator(), init.io, .{ .argv = &.{ "git", "rev-parse", "HEAD" } }) catch return null;
+    for (scrubbed_git_env) |key| _ = init.environ_map.swapRemove(key);
+    const result = std.process.run(init.arena.allocator(), init.io, .{
+        .argv = &.{ "git", "rev-parse", "HEAD" },
+        .environ_map = init.environ_map,
+    }) catch return null;
     switch (result.term) {
         .exited => |code| if (code != 0) return null,
         else => return null,

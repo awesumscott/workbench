@@ -24,11 +24,53 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const edt = @import("edt");
+const platform = @import("platform");
 
 /// The characters that separate path segments on this platform: `/` everywhere, and `\` too on
 /// Windows. Every segment split of a path in this layer uses these, never a bare `/`, so a `..`
 /// written `..\` on Windows is the same refused segment as `../`.
 pub const path_seps: []const u8 = if (builtin.os.tag == .windows) "/\\" else "/";
+
+/// Is `child` equal to `parent` or lying inside it, compared SEGMENT-aligned: `/a/scratch-evil` is
+/// never inside `/a/scratch` despite the shared byte prefix. A `parent` that ends in a separator
+/// (`/`, `C:\`) contains everything that starts with it, since its own boundary is already the last
+/// byte. An empty `parent` contains nothing, not even an empty `child`. Pure string comparison: both sides must already be in the same normalized form.
+pub fn isWithinOrEqual(parent: []const u8, child: []const u8) bool {
+    if (parent.len == 0) return false;
+    if (!std.mem.startsWith(u8, child, parent)) return false;
+    if (child.len == parent.len) return true;
+    if (std.mem.findScalar(u8, path_seps, parent[parent.len - 1]) != null) return true;
+    return std.mem.findScalar(u8, path_seps, child[parent.len]) != null;
+}
+
+/// What a directory's `.git` entry is, once any symlink is followed.
+pub const DotGitKind = enum {
+    /// A directory: a main checkout (an Android repo checkout's `.git` is a symlink to one).
+    dir,
+    /// A regular file: the `gitdir:` file of a linked worktree or a submodule.
+    file,
+};
+
+/// The kind of `<dir_abs>/.git`, FOLLOWING a symlink, or null when there is none (or it is a dangling
+/// link); `error.UnsupportedDotGit` for anything but a directory or a regular file. The one place the
+/// "is this a work tree top, and which kind" stat lives: scope's deny policy, the `Resolver`,
+/// `git_*`'s root validation and `config.findWorkTreeTop` all ask it.
+pub fn dotGitKind(io: Io, dir_abs: []const u8) !?DotGitKind {
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const dotgit = Io.Dir.path.join(fba.allocator(), &.{ dir_abs, ".git" }) catch return error.NameTooLong;
+    const st = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = true }) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return e,
+    };
+    return switch (st.kind) {
+        .directory => .dir,
+        .file => .file,
+        // A device, socket or a Windows cloud placeholder is neither: an error, so a caller deciding
+        // whether a write lands in a main checkout denies rather than guessing.
+        else => error.UnsupportedDotGit,
+    };
+}
 
 pub const tree_param_desc =
     "Which checkout to act on: \"main\" (this repository's main checkout) or the absolute path " ++
@@ -68,18 +110,24 @@ pub const Resolver = struct {
         // knob (this fn's own doc-comment: "so a test can fixture 'outside git' at all"), never
         // live argv, so a `ceiling` that isn't an ancestor of `start` is a bug in this binary's OWN
         // test suite to catch loudly, not runtime input to validate.
-        const norm_ceiling: ?[]const u8 = if (ceiling) |c| std.mem.trimEnd(u8, c, path_seps) else null;
+        // A bare root (`/`, `C:\`) keeps its separator: trimmed it would be empty (or a drive with no
+        // root), which contains nothing.
+        const norm_ceiling: ?[]const u8 = if (ceiling) |c| blk: {
+            const t = std.mem.trimEnd(u8, c, path_seps);
+            const bare_root = t.len == 0 or (builtin.os.tag == .windows and t.len == 2 and t[1] == ':');
+            break :blk if (bare_root) c else t;
+        } else null;
         if (norm_ceiling) |c| {
-            std.debug.assert(std.mem.startsWith(u8, start, c) and (start.len == c.len or Io.Dir.path.isSep(start[c.len])));
+            std.debug.assert(isWithinOrEqual(c, start));
         }
 
         var dir: []const u8 = start;
         while (true) {
             const dotgit = try Io.Dir.path.join(gpa, &.{ dir, ".git" });
             defer gpa.free(dotgit);
-            if (Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false })) |st| {
-                if (st.kind == .directory) {
-                    self.common_dir = try realPath(gpa, io, dotgit);
+            if (try dotGitKind(io, dir)) |kind| {
+                if (kind == .dir) {
+                    self.common_dir = try platform.realPathAlloc(gpa, io, dotgit);
                     self.main_root = try gpa.dupe(u8, dir);
                     return self;
                 }
@@ -100,11 +148,11 @@ pub const Resolver = struct {
                 defer gpa.free(rel);
                 const common = try Io.Dir.path.resolveAlloc(gpa, &.{ gitdir, rel });
                 defer gpa.free(common);
-                self.common_dir = try realPath(gpa, io, common);
+                self.common_dir = try platform.realPathAlloc(gpa, io, common);
                 if (std.mem.eql(u8, Io.Dir.path.basename(self.common_dir.?), ".git"))
                     self.main_root = try gpa.dupe(u8, Io.Dir.path.dirname(self.common_dir.?).?);
                 return self;
-            } else |_| {}
+            }
             if (norm_ceiling) |c| if (std.mem.eql(u8, dir, c)) break;
             dir = Io.Dir.path.dirname(dir) orelse break;
         }
@@ -120,31 +168,33 @@ pub const Resolver = struct {
     }
 
     /// The absolute root of `tree` ("main" or a linked worktree path), or `error.Refused` with the
-    /// reason appended to `msg`. `arena` backs every intermediate allocation; only the returned
-    /// slice (owned by `self.main_root`/`self.gpa`-caller-owned strings, never freed by this call)
-    /// needs to outlive it.
+    /// reason appended to `msg`. The returned slice is always `arena`-owned (a copy of
+    /// `main_root` for "main", never a borrow of `self`), so it lives exactly as long as `arena`.
     pub fn resolve(self: *const Resolver, arena: Allocator, io: Io, tree: []const u8, msg: *std.ArrayList(u8)) error{ Refused, OutOfMemory }![]const u8 {
         if (std.mem.eql(u8, tree, "main")) {
-            return self.main_root orelse refuse(arena, msg, "this repository is bare -- there is no \"main\" tree", .{});
+            const m = self.main_root orelse
+                return refuse(arena, msg, "this repository is bare -- there is no \"main\" tree", .{});
+            return arena.dupe(u8, m);
         }
         const common = self.common_dir orelse
             return refuse(arena, msg, "tree '{s}' refused: not in a git repository, so \"main\" is the only tree", .{tree});
 
         const base = self.main_root orelse common;
         const joined = try Io.Dir.path.resolveAlloc(arena, &.{ base, tree });
-        const p = realPath(arena, io, joined) catch
+        const p = platform.realPathAlloc(arena, io, joined) catch
             return refuse(arena, msg, "tree '{s}' refused: no such directory", .{tree});
-        if (self.main_root) |m| if (std.mem.eql(u8, p, m)) return m;
+        if (self.main_root) |m| if (std.mem.eql(u8, p, m)) return p;
 
         const not_worktree = "tree '{s}' refused: not \"main\" and not a linked worktree of this repository ({s})";
         const dotgit = try Io.Dir.path.join(arena, &.{ p, ".git" });
-        const st = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch
+        const kind = (dotGitKind(io, p) catch |e|
+            return refuse(arena, msg, not_worktree, .{ tree, try arena.print("its .git could not be read: {s}", .{@errorName(e)}) })) orelse
             return refuse(arena, msg, not_worktree, .{ tree, "it has no .git" });
-        if (st.kind != .file)
+        if (kind != .file)
             return refuse(arena, msg, not_worktree, .{ tree, "its .git is a directory -- a separate repository" });
         const gitdir = readGitdirFile(arena, io, dotgit, p) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its .git file names no gitdir" });
-        const gitdir_real = realPath(arena, io, gitdir) catch
+        const gitdir_real = platform.realPathAlloc(arena, io, gitdir) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its gitdir does not exist" });
         const worktrees = try Io.Dir.path.join(arena, &.{ common, "worktrees" });
         if (!std.mem.eql(u8, Io.Dir.path.dirname(gitdir_real) orelse "", worktrees))
@@ -155,9 +205,9 @@ pub const Resolver = struct {
         const back = readTrimmed(arena, io, back_file) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository has no registration for it" });
         const back_abs = try Io.Dir.path.resolveAlloc(arena, &.{ gitdir_real, back });
-        const back_real = realPath(arena, io, back_abs) catch
+        const back_real = platform.realPathAlloc(arena, io, back_abs) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository's registration points at a missing path" });
-        const dotgit_real = realPath(arena, io, dotgit) catch
+        const dotgit_real = platform.realPathAlloc(arena, io, dotgit) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its .git could not be resolved" });
         if (!std.mem.eql(u8, back_real, dotgit_real))
             return refuse(arena, msg, not_worktree, .{ tree, "the repository registers that worktree at a different path" });
@@ -185,12 +235,6 @@ fn readTrimmed(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
     return gpa.dupe(u8, std.mem.trim(u8, bytes, " \t\r\n"));
 }
 
-fn realPath(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
-    const z = try Io.Dir.realPathFileAbsoluteAlloc(io, path, gpa);
-    defer gpa.free(z);
-    return gpa.dupe(u8, z);
-}
-
 // ── explicit-root confinement (docs/server.md "Paths") ────────────────────────────────────────────
 // Moved verbatim from the scratch-fs lane's `scratch_paths.zig` (01M2JCA4H): two rules from that doc
 // drive every function below.
@@ -209,14 +253,14 @@ fn realPath(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
 //     opens its target by path and so follows a final-component link (`edt`'s `file`): that caller
 //     uses `resolveForWriteThrough`, which follows the final link too.
 
-/// Resolve `abs_path` (must already be absolute) to the canonical form every containment check
+/// Resolve `abs_path` (`error.RelativePath` if it is not absolute) to the canonical form every containment check
 /// compares against: lexically normalize `.`/`..` first (so a `..` chain under a not-yet-existing
 /// ancestor -- which the filesystem cannot resolve for us -- collapses exactly like one under an
 /// existing ancestor does), then realpath the deepest EXISTING ancestor of the normalized path's
 /// PARENT directory (following any symlinks along the way), and join the literal basename back on
 /// unresolved. Caller owns the returned slice (`gpa.free`).
 pub fn resolveForContainment(io: Io, gpa: Allocator, abs_path: []const u8) ![]const u8 {
-    std.debug.assert(Io.Dir.path.isAbsolute(abs_path));
+    if (!Io.Dir.path.isAbsolute(abs_path)) return error.RelativePath;
     // Refused OUTRIGHT, never lexically collapsed (review finding 1, 01M2JCA4H): a literal `..`
     // segment in the CALLER'S raw string is exactly what makes a later lexical-only normalization
     // disagree with the kernel's own PHYSICAL resolution of that same raw string whenever an
@@ -278,7 +322,7 @@ pub fn resolveForWriteThrough(io: Io, gpa: Allocator, abs_path: []const u8) ![]c
 /// a project's `zig-out` before the first build) still resolves to something usable. Caller owns the
 /// returned slice.
 pub fn resolveRoot(io: Io, gpa: Allocator, abs_path: []const u8) ![]const u8 {
-    std.debug.assert(Io.Dir.path.isAbsolute(abs_path));
+    if (!Io.Dir.path.isAbsolute(abs_path)) return error.RelativePath;
     const normalized = try Io.Dir.path.resolveAlloc(gpa, &.{abs_path});
     defer gpa.free(normalized);
     return resolveExistingAncestorReal(io, gpa, normalized);
@@ -347,13 +391,8 @@ pub const Containment = struct {
 pub fn containingRoot(gpa: Allocator, resolved_abs: []const u8, roots: []const []const u8) !?Containment {
     for (roots) |root| {
         if (std.mem.findScalar(u8, root, '*') == null) {
-            if (std.mem.eql(u8, resolved_abs, root)) return .{ .root = root, .is_root_itself = true };
-            if (resolved_abs.len > root.len and
-                std.mem.startsWith(u8, resolved_abs, root) and
-                Io.Dir.path.isSep(resolved_abs[root.len]))
-            {
-                return .{ .root = root, .is_root_itself = false };
-            }
+            if (isWithinOrEqual(root, resolved_abs))
+                return .{ .root = root, .is_root_itself = resolved_abs.len == root.len };
             continue;
         }
         if (try globRootMatch(gpa, resolved_abs, root)) |is_root_itself| {
@@ -398,18 +437,6 @@ fn globRootMatch(gpa: Allocator, resolved_abs: []const u8, pattern: []const u8) 
 const testing = std.testing;
 const ts = @import("test_support");
 
-fn runGit(dir: Io.Dir, argv: []const []const u8) !void {
-    try ts.skipIfUnc(testing.io, dir); // Git for Windows cannot run inside a \\wsl.localhost checkout
-    const r = try std.process.run(testing.allocator, testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer testing.allocator.free(r.stdout);
-    defer testing.allocator.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) return error.GitCommandFailed;
-}
-
 fn contains(hay: []const u8, needle: []const u8) bool {
     return std.mem.find(u8, hay, needle) != null;
 }
@@ -418,15 +445,10 @@ test "tree: \"main\" resolves to the main checkout from either vantage point, wo
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.email", "roots-test@example.com" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.name", "roots test" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(tmp.dir, &.{ "git", "add", "README" });
-    try runGit(tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    var repo = try ts.GitTestRepo.init(io);
+    defer repo.deinit();
+    const tmp = repo.tmp;
+    try ts.runGit(tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -456,7 +478,7 @@ test "tree: \"main\" resolves to the main checkout from either vantage point, wo
     // claiming this repo's own registration are all refused -- and named why.
     var other = testing.tmpDir(.{});
     defer other.cleanup();
-    try runGit(other.dir, &.{ "git", "init", "-q" });
+    try ts.runGit(other.dir, io, &.{ "git", "init", "-q" });
     const other_abs = try other.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(other_abs);
 
@@ -487,15 +509,10 @@ test "tree: a resolver started INSIDE a linked worktree still resolves \"main\" 
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.email", "roots-test@example.com" });
-    try runGit(tmp.dir, &.{ "git", "config", "user.name", "roots test" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(tmp.dir, &.{ "git", "add", "README" });
-    try runGit(tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    var repo = try ts.GitTestRepo.init(io);
+    defer repo.deinit();
+    const tmp = repo.tmp;
+    try ts.runGit(tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
@@ -540,7 +557,7 @@ test "tree: a start dir with no repository up to the ceiling makes \"main\" the 
     }
 
     // The ceiling itself is examined: the same search finds a repository initialised there.
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
+    try ts.runGit(tmp.dir, io, &.{ "git", "init", "-q" });
     {
         var r = try Resolver.initCeiling(gpa, io, inner, root);
         defer r.deinit();
@@ -555,7 +572,7 @@ test "tree: initCeiling normalizes a trailing slash on the ceiling instead of si
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try runGit(tmp.dir, &.{ "git", "init", "-q" });
+    try ts.runGit(tmp.dir, io, &.{ "git", "init", "-q" });
     try tmp.dir.createDirPath(io, "inner");
 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -777,4 +794,178 @@ test "containingRoot: a glob root's final segment is exact -- a sibling suffix i
     const roots = [_][]const u8{"/tmp/claude-*/*/*/scratchpad"};
     try testing.expect(try containingRoot(gpa, "/tmp/claude-1000/abc/def/scratchpad-evil", &roots) == null);
     try testing.expect(try containingRoot(gpa, "/tmp/claude-1000/abc/def/scratchpad-evil/file", &roots) == null);
+}
+
+test "containingRoot: a root of `/` (or a drive root) contains everything beneath it, and only itself is the root itself" {
+    const gpa = testing.allocator;
+    const roots = [_][]const u8{"/"};
+    const below = (try containingRoot(gpa, "/a/b", &roots)).?;
+    try testing.expect(!below.is_root_itself);
+    try testing.expect((try containingRoot(gpa, "/a", &roots)) != null);
+    try testing.expect((try containingRoot(gpa, "/", &roots)).?.is_root_itself);
+    if (ts.is_windows) {
+        const drive = [_][]const u8{"C:\\"};
+        try testing.expect(!(try containingRoot(gpa, "C:\\x\\y", &drive)).?.is_root_itself);
+        try testing.expect((try containingRoot(gpa, "C:\\", &drive)).?.is_root_itself);
+        try testing.expect(try containingRoot(gpa, "D:\\x", &drive) == null);
+    }
+}
+
+test "isWithinOrEqual: segment-aligned, equal counts, a trailing-separator parent contains its children" {
+    try testing.expect(isWithinOrEqual("/a/b", "/a/b"));
+    try testing.expect(isWithinOrEqual("/a/b", "/a/b/c"));
+    try testing.expect(!isWithinOrEqual("/a/b", "/a/bc"));
+    try testing.expect(!isWithinOrEqual("/a/b", "/a"));
+    try testing.expect(isWithinOrEqual("/", "/a"));
+    try testing.expect(isWithinOrEqual("/a/", "/a/b"));
+    if (ts.is_windows) {
+        try testing.expect(isWithinOrEqual("C:\\a", "C:\\a\\b"));
+        try testing.expect(isWithinOrEqual("C:\\", "C:\\a"));
+        try testing.expect(!isWithinOrEqual("C:\\a", "C:\\ab"));
+    }
+}
+
+test "resolveRoot, resolveForContainment, resolveForWriteThrough: a relative path is error.RelativePath, never an assert" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    try testing.expectError(error.RelativePath, resolveRoot(io, gpa, "rel/dir"));
+    try testing.expectError(error.RelativePath, resolveRoot(io, gpa, ""));
+    try testing.expectError(error.RelativePath, resolveForContainment(io, gpa, "rel/dir"));
+    try testing.expectError(error.RelativePath, resolveForWriteThrough(io, gpa, "rel/dir"));
+}
+
+test "dotGitKind: a directory, a gitdir file, a symlink to a directory and nothing are told apart" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/.git");
+    try tmp.dir.createDirPath(io, "wt");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.git", .data = "gitdir: /x\n" });
+    try tmp.dir.createDirPath(io, "android");
+    try tmp.dir.createDirPath(io, "store/gitdir");
+    try tmp.dir.createDirPath(io, "none");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const link = try Io.Dir.path.join(gpa, &.{ root, "android", ".git" });
+    defer gpa.free(link);
+    try ts.dirLink(io, "../store/gitdir", link);
+
+    for ([_]struct { sub: []const u8, want: ?DotGitKind }{
+        .{ .sub = "main", .want = .dir },
+        .{ .sub = "wt", .want = .file },
+        .{ .sub = "android", .want = .dir },
+        .{ .sub = "none", .want = null },
+    }) |c| {
+        const dir = try Io.Dir.path.join(gpa, &.{ root, c.sub });
+        defer gpa.free(dir);
+        try testing.expectEqual(c.want, try dotGitKind(io, dir));
+    }
+}
+
+test "Resolver: a main checkout whose .git is a symlink to a directory is its own main, not a gitdir file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "android");
+    try tmp.dir.createDirPath(io, "store/gitdir");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const link = try Io.Dir.path.join(gpa, &.{ root, "android", ".git" });
+    defer gpa.free(link);
+    try ts.dirLink(io, "../store/gitdir", link);
+    const android = try Io.Dir.path.join(gpa, &.{ root, "android" });
+    defer gpa.free(android);
+
+    var r = try Resolver.initCeiling(gpa, io, android, root);
+    defer r.deinit();
+    try testing.expectEqualStrings(android, r.main_root.?);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var msg: std.ArrayList(u8) = .empty;
+    try testing.expectEqualStrings(android, try r.resolve(arena_state.allocator(), io, "main", &msg));
+}
+
+test "Resolver.resolve: the \"main\" result is arena-owned, still valid after the resolver is gone" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/.git");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const proj = try Io.Dir.path.join(gpa, &.{ root, "proj" });
+    defer gpa.free(proj);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var msg: std.ArrayList(u8) = .empty;
+    var r = try Resolver.initCeiling(gpa, io, proj, root);
+    const got = try r.resolve(arena_state.allocator(), io, "main", &msg);
+    r.deinit();
+    try testing.expectEqualStrings(proj, got);
+}
+
+test "isWithinOrEqual: an empty parent contains nothing, not even an empty child" {
+    try testing.expect(!isWithinOrEqual("", "/a"));
+    try testing.expect(!isWithinOrEqual("", ""));
+}
+
+test "dotGitKind: a .git that is neither a directory nor a regular file (a FIFO) is error.UnsupportedDotGit; Resolver.resolve refuses naming it and initCeiling propagates it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/.git");
+    try tmp.dir.createDirPath(io, "main/wt/lane");
+    try tmp.dir.createDirPath(io, "odd");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const main = try Io.Dir.path.join(gpa, &.{ root, "main" });
+    defer gpa.free(main);
+    const lane = try Io.Dir.path.join(gpa, &.{ main, "wt", "lane" });
+    defer gpa.free(lane);
+    const odd = try Io.Dir.path.join(gpa, &.{ root, "odd" });
+    defer gpa.free(odd);
+    const lane_git = try Io.Dir.path.join(gpa, &.{ lane, ".git" });
+    defer gpa.free(lane_git);
+    const odd_git = try Io.Dir.path.join(gpa, &.{ odd, ".git" });
+    defer gpa.free(odd_git);
+    try ts.mkfifo(lane_git);
+    try ts.mkfifo(odd_git);
+
+    try testing.expectError(error.UnsupportedDotGit, dotGitKind(io, lane));
+    try testing.expectError(error.UnsupportedDotGit, Resolver.initCeiling(gpa, io, odd, root));
+
+    var r = try Resolver.initCeiling(gpa, io, main, root);
+    defer r.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var msg: std.ArrayList(u8) = .empty;
+    try testing.expectError(error.Refused, r.resolve(arena_state.allocator(), io, lane, &msg));
+    try testing.expect(contains(msg.items, "UnsupportedDotGit"));
+}
+
+test "Resolver.initCeiling: a ceiling of `/` (a bare root) is kept as is, not trimmed to an empty string that fails the ancestor assert" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/.git");
+    try tmp.dir.createDirPath(io, "proj/sub");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const proj = try Io.Dir.path.join(gpa, &.{ root, "proj" });
+    defer gpa.free(proj);
+    const sub = try Io.Dir.path.join(gpa, &.{ proj, "sub" });
+    defer gpa.free(sub);
+    const bare_root = try gpa.dupe(u8, Io.Dir.path.diskDesignator(root));
+    defer gpa.free(bare_root);
+    const ceiling = if (ts.is_windows) try std.fmt.allocPrint(gpa, "{s}\\", .{bare_root}) else try gpa.dupe(u8, "/");
+    defer gpa.free(ceiling);
+
+    var r = try Resolver.initCeiling(gpa, io, sub, ceiling);
+    defer r.deinit();
+    try testing.expectEqualStrings(proj, r.main_root.?);
 }
