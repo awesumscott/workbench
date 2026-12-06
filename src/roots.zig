@@ -34,12 +34,12 @@ pub const path_seps: []const u8 = if (builtin.os.tag == .windows) "/\\" else "/"
 /// Is `child` equal to `parent` or lying inside it, compared SEGMENT-aligned: `/a/scratch-evil` is
 /// never inside `/a/scratch` despite the shared byte prefix. A `parent` that ends in a separator
 /// (`/`, `C:\`) contains everything that starts with it, since its own boundary is already the last
-/// byte. Pure string comparison: both sides must already be in the same normalized form.
+/// byte. An empty `parent` contains nothing, not even an empty `child`. Pure string comparison: both sides must already be in the same normalized form.
 pub fn isWithinOrEqual(parent: []const u8, child: []const u8) bool {
     if (parent.len == 0) return false;
     if (!std.mem.startsWith(u8, child, parent)) return false;
     if (child.len == parent.len) return true;
-    if (parent.len > 0 and std.mem.findScalar(u8, path_seps, parent[parent.len - 1]) != null) return true;
+    if (std.mem.findScalar(u8, path_seps, parent[parent.len - 1]) != null) return true;
     return std.mem.findScalar(u8, path_seps, child[parent.len]) != null;
 }
 
@@ -110,7 +110,13 @@ pub const Resolver = struct {
         // knob (this fn's own doc-comment: "so a test can fixture 'outside git' at all"), never
         // live argv, so a `ceiling` that isn't an ancestor of `start` is a bug in this binary's OWN
         // test suite to catch loudly, not runtime input to validate.
-        const norm_ceiling: ?[]const u8 = if (ceiling) |c| std.mem.trimEnd(u8, c, path_seps) else null;
+        // A bare root (`/`, `C:\`) keeps its separator: trimmed it would be empty (or a drive with no
+        // root), which contains nothing.
+        const norm_ceiling: ?[]const u8 = if (ceiling) |c| blk: {
+            const t = std.mem.trimEnd(u8, c, path_seps);
+            const bare_root = t.len == 0 or (builtin.os.tag == .windows and t.len == 2 and t[1] == ':');
+            break :blk if (bare_root) c else t;
+        } else null;
         if (norm_ceiling) |c| {
             std.debug.assert(isWithinOrEqual(c, start));
         }
@@ -921,4 +927,67 @@ test "Resolver.resolve: the \"main\" result is arena-owned, still valid after th
     const got = try r.resolve(arena_state.allocator(), io, "main", &msg);
     r.deinit();
     try testing.expectEqualStrings(proj, got);
+}
+
+test "isWithinOrEqual: an empty parent contains nothing, not even an empty child" {
+    try testing.expect(!isWithinOrEqual("", "/a"));
+    try testing.expect(!isWithinOrEqual("", ""));
+}
+
+test "dotGitKind: a .git that is neither a directory nor a regular file (a FIFO) is error.UnsupportedDotGit; Resolver.resolve refuses naming it and initCeiling propagates it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/.git");
+    try tmp.dir.createDirPath(io, "main/wt/lane");
+    try tmp.dir.createDirPath(io, "odd");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const main = try Io.Dir.path.join(gpa, &.{ root, "main" });
+    defer gpa.free(main);
+    const lane = try Io.Dir.path.join(gpa, &.{ main, "wt", "lane" });
+    defer gpa.free(lane);
+    const odd = try Io.Dir.path.join(gpa, &.{ root, "odd" });
+    defer gpa.free(odd);
+    const lane_git = try Io.Dir.path.join(gpa, &.{ lane, ".git" });
+    defer gpa.free(lane_git);
+    const odd_git = try Io.Dir.path.join(gpa, &.{ odd, ".git" });
+    defer gpa.free(odd_git);
+    try ts.mkfifo(lane_git);
+    try ts.mkfifo(odd_git);
+
+    try testing.expectError(error.UnsupportedDotGit, dotGitKind(io, lane));
+    try testing.expectError(error.UnsupportedDotGit, Resolver.initCeiling(gpa, io, odd, root));
+
+    var r = try Resolver.initCeiling(gpa, io, main, root);
+    defer r.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var msg: std.ArrayList(u8) = .empty;
+    try testing.expectError(error.Refused, r.resolve(arena_state.allocator(), io, lane, &msg));
+    try testing.expect(contains(msg.items, "UnsupportedDotGit"));
+}
+
+test "Resolver.initCeiling: a ceiling of `/` (a bare root) is kept as is, not trimmed to an empty string that fails the ancestor assert" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/.git");
+    try tmp.dir.createDirPath(io, "proj/sub");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const proj = try Io.Dir.path.join(gpa, &.{ root, "proj" });
+    defer gpa.free(proj);
+    const sub = try Io.Dir.path.join(gpa, &.{ proj, "sub" });
+    defer gpa.free(sub);
+    const bare_root = try gpa.dupe(u8, Io.Dir.path.diskDesignator(root));
+    defer gpa.free(bare_root);
+    const ceiling = if (ts.is_windows) try std.fmt.allocPrint(gpa, "{s}\\", .{bare_root}) else try gpa.dupe(u8, "/");
+    defer gpa.free(ceiling);
+
+    var r = try Resolver.initCeiling(gpa, io, sub, ceiling);
+    defer r.deinit();
+    try testing.expectEqualStrings(proj, r.main_root.?);
 }
