@@ -43,7 +43,7 @@ pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
     // never exists (eceac4c).
     const n = Io.Dir.cwd().realPathFile(io, ".", &buf) catch return null;
     const cwd_real = arena.dupe(u8, buf[0..n]) catch return null;
-    return config.findWorkTreeTop(io, arena, cwd_real) catch null;
+    return config.findWorkTreeTop(io, cwd_real) catch null;
 }
 
 /// `mcp.Server.root_key` for the workbench server: the lock key of a `lock = .root` call is its
@@ -136,11 +136,12 @@ pub const ServerInfoResult = struct {
 fn serverInfoHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ServerInfoArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     const config_files_read: []const []const u8 = if (args.root) |r| blk: {
-        // `roots.resolveRoot` asserts an absolute path. The protocol loop already refuses a
-        // relative root for every tool; this handler refuses one itself too, since it is also
-        // called directly.
-        if (!Io.Dir.path.isAbsolute(r)) return mcp.Outcome.err("server_info: root must be an absolute path");
-        const resolved = roots.resolveRoot(io, arena, r) catch break :blk &[_][]const u8{};
+        // A relative root is refused up front by the protocol loop for every tool, and by
+        // `resolveRoot` (`error.RelativePath`) when this handler is called directly.
+        const resolved = roots.resolveRoot(io, arena, r) catch |e| switch (e) {
+            error.RelativePath => return mcp.Outcome.err("server_info: root must be an absolute path"),
+            else => break :blk &[_][]const u8{},
+        };
         break :blk config.configFilesFor(io, arena, resolved) catch return mcp.Outcome.err("oom");
     } else &.{};
 

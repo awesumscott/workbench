@@ -56,7 +56,7 @@ fn scopeCheck(arena: std.mem.Allocator, io: Io, in: *Io.Reader, err_out: *Io.Wri
         return mcp.emitDecision(err_out, server_name, .{ .deny = "could not read hook input from stdin (or it exceeds the server's request size cap)" });
     const decision = switch (mcp.parseHookInput(arena, body)) {
         .refused => |d| d,
-        .ok => |hi| scope.decide(arena, io, hi.tool_name, hi.tool_input, hi.agent_id != null),
+        .ok => |hi| scope.decide(arena, io, hi.tool_name, hi.tool_input, hi.agent_id, .{}),
     };
     return mcp.emitDecision(err_out, server_name, decision);
 }

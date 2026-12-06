@@ -1221,11 +1221,8 @@ fn globMatch(pat_segs: []const []const u8, path_segs: []const []const u8) bool {
 fn splitSegs(gpa: Allocator, s: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
-    var it = std.mem.splitScalar(u8, s, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0) continue; // tolerate a leading "./", a trailing "/", or "//"
-        try out.append(gpa, seg);
-    }
+    var it: SegIter = .{ .rest = s };
+    while (it.next()) |seg| try out.append(gpa, seg);
     return out.toOwnedSlice(gpa);
 }
 
@@ -1264,9 +1261,12 @@ pub const default_excluded_dirs = [_][]const u8{
     "zig-out",
 };
 
-/// One `/`- or `\`-separated path segment at a time, skipping empty ones so a leading `./`, a
-/// trailing `/`, a `//`, and a Windows-shaped `annex\prism\zig-out` all iterate identically.
-const SegIter = struct {
+/// One `/`- or `\`-separated path segment at a time (on every platform, matching `globFiles`'s own
+/// `\` normalization of the walker's paths), skipping empty ones so a leading `./`, a trailing `/`,
+/// a `//`, and a Windows-shaped `annex\prism\zig-out` all iterate identically. THE segment splitter:
+/// the glob pattern, the walker's relative paths, `isExcludedDir`, and `scope.zig`'s glob check all
+/// use it.
+pub const SegIter = struct {
     rest: []const u8,
 
     fn isSep(c: u8) bool {
@@ -1279,7 +1279,7 @@ const SegIter = struct {
         return self.rest.len > 0;
     }
 
-    fn next(self: *SegIter) ?[]const u8 {
+    pub fn next(self: *SegIter) ?[]const u8 {
         if (!self.seek()) return null;
         var i: usize = 0;
         while (i < self.rest.len and !isSep(self.rest[i])) i += 1;
@@ -1320,7 +1320,7 @@ fn matchesSegsAt(path: []const u8, pat: []const u8) bool {
 /// read from the project's `.workbench.json` `edt.exclude` (empty when there is none), checked with
 /// the exact same bare-vs-slash matching rule so a project entry is indistinguishable from a built-in
 /// one once loaded.
-fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
+pub fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
     for (default_excluded_dirs) |p| {
         if (std.mem.findScalar(u8, p, '/') != null) {
             if (matchesSegsAt(path, p)) return true;

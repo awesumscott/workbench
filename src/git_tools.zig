@@ -104,13 +104,7 @@ const jsonErr = mcp.jsonErr;
 // ── root validation (docs/server.md "Paths": the git_* row) ───────────────────────────────────────
 
 fn hasDotGitEntry(io: Io, abs: []const u8) !bool {
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const dotgit = std.mem.print(&buf, "{s}/.git", .{abs}) catch return error.NameTooLong;
-    _ = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch |e| switch (e) {
-        error.FileNotFound, error.NotDir => return false,
-        else => return e,
-    };
-    return true;
+    return try roots.dotGitKind(io, abs) != null;
 }
 
 /// A directory looks like a BARE repository iff it has `HEAD` (a regular file), `objects/`, and
@@ -133,7 +127,7 @@ fn isBareRepo(gpa: Allocator, io: Io, abs: []const u8) !bool {
 }
 
 fn containsDotGitSegment(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
+    var it = std.mem.splitAny(u8, path, roots.path_seps);
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, ".git")) return true;
     }
@@ -176,8 +170,8 @@ pub fn validateRoot(gpa: Allocator, io: Io, arena: Allocator, root_abs: []const 
 
     // No .git of its own: either a subdirectory of an existing work tree (name the true top level),
     // or not inside a git repository at all.
-    if (try config.findWorkTreeTop(io, gpa, root_abs)) |top| {
-        // `top` borrows root_abs's own bytes (findWorkTreeTop never allocates) -- nothing to free.
+    if (try config.findWorkTreeTop(io, root_abs)) |top| {
+        // `top` borrows root_abs's own bytes -- nothing to free.
         return try refusedFmt(arena, "root '{s}' is not the top level of its work tree; the top level is '{s}'", .{ root_abs, top });
     }
     return refusedStatic("root is not a git work tree");
@@ -193,7 +187,7 @@ fn checkPathEntry(gpa: Allocator, io: Io, root_abs: []const u8, entry: []const u
     if (entry.len == 0) return "a paths entry must not be empty";
     if (Io.Dir.path.isAbsolute(entry)) return "a paths entry must not be absolute";
     if (entry[0] == ':') return "a paths entry must not start with ':' (pathspec magic)";
-    var it = std.mem.splitScalar(u8, entry, '/');
+    var it = std.mem.splitAny(u8, entry, roots.path_seps);
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return "a paths entry must not contain a '..' segment";
     }
@@ -3148,6 +3142,43 @@ test "validateRoot: a symlink to a main checkout is that checkout, not a separat
         std.debug.print("refused: {s}\n", .{r.detail});
         return error.TestUnexpectedResult;
     }
+}
+
+test "validateRoot: a main checkout whose .git is a symlink to a directory validates (Android repo checkouts)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "android");
+    try tmp.dir.createDirPath(io, "store/gitdir");
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const android = try Io.Dir.path.join(gpa, &.{ buf[0..n], "android" });
+    defer gpa.free(android);
+    const link = try Io.Dir.path.join(gpa, &.{ android, ".git" });
+    defer gpa.free(link);
+    try ts.symLink(io, "../store/gitdir", link, .{ .is_directory = true });
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    if (try validateRoot(gpa, io, arena_state.allocator(), android)) |r| {
+        std.debug.print("refused: {s}\n", .{r.detail});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "containsDotGitSegment and checkPathEntry split on every separator the platform has" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const sep = Io.Dir.path.sep_str;
+    try testing.expect(containsDotGitSegment("/a/.git/b"));
+    try testing.expect(containsDotGitSegment("a" ++ sep ++ ".git" ++ sep ++ "b"));
+    try testing.expect(!containsDotGitSegment("a" ++ sep ++ ".github" ++ sep ++ "b"));
+    for ([_][]const u8{ "a/../b", "a" ++ sep ++ ".." ++ sep ++ "b", ".." ++ sep ++ "x" }) |entry| {
+        const reason = (try checkPathEntry(gpa, io, "/root", entry, false)) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, reason, "'..'") != null);
+    }
+    try testing.expect((try checkPathEntry(gpa, io, "/root", "a" ++ sep ++ "b", false)) == null);
 }
 
 test "a refused root does not leak its refusal text" {

@@ -399,15 +399,6 @@ fn copyTree(io: Io, gpa: Allocator, src_abs: []const u8, dst_abs: []const u8) !v
     }
 }
 
-/// True if `b` is equal to `a`, or lies inside it (a further path segment beyond `a`'s own
-/// boundary) -- the same segment-aligned comparison `containingRoot` uses for the root-prefix
-/// trick, applied here between `from` and `to` (review finding 17) so `/root/scratch-evil` is never
-/// mistaken for being inside `/root/scratch`.
-fn isPathOrAncestor(a: []const u8, b: []const u8) bool {
-    if (std.mem.eql(u8, a, b)) return true;
-    return b.len > a.len and std.mem.startsWith(u8, b, a) and Io.Dir.path.isSep(b[a.len]);
-}
-
 /// Every filesystem step `cp` takes through a seam rather than directly; `.{}` is production.
 const CpSeams = struct {
     /// A recursive overwrite's install rename of the staged copy into `to`: the commit point. A test
@@ -468,7 +459,7 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
     // then fails to find it; `fs_cp(from=/s/a, to=/s/a/sub, recursive)` has `copyTree` create the
     // destination INSIDE the source it is still walking, descending into its own growing copy
     // until `NameTooLong`.
-    if (isPathOrAncestor(resolved_from, resolved_to) or isPathOrAncestor(resolved_to, resolved_from))
+    if (paths.isWithinOrEqual(resolved_from, resolved_to) or paths.isWithinOrEqual(resolved_to, resolved_from))
         return .{ .refused = try makeRefused(gpa, .source_dest_overlap, "to", args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
 
     // `to` acts on `resolved_to` (the CHECKED path) from here on, never the raw `args.to` (review
@@ -802,7 +793,7 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
     // Review-2 finding A7 (review finding 17's overlap guard, which `cp` had and `mv` lacked): with
     // `overwrite`, a `to` equal to `from` or an ancestor of it is replaced -- and `from` with it --
     // before the rename can run, and a `to` inside `from` is a directory moved into itself.
-    if (isPathOrAncestor(resolved_from, resolved_to) or isPathOrAncestor(resolved_to, resolved_from))
+    if (paths.isWithinOrEqual(resolved_from, resolved_to) or paths.isWithinOrEqual(resolved_to, resolved_from))
         return .{ .refused = try makeRefused(gpa, .source_dest_overlap, "to", args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
 
     // Both ends act on their CHECKED path from here on, never the raw `args.from`/`args.to`
