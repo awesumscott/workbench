@@ -22,6 +22,7 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 
 const heading = "#### Per-tool facts";
+const server_heading = "#### Server facts";
 
 const Limit = struct { tool: []const u8, key: []const u8, value: u64 };
 
@@ -56,6 +57,11 @@ const limits = blk: {
     break :blk list;
 };
 
+/// The loop-wide limits the doc's "Server facts" table must state, exactly.
+const server_limits = [_]struct { key: []const u8, value: u64 }{
+    .{ .key = "request_bytes", .value = mcp.max_request_bytes },
+};
+
 const Mismatch = error{ FactsMismatch, FactsSectionMissing };
 
 var quiet = false;
@@ -83,16 +89,40 @@ fn unquote(cell: []const u8) []const u8 {
     return t;
 }
 
-fn sectionOf(doc: []const u8) Mismatch![]const u8 {
-    const start = std.mem.find(u8, doc, heading) orelse return error.FactsSectionMissing;
-    const rest = doc[start + heading.len ..];
+fn sectionOf(doc: []const u8, head: []const u8) Mismatch![]const u8 {
+    const start = std.mem.find(u8, doc, head) orelse return error.FactsSectionMissing;
+    const rest = doc[start + head.len ..];
     const end = std.mem.find(u8, rest, "\n#") orelse rest.len;
     return rest[0..end];
 }
 
+fn checkServerFacts(doc: []const u8) Mismatch!void {
+    const section = try sectionOf(doc, server_heading);
+    var seen: [server_limits.len]bool = @splat(false);
+    var lines = std.mem.splitScalar(u8, section, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "| `")) continue;
+        var it = std.mem.splitScalar(u8, line[1..], '|');
+        const key = unquote(it.next() orelse return mismatch("a server row has no key", .{}));
+        const raw_value = std.mem.trim(u8, it.next() orelse return mismatch("server row `{s}` has no value", .{key}), " ");
+        const value = parseValue(raw_value) orelse return mismatch("server row `{s}` has no numeric value", .{key});
+        const idx = for (server_limits, 0..) |l, i| {
+            if (std.mem.eql(u8, l.key, key)) break i;
+        } else return mismatch("server row `{s}` is not a limit the code has", .{key});
+        if (seen[idx]) return mismatch("server row `{s}` appears twice", .{key});
+        seen[idx] = true;
+        if (server_limits[idx].value != value) return mismatch("server limit {s}: doc says {d}, the code says {d}", .{ key, value, server_limits[idx].value });
+    }
+    for (server_limits, seen) |l, s| {
+        if (!s) return mismatch("server limit `{s}` has no row", .{l.key});
+    }
+}
+
 /// Checks `doc` against the registry; `error.FactsMismatch` on any disagreement.
 pub fn checkFactsParity(doc: []const u8) Mismatch!void {
-    const section = try sectionOf(doc);
+    try checkServerFacts(doc);
+    const section = try sectionOf(doc, heading);
     var seen: [registry.tool_table.len]bool = @splat(false);
     var lines = std.mem.splitScalar(u8, section, '\n');
     while (lines.next()) |raw| {
@@ -190,6 +220,10 @@ test "per-tool facts parity fails a doc that drifts from the code (its own paire
     try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `fs_mv` | no | runs_to_completion | none | - |\n", "")));
     try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `fs_mv` | no |", "| `fs_mv_typo` | no |")));
     try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `fs_mv` | no | runs_to_completion | none | - |\n", "| `fs_mv` | no | runs_to_completion | none | - |\n| `fs_mv` | no | runs_to_completion | none | - |\n")));
+    // The server-wide table: a wrong value, a removed row, a section gone.
+    try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `request_bytes` | 16MiB |", "| `request_bytes` | 15MiB |")));
+    try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `request_bytes` | 16MiB |\n", "")));
+    try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `request_bytes` | 16MiB |", "| `request_bytes` | 16MiB |\n| `bogus` | 1 |")));
     // No section at all.
     try testing.expectError(error.FactsSectionMissing, checkFactsParity("# nothing here\n"));
 }

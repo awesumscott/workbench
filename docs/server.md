@@ -199,7 +199,7 @@ in-flight calls are tracked in one group. What this server adds:
   children, lets in-flight writes finish, and exits. A server whose session died never lingers, which is
   the orphan class that ballooned an orphaned session-rag server to 25.5 GB (finding-20260718054545).
 - **The reader never stalls, and a malformed call never reaches a handler.** A request line is capped at
-  16 MiB. At the in-flight cap a further request is answered with a JSON-RPC server error (-32000) at
+  `request_bytes` (Server facts). At the in-flight cap a further request is answered with a JSON-RPC server error (-32000) at
   once, because a reader that waited for a free slot would leave the cancellations and the end of input
   that could free one unread. A non-absolute `root` is refused (below, "Paths") by the loop, for every
   tool, before any handler or resolver runs. An id names at most one in-flight call: a cancelable call
@@ -541,6 +541,14 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 - `timeout_s`: the cap on the caller's required `timeout_s`; `grace_s` and `walk_s` carry the same cap, the measured survivable stdio call (01M2GTT47), raised only by measuring a longer one. `bound_s`: the fixed bound on one git invocation (`git_commit` runs hooks, so it is the same cap; the others are one read or one push attempt). These are implementation choices, not measured bounds; raise one the same way, by measuring a real need for more.
 - `depth`: `disk_usage`'s `depth` cap; `walk_depth`: directory levels the walk descends before refusing. `any_of_members`: members of a `wait` `any_of`. `addresses`: `addr2line` addresses per call. `argv_bytes`: the command line `process_list` reads per process. `line_bytes`: the part of a `file_line` line that is matched.
 - `max_bytes` (`bin_inspect`) is the caller's cap on the `stdout` and `stderr` each, `max_bytes_default` its default; `stdout_max_bytes_default` is `exe_run`'s likewise.
+
+#### Server facts
+
+Limits of the loop itself, not of one tool, in the same `key=value` form and likewise parity-tested: `request_bytes` caps one request line (`mcp.max_request_bytes`).
+
+| Key | Value |
+|---|---|
+| `request_bytes` | 16MiB |
 
 #### edt
 
@@ -1160,8 +1168,8 @@ The subagent column is ruled as written (01M2HQBJW question 2).
   installed binary rather than restating the table, failing closed. workbench ships the decision as its
   own mode, so the hook is one line with no script to drift: matcher `mcp__workbench__.*`, command
   `"$HOME/.local/share/workbench/bin/workbench" scope-check || exit 2`. `scope-check` passes any call
-  without `agent_id` untouched, reads the tool name and arguments (up to the server's own 16 MiB request
-  cap, so no call the server would accept is denied for its size), discovers config from the call's root
+  without `agent_id` untouched, reads the tool name and arguments (up to the server's own `request_bytes`
+  cap (Server facts), so no call the server would accept is denied for its size), discovers config from the call's root
   for the argument-aware rule, and prints a deny with its reason. Every failure path it can see denies,
   a relative root included.
   The `|| exit 2` covers the paths it cannot: a crash, or a missing binary, in which case the server is
