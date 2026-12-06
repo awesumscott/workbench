@@ -286,7 +286,7 @@ pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Tim
 /// opened or signalled is silently left alone.
 pub fn killPid(pid: Pid, signal: Signal) error{RefusedPidRange}!void {
     if (pid <= 1) return error.RefusedPidRange;
-    const h = platform.openHandle(pid) catch return;
+    const h = platform.openHandle(pid, .signal) catch return;
     defer platform.closeHandle(h);
     _ = platform.signal(h, signal);
 }
@@ -320,7 +320,7 @@ pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64)
     defer gpa.free(ancestors);
     for (ancestors) |a| if (a == pid) return error.RefusedSelfOrAncestor;
 
-    const fd = platform.openHandle(pid) catch |e| switch (e) {
+    const fd = platform.openHandle(pid, .signal) catch |e| switch (e) {
         error.NoSuchProcess => return error.RefusedNoSuchProcess,
         // Windows: a process this user may not open is another user's process.
         error.AccessDenied => return error.RefusedOtherUid,
@@ -542,7 +542,7 @@ pub const PidWaitOutcome = enum { exited, timed_out, no_such_process };
 /// `openPidfd`/`pollPidfd` for a caller with only ONE condition to wait on; a caller racing
 /// several conditions on a shared poll cadence (`wait_tools`' `any_of`) uses those two directly.
 pub fn waitPidExit(io: Io, pid: Pid, timeout: Io.Timeout) !PidWaitOutcome {
-    const fd = platform.openHandle(pid) catch |e| switch (e) {
+    const fd = platform.openHandle(pid, .wait) catch |e| switch (e) {
         error.NoSuchProcess => return .no_such_process,
         else => return e,
     };
@@ -1460,7 +1460,7 @@ test "killPidChecked: a process that has already exited (an unreaped zombie) is 
     // Not reaped: /proc/<pid> still answers (uid, ppid, start_time all readable) while the process
     // is dead -- the state in which its identity reads can no longer be trusted to name it once it
     // is reaped. The pidfd opened before the reads is readable, so the check must refuse.
-    const fd = try openPidfd(pid);
+    const fd = try openPidfd(pid, .signal);
     defer _ = linux.close(fd);
     try testing.expect(try pollPidfd(io, fd, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
     try testing.expect((try identity(gpa, io, pid)) != null);
@@ -1477,12 +1477,12 @@ test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped proc
 
     var live = try spawn(io, gpa, .{ .argv = ts.sleepArgv(5) });
     defer _ = live.kill(io);
-    const live_fd = try openPidfd(platform.childPid(live.id.?));
+    const live_fd = try openPidfd(platform.childPid(live.id.?), .signal);
     defer _ = linux.close(live_fd);
     try testing.expect(sendSignal(live_fd, .kill) == null);
 
     var gone = try spawn(io, gpa, .{ .argv = ts.true_argv });
-    const gone_fd = try openPidfd(platform.childPid(gone.id.?));
+    const gone_fd = try openPidfd(platform.childPid(gone.id.?), .signal);
     defer _ = linux.close(gone_fd);
     _ = try gone.wait(io); // reaped: the pidfd now names no task at all
     try testing.expectEqual(platform.SignalError.gone, sendSignal(gone_fd, .term).?);

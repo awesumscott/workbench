@@ -96,9 +96,26 @@ pub const ReadAtError = error{
 /// is neither the peer closing nor an `Io` cancellation.
 pub const SocketReadError = error{ SystemResources, InputOutput, SocketUnconnected, WouldBlock, Unexpected };
 
+/// What an open process handle will be used for, which decides the rights Windows is asked for (Linux's
+/// pidfd needs none, so it ignores this). `.signal` includes `.wait`: a handle that may be signalled is
+/// also polled for the exit that follows.
+pub const HandleUse = enum {
+    /// Wait for the exit and read the identity (SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION): granted for
+    /// a process this user may not terminate, such as an elevated one.
+    wait,
+    /// `.wait`, and deliver a signal (PROCESS_TERMINATE).
+    signal,
+};
+
 pub const Identity = struct { ppid: Pid, uid: Uid };
 
-pub const StatFields = struct { state: u8, start_time: u64, rss_kb: u64 };
+pub const StatFields = struct {
+    state: u8,
+    start_time: u64,
+    /// Null where the platform will not say (Windows: a process that refuses `PROCESS_VM_READ`, which still
+    /// has a state and a start time). Linux always has it.
+    rss_kb: ?u64,
+};
 
 /// The most handles one `waitHandles` call is given.
 pub const max_wait_handles = 256;
@@ -463,7 +480,7 @@ pub const listProcesses: fn (Allocator, Io) ListProcessesError![]ProcessInfo = i
 pub const selfAndAncestors: fn (Allocator, Io) error{OutOfMemory}![]Pid = impl.selfAndAncestors;
 
 // Process handles: the pidfd role.
-pub const openHandle: fn (Pid) OpenError!Handle = impl.openHandle;
+pub const openHandle: fn (Pid, HandleUse) OpenError!Handle = impl.openHandle;
 pub const closeHandle: fn (Handle) void = impl.closeHandle;
 /// Waits until a handle in `handles` is ready (its process exited, or a watcher has events) or
 /// `timeout` passes; sets `ready[i]` for each ready one and returns how many (0: timed out).
@@ -1026,7 +1043,7 @@ test "process table: this process is listed with its stable start time; a pid th
     try testing.expect(id.ppid != me);
     const sf = (try statFields(gpa, io, me)).?;
     try testing.expectEqual(t1, sf.start_time);
-    try testing.expect(sf.rss_kb > 0);
+    try testing.expect(sf.rss_kb.? > 0);
 
     const ancestors = try selfAndAncestors(gpa, io);
     defer gpa.free(ancestors);
@@ -1046,7 +1063,7 @@ test "process handle: a live child is not ready, a signal makes it ready, and a 
     const io = testing.io;
     var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io); // a no-op once `wait` has reaped it
-    const h = try openHandle(childPid(child.id.?));
+    const h = try openHandle(childPid(child.id.?), .signal);
     defer closeHandle(h);
     var hs = [1]Handle{h};
     var ready = [1]bool{true};
@@ -1104,7 +1121,7 @@ test "process group: killing the leader's group reaches its grandchild and not a
         defer spawned.child.kill(io);
         const leader = spawned.leader;
         const gc_pid = try findChildOf(gpa, io, leader.pid());
-        const gc = try openHandle(gc_pid);
+        const gc = try openHandle(gc_pid, .signal);
         defer closeHandle(gc);
         try testing.expect(groupAlive(leader));
 
@@ -1128,7 +1145,7 @@ test "process group: killing the leader's group reaches its grandchild and not a
     }
 
     // The bystander shares nothing with the groups killed above.
-    var hs = [1]Handle{try openHandle(by_pid)};
+    var hs = [1]Handle{try openHandle(by_pid, .wait)};
     defer closeHandle(hs[0]);
     var ready = [1]bool{true};
     try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
@@ -1230,8 +1247,8 @@ fn checkUnreadable(gpa: Allocator, io: Io) !void {
 }
 
 test "openHandle: a pid that names nothing is NoSuchProcess; pid 0 is InvalidPid or NoSuchProcess, never a handle" {
-    try testing.expectError(error.NoSuchProcess, openHandle(0x7ffffff0));
-    if (openHandle(0)) |h| {
+    try testing.expectError(error.NoSuchProcess, openHandle(0x7ffffff0, .wait));
+    if (openHandle(0, .wait)) |h| {
         closeHandle(h);
         return error.TestUnexpectedResult;
     } else |e| try testing.expect(e == error.InvalidPid or e == error.NoSuchProcess);

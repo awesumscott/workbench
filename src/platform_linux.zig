@@ -437,7 +437,8 @@ pub fn listProcesses(gpa: Allocator, io: Io) P.ListProcessesError![]ProcessInfo 
 /// opens once: re-opening on every tick is wrong, not just wasteful -- once `pid` has exited AND been
 /// reaped, a fresh `pidfd_open` on it returns `NoSuchProcess` instead of "ready", so a re-open loop
 /// can miss a fast exit and misreport it as gone.
-pub fn openHandle(pid: Pid) OpenError!Handle {
+pub fn openHandle(pid: Pid, use: P.HandleUse) OpenError!Handle {
+    _ = use; // a pidfd needs no rights
     const rc = linux.pidfd_open(@intCast(pid), 0);
     return switch (std.posix.errno(rc)) {
         .SUCCESS => @intCast(rc),
@@ -524,7 +525,7 @@ pub fn formGroup(id: std.process.Child.Id) Pid {
 }
 
 pub fn openChildHandle(id: std.process.Child.Id) OpenError!Handle {
-    return openHandle(id);
+    return openHandle(id, .signal);
 }
 
 pub fn closeChildHandle(h: Handle) void {
@@ -548,7 +549,7 @@ pub fn groupAlive(leader: GroupLeader) bool {
 }
 
 pub fn killGroupOfChild(leader: GroupLeader) void {
-    const fd = openHandle(leader.pid()) catch {
+    const fd = openHandle(leader.pid(), .signal) catch {
         killGroup(leader);
         return;
     };

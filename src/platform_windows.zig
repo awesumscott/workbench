@@ -35,6 +35,12 @@ pub const own_group: ?std.posix.pid_t = null;
 
 const max_kernel_wait = 64;
 
+// `jobProcessIds` reads a job's id list as pointer-sized words and `readPebStrings` reads the 64-bit PEB:
+// both assume this layout, so a 32-bit build is refused here and not read wrongly.
+comptime {
+    std.debug.assert(@sizeOf(usize) == 8);
+}
+
 const DWORD = u32;
 const BOOL = i32;
 
@@ -346,31 +352,49 @@ pub fn identity(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?Identity {
     return .{ .ppid = @intCast(e.th32ParentProcessID), .uid = 0 };
 }
 
+/// The working set in kilobytes. It needs `PROCESS_VM_READ`, which a protected or elevated process refuses
+/// while still granting the limited rights every other read here uses, so it has its own open: its failure
+/// costs the resident size and nothing else.
+fn workingSetKb(pid: Pid) ?u64 {
+    const h = openQuery(pid, PROCESS_VM_READ) orelse return null;
+    defer _ = CloseHandle(h);
+    var mem: ProcessMemoryCounters = undefined;
+    mem.cb = @sizeOf(ProcessMemoryCounters);
+    if (K32GetProcessMemoryInfo(h, &mem, @sizeOf(ProcessMemoryCounters)) == 0) return null;
+    return mem.WorkingSetSize / 1024;
+}
+
+const LiveStats = struct { start_time: u64, rss_kb: ?u64 };
+
+/// What the process behind `h` (opened with the limited rights, `openQuery(pid, 0)`) reports while it is
+/// alive. Null once it has exited (an exited process whose handle is still held elsewhere keeps its times;
+/// "no such process" is the exited reading, as on Linux where `/proc/<pid>` is gone) or when its creation
+/// time cannot be read.
+fn liveStats(pid: Pid, h: Handle) ?LiveStats {
+    if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT) return null;
+    const start = creationTime(h) orelse return null;
+    return .{ .start_time = start, .rss_kb = workingSetKb(pid) };
+}
+
 pub fn startTime(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?u64 {
     _ = gpa;
     _ = io;
     const h = openQuery(pid, 0) orelse return null;
     defer _ = CloseHandle(h);
-    // An exited process whose handle is still held elsewhere keeps its times; "no such process" is
-    // the exited reading, as on Linux where `/proc/<pid>` is gone.
     if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT) return null;
     return creationTime(h);
 }
 
-/// `state` is `R` for every live process: Windows reports nothing finer. A process whose memory
-/// counters cannot be read (a protected one) is reported as unreadable, never with an invented
-/// resident size.
+/// `state` is `R` for every live process: Windows reports nothing finer. A process that refuses
+/// `PROCESS_VM_READ` (a protected one) still has its state and start time; its resident size is null, never
+/// an invented one.
 pub fn statFields(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?StatFields {
     _ = gpa;
     _ = io;
-    const h = openQuery(pid, PROCESS_VM_READ) orelse return null;
+    const h = openQuery(pid, 0) orelse return null;
     defer _ = CloseHandle(h);
-    if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT) return null;
-    const start = creationTime(h) orelse return null;
-    var mem: ProcessMemoryCounters = undefined;
-    mem.cb = @sizeOf(ProcessMemoryCounters);
-    if (K32GetProcessMemoryInfo(h, &mem, @sizeOf(ProcessMemoryCounters)) == 0) return null;
-    return .{ .state = 'R', .start_time = start, .rss_kb = mem.WorkingSetSize / 1024 };
+    const live = liveStats(pid, h) orelse return null;
+    return .{ .state = 'R', .start_time = live.start_time, .rss_kb = live.rss_kb };
 }
 
 pub fn selfAndAncestors(gpa: Allocator, io: Io) error{OutOfMemory}![]Pid {
@@ -519,15 +543,13 @@ fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const Proce
     var start_time: ?u64 = null;
     var rss_kb: ?u64 = null;
     var state: ?u8 = null;
-    if (openQuery(pid, PROCESS_VM_READ)) |h| {
+    if (openQuery(pid, 0)) |h| {
         defer _ = CloseHandle(h);
         exe = try imagePath(gpa, h);
-        if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
-            start_time = creationTime(h);
-            state = if (start_time != null) 'R' else null;
-            var mem: ProcessMemoryCounters = undefined;
-            mem.cb = @sizeOf(ProcessMemoryCounters);
-            if (K32GetProcessMemoryInfo(h, &mem, @sizeOf(ProcessMemoryCounters)) != 0) rss_kb = mem.WorkingSetSize / 1024;
+        if (liveStats(pid, h)) |live| {
+            start_time = live.start_time;
+            rss_kb = live.rss_kb;
+            state = 'R';
         }
     }
 
@@ -554,12 +576,17 @@ fn appendEntry(gpa: Allocator, out: *std.ArrayList(ProcessInfo), e: *const Proce
 
 // ── process handles ──────────────────────────────────────────────────────────────────────────────
 
-/// A handle with the rights `signal`, `waitHandles` and the identity reads need. `AccessDenied` is a
-/// process this user may not terminate; `NoSuchProcess` is Windows' `ERROR_INVALID_PARAMETER` for a
-/// pid that names nothing.
-pub fn openHandle(pid: Pid) OpenError!Handle {
+/// A handle with the rights `use` needs: `.wait` asks only for `SYNCHRONIZE` and
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, which an elevated process still grants a non-elevated caller
+/// (Linux's pidfd_open needs no rights, so a wait on a process of any user works there); `.signal` adds
+/// `PROCESS_TERMINATE`. `AccessDenied` is a process this user may not terminate, asked for with `.signal`;
+/// `NoSuchProcess` is Windows' `ERROR_INVALID_PARAMETER` for a pid that names nothing.
+pub fn openHandle(pid: Pid, use: P.HandleUse) OpenError!Handle {
     if (pid <= 0) return error.InvalidPid;
-    const access = SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+    const access = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | switch (use) {
+        .wait => 0,
+        .signal => PROCESS_TERMINATE,
+    };
     return OpenProcess(access, 0, @intCast(pid)) orelse switch (GetLastError()) {
         ERROR_INVALID_PARAMETER => error.NoSuchProcess,
         ERROR_ACCESS_DENIED => error.AccessDenied,
@@ -929,7 +956,7 @@ pub fn groupAlive(leader: GroupLeader) bool {
 /// no job (none could be formed) is killed alone.
 pub fn killGroupOfChild(leader: GroupLeader) void {
     if (withJob(leader.pid(), null, bool, {}, terminateJob) != null) return;
-    const h = openHandle(leader.pid()) catch return;
+    const h = openHandle(leader.pid(), .signal) catch return;
     defer closeHandle(h);
     _ = signal(h, .kill);
 }
@@ -1094,19 +1121,27 @@ extern "kernel32" fn GetFileInformationByHandleEx(h: Handle, class: c_int, info:
 extern "kernel32" fn OpenFileById(hint: Handle, desc: *const FileIdDescriptor, access: DWORD, share: DWORD, attrs: ?*anyopaque, flags: DWORD) callconv(.winapi) Handle;
 extern "kernel32" fn DeleteFileW(name: [*:0]const u16) callconv(.winapi) BOOL;
 
+/// `path` as the NUL-terminated UTF-16 a kernel32 call takes, in `buf`; null when it has no such form: more
+/// than `max_wide` bytes (a path that long cannot name anything and would overrun `buf`) or not valid
+/// UTF-8. The one conversion every path-taking call here goes through.
+fn widePathZ(buf: *[max_wide + 1]u16, path: []const u8) ?[:0]const u16 {
+    if (path.len > max_wide) return null;
+    const n = std.unicode.utf8ToUtf16Le(buf[0..max_wide], path) catch return null;
+    buf[n] = 0;
+    return buf[0..n :0];
+}
+
 fn pathExists(path: []const u8) bool {
     var buf: [max_wide + 1]u16 = undefined;
-    const n = std.unicode.utf8ToUtf16Le(buf[0..max_wide], path) catch return false;
-    buf[n] = 0;
-    return GetFileAttributesW(buf[0..n :0].ptr) != INVALID_FILE_ATTRIBUTES;
+    const wide = widePathZ(&buf, path) orelse return false;
+    return GetFileAttributesW(wide.ptr) != INVALID_FILE_ATTRIBUTES;
 }
 
 /// Unlinks one name; a failure (an absent name, the last name of a running image) is not reported.
 fn deleteName(path: []const u8) void {
     var buf: [max_wide + 1]u16 = undefined;
-    const n = std.unicode.utf8ToUtf16Le(buf[0..max_wide], path) catch return;
-    buf[n] = 0;
-    _ = DeleteFileW(buf[0..n :0].ptr);
+    const wide = widePathZ(&buf, path) orelse return;
+    _ = DeleteFileW(wide.ptr);
 }
 
 /// `MoveFileExW`. Without `MOVEFILE_REPLACE_EXISTING` it fails when `to_abs` exists, which is the
@@ -1115,12 +1150,10 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
     if (from_abs.len > max_wide or to_abs.len > max_wide) return error.NameTooLong;
     var from_buf: [max_wide + 1]u16 = undefined;
     var to_buf: [max_wide + 1]u16 = undefined;
-    const fl = std.unicode.utf8ToUtf16Le(from_buf[0..max_wide], from_abs) catch return error.Unexpected;
-    from_buf[fl] = 0;
-    const tl = std.unicode.utf8ToUtf16Le(to_buf[0..max_wide], to_abs) catch return error.Unexpected;
-    to_buf[tl] = 0;
+    const from = widePathZ(&from_buf, from_abs) orelse return error.Unexpected;
+    const to = widePathZ(&to_buf, to_abs) orelse return error.Unexpected;
     const flags: DWORD = MOVEFILE_WRITE_THROUGH | (if (noreplace) @as(DWORD, 0) else MOVEFILE_REPLACE_EXISTING);
-    if (MoveFileExW(from_buf[0..fl :0].ptr, to_buf[0..tl :0].ptr, flags) != 0) return;
+    if (MoveFileExW(from.ptr, to.ptr, flags) != 0) return;
     return switch (GetLastError()) {
         ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND => error.SourceNotFound,
         ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS => error.PathAlreadyExists,
@@ -1142,11 +1175,9 @@ pub fn hardLink(existing_abs: []const u8, new_abs: []const u8) P.HardLinkError!v
     if (existing_abs.len > max_wide or new_abs.len > max_wide) return error.NameTooLong;
     var old_buf: [max_wide + 1]u16 = undefined;
     var new_buf: [max_wide + 1]u16 = undefined;
-    const ol = std.unicode.utf8ToUtf16Le(old_buf[0..max_wide], existing_abs) catch return error.Unexpected;
-    old_buf[ol] = 0;
-    const nl = std.unicode.utf8ToUtf16Le(new_buf[0..max_wide], new_abs) catch return error.Unexpected;
-    new_buf[nl] = 0;
-    if (CreateHardLinkW(new_buf[0..nl :0].ptr, old_buf[0..ol :0].ptr, null) != 0) return;
+    const old = widePathZ(&old_buf, existing_abs) orelse return error.Unexpected;
+    const new = widePathZ(&new_buf, new_abs) orelse return error.Unexpected;
+    if (CreateHardLinkW(new.ptr, old.ptr, null) != 0) return;
     return switch (GetLastError()) {
         ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND => error.SourceNotFound,
         ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS => error.PathAlreadyExists,
@@ -1514,4 +1545,84 @@ test "job registry: a by-pid lookup after the leader's pid was reused reaches th
     unlockJobs();
     killGroup(c_leader);
     try std.testing.expectEqual(WAIT_TIMEOUT, WaitForSingleObject(c.id.?, 100));
+}
+
+test "widePathZ: a path past the wide limit has no wide form, and no path-taking call panics on it" {
+    const gpa = std.testing.allocator;
+    const long = try gpa.alloc(u8, max_wide + 100);
+    defer gpa.free(long);
+    @memset(long, 'a');
+    var buf: [max_wide + 1]u16 = undefined;
+    try std.testing.expect(widePathZ(&buf, long) == null);
+    try std.testing.expect(widePathZ(&buf, long[0..max_wide]) != null);
+    try std.testing.expect(widePathZ(&buf, "bad\xffutf8") == null);
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("C:\\x"), widePathZ(&buf, "C:\\x").?);
+    // Each of these converted the path with an unguarded `utf8ToUtf16Le` into a `max_wide` buffer: a panic.
+    try std.testing.expect(!pathExists(long));
+    deleteName(long);
+    try std.testing.expectError(error.NameTooLong, rename(long, "C:\\x", true));
+    try std.testing.expectError(error.NameTooLong, hardLink("C:\\x", long));
+    try std.testing.expectError(error.FileNotFound, renameExchange(gpa, long, long));
+}
+
+/// A live process other than this one that grants the limited rights and refuses `PROCESS_VM_READ`
+/// (a protected one: `csrss.exe`, `smss.exe`), or null on a host with none.
+fn vmReadRefuser(gpa: Allocator, io: Io) !?Pid {
+    const procs = try listProcesses(gpa, io);
+    defer P.freeProcesses(gpa, procs);
+    for (procs) |p| {
+        if (p.pid <= 4 or p.pid == selfPid()) continue;
+        const limited = openQuery(p.pid, 0) orelse continue;
+        _ = CloseHandle(limited);
+        const vm = openQuery(p.pid, PROCESS_VM_READ) orelse return p.pid;
+        _ = CloseHandle(vm);
+    }
+    return null;
+}
+
+test "a process that refuses VM_READ still has its exe, start time and state, and rss is the only unknown" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pid = (try vmReadRefuser(gpa, io)) orelse return error.SkipZigTest;
+    const procs = try listProcesses(gpa, io);
+    defer P.freeProcesses(gpa, procs);
+    for (procs) |p| {
+        if (p.pid != pid) continue;
+        try std.testing.expect(p.exe != null);
+        try std.testing.expect(p.start_time != null);
+        try std.testing.expect(p.state != null);
+        try std.testing.expect(p.rss_kb == null);
+    }
+    const st = (try statFields(gpa, io, pid)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 'R'), st.state);
+    try std.testing.expect(st.rss_kb == null);
+    try std.testing.expect((try startTime(gpa, io, pid)).? == st.start_time);
+}
+
+test "openHandle: .wait asks no terminate right, so a process this user may not terminate can still be waited on" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const procs = try listProcesses(gpa, io);
+    defer P.freeProcesses(gpa, procs);
+    var tried = false;
+    for (procs) |p| {
+        if (p.pid <= 4 or p.pid == selfPid()) continue;
+        if (openHandle(p.pid, .signal)) |h| {
+            closeHandle(h);
+            continue;
+        } else |e| if (e != error.AccessDenied) continue;
+        // `.signal` was refused for lack of PROCESS_TERMINATE: the wait must not be.
+        const w = openHandle(p.pid, .wait) catch |e| switch (e) {
+            error.AccessDenied => continue, // refuses even the limited rights
+            else => return e,
+        };
+        defer closeHandle(w);
+        var hs = [1]Handle{w};
+        var ready = [1]bool{true};
+        try std.testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, P.msTimeout(0)));
+        try std.testing.expect(!ready[0]);
+        tried = true;
+        break;
+    }
+    if (!tried) return error.SkipZigTest;
 }

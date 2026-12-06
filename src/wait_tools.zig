@@ -298,7 +298,7 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
     switch (member) {
         .process_exits => |pe| {
             const p = pe.pid;
-            const fd = platform.openHandle(p) catch |e| switch (e) {
+            const fd = platform.openHandle(p, .wait) catch |e| switch (e) {
                 error.NoSuchProcess => return .{ .refused = "refused: no such process; it may already have exited" },
                 else => return e,
             };
