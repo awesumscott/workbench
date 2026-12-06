@@ -54,7 +54,7 @@ pub fn setReadFaultForTest(f: ?ReadFault) void {
     if (builtin.is_test) read_fault = f;
 }
 
-pub const ChunkError = error{ EndOfStream, ProcessGone, ReadFailed };
+pub const ChunkError = error{ EndOfStream, Absent, ReadFailed };
 
 /// One `read(2)` of `file`, with procfs's own failure modes NAMED instead of handed to std.
 ///
@@ -84,7 +84,7 @@ pub fn readChunkRaw(path: []const u8, file: Io.File, buf: []u8) ChunkError!usize
                 return @intCast(rc);
             },
             .INTR => continue,
-            .SRCH, .NOENT, .ACCES, .PERM => return error.ProcessGone,
+            .SRCH, .NOENT, .ACCES, .PERM => return error.Absent,
             else => return error.ReadFailed,
         }
     }
@@ -144,7 +144,7 @@ pub fn parseIdentity(status: []const u8) ?Identity {
 /// (docs/debugging.md rule 5) the process table had.
 pub fn identity(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?Identity {
     const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch |e| switch (e) {
-        error.ProcessGone, error.ReadFailed => return null,
+        error.Absent, error.ReadFailed => return null,
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer gpa.free(status);
@@ -186,7 +186,7 @@ pub fn parseStatFields(raw: []const u8) ?StatFields {
 /// the reason `identity` above states (Enix 01M2KRTY7).
 pub fn statFields(gpa: Allocator, io: Io, pid: Pid) error{OutOfMemory}!?StatFields {
     const raw = readProcFile(gpa, io, pid, "stat", 4096) catch |e| switch (e) {
-        error.ProcessGone, error.ReadFailed => return null,
+        error.Absent, error.ReadFailed => return null,
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer gpa.free(raw);
@@ -302,13 +302,13 @@ pub fn listProcesses(gpa: Allocator, io: Io) P.ListProcessesError![]ProcessInfo 
         if (entry.kind != .directory) continue;
         const pid = std.fmt.parseInt(Pid, entry.name, 10) catch continue;
 
-        // `ProcessGone` is the ordinary case (the pid exited between the readdir and this read);
+        // `Absent` is the ordinary case (the pid exited between the readdir and this read);
         // `ReadFailed` is not, but a process table that failed whole because one entry was
         // unreadable would be worse than one short. Both skip -- kept as separate arms so the
         // vanished-pid contract is asserted by name in this module's tests, not inferred from a
         // catch-all. `OutOfMemory` does NOT skip: see the third bullet of the contract above.
         const status = readProcFile(gpa, io, pid, "status", 64 * 1024) catch |e| switch (e) {
-            error.ProcessGone, error.ReadFailed => continue,
+            error.Absent, error.ReadFailed => continue,
             error.OutOfMemory => return error.OutOfMemory,
         };
         defer gpa.free(status);
@@ -320,7 +320,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) P.ListProcessesError![]ProcessInfo 
         // and this one, and an entry whose name is "" would match nothing a caller can ask for
         // (`killByName` compares `name()` exactly) while still inflating a `process_list` count.
         const comm_raw = readProcFile(gpa, io, pid, "comm", 256) catch |e| switch (e) {
-            error.ProcessGone, error.ReadFailed => continue,
+            error.Absent, error.ReadFailed => continue,
             error.OutOfMemory => return error.OutOfMemory,
         };
         // `defer`, not a plain free placed after: the freed-after form leaked `comm_raw` whenever
@@ -373,7 +373,7 @@ pub fn listProcesses(gpa: Allocator, io: Io) P.ListProcessesError![]ProcessInfo 
         // ORDINARY reading for a kernel thread -- an allocator failure would have been reported as a
         // plausible, wrong fact about the process rather than as a failure (Enix 01M2KRTY7).
         const cmdline_opt = readProcFileBounded(gpa, io, pid, "cmdline", max_cmdline_bytes) catch |e| switch (e) {
-            error.ProcessGone, error.ReadFailed => null,
+            error.Absent, error.ReadFailed => null,
             error.OutOfMemory => return error.OutOfMemory,
         };
         if (cmdline_opt) |cmdline_read| {

@@ -190,9 +190,10 @@ pub const ExchangeError = error{ ExchangeUnsupported, FileNotFound, AccessDenied
 
 /// What a read of a process-table pseudo-file can do other than succeed (`readProcFileBounded`).
 pub const ProcReadError = error{
-    /// The process is gone, or is not ours to read. NORMAL: walking the process table races the
-    /// kernel, so a pid enumerated by one read can exit before the next. Skip the pid.
-    ProcessGone,
+    /// The file is not there, or is not ours to read -- for a `/proc/<pid>/...` file, the process is gone or
+    /// belongs to another user. NORMAL there: walking the process table races the kernel, so a pid enumerated
+    /// by one read can exit before the next. Skip the pid.
+    Absent,
     /// An I/O error, fd exhaustion, a path that would not format -- a failure of the READ itself.
     ReadFailed,
     /// The ALLOCATOR failed. Never skipped: it propagates (a swallowed OOM made `listProcesses`
@@ -242,8 +243,9 @@ pub const ProcessInfo = struct {
     ///
     /// **A WSL interop (Windows) process seen from Linux has its real name in `argv[1]`**: its
     /// `/proc/<pid>/exe` is `/init`, the binfmt_misc interpreter registered for an `MZ` header, and
-    /// `cmdline` is `["/init", "/mnt/c/Windows/System32/PING.EXE", ...]`. Detected by `exe`'s basename
-    /// being exactly "init" with an `argv[1]` present. `stripDeleted` handles the unrelated case of
+    /// `cmdline` is `["/init", "/mnt/c/Windows/System32/PING.EXE", ...]`. Detected by `exe` being exactly
+    /// `/init` with an `argv[1]` present (or an `init` whose `argv[1]` is a `.exe`, case-insensitively): a
+    /// sysvinit `/sbin/init splash` is named "init", not "splash". `stripDeleted` handles the unrelated case of
     /// a binary replaced on disk while running, where Linux appends `" (deleted)"` to the link
     /// target.
     /// Frees what `listProcesses` allocated for this row (not the row itself).
@@ -257,16 +259,22 @@ pub const ProcessInfo = struct {
 
     pub fn name(self: ProcessInfo) []const u8 {
         if (self.exe) |e| {
-            const base = baseName(stripDeleted(e));
-            if (std.mem.eql(u8, base, "init") and self.argv.len >= 2) {
-                return baseName(stripDeleted(self.argv[1]));
-            }
-            return base;
+            const real = stripDeleted(e);
+            if (self.argv.len >= 2 and isWslInterop(real, self.argv[1])) return baseName(stripDeleted(self.argv[1]));
+            return baseName(real);
         }
         if (self.argv.len != 0) return baseName(stripDeleted(self.argv[0]));
         return self.comm;
     }
 };
+
+/// Whether a process whose resolved executable is `exe` and whose `argv[1]` is `arg1` is a Windows program
+/// run through WSL interop: the binfmt_misc interpreter is exactly `/init`, and its `argv[1]` is the program.
+/// An `init` elsewhere (a sysvinit `/sbin/init splash`) is not one unless `argv[1]` is itself a `.exe`.
+fn isWslInterop(exe: []const u8, arg1: []const u8) bool {
+    if (std.mem.eql(u8, exe, "/init")) return true;
+    return std.mem.eql(u8, baseName(exe), "init") and std.ascii.endsWithIgnoreCase(stripDeleted(arg1), ".exe");
+}
 
 /// The last path component, split on `/` always and on `\` too on Windows: a process path read on
 /// one platform is named in that platform's own separator.
@@ -293,6 +301,18 @@ pub fn swapFromCommit(total_commit: u64, avail_commit: u64, total_phys: u64, ava
     const total = total_commit -| total_phys;
     const free = avail_commit -| avail_phys;
     return .{ .total = total, .used = total -| free };
+}
+
+/// Resolves an absolute `path` to its real, symlink-free form as a plain, correctly-sized `[]u8` a bare
+/// `gpa.free` can free. `Io.Dir.realPathFileAbsoluteAlloc` returns `[:0]u8` (via `dupeSentinel(u8, s, 0)`),
+/// whose allocation is ONE BYTE LARGER than `.len` suggests: freeing it re-sliced to `[]u8` panics the
+/// debug allocator ("Allocation size 35 bytes does not match free size 34"; measured on 0.16, and 0.17.1's
+/// `SafeAllocator` likewise refuses a mismatch). Duping into a sentinel-free allocation lets every caller
+/// treat the result like any other owned string.
+pub fn realPathAlloc(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
+    const z = try Io.Dir.realPathFileAbsoluteAlloc(io, path, gpa);
+    defer gpa.free(z);
+    return gpa.dupe(u8, z);
 }
 
 // ── time ──────────────────────────────────────────────────────────────────────────────────────
@@ -330,13 +350,13 @@ pub fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, c
     var f = Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
         // A pid that exited before the open, or another user's process whose files the kernel
         // hides from us. Only these mean "gone or not ours"; fd exhaustion and the rest do not.
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied => return error.ProcessGone,
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied => return error.Absent,
         else => return error.ReadFailed,
     };
     defer f.close(io);
 
     // Every early return below is paired with an explicit `out.deinit(gpa)`: an `errdefer` would
-    // fire on the error returns, but not on the `error.ProcessGone` ones that are ORDINARY.
+    // fire on the error returns, but not on the `error.Absent` ones that are ORDINARY.
     var out: std.ArrayList(u8) = .empty;
     var chunk: [4096]u8 = undefined;
     var truncated = false;
@@ -393,7 +413,7 @@ pub fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, c
 /// returned, never folded into that null.
 pub fn readWholeFileBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize) error{OutOfMemory}!?BoundedRead {
     return readBounded(gpa, io, path, max_bytes, .io) catch |e| switch (e) {
-        error.ProcessGone, error.ReadFailed => null,
+        error.Absent, error.ReadFailed => null,
         error.OutOfMemory => error.OutOfMemory,
     };
 }

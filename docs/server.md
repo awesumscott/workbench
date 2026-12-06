@@ -677,11 +677,14 @@ push, history rewriting) is not refused per call; it has no tool.
   only, where a match cannot kill anything. **A WSL interop (Windows) process's `exe` resolves to `/init`**
   (the binfmt_misc interpreter registered for an `MZ` header), and its `argv` is `[/init,
   <full-path>.exe, <full-path>.exe, ...]`, so both `exe` and `argv[0]` read "init" -- corrected
-  2026-09-15 (Opus review finding 6, measured live against a real interop process): when `exe`'s
-  basename is "init", the name is `argv[1]`'s basename instead, with a trailing `" (deleted)"` (an
+  2026-09-15 (Opus review finding 6, measured live against a real interop process): when `exe` is exactly
+  `/init` (or an `init` whose `argv[1]` ends in `.exe`, case-insensitively), the name is `argv[1]`'s basename
+  instead -- a sysvinit `/sbin/init splash` is still "init", never "splash" -- with a trailing `" (deleted)"` (an
   ordinary replaced-binary marker, unrelated to interop) stripped from whichever path wins either way.
 - **`count` is an assertion**, as in `edt`: a `name` kill that matches a different number of processes
-  signals none of them and returns the matches. Killing a sibling lane's build by a name that also matches
+  signals none of them and returns the matches. A `count` above 256, the most exits one call can wait on, is
+  refused whole -- before any process is opened or signalled -- rather than signalling them all and then reporting
+  a failure for kills that happened. Killing a sibling lane's build by a name that also matches
   your own is expressible only by asserting the larger count on purpose.
 - **Refused for every caller:** pid <= 1 (pid 1 itself, but also `-1`, which signals every process the
   caller owns, and `0`, which signals the caller's own process group -- corrected 2026-09-15, Opus review

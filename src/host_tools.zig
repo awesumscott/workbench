@@ -282,6 +282,10 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
             .detail = "refused: `name` matched a different number of processes than `count` asserted -- nothing was signalled",
             .matched = try arena.dupe(i32, res.matched),
         } },
+        .too_many_matches => return .{ .refused = .{
+            .detail = try arena.print("refused: `name` matched {d} processes, more than the {d} one call can signal and wait on -- nothing was signalled", .{ res.matched.len, platform.max_wait_handles }),
+            .matched = try arena.dupe(i32, res.matched),
+        } },
         .refused => |r| return .{ .refused = .{
             .detail = try arena.print("{s} (pid {d} of the {d} matches) -- nothing was signalled", .{ killRefusalText(r.reason), r.pid, res.matched.len }),
             .matched = try arena.dupe(i32, res.matched),

@@ -318,6 +318,14 @@ pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64)
     if (pid <= 1) return error.RefusedPidRange;
     const ancestors = try selfAndAncestors(gpa, io);
     defer gpa.free(ancestors);
+    return openCheckedPidfdIn(gpa, io, ancestors, pid, want_start_time);
+}
+
+/// `openCheckedPidfd` with this process's ancestry already read (`selfAndAncestors`), for a caller that
+/// checks many pids in one call: the walk is a `/proc` read per ancestor on Linux and a Toolhelp snapshot per
+/// ancestor on Windows, and the ancestry does not change while one call runs.
+fn openCheckedPidfdIn(gpa: Allocator, io: Io, ancestors: []const Pid, pid: Pid, want_start_time: ?u64) !platform.Handle {
+    if (pid <= 1) return error.RefusedPidRange;
     for (ancestors) |a| if (a == pid) return error.RefusedSelfOrAncestor;
 
     const fd = platform.openHandle(pid, .signal) catch |e| switch (e) {
@@ -414,6 +422,10 @@ pub fn isPatternShaped(name: []const u8) bool {
 pub const KillByNameOutcome = union(enum) {
     /// `matched.len != count`: nothing was signalled.
     count_mismatch,
+    /// `matched.len == count` but more than `platform.max_wait_handles`: one call cannot wait on that many
+    /// exits, and signalling them before finding out would report a failure for kills that happened. Nothing
+    /// was opened or signalled.
+    too_many_matches,
     /// One of `matched` failed `openCheckedPidfd`: NOTHING was signalled, atomically -- a partial
     /// kill across a mixed-eligibility match set would leave the caller unable to tell which part
     /// of `count` actually happened.
@@ -462,6 +474,12 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
     if (matched.items.len != count) {
         return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .count_mismatch };
     }
+    if (matched.items.len > platform.max_wait_handles) {
+        return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .too_many_matches };
+    }
+
+    const ancestors = try selfAndAncestors(gpa, io);
+    defer gpa.free(ancestors);
 
     var fds: std.ArrayList(platform.Handle) = .empty;
     defer {
@@ -469,7 +487,7 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
         fds.deinit(gpa);
     }
     for (matched.items) |pid| {
-        const fd = openCheckedPidfd(gpa, io, pid, null) catch |e| switch (e) {
+        const fd = openCheckedPidfdIn(gpa, io, ancestors, pid, null) catch |e| switch (e) {
             error.RefusedPidRange, error.RefusedSelfOrAncestor, error.RefusedOtherUid, error.RefusedNoSuchProcess => {
                 return .{ .matched = try matched.toOwnedSlice(gpa), .outcome = .{ .refused = .{ .pid = pid, .reason = @errorCast(e) } } };
             },
@@ -672,21 +690,6 @@ pub const WindowsRunRefusal = error{
     /// Native Windows: the user's default environment block could not be read.
     UserEnvironmentUnavailable,
 };
-
-/// Resolves `path` (already checked absolute by the caller) to its real, symlink-free form, as a
-/// plain, correctly-sized `[]u8` a bare `gpa.free` can free. `Io.Dir.realPathFileAbsoluteAlloc`
-/// returns `[:0]u8` (via `dupeSentinel(u8, s, 0)`), whose underlying allocation is ONE BYTE LARGER
-/// than `.len` alone would suggest -- measured live on 0.16: freeing that value after re-slicing it
-/// to `[]u8` panicked the debug allocator ("Allocation size 35 bytes does not match free size 34").
-/// 0.17.1's `realPathFileAbsoluteAlloc` is unchanged, and its `SafeAllocator` likewise panics on
-/// an allocation mismatch. Duping into a
-/// fresh, sentinel-free allocation (the same pattern `roots.zig`'s own `realPath` helper uses)
-/// means every caller here can treat this like any other owned `[]u8` string in this module.
-fn realPathAlloc(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
-    const z = try Io.Dir.realPathFileAbsoluteAlloc(io, path, gpa);
-    defer gpa.free(z);
-    return gpa.dupe(u8, z);
-}
 
 /// True if `key` is safe to use as both a Linux `KEY=VALUE` entry and a `WSLENV` list member
 /// (review finding 9): non-empty, and free of `=` (would corrupt the `KEY=VALUE` line), `:` (would
@@ -1022,7 +1025,7 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
     // `..`-laundered path is checked -- and matched against the allowlist -- by its REAL target,
     // never the literal path given.
     if (!Io.Dir.path.isAbsolute(opts.exe)) return error.ExeNotAbsolute;
-    const real_exe = try realPathAlloc(gpa, io, opts.exe);
+    const real_exe = try platform.realPathAlloc(gpa, io, opts.exe);
     defer gpa.free(real_exe);
 
     if (!try hasMzHeader(io, real_exe)) return error.NotAWindowsExecutable;
@@ -1237,6 +1240,42 @@ test "killByName: an exact count signals through pidfd_send_signal and reports e
     _ = child.kill(io); // reap (already dead; this just clears child.id)
 }
 
+test "killByName: more matches than one call can wait on is refused before anything is opened or signalled" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const unique_path = try uniqueSleepCopyPath(gpa, io, &tmp);
+    defer gpa.free(unique_path);
+    const unique_name = Io.Dir.path.basename(unique_path);
+
+    const n = platform.max_wait_handles + 1;
+    var children: std.ArrayList(std.process.Child) = .empty;
+    defer {
+        for (children.items) |*c| c.kill(io);
+        children.deinit(gpa);
+    }
+    var argv_buf: [4][]const u8 = undefined;
+    for (0..n) |_| try children.append(gpa, try std.process.spawn(io, .{
+        .argv = ts.sleepArgvExe(&argv_buf, unique_path, 30),
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }));
+
+    // The count is asserted correctly, so the refusal is the limit and not a mismatch.
+    const res = try killByName(gpa, io, unique_name, n, .kill, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, null);
+    defer gpa.free(res.matched);
+    try testing.expectEqual(@as(usize, n), res.matched.len);
+    try testing.expect(res.outcome == .too_many_matches);
+    // Nothing was signalled: every child is still running.
+    for (children.items) |c| {
+        const h = try platform.openHandle(platform.childPid(c.id.?), .wait);
+        defer platform.closeHandle(h);
+        try testing.expect(!try pollPidfd(io, h, .{ .duration = .{ .raw = .zero, .clock = .awake } }));
+    }
+}
+
 test "killByName: a match that fails openCheckedPidfd (pid 1) refuses atomically, signalling nothing" {
     // POSIX-only: needs pid 1 (init), which always exists and is always refused; a Windows host
     // has no pid 1 (System is pid 4).
@@ -1378,6 +1417,37 @@ test "ProcessInfo.name(): a WSL interop process's real name is basename(argv[1])
         .state = null,
     };
     try testing.expectEqualStrings("PING.EXE", p.name());
+}
+
+test "ProcessInfo.name(): a sysvinit `/sbin/init splash` is named init, not splash; an init running a .exe is the interop shape" {
+    const init_splash = ProcessInfo{
+        .pid = 1,
+        .ppid = 0,
+        .uid = 0,
+        .comm = "init",
+        .exe = "/sbin/init",
+        .argv = &.{ "/sbin/init", "splash" },
+        .cwd = null,
+        .start_time = null,
+        .rss_kb = null,
+        .state = null,
+    };
+    try testing.expectEqualStrings("init", init_splash.name());
+
+    // The interpreter is not always at `/init`; its `argv[1]` is then a program with a `.exe` name.
+    const relocated = ProcessInfo{
+        .pid = 2,
+        .ppid = 1,
+        .uid = 0,
+        .comm = "PING.EXE",
+        .exe = "/usr/libexec/init",
+        .argv = &.{ "/usr/libexec/init", "/mnt/c/Windows/System32/PING.exe", "-n", "2" },
+        .cwd = null,
+        .start_time = null,
+        .rss_kb = null,
+        .state = null,
+    };
+    try testing.expectEqualStrings("PING.exe", relocated.name());
 }
 
 test "ProcessInfo.name(): strips a kernel-appended \" (deleted)\" suffix, interop and ordinary alike" {
@@ -1761,7 +1831,7 @@ test "listProcesses finds our own spawned child by exact exe basename" {
     if (f.exe) |e| try testing.expectEqualStrings("sleep", Io.Dir.path.basename(e));
 }
 
-test "readProcFileBounded: a pid that vanishes mid-READ is ProcessGone, never std's unexpected-errno diagnostic" {
+test "readProcFileBounded: a pid that vanishes mid-READ is Absent, never std's unexpected-errno diagnostic" {
     // POSIX-only: reads /proc/<pid>/* with an injected read fault.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The failure this names cannot be raced into existence on demand: it needs the process to die
@@ -1783,11 +1853,11 @@ test "readProcFileBounded: a pid that vanishes mid-READ is ProcessGone, never st
     for ([_]std.posix.E{ .SRCH, .NOENT, .ACCES, .PERM }) |e| {
         setReadFaultForTest(.{ .path_needle = "/comm", .errno = e });
         defer setReadFaultForTest(null);
-        try testing.expectError(error.ProcessGone, readProcFileBounded(gpa, io, selfPid(), "comm", 256));
+        try testing.expectError(error.Absent, readProcFileBounded(gpa, io, selfPid(), "comm", 256));
     }
 
     // And the negative's own negative: an errno that is NOT a vanished pid stays a real failure,
-    // so `ProcessGone` cannot be passing by swallowing everything.
+    // so `Absent` cannot be passing by swallowing everything.
     {
         setReadFaultForTest(.{ .path_needle = "/comm", .errno = .IO });
         defer setReadFaultForTest(null);
@@ -1852,7 +1922,7 @@ test "listProcesses: a pid that vanishes mid-walk is omitted, at either read, an
     }
 }
 
-test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid is ProcessGone -- the same call, the same pid, the same leaf, two classes (Enix 01M2KRTY7)" {
+test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid is Absent -- the same call, the same pid, the same leaf, two classes (Enix 01M2KRTY7)" {
     // POSIX-only: reads /proc/<pid>/* with an injected read fault.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The discriminating pair, at the site where the classes are decided. Before the fix an
@@ -1886,13 +1956,13 @@ test "readProcFileBounded: an allocator failure is OutOfMemory, a vanished pid i
     }
 
     // Same call, same pid, same leaf -- a vanished pid instead of a failed allocator. Still
-    // `ProcessGone`, so the fix above did not collapse the two classes in the other direction.
+    // `Absent`, so the fix above did not collapse the two classes in the other direction.
     {
         var needle: [64]u8 = undefined;
         const path = try std.mem.print(&needle, "/proc/{d}/status", .{pid});
         setReadFaultForTest(.{ .path_needle = path, .errno = .SRCH });
         defer setReadFaultForTest(null);
-        try testing.expectError(error.ProcessGone, readProcFileBounded(gpa, io, pid, "status", 64 * 1024));
+        try testing.expectError(error.Absent, readProcFileBounded(gpa, io, pid, "status", 64 * 1024));
     }
 }
 
@@ -2291,7 +2361,7 @@ test "runWindowsExe refuses a caller-supplied WSLENV key" {
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, exe);
+    const real = try platform.realPathAlloc(gpa, io, exe);
     defer gpa.free(real);
     const res = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{.{ .key = "WSLENV", .value = "FOO" }} });
     try testing.expectError(error.EnvKeyWslenvReserved, res);
@@ -2303,7 +2373,7 @@ test "runWindowsExe refuses an env key that is empty or contains '=', ':', '/', 
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, exe);
+    const real = try platform.realPathAlloc(gpa, io, exe);
     defer gpa.free(real);
     const bad_keys = [_][]const u8{ "", "A=B", "X/p", "A:B", "A\x00B" };
     for (bad_keys) |k| {
@@ -2318,7 +2388,7 @@ test "runWindowsExe refuses two env entries naming the same key (review finding 
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, exe);
+    const real = try platform.realPathAlloc(gpa, io, exe);
     defer gpa.free(real);
     const res = runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .env = &.{
         .{ .key = "FOO", .value = "1" },
@@ -2376,7 +2446,7 @@ test "runWindowsExe checks the allowlist against a symlink's REAL target, never 
     const link2 = try Io.Dir.path.join(gpa, &.{ dir_path, "whoami-link.exe" });
     defer gpa.free(link2);
     try ts.symLinkAbsolute(io, exe, link2, .{});
-    const real_exe = try realPathAlloc(gpa, io, exe);
+    const real_exe = try platform.realPathAlloc(gpa, io, exe);
     defer gpa.free(real_exe);
     const res = try runWindowsExe(gpa, io, .{ .exe = link2, .allowlist = &.{real_exe}, .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } } });
     defer gpa.free(res.stdout);
@@ -2483,7 +2553,7 @@ test "runWindowsExe runs a real Windows PE directly through WSL interop and capt
     const gpa = testing.allocator;
     const io = testing.io;
     const exe = realWindowsExe(io) orelse return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, exe);
+    const real = try platform.realPathAlloc(gpa, io, exe);
     defer gpa.free(real);
 
     const res = try runWindowsExe(gpa, io, .{ .exe = exe, .allowlist = &.{real}, .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } } });
@@ -2513,7 +2583,7 @@ test "runWindowsExe: the child starts from the user's default Windows environmen
     const io = testing.io;
     const cmd = ts.system32("cmd.exe");
     Io.Dir.accessAbsolute(io, cmd, .{}) catch return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, cmd);
+    const real = try platform.realPathAlloc(gpa, io, cmd);
     defer gpa.free(real);
 
     // A server-only variable: set in THIS process before the spawn, never named in `env`.
@@ -2578,7 +2648,7 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
     const gpa = testing.allocator;
     const io = testing.io;
     Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, ts.system32("PING.EXE"));
+    const real = try platform.realPathAlloc(gpa, io, ts.system32("PING.EXE"));
     defer gpa.free(real);
 
     const start = Io.Timestamp.now(io, .awake);
@@ -2636,7 +2706,7 @@ test "runWindowsExe: a timeout with a descendant holding the pipes open returns 
     const io = testing.io;
     Io.Dir.accessAbsolute(io, ts.system32("cmd.exe"), .{}) catch return error.SkipZigTest;
     Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, ts.system32("cmd.exe"));
+    const real = try platform.realPathAlloc(gpa, io, ts.system32("cmd.exe"));
     defer gpa.free(real);
 
     const start = Io.Timestamp.now(io, .awake);
@@ -2657,7 +2727,7 @@ test "runWindowsExe: an already-requested cancellation ends the call almost imme
     const gpa = testing.allocator;
     const io = testing.io;
     Io.Dir.accessAbsolute(io, ts.system32("PING.EXE"), .{}) catch return error.SkipZigTest;
-    const real = try realPathAlloc(gpa, io, ts.system32("PING.EXE"));
+    const real = try platform.realPathAlloc(gpa, io, ts.system32("PING.EXE"));
     defer gpa.free(real);
 
     var flag = std.atomic.Value(bool).init(true); // already requested before the call ever starts

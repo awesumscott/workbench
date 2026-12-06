@@ -121,7 +121,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .root_source_file = b.path("src/roots.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "edt", .module = edt }},
+        .imports = &.{ .{ .name = "edt", .module = edt }, .{ .name = "platform", .module = platform } },
     });
     const roots_test = b.addTest(.{ .root_module = roots });
     _ = addTestRun(b, test_step, cross_step, roots_test);
