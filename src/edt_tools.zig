@@ -100,7 +100,7 @@ fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult {
     const result = config.loadProjectConfig(io, gpa, tree_top) catch |e|
         return .{ .invalid = .{ .file = workbench_path, .key = "", .detail = @errorName(e) } };
     switch (result) {
-        .invalid => |p| return .{ .invalid = .{ .file = p.file, .key = p.key, .detail = p.detail } },
+        .invalid => |p| return .{ .invalid = .{ .file = p.file, .key = p.key orelse "", .detail = p.detail } },
         .ok => |c| {
             const rebased = config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real) catch
                 return .{ .invalid = .{ .file = workbench_path, .key = "edt.exclude", .detail = "oom" } };

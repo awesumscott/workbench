@@ -38,6 +38,10 @@ pub const config = @import("config");
 pub const Refusal = enum {
     not_absolute,
     outside_scratch_roots,
+    /// A config file the allowlist is read from (the host `config.json`, or the enclosing work tree's
+    /// `.workbench.json`) is malformed: invalid JSON, an unknown key, a wrong-shaped value. `detail`
+    /// names the file and the key (docs/server.md "Config": strict on every read); nothing was touched.
+    config_invalid,
     is_scratch_root,
     not_empty_without_recursive,
     /// `fs_mkdir` with `parents=false` and a missing INTERMEDIATE directory -- distinct from
@@ -110,6 +114,21 @@ fn makeRefused(gpa: Allocator, reason: Refusal, field: []const u8, path: []const
     };
 }
 
+/// `config.scratchRootsFor`, with a config problem (a typo'd key, a wrong-shaped value, in either
+/// config file) translated at this module's boundary into a `config_invalid` refusal naming the file
+/// and the key, rather than a raw Zig error a caller could only report as "I/O error".
+fn rootsOrRefuse(io: Io, gpa: Allocator, field: []const u8, path: []const u8, home: []const u8) !union(enum) { roots: []const []const u8, refused: Refused } {
+    switch (try config.scratchRootsFor(io, gpa, path, home)) {
+        .ok => |roots| return .{ .roots = roots },
+        .invalid => |p| {
+            defer p.deinit(gpa);
+            const detail = try gpa.print("{f}", .{p});
+            defer gpa.free(detail);
+            return .{ .refused = try makeRefused(gpa, .config_invalid, field, path, detail) };
+        },
+    }
+}
+
 /// `roots.resolveForContainment`, translated at this module's boundary: a `..` segment (refused
 /// outright by that primitive, review finding 1) becomes an ordinary `Refused` value here, exactly
 /// like any other "outside every allowlisted scratch root" outcome, rather than a raw Zig error a
@@ -148,8 +167,11 @@ pub fn mkdir(io: Io, gpa: Allocator, home: []const u8, args: MkdirArgs) !MkdirOu
     if (!Io.Dir.path.isAbsolute(args.path))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "path", args.path, "path must be absolute") };
 
-    const roots = try config.scratchRootsFor(io, gpa, args.path, home);
-    defer config.freeScratchRoots(gpa, roots);
+    const roots = switch (try rootsOrRefuse(io, gpa, "path", args.path, home)) {
+        .roots => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer config.freeStrings(gpa, roots);
 
     const resolved = switch (try resolveOrRefuse(io, gpa, args.path, "path")) {
         .resolved => |r| r,
@@ -241,8 +263,11 @@ pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
     if (!Io.Dir.path.isAbsolute(args.path))
         return .{ .refused = try makeRefused(gpa, .not_absolute, "path", args.path, "path must be absolute") };
 
-    const roots = try config.scratchRootsFor(io, gpa, args.path, home);
-    defer config.freeScratchRoots(gpa, roots);
+    const roots = switch (try rootsOrRefuse(io, gpa, "path", args.path, home)) {
+        .roots => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer config.freeStrings(gpa, roots);
 
     const resolved = switch (try resolveOrRefuse(io, gpa, args.path, "path")) {
         .resolved => |r| r,
@@ -419,8 +444,11 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
     };
     defer gpa.free(resolved_from);
 
-    const roots = try config.scratchRootsFor(io, gpa, args.to, home);
-    defer config.freeScratchRoots(gpa, roots);
+    const roots = switch (try rootsOrRefuse(io, gpa, "to", args.to, home)) {
+        .roots => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer config.freeStrings(gpa, roots);
     const resolved_to = switch (try resolveOrRefuse(io, gpa, args.to, "to")) {
         .resolved => |r| r,
         .refused => |r| return .{ .refused = r },
@@ -737,8 +765,11 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
         return .{ .refused = try makeRefused(gpa, .not_absolute, "to", args.to, "to must be absolute") };
 
     // Unlike cp, mv's `from` IS checked: a move removes its source (docs/server.md, "Scratch fs").
-    const roots_from = try config.scratchRootsFor(io, gpa, args.from, home);
-    defer config.freeScratchRoots(gpa, roots_from);
+    const roots_from = switch (try rootsOrRefuse(io, gpa, "from", args.from, home)) {
+        .roots => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer config.freeStrings(gpa, roots_from);
     const resolved_from = switch (try resolveOrRefuse(io, gpa, args.from, "from")) {
         .resolved => |r| r,
         .refused => |r| return .{ .refused = r },
@@ -751,8 +782,11 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
     if (from_containment.is_root_itself)
         return .{ .refused = try makeRefused(gpa, .is_scratch_root, "from", args.from, "from is a scratch root itself; a move would remove it") };
 
-    const roots_to = try config.scratchRootsFor(io, gpa, args.to, home);
-    defer config.freeScratchRoots(gpa, roots_to);
+    const roots_to = switch (try rootsOrRefuse(io, gpa, "to", args.to, home)) {
+        .roots => |r| r,
+        .refused => |r| return .{ .refused = r },
+    };
+    defer config.freeStrings(gpa, roots_to);
     const resolved_to = switch (try resolveOrRefuse(io, gpa, args.to, "to")) {
         .resolved => |r| r,
         .refused => |r| return .{ .refused = r },
@@ -962,6 +996,49 @@ test "fs_mkdir: outside every scratch root is refused; inside succeeds" {
         },
     }
 }
+
+test "every fs verb refuses a typo'd key in the host or the project config, naming the file and the key, and touches nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { in_host: bool, body: []const u8, key: []const u8 };
+    const cases = [_]Case{
+        .{ .in_host = true, .body = "{\"scrach\": [\"/x\"]}", .key = "scrach" },
+        .{ .in_host = false, .body = "{\"scratch\": [\"root-a\"], \"exes\": []}", .key = "exes" },
+    };
+    for (cases) |c| {
+        var env = try setupTestEnv(gpa, io);
+        defer env.deinit(gpa);
+        // A work tree at the fixture home, so the project file is discovered from any target below it.
+        try env.tmp.dir.createDir(io, ".git", .default_dir);
+        const cfg_rel = if (c.in_host) ".config/workbench/config.json" else ".workbench.json";
+        try env.tmp.dir.writeFile(io, .{ .sub_path = cfg_rel, .data = c.body });
+
+        const a = try Io.Dir.path.join(gpa, &.{ env.root_a, "d" });
+        defer gpa.free(a);
+        const b = try Io.Dir.path.join(gpa, &.{ env.root_b, "d" });
+        defer gpa.free(b);
+        try touchFile(io, a);
+
+        const outcomes = .{
+            try mkdir(io, gpa, env.home, .{ .path = b }),
+            try rm(io, gpa, env.home, .{ .path = a }),
+            try cp(io, gpa, env.home, .{ .from = a, .to = b }),
+            try mv(io, gpa, env.home, .{ .from = a, .to = b }),
+        };
+        inline for (outcomes) |o| {
+            try expectRefused(o, .config_invalid);
+            defer freeRefused(gpa, o);
+            const want_file = if (c.in_host) host_config_name else ".workbench.json";
+            try testing.expect(std.mem.find(u8, o.refused.detail, want_file) != null);
+            try testing.expect(std.mem.find(u8, o.refused.detail, c.key) != null);
+        }
+        // Nothing moved, copied, removed or created.
+        _ = try Io.Dir.cwd().statFile(io, a, .{});
+        try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, b, .{}));
+    }
+}
+
+const host_config_name = "config.json";
 
 test "fs_mkdir: any `..` segment is refused outright -- an escaping one AND a benign in-root one (review finding 1)" {
     // `roots.resolveForContainment` refuses a `..` segment unconditionally now (never lexically
