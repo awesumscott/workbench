@@ -478,7 +478,7 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
             var buf: [16 * 1024]u8 = undefined;
             var scanned: u64 = 0;
             while (scanned < max_scan_bytes_per_eval) {
-                const n = f.readPositional(io, &.{&buf}, cond.scan_pos) catch return null;
+                const n = platform.readPositional(io, f, &buf, cond.scan_pos) catch return null;
                 if (n == 0) return null;
                 const chunk = buf[0..n];
                 var line_start: usize = 0;

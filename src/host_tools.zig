@@ -345,9 +345,12 @@ pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatus
 
     var disks: std.ArrayList(DiskStatus) = .empty;
     for (args.mounts) |m| {
-        const sf = platform.fsStats(gpa, m) catch return .{ .refused = .{
-            .detail = try arena.print("refused: could not statfs '{s}'", .{m}),
-        } };
+        const sf = platform.fsStats(gpa, m) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .refused = .{
+                .detail = try arena.print("refused: could not statfs '{s}' ({t})", .{ m, e }),
+            } },
+        };
         try disks.append(arena, .{
             .mount = try arena.dupe(u8, m),
             .size = sf.total,
@@ -862,6 +865,22 @@ test "processKill: name form with an exact count kills and reports still_running
     try testing.expect(found_exited);
     try testing.expectEqual(@as(usize, 0), result.ok.still_running.len);
     _ = child.kill(io); // reap
+}
+
+test "systemStatus: a mount that does not exist is a named refusal" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const missing = try Io.Dir.path.join(arena, &.{ root, "no-such-mount" });
+    const r = try systemStatus(gpa, io, arena, .{ .mounts = &.{missing} });
+    try testing.expect(r == .refused);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "could not statfs") != null);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "FileNotFound") != null);
 }
 
 test "systemStatus: refuses a relative mount, and a real absolute mount reports plausible values" {

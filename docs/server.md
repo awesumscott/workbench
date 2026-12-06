@@ -306,6 +306,14 @@ because one source file may belong to only one module.
 | This process | `selfPid`, `selfUid`, `selfExePath`, `pinSelfImage`, `openSelfImage`, `environBlock`, `seedUserEnvironment` | `getpid`, `/proc/self/exe` (so `openSelfImage` follows the inode and `pinSelfImage` does nothing), `/proc/self/environ`; `seedUserEnvironment` does nothing (interop supplies the Windows default environment) | `GetCurrentProcessId`, the executable path (the name it STARTED from), `GetEnvironmentStringsW`; `pinSelfImage` keeps a handle to the image's file, opened by file id at startup, and `openSelfImage` is `ReOpenFile` of it; `seedUserEnvironment` is `CreateEnvironmentBlock` for the process token |
 | Windows-exe interop | `translateWindowsPath`, `crossingEnv` | `wslpath -w`, `WSLENV` | identity, none: a native Windows host spawns the program directly |
 
+Every primitive is declared in `platform.zig` with its full type, `pub const x: fn (...) Set!T = impl.x`, so the two
+implementations cannot differ in signature or error set. The sets are named: a failure that is ordinary for the call
+is a name in its set, never `error.Unexpected` (which `std.posix.unexpectedErrno` pairs with a stack dump in a Debug
+build). `fsStats` answers a missing, unreadable or malformed path as `FileNotFound`, `AccessDenied`, `NotDir`,
+`NameTooLong`, `SymLinkLoop` or `InvalidUtf8`, so `system_status` with `mounts=["/nonexistent"]` is a refusal and
+prints nothing; `readPositional` answers a DrvFs read that races a Windows-side append (ENODATA) as the retryable
+`Unavailable`, which `wait`'s `file_line` retries on its next tick.
+
 A platform that lacks a primitive says so by name or by an optional result in this interface, never by a silent
 no-op. The Windows column's gaps are the contract, not defects: a pid-reuse guard on Windows compares process
 creation times, `process_kill` signals terminate rather than ask, and `process_list`'s `argv_contains` finds

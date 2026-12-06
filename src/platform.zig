@@ -81,6 +81,17 @@ pub const HostReadError = error{ OutOfMemory, ReadFailed, ParseFailed };
 /// `translateWindowsPath`. `PathTranslationFailed` is `wslpath` refusing (or not running); Windows never raises it.
 pub const TranslateError = error{ OutOfMemory, Canceled, PathTranslationFailed };
 
+/// What `readPositional` can do other than succeed.
+pub const ReadAtError = error{
+    /// The filesystem has nothing to give for this range right now and may have it a moment later: DrvFs
+    /// (`/mnt/c`) answers ENODATA to a read that races a Windows-side append. A caller that polls retries.
+    Unavailable,
+    /// Any other failure of the read itself.
+    ReadFailed,
+    /// An `Io` cancellation (Windows; the Linux read is a bare `pread(2)` and never raises it).
+    Canceled,
+};
+
 /// What `socketReadTimeout` reports as a `failed` result: the wait or the read broke for a reason that
 /// is neither the peer closing nor an `Io` cancellation.
 pub const SocketReadError = error{ SystemResources, InputOutput, SocketUnconnected, WouldBlock, Unexpected };
@@ -507,6 +518,12 @@ pub const SocketRead = union(enum) {
 pub const socketReadTimeout: fn (Io, *const Io.net.Socket, []u8, Io.Timeout) error{Canceled}!SocketRead = impl.socketReadTimeout;
 
 // Files.
+/// One positional read of an ordinary file: at most `buf.len` bytes at `offset`, 0 at end of file. Not
+/// `Io.File.readPositional`: std hands an errno it does not know -- ENODATA from a DrvFs file being appended
+/// to included -- to `std.posix.unexpectedErrno`, which prints a stack dump before the caller sees
+/// `error.Unexpected`. The cost is the `Io` cancellation checkpoint (an `EINTR` retries): acceptable for a
+/// bounded read of a regular file, which is all this is for.
+pub const readPositional: fn (Io, Io.File, []u8, u64) ReadAtError!usize = impl.readPositional;
 pub const syncDir: fn (Io, []const u8) void = impl.syncDir;
 /// What a non-atomic `renameExchange` appends to `b` for the name it parks `a`'s file under (Windows).
 pub const exchange_parked_suffix = ".exchange";
@@ -766,6 +783,77 @@ test "pinning by file id: the pinned handle names the running image's file after
     try testing.expectEqual(original, (try f.stat(io)).size);
     // The name itself is the decoy: a path-based answer would have been wrong.
     try testing.expectEqual(@as(u64, 5), (try tmp.dir.statFile(io, "image.exe", .{})).size);
+}
+
+test "fsStats: a path that does not exist is FileNotFound, not an unexpected-errno dump" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const missing = try tmpPath(gpa, io, &tmp, "no-such-mount");
+    defer gpa.free(missing);
+    try testing.expectError(error.FileNotFound, fsStats(gpa, missing));
+    if (builtin.os.tag != .linux) return;
+    // The other named refusals (Linux errnos): a file used as a directory, an over-long name, a symlink loop.
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain", .data = "x" });
+    const below_file = try tmpPath(gpa, io, &tmp, "plain/below");
+    defer gpa.free(below_file);
+    try testing.expectError(error.NotDir, fsStats(gpa, below_file));
+    const long = try gpa.alloc(u8, 300);
+    defer gpa.free(long);
+    @memset(long, 'n');
+    const too_long = try tmpPath(gpa, io, &tmp, long);
+    defer gpa.free(too_long);
+    try testing.expectError(error.NameTooLong, fsStats(gpa, too_long));
+    try tmp.dir.symLink(io, "loop-b", "loop-a", .{});
+    try tmp.dir.symLink(io, "loop-a", "loop-b", .{});
+    const loop = try tmpPath(gpa, io, &tmp, "loop-a");
+    defer gpa.free(loop);
+    try testing.expectError(error.SymLinkLoop, fsStats(gpa, loop));
+}
+
+test "rename and hardLink: an over-long name is NameTooLong, a loop or a missing parent is named" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "A" });
+    const a = try tmpPath(gpa, io, &tmp, "a");
+    defer gpa.free(a);
+    const long = try gpa.alloc(u8, 300);
+    defer gpa.free(long);
+    @memset(long, 'n');
+    const too_long = try tmpPath(gpa, io, &tmp, long);
+    defer gpa.free(too_long);
+    try testing.expectError(error.NameTooLong, rename(a, too_long, false));
+    try testing.expectError(error.NameTooLong, hardLink(a, too_long));
+    try testing.expectError(error.NameTooLong, renameExchange(gpa, a, too_long));
+    const below_file = try tmpPath(gpa, io, &tmp, "a/below");
+    defer gpa.free(below_file);
+    try testing.expectError(error.NotDir, hardLink(a, below_file));
+    try testing.expectError(error.NotDir, renameExchange(gpa, a, below_file));
+}
+
+test "readPositional: reads at an offset, 0 at the end, and ENODATA is Unavailable rather than std's unexpected-errno dump" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789" });
+    var f = try tmp.dir.openFile(io, "f", .{});
+    defer f.close(io);
+    var buf: [3]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), try readPositional(io, f, &buf, 4));
+    try testing.expectEqualStrings("456", &buf);
+    try testing.expectEqual(@as(usize, 0), try readPositional(io, f, &buf, 10));
+    if (builtin.os.tag != .linux) return;
+    // DrvFs answers a read that races a Windows-side append with ENODATA (61); std prints a stack dump
+    // for it. It must reach the caller as a named, retryable error, once, and the next read is clean.
+    impl.setPositionalFaultForTest(.NODATA, 1);
+    try testing.expectError(error.Unavailable, readPositional(io, f, &buf, 4));
+    try testing.expectEqual(@as(usize, 3), try readPositional(io, f, &buf, 4));
+    impl.setPositionalFaultForTest(.IO, 1);
+    try testing.expectError(error.ReadFailed, readPositional(io, f, &buf, 4));
 }
 
 test "swapFromCommit: counters that cross saturate to zero instead of underflowing" {

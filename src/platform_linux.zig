@@ -614,6 +614,39 @@ pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeou
 
 // ── files ────────────────────────────────────────────────────────────────────────────────────────
 
+/// Test-only: the next `positional_fault_count` positional reads fail with this errno (0: none armed).
+var positional_fault_errno: std.atomic.Value(u16) = .init(0);
+var positional_fault_count: std.atomic.Value(u32) = .init(0);
+
+/// Test-only. Arms `count` failures of `readPositional` with `errno`; a no-op outside a test build.
+pub fn setPositionalFaultForTest(errno: std.posix.E, count: u32) void {
+    if (!builtin.is_test) return;
+    positional_fault_errno.store(@backingInt(errno), .release);
+    positional_fault_count.store(count, .release);
+}
+
+pub fn readPositional(io: Io, file: Io.File, buf: []u8, offset: u64) P.ReadAtError!usize {
+    _ = io;
+    const off = std.math.cast(i64, offset) orelse return error.ReadFailed;
+    while (true) {
+        var rc: usize = 0;
+        var err: std.posix.E = undefined;
+        if (builtin.is_test and positional_fault_count.load(.acquire) > 0) {
+            _ = positional_fault_count.fetchSub(1, .acq_rel);
+            err = @fromBackingInt(@intCast(positional_fault_errno.load(.acquire)));
+        } else {
+            rc = linux.pread(file.handle, buf.ptr, buf.len, off);
+            err = std.posix.errno(rc);
+        }
+        switch (err) {
+            .SUCCESS => return rc,
+            .INTR => continue,
+            .NODATA => return error.Unavailable,
+            else => return error.ReadFailed,
+        }
+    }
+}
+
 pub fn syncDir(io: Io, dir_path: []const u8) void {
     var d = Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return;
     defer d.close(io);

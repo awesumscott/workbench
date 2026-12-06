@@ -989,6 +989,13 @@ pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeou
 
 // ── files ────────────────────────────────────────────────────────────────────────────────────────
 
+pub fn readPositional(io: Io, file: Io.File, buf: []u8, offset: u64) P.ReadAtError!usize {
+    return file.readPositional(io, &.{buf}, offset) catch |e| switch (e) {
+        error.Canceled => error.Canceled,
+        else => error.ReadFailed,
+    };
+}
+
 /// A directory cannot be opened for a flush through `Io.Dir` on Windows; `rename` below writes
 /// through instead (`MOVEFILE_WRITE_THROUGH`), which is what makes the rename durable.
 pub fn syncDir(io: Io, dir_path: []const u8) void {
@@ -1033,6 +1040,8 @@ pub fn exchangeSteps(gpa: Allocator, a: []const u8, b: []const u8, last_step: u8
         error.HardLinksUnsupported => error.ExchangeUnsupported,
         error.SourceNotFound => error.FileNotFound,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        error.NameTooLong => error.NameTooLong,
+        error.NotDir => error.NotDir,
         else => error.Unexpected,
     };
     if (last_step == 1) return;
@@ -1041,6 +1050,8 @@ pub fn exchangeSteps(gpa: Allocator, a: []const u8, b: []const u8, last_step: u8
         return switch (e) {
             error.SourceNotFound => error.FileNotFound,
             error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+            error.NameTooLong => error.NameTooLong,
+            error.NotDir => error.NotDir,
             else => error.Unexpected,
         };
     };
@@ -1118,6 +1129,9 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
         ERROR_ACCESS_DENIED => error.AccessDenied,
         ERROR_SHARING_VIOLATION => error.FileBusy,
         ERROR_WRITE_PROTECT => error.ReadOnlyFileSystem,
+        ERROR_FILENAME_EXCED_RANGE => error.NameTooLong,
+        ERROR_DISK_FULL => error.NoSpaceLeft,
+        ERROR_DIRECTORY => error.NotDir,
         else => error.Unexpected,
     };
 }
@@ -1140,6 +1154,9 @@ pub fn hardLink(existing_abs: []const u8, new_abs: []const u8) P.HardLinkError!v
         ERROR_ACCESS_DENIED => error.AccessDenied,
         ERROR_WRITE_PROTECT => error.ReadOnlyFileSystem,
         ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_TOO_MANY_LINKS => error.HardLinksUnsupported,
+        ERROR_FILENAME_EXCED_RANGE => error.NameTooLong,
+        ERROR_DISK_FULL => error.NoSpaceLeft,
+        ERROR_DIRECTORY => error.NotDir,
         else => error.Unexpected,
     };
 }
