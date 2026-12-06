@@ -421,7 +421,7 @@ test "server_tools: rootLockKey gives every spelling of one root the same key, a
 
 test "server_tools: a root that cannot be resolved still keys by its lexical form, so /r and /r/ share a lock" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
-    if (std.os.linux.geteuid() == 0) return error.SkipZigTest; // root reads through a 000 directory
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root reads through a 000 directory
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
