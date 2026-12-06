@@ -711,6 +711,25 @@ test "exe_run: a typo'd key in the host or the project config is refused naming 
     }
 }
 
+test "exe_run: an allocation failure while reading the config is reported as oom, never as a config problem" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try allowlistHome(gpa, io, &.{});
+    defer fx.tmp.cleanup();
+    defer gpa.free(fx.home);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const exe = try Io.Dir.path.join(arena, &.{ fx.home, "x.exe" });
+    const args: ExeRunArgs = .{ .exe = exe, .timeout_s = 5 };
+
+    var cancel: mcp.Cancel = .{};
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const out = exeRunHandler(.{ .home = fx.home }, failing.allocator(), io, arena, args, &cancel);
+    try testing.expect(out.is_error);
+    try testing.expectEqualStrings("oom", out.text);
+}
+
 test "exe_run: bounded with timed_out, and the underlying Windows process is confirmed gone (measured, not assumed)" {
     const gpa = testing.allocator;
     const io = testing.io;

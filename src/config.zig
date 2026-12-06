@@ -1434,6 +1434,15 @@ test "loadProjectConfig: invalid JSON syntax is a document-level problem (null k
     try testing.expect(std.mem.endsWith(u8, result.invalid.file, project_config_filename));
 }
 
+test "parseDocument: an allocation failure is OutOfMemory, not a config problem; bad syntax still is one" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, parseDocument(failing.allocator(), "/x/.workbench.json", "{\"scratch\": []}"));
+
+    const bad = try parseDocument(testing.allocator, "/x/.workbench.json", "{ not json");
+    try testing.expect(bad == .invalid);
+    bad.invalid.deinit(testing.allocator);
+}
+
 test "loadProjectConfig: an invalid scope value is refused, naming scope.subagent_main_checkout_writes" {
     const gpa = testing.allocator;
     const io = testing.io;
