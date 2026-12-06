@@ -63,7 +63,10 @@ const ApplyVerdict = enum {
 };
 
 fn applyVerdict(res: edit.ApplyResult) ApplyVerdict {
-    if (res.write_failed != null) return .write_failed;
+    // Exit 3 means the tree may be partly changed, so it needs a file to have been replaced. A write
+    // failure with nothing replaced (a staging failure, or the very first rename) changed nothing: it
+    // is a refusal, exit 1.
+    if (res.write_failed != null and res.files_written.len != 0) return .write_failed;
     if (!res.ok) return .refused;
     return if (res.dry_run) .dry_run else .applied;
 }
@@ -89,24 +92,25 @@ fn renderApply(out: *Io.Writer, err_out: *Io.Writer, res: edit.ApplyResult) Io.W
             try w.print("{s} {s}  matches={d} required={d}\n", .{ mark, o.file, o.matches, o.required });
     }
     switch (verdict) {
-        .refused => if (res.read_only_files.len != 0) {
-            for (res.read_only_files) |f| try w.print("  FAIL {s}  (read-only: cannot be opened for writing)\n", .{f});
-            try w.print("edt: REFUSED -- {d} file(s) are read-only; NOTHING was written.\n", .{res.read_only_files.len});
+        .refused => if (res.stage_failed) |sf| {
+            try w.print("edt: REFUSED -- cannot write '{s}' ({s}); NOTHING was written.\n", .{ sf.file, @errorName(sf.err) });
+        } else if (res.write_failed) |wf| {
+            try w.print("edt: REFUSED -- renaming over '{s}' failed ({s}); NOTHING was written.\n", .{ wf.file, @errorName(wf.err) });
         } else try w.print("edt: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail}),
         .dry_run => try w.writeAll("edt: DRY RUN -- all edits validated; nothing written.\n"),
         .applied => try w.print("edt: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len }),
         .write_failed => {
             const wf = res.write_failed.?;
-            if (res.files_written.len == 0) {
-                try w.print("edt: WRITE FAILED on '{s}' ({s}) -- that file is unchanged; nothing was written.\n", .{ wf.file, @errorName(wf.err) });
-            } else {
-                try w.print("edt: WRITE FAILED on '{s}' ({s}) -- that file is unchanged; the plan is PARTLY APPLIED.\n", .{ wf.file, @errorName(wf.err) });
-                try w.print("edt: {d} file(s) were written before it:\n", .{res.files_written.len});
-                for (res.files_written) |f| try w.print("  wrote {s}\n", .{f});
-            }
+            try w.print("edt: WRITE FAILED on '{s}' ({s}) -- that file is unchanged; the plan is PARTLY APPLIED.\n", .{ wf.file, @errorName(wf.err) });
+            try w.print("edt: {d} file(s) were written before it:\n", .{res.files_written.len});
+            for (res.files_written) |f| try w.print("  wrote {s}\n", .{f});
             try w.writeAll("edt: every file after the failed one was not attempted.\n");
         },
     }
+    // A temp file that could not be removed is the user's to delete: never silent.
+    if (res.write_failed) |wf| if (wf.leftover_temp) |t| try w.print("edt: could not remove temp file '{s}'; delete it.\n", .{t});
+    if (res.stage_failed) |sf| if (sf.leftover_temp) |t| try w.print("edt: could not remove temp file '{s}'; delete it.\n", .{t});
+    for (res.leftover_temps) |t| try w.print("edt: could not remove temp file '{s}'; delete it.\n", .{t});
     return verdict;
 }
 
@@ -235,8 +239,8 @@ fn isGiven(f: Flags, flag: Flag) bool {
     };
 }
 
-/// A param name as its flag is spelled (`dry_run` -> `dry-run`), into a comptime-free static buffer-free
-/// form: only the names the table declares reach here, so a lookup table of literals is enough.
+/// A param name as its flag is spelled (`dry_run` is `--dry-run`; every other name is its own flag).
+/// Only names `edit.verb_table` declares reach here, so one special case is enough.
 fn dashed(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "dry_run")) return "dry-run";
     return name;
@@ -470,7 +474,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, flags.sub orelse "list", "list")) {
             const res = edit.conflictList(io, gpa, cwd, file) catch |err| switch (err) {
                 error.Unbalanced, error.Nested => die(err_out, 1, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.", .{ if (err == error.Nested) "nested" else "unbalanced", file }),
-                else => die(err_out, 2, "edt: cannot read '{s}': {s}", .{ file, @errorName(err) }),
+                else => die(err_out, 1, "edt: cannot read '{s}': {s}", .{ file, @errorName(err) }),
             };
             if (flags.count) |want| {
                 if (res.hunks.len != want)
@@ -493,14 +497,17 @@ pub fn main(init: std.process.Init) !void {
         }) catch |err| switch (err) {
             error.Unbalanced, error.Nested => die(err_out, 1, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.", .{ if (err == error.Nested) "nested" else "unbalanced", file }),
             error.KeepRequired, error.HunkRequired => die(err_out, 2, "edt conflict resolve: --keep and --hunk are required", .{}),
-            else => die(err_out, 2, "edt: conflict resolve on '{s}' failed: {s}", .{ file, @errorName(err) }),
+            else => die(err_out, 1, "edt: conflict resolve on '{s}' failed: {s}", .{ file, @errorName(err) }),
         };
         switch (res) {
             .count_mismatch => |cm| die(err_out, 1, "edt: REFUSED -- '{s}' has {d} conflict(s), --count asserted {d}; nothing written.", .{ cm.file, cm.found, cm.wanted }),
             // A single file is replaced atomically, so a failed write leaves it unchanged: nothing was
             // written, which is exit 1 whatever the error (read-only, out of space, ...). Only `apply`
             // can leave a tree partly changed (exit 3).
-            .write_failed => |wf| die(err_out, 1, "edt: WRITE FAILED on '{s}' ({s}) -- the file is unchanged; nothing written.", .{ wf.file, @errorName(wf.err) }),
+            .write_failed => |wf| {
+                if (wf.leftover_temp) |t| err_out.print("edt: could not remove temp file '{s}'; delete it.\n", .{t}) catch {};
+                die(err_out, 1, "edt: WRITE FAILED on '{s}' ({s}) -- the file is unchanged; nothing written.", .{ wf.file, @errorName(wf.err) });
+            },
             .hunk_out_of_range => |ho| die(err_out, 1, "edt: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.", .{ ho.file, ho.found, ho.requested }),
             .resolved => |r| {
                 const flipped = if (r.flipped) " (flipped)" else "";
@@ -735,16 +742,18 @@ test "renderApply: a read-only refusal is exit 1 and says nothing was written; a
     var err_out: Io.Writer.Allocating = .init(gpa);
     defer err_out.deinit();
     const good = [_]edit.Outcome{.{ .file = "b", .matches = 1, .required = 1, .ok = true }};
-    const ro = [_][]const u8{"b"};
-    const refused = try renderApply(&out.writer, &err_out.writer, .{ .ok = false, .dry_run = false, .outcomes = &good, .empty_globs = &.{}, .files_written = &.{}, .read_only_files = &ro });
+    const refused = try renderApply(&out.writer, &err_out.writer, .{ .ok = false, .dry_run = false, .outcomes = &good, .empty_globs = &.{}, .files_written = &.{}, .stage_failed = .{ .file = "b", .err = error.ReadOnlyFile }, .leftover_temps = &.{".edt-1.tmp"} });
     try testing.expectEqual(ApplyVerdict.refused, refused);
     try testing.expectEqual(@as(u8, 1), refused.exitCode());
-    try testing.expect(std.mem.find(u8, err_out.written(), "read-only") != null);
+    try testing.expect(std.mem.find(u8, err_out.written(), "cannot write 'b' (ReadOnlyFile)") != null);
     try testing.expect(std.mem.find(u8, err_out.written(), "NOTHING was written") != null);
+    try testing.expect(std.mem.find(u8, err_out.written(), "could not remove temp file '.edt-1.tmp'") != null);
     err_out.clearRetainingCapacity();
     const failed = try renderApply(&out.writer, &err_out.writer, .{ .ok = false, .dry_run = false, .outcomes = &good, .empty_globs = &.{}, .files_written = &.{}, .write_failed = .{ .file = "b", .err = error.NoSpaceLeft } });
-    try testing.expectEqual(ApplyVerdict.write_failed, failed);
-    try testing.expect(std.mem.find(u8, err_out.written(), "nothing was written") != null);
+    // Nothing replaced: a refusal (exit 1), not "the tree may be partly changed" (exit 3).
+    try testing.expectEqual(ApplyVerdict.refused, failed);
+    try testing.expectEqual(@as(u8, 1), failed.exitCode());
+    try testing.expect(std.mem.find(u8, err_out.written(), "NOTHING was written") != null);
     try testing.expect(std.mem.find(u8, err_out.written(), "PARTLY APPLIED") == null);
 }
 

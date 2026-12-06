@@ -436,6 +436,9 @@ pub const WriteFailure = struct {
     /// The file whose write failed. It is unchanged: each file is replaced whole or not at all.
     file: []const u8,
     err: WriteError,
+    /// This file's temp file, when removing it after the failure ALSO failed. Reported rather than
+    /// swallowed so the caller can tell the user what to delete.
+    leftover_temp: ?[]const u8 = null,
 };
 
 pub const ApplyResult = struct {
@@ -456,11 +459,15 @@ pub const ApplyResult = struct {
     /// `dry_run`; on a `write_failed` it is the files written before the failure. This list is the
     /// ONLY thing that ever touched the filesystem for this call.
     files_written: []const []const u8,
-    /// Files the plan would have written that cannot be opened for writing (checked for EVERY file
-    /// before the first rename, so a predictable read-only file refuses the whole plan). Non-empty only
-    /// with `ok == false` and nothing written.
-    read_only_files: []const []const u8 = &.{},
-    /// Set when a write failed partway through the final pass; the files after `write_failed.file` in
+    /// Set when preparing a file failed -- read-only, a read-only directory, no space for the temp, any
+    /// error before the first rename. `apply` is TWO-PHASE: phase 1 creates, writes and chmods a temp
+    /// for EVERY file and deletes them all on any failure, so this is a refusal: `ok == false`, nothing
+    /// written, the failing file and error named.
+    stage_failed: ?WriteFailure = null,
+    /// Temp files that could not be removed after a failure (the failing file's own is in its
+    /// `WriteFailure.leftover_temp`). Empty in the normal case.
+    leftover_temps: []const []const u8 = &.{},
+    /// Set when a RENAME failed partway through phase 2 (the only step that can leave a partial tree); the files after `write_failed.file` in
     /// `validate`'s order were not attempted. Atomicity is per FILE (temp file plus rename), never
     /// across files, so this is the one way an apply can leave the tree partly changed -- and it says
     /// exactly which files changed.
@@ -529,60 +536,81 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
         };
     }
 
-    // Every file is checked BEFORE the first rename, so a read-only file refuses the whole plan with
-    // nothing written (exit 1) rather than surfacing as a half-applied write failure (exit 3).
-    var read_only: std.ArrayList([]const u8) = .empty;
-    var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    // TWO PHASES. Phase 1 stages a temp (created, written, chmodded) for EVERY file; any failure --
+    // read-only file or directory, no space, anything -- deletes every temp and refuses the whole plan
+    // with nothing written. Phase 2 only renames, so a rename failure is the one thing that can leave
+    // a partial tree.
+    //
+    // Everything that can fail on memory is allocated BEFORE the first rename: an OOM after file 1
+    // was replaced would lose the report of it.
+    const nfiles = vres.files.items.len;
+    const empty_slice = try empty_globs.toOwnedSlice(gpa);
+    var staged: std.ArrayList(Staged) = .empty;
+    defer staged.deinit(gpa);
+    try staged.ensureTotalCapacityPrecise(gpa, nfiles);
+    var leftovers: std.ArrayList([]const u8) = .empty;
+    try leftovers.ensureTotalCapacityPrecise(gpa, nfiles);
+    var written: std.ArrayList([]const u8) = .empty;
+    try written.ensureTotalCapacityPrecise(gpa, nfiles);
+
+    var stage_failure: ?WriteFailure = null;
     for (vres.files.items) |fr| {
-        _ = checkWritable(io, dir, fr.file, &real_buf) catch |err| switch (err) {
-            error.ReadOnlyFile => {
-                try read_only.append(gpa, fr.file);
+        defer gpa.free(fr.data);
+        if (stage_failure != null) continue;
+        var left: ?[]const u8 = null;
+        const st = stageFile(io, gpa, dir, fr.file, fr.data, &left) catch |err| switch (err) {
+            error.OutOfMemory => {
+                for (staged.items) |*x| discardStaged(io, gpa, x.*, &leftovers);
+                vres.files.deinit(gpa);
+                return error.OutOfMemory;
+            },
+            else => |e| {
+                stage_failure = .{ .file = fr.file, .err = e, .leftover_temp = left };
                 continue;
             },
-            else => continue, // anything else is a real I/O problem: the write pass reports it
         };
+        staged.appendAssumeCapacity(st);
     }
-    if (read_only.items.len != 0) {
-        for (vres.files.items) |fr| gpa.free(fr.data);
-        vres.files.deinit(gpa);
+    vres.files.deinit(gpa);
+    if (stage_failure != null) {
+        for (staged.items) |st| discardStaged(io, gpa, st, &leftovers);
         return .{
             .ok = false,
             .dry_run = false,
             .outcomes = outcomes,
-            .empty_globs = try empty_globs.toOwnedSlice(gpa),
+            .empty_globs = empty_slice,
             .files_written = &.{},
-            .read_only_files = read_only.items,
+            .stage_failed = stage_failure,
+            .leftover_temps = leftovers.toOwnedSlice(gpa) catch leftovers.items,
         };
     }
 
-    // ONE write per distinct FILE (not per edit): `vres.files` already holds each file's content
-    // with every edit that targeted it folded in, in order, by `validate` -- there is no separate
-    // read-modify-write pass here to re-diverge from what was validated (01M125V5V). The content is
-    // freed right after the write; `ApplyResult` only ever needs the PATH, not the bytes.
-    //
-    // Everything that can fail on memory is allocated BEFORE the first write: an OOM after file 1 was
-    // replaced would lose the report of it.
-    const empty_slice = try empty_globs.toOwnedSlice(gpa);
-    var written: std.ArrayList([]const u8) = .empty;
-    try written.ensureTotalCapacityPrecise(gpa, vres.files.items.len);
     var failure: ?WriteFailure = null;
-    for (vres.files.items) |fr| {
-        defer gpa.free(fr.data);
-        if (failure != null) continue; // freed above; nothing after the first failure is attempted
-        writeFileAtomic(io, dir, fr.file, fr.data) catch |err| {
-            failure = .{ .file = fr.file, .err = err };
+    for (staged.items) |st| {
+        if (failure != null) {
+            discardStaged(io, gpa, st, &leftovers);
+            continue;
+        }
+        commitStaged(io, st) catch |err| {
+            var left: ?[]const u8 = null;
+            discardTemp(io, gpa, st.dir, st.tmp, &left);
+            gpa.free(st.path);
+            failure = .{ .file = st.target_name, .err = err, .leftover_temp = left };
             continue;
         };
-        written.appendAssumeCapacity(fr.file);
+        written.appendAssumeCapacity(st.target_name);
+        gpa.free(st.tmp);
+        gpa.free(st.path);
     }
-    vres.files.deinit(gpa);
     return .{
         .ok = failure == null,
         .dry_run = false,
         .outcomes = outcomes,
         .empty_globs = empty_slice,
-        .files_written = written.items,
+        // Exactly sized, so a non-arena caller frees what it was given.
+        .files_written = written.toOwnedSlice(gpa) catch written.items,
         .write_failed = failure,
+        .leftover_temps = leftovers.toOwnedSlice(gpa) catch leftovers.items,
     };
 }
 
@@ -733,61 +761,116 @@ fn checkWritable(io: Io, dir: Io.Dir, sub_path: []const u8, real_buf: []u8) Writ
     return t;
 }
 
-/// Test-only fault: when nonzero, the Nth `writeFileAtomic` from now fails at its rename -- after the
+/// Test-only fault: when nonzero, the Nth `commitStaged` from now fails at its rename -- after the
 /// temp file exists -- with `NoSpaceLeft`, so both the cleanup path and a mid-pass failure are
 /// exercised. Comptime-gated: outside a test build this is `void` and the check compiles away.
 var test_fail_rename_countdown: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
-/// Replace `sub_path`'s content with `data` all-or-nothing: the bytes go to a fresh temp file in the
-/// SAME directory (so the rename cannot cross a filesystem), carrying the original's permissions, and
-/// the temp is then renamed over `sub_path`. A failure at any step -- out of space while writing, a
-/// permission error, a vanished directory -- leaves `sub_path` byte-identical and removes the temp. An
-/// in-place write (`Dir.writeFile` truncates first) cannot promise either.
+/// One file's replacement, prepared but not yet visible: the temp is written, so only a rename
+/// remains. Owns `path` and `tmp` (both `gpa`'s).
+const Staged = struct {
+    dir: Io.Dir,
+    /// Where the rename lands: the file's real path (a symlink is resolved, so the link survives).
+    path: []u8,
+    tmp: []u8,
+    /// The name the caller asked for, for reports.
+    target_name: []const u8,
+};
+
+const StageError = WriteError || Allocator.Error;
+
+/// Remove `tmp`; if that fails, hand the path to `leftover` (ownership moves) instead of dropping it.
+fn discardTemp(io: Io, gpa: Allocator, dir: Io.Dir, tmp: []u8, leftover: *?[]const u8) void {
+    dir.deleteFile(io, tmp) catch {
+        leftover.* = tmp;
+        return;
+    };
+    gpa.free(tmp);
+}
+
+fn discardStaged(io: Io, gpa: Allocator, st: Staged, leftovers: *std.ArrayList([]const u8)) void {
+    var left: ?[]const u8 = null;
+    discardTemp(io, gpa, st.dir, st.tmp, &left);
+    if (left) |l| leftovers.appendAssumeCapacity(l);
+    gpa.free(st.path);
+}
+
+/// Phase 1 of a replace: check the target is writable, then create a fresh temp in the target's own
+/// directory (so the rename cannot cross a filesystem) carrying the original's permissions, and write
+/// `data` to it. On any failure the temp is removed; if removal fails its path is left in `leftover`.
 ///
-/// A symlink is written THROUGH, as an in-place write would: the temp and rename happen beside the
-/// link's real target, so the link itself survives.
+/// The temp's name is a fixed short `.edt-<hex>.tmp`, so a long target basename cannot push it past
+/// NAME_MAX. A symlink is written THROUGH, as an in-place write would: the temp and rename happen
+/// beside the link's real target, so the link itself survives.
 ///
 /// What "keeping the mode" does NOT keep: on POSIX, the owner and group (the file becomes the
 /// writer's) and hard links (the result is a separate file, so other names for the old inode keep the
 /// old content); on Windows nothing is carried -- attributes and the ACL are those of a new file.
-fn writeFileAtomic(io: Io, dir: Io.Dir, sub_path: []const u8, data: []const u8) WriteError!void {
+fn stageFile(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, data: []const u8, leftover: *?[]const u8) StageError!Staged {
     var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const t = try checkWritable(io, dir, sub_path, &real_buf);
+    const path = try gpa.dupe(u8, t.path);
+    errdefer gpa.free(path);
 
-    // A fixed short basename in the target's own directory, so a long target basename cannot push the
-    // temp name past NAME_MAX.
     var name_buf: [Io.Dir.max_path_bytes + 32]u8 = undefined;
-    const parent = Io.Dir.path.dirname(t.path) orelse "";
+    const parent = Io.Dir.path.dirname(path) orelse "";
     var attempt: u8 = 0;
-    var tmp_name: []const u8 = undefined;
+    var tmp: []u8 = undefined;
     const file = while (true) : (attempt += 1) {
         var rnd: u64 = undefined;
         io.random(@ptrCast(&rnd));
-        tmp_name = (if (parent.len == 0)
+        const name = (if (parent.len == 0)
             std.fmt.bufPrint(&name_buf, ".edt-{x:0>16}.tmp", .{rnd})
         else
             std.fmt.bufPrint(&name_buf, "{s}/.edt-{x:0>16}.tmp", .{ parent, rnd })) catch return error.NameTooLong;
-        break t.dir.createFile(io, tmp_name, .{ .exclusive = true, .permissions = t.permissions }) catch |e| switch (e) {
-            error.PathAlreadyExists => if (attempt + 1 < max_tmp_attempts) continue else return error.TempNameExhausted,
-            else => return e,
+        tmp = try gpa.dupe(u8, name);
+        break t.dir.createFile(io, tmp, .{ .exclusive = true, .permissions = t.permissions }) catch |e| {
+            gpa.free(tmp);
+            switch (e) {
+                error.PathAlreadyExists => if (attempt + 1 < max_tmp_attempts) continue else return error.TempNameExhausted,
+                else => return e,
+            }
         };
     };
-    var published = false;
-    defer if (!published) t.dir.deleteFile(io, tmp_name) catch {};
+    errdefer discardTemp(io, gpa, t.dir, tmp, leftover);
     {
         defer file.close(io);
         // `createFile`'s mode is filtered by the umask; the original's mode is the contract.
         try file.setPermissions(io, t.permissions);
         try file.writeStreamingAll(io, data);
     }
+    return .{ .dir = t.dir, .path = path, .tmp = tmp, .target_name = sub_path };
+}
+
+/// Phase 2: the rename that makes the staged file visible.
+fn commitStaged(io: Io, st: Staged) WriteError!void {
     if (comptime builtin.is_test) {
         if (test_fail_rename_countdown != 0) {
             test_fail_rename_countdown -= 1;
             if (test_fail_rename_countdown == 0) return error.NoSpaceLeft;
         }
     }
-    try t.dir.rename(tmp_name, t.dir, t.path, io);
-    published = true;
+    try st.dir.rename(st.tmp, st.dir, st.path, io);
+}
+
+/// Replace one file all-or-nothing (stage, then commit); a failure at any step leaves `sub_path`
+/// byte-identical and the temp removed -- or, if removal fails, named in `leftover`.
+fn writeFileAtomicLeft(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, data: []const u8, leftover: *?[]const u8) StageError!void {
+    const st = try stageFile(io, gpa, dir, sub_path, data, leftover);
+    commitStaged(io, st) catch |err| {
+        discardTemp(io, gpa, st.dir, st.tmp, leftover);
+        gpa.free(st.path);
+        return err;
+    };
+    gpa.free(st.tmp);
+    gpa.free(st.path);
+}
+
+/// `writeFileAtomicLeft` for callers (tests) that have no use for a leftover path.
+fn writeFileAtomic(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, data: []const u8) StageError!void {
+    var left: ?[]const u8 = null;
+    defer if (left) |l| gpa.free(l);
+    try writeFileAtomicLeft(io, gpa, dir, sub_path, data, &left);
 }
 
 fn lineEnd(s: []const u8, from: usize) usize {
@@ -1067,7 +1150,13 @@ pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolv
     const next = try resolveHunk(gpa, src, hs.items[hn], keep);
     defer gpa.free(next);
     const remaining = hs.items.len - 1;
-    if (!args.dry_run) writeFileAtomic(io, dir, args.file, next) catch |err| return .{ .write_failed = .{ .file = args.file, .err = err } };
+    if (!args.dry_run) {
+        var left: ?[]const u8 = null;
+        writeFileAtomicLeft(io, gpa, dir, args.file, next, &left) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| return .{ .write_failed = .{ .file = args.file, .err = e, .leftover_temp = left } },
+        };
+    }
     const flipped = switch (keep) {
         .both => |b| b.flip,
         else => false,
@@ -1381,13 +1470,14 @@ pub const verb_table = [_]VerbSpec{
         \\in its sixth edit never half-applies its first five, and two edits on the SAME file (a literal
         \\duplicate `file`, or two `--glob`s whose matched sets overlap) can never validate against a
         \\stale snapshot and then silently double-apply on disk. This is a VALIDATION guarantee, not an
-        \\I/O one, and the I/O half is atomic PER FILE only: each surviving file is written exactly once,
-        \\to a temp file beside it that is then renamed over it, so a file is replaced whole or not at all
-        \\and never left truncated. A symlink is written through. A file that cannot be opened for writing
-        \\(read-only) is found BEFORE the first rename and refuses the whole plan: nothing written, exit 1.
-        \\A write failing partway through the final pass (out of space, a vanished directory) leaves the
-        \\files already replaced replaced and the rest untouched -- there is no cross-file transaction --
-        \\and the report names the files written and the file that failed (exit 3).
+        \\I/O one, and the I/O half is TWO-PHASE and atomic per file. Phase 1 stages a temp file beside
+        \\EVERY target (created, written, mode copied); any failure there -- a read-only file or
+        \\directory, no space, anything -- deletes every temp and refuses the whole plan: nothing
+        \\written, exit 1, the failing file and error named. Phase 2 only renames each temp over its
+        \\target, so a file is replaced whole or not at all and never left truncated, and only a RENAME
+        \\failing partway can leave the tree partly changed (files already replaced stay replaced; the
+        \\report names them and the file that failed; exit 3 -- exit 1 if the first rename failed). A
+        \\symlink is written through. There is no cross-file transaction beyond that.
         \\
         \\"Mode kept" means the permission bits. It does NOT keep, on POSIX, the owner and group (the file
         \\becomes the writer's) or hard links (the result is a separate file; other names for the old one
@@ -2427,11 +2517,13 @@ fn setReadOnly(io: Io, dir: Io.Dir, sub_path: []const u8, read_only: bool) !void
     }
 }
 
-/// `dir` holds exactly `want` entries, one of which is `known`. If the listing does not even contain
-/// `known` the filesystem's directory listing is not trustworthy (a `\\wsl.localhost` share reached
-/// from Windows lists a different directory), and the test is skipped rather than failed. A delete is
-/// also not always visible to a listing at once, so a mismatch is re-read for up to a second.
+/// `dir` holds exactly `want` entries, one of which is `known`. `known` is stat'ed first and must
+/// exist. On Windows a listing that does not contain it (a `\\wsl.localhost` share reached from
+/// Windows lists a different directory) skips the test rather than failing it; anywhere else that is
+/// a failure. A delete is not always visible to a listing at once, so a mismatch is re-read for up to
+/// a second.
 fn expectEntries(io: Io, dir: Io.Dir, known: []const u8, want: usize) !void {
+    _ = try dir.statFile(io, known, .{});
     var tries: usize = 0;
     while (true) : (tries += 1) {
         var it = dir.iterate();
@@ -2441,7 +2533,10 @@ fn expectEntries(io: Io, dir: Io.Dir, known: []const u8, want: usize) !void {
             n += 1;
             if (std.mem.eql(u8, e.name, known)) saw = true;
         }
-        if (!saw) return error.SkipZigTest;
+        if (!saw) {
+            if (builtin.os.tag == .windows) return error.SkipZigTest;
+            return error.TestUnexpectedResult;
+        }
         if (n == want) return;
         if (tries >= 20) return testing.expectEqual(want, n);
         io.sleep(.fromMilliseconds(50), .awake) catch {};
@@ -2498,11 +2593,53 @@ test "apply: a read-only file refuses the WHOLE plan before any rename -- nothin
     try testing.expect(!res.ok);
     try testing.expect(res.write_failed == null);
     try testing.expectEqual(@as(usize, 0), res.files_written.len);
-    try testing.expectEqual(@as(usize, 1), res.read_only_files.len);
-    try testing.expectEqualStrings("b.txt", res.read_only_files[0]);
+    try testing.expect(res.stage_failed != null);
+    try testing.expectEqualStrings("b.txt", res.stage_failed.?.file);
+    try testing.expectEqual(error.ReadOnlyFile, res.stage_failed.?.err);
     try testing.expectEqualStrings("foo a", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
     try testing.expectEqualStrings("foo b", try tmp.dir.readFileAlloc(io, "b.txt", gpa, .limited(100)));
     try expectEntries(io, tmp.dir, "a.txt", 2);
+}
+
+test "apply: a writable file in a read-only directory as file 2 of 3 refuses the whole plan -- nothing written, no temps left" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // directory attributes do not stop file creation there
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/b.txt", .data = "foo b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "foo c" });
+    try tmp.dir.setFilePermissions(io, "d", .fromMode(0o555), .{});
+    defer tmp.dir.setFilePermissions(io, "d", .fromMode(0o755), .{}) catch {};
+    // As root (or on a filesystem that ignores the bit) the directory is still writable and there is
+    // nothing to refuse.
+    if (tmp.dir.createFile(io, "d/probe", .{})) |f| {
+        f.close(io);
+        tmp.dir.deleteFile(io, "d/probe") catch {};
+        return error.SkipZigTest;
+    } else |_| {}
+
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "d/b.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "c.txt" }, .find = "foo", .replace = "bar" },
+    } }, .{});
+    try testing.expect(!res.ok);
+    try testing.expect(res.write_failed == null);
+    try testing.expectEqual(@as(usize, 0), res.files_written.len);
+    try testing.expectEqualStrings("d/b.txt", res.stage_failed.?.file);
+    try testing.expectEqual(@as(usize, 0), res.leftover_temps.len);
+    try testing.expectEqualStrings("foo a", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo b", try tmp.dir.readFileAlloc(io, "d/b.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo c", try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(100)));
+    try expectEntries(io, tmp.dir, "a.txt", 3); // a.txt, c.txt, d -- the temp staged for a.txt is gone
+    var d = try tmp.dir.openDir(io, "d", .{ .iterate = true });
+    defer d.close(io);
+    try expectEntries(io, d, "b.txt", 1);
 }
 
 test "writeFileAtomic: a rename that fails after the temp exists leaves the target intact and no temp behind" {
@@ -2513,7 +2650,7 @@ test "writeFileAtomic: a rename that fails after the temp exists leaves the targ
     try tmp.dir.writeFile(io, .{ .sub_path = "t.txt", .data = "old" });
     test_fail_rename_countdown = 1;
     defer test_fail_rename_countdown = 0;
-    try testing.expectError(error.NoSpaceLeft, writeFileAtomic(io, tmp.dir, "t.txt", "new"));
+    try testing.expectError(error.NoSpaceLeft, writeFileAtomic(io, testing.allocator, tmp.dir, "t.txt", "new"));
     const after = try tmp.dir.readFileAlloc(io, "t.txt", gpa, .limited(100));
     defer gpa.free(after);
     try testing.expectEqualStrings("old", after);
@@ -2527,7 +2664,7 @@ test "writeFileAtomic: a 250-byte basename does not overflow the temp name" {
     var name: [250]u8 = undefined;
     @memset(&name, 'n');
     try tmp.dir.writeFile(io, .{ .sub_path = &name, .data = "old" });
-    try writeFileAtomic(io, tmp.dir, &name, "new");
+    try writeFileAtomic(io, testing.allocator, tmp.dir, &name, "new");
     var buf: [8]u8 = undefined;
     try testing.expectEqualStrings("new", try tmp.dir.readFile(io, &name, &buf));
 }
@@ -2555,7 +2692,7 @@ test "writeFileAtomic: keeps the file's mode, replaces the content whole, leaves
     // 0o666: group/other write bits a typical umask (022) strips from a freshly created temp file, so
     // only the explicit setPermissions in writeFileAtomic can keep them.
     try tmp.dir.setFilePermissions(io, "run.sh", .fromMode(0o666), .{});
-    try writeFileAtomic(io, tmp.dir, "run.sh", "new content");
+    try writeFileAtomic(io, testing.allocator, tmp.dir, "run.sh", "new content");
     var buf: [32]u8 = undefined;
     const n = try tmp.dir.readFile(io, "run.sh", &buf);
     try testing.expectEqualStrings("new content", n);
@@ -2571,7 +2708,7 @@ test "writeFileAtomic: a symlink is written through, the link survives" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "real.txt", .data = "old" });
     try tmp.dir.symLink(io, "real.txt", "link.txt", .{});
-    try writeFileAtomic(io, tmp.dir, "link.txt", "new");
+    try writeFileAtomic(io, testing.allocator, tmp.dir, "link.txt", "new");
     var buf: [8]u8 = undefined;
     try testing.expectEqualStrings("new", try tmp.dir.readFile(io, "real.txt", &buf));
     const lst = try tmp.dir.statFile(io, "link.txt", .{ .follow_symlinks = false });

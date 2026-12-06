@@ -498,7 +498,7 @@ raise one the same way, by measuring a real need for more.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `write_failed` (`{file, err}` or null), `read_only_files`, `lossy` (a glob-expanded file name) |
+| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `stage_failed`, `write_failed` (`{file, err, leftover_temp}` or null), `leftover_temps`, `lossy` (a glob-expanded file name) |
 | `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
@@ -525,17 +525,18 @@ requiredness, apart from `root` and those declared differences, which it holds a
 parameter cannot ship without its tool. Before calling the module, the server
 applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
 
-**Writes are atomic per file, never across files.** Each file is written to a temp file beside it (a fixed
-`.edt-<hex>.tmp` name in the target's directory) and renamed over it, so a file is replaced whole or not at
-all and is never left truncated. A symlink is written through. A file that cannot be opened for writing is
-found before the first rename and refuses the whole plan: `ok: false`, `read_only_files` naming it, nothing
-written, CLI exit 1. A failure during the write pass itself (out of space, a vanished directory) leaves the
-files already replaced replaced and the rest untouched; `apply` then returns `ok: false` with `write_failed`
-(`{file, err}`) and `files_written` listing what was replaced, instead of a bare error, and the CLI exits 3.
+**Writes are two-phase and atomic per file.** Phase 1 stages a temp file beside every target (a fixed
+`.edt-<hex>.tmp` name in the target's directory; created, written, mode copied). Any failure there -- a
+read-only file or directory, no space, anything -- deletes every temp and refuses the whole plan: `ok: false`,
+`stage_failed` (`{file, err}`) naming the file, nothing written, CLI exit 1. Phase 2 only renames, so a file is
+replaced whole or not at all and is never left truncated, and only a rename failing partway can leave the tree
+partly changed: `apply` then returns `ok: false` with `write_failed` and `files_written` listing what was
+replaced, and the CLI exits 3 (exit 1 if the first rename failed, since nothing changed). A temp that cannot be
+removed is reported (`leftover_temps`, `leftover_temp`), never dropped. A symlink is written through.
 `conflictResolve` replaces one file the same way, so its write failure (`write_failed` in the result, any
-error) leaves the file unchanged and is exit 1: only `apply` can leave a tree partly changed. CLI exits: 0 ok,
-1 refused with nothing written, 2 usage, 3 write failed with the tree possibly partly changed; the legend is in
-the usage and in every verb's help. "Keeping the mode" keeps the permission bits only. On POSIX it does not keep
+error) leaves the file unchanged and is exit 1, as is an unreadable `--file`. CLI exits: 0 ok, 1 refused with
+nothing written, 2 usage, 3 write failed with the tree partly changed; the legend is in the usage and in every
+verb's help. "Keeping the mode" keeps the permission bits only. On POSIX it does not keep
 the owner and group (the file becomes the writer's) or hard links (the result is a separate file, so another
 name for the old one keeps the old content); on Windows it keeps nothing, since attributes and the ACL are
 those of a new file. Errors are the real ones: a missing or unreadable file is `FileNotFound`, `AccessDenied`
