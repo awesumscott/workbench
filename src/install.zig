@@ -63,10 +63,13 @@ const platform = @import("platform");
 /// replaced its file's name. Nothing on Linux.
 pub const pinSelfImage = platform.pinSelfImage;
 
-/// The default build bound. 600 s leaves the self-test inside the 900 s a stdio call measurably
-/// survives (Enix 01M2GTT47). An implementation choice, not a measured build time: raise it by
+/// The default build bound. 600 s leaves the self-test inside the `proc.max_timeout_s` a stdio call measurably
+/// survives (Enix 01M2GTT47); the comptime assert below keeps it so. An implementation choice, not a measured build time: raise it by
 /// measuring a build that needs more.
 pub const default_build_timeout_s: i64 = 600;
+comptime {
+    std.debug.assert(@as(f64, @floatFromInt(default_build_timeout_s)) < proc.max_timeout_s);
+}
 
 /// How much of the build's stderr a failure carries: the LAST bytes, where `zig build` prints the
 /// error that ended it.

@@ -228,19 +228,9 @@ fn refuseRev(arena: Allocator, name: []const u8, rev: []const u8) !?Refused {
 
 pub const EnvKind = enum { read, write };
 
-/// Inherited variables REMOVED before git runs: each one relocates the repository, work tree,
-/// index, object store or discovery bound away from the validated `root` (the location set Enix's
-/// `prove-teeth.py` `_scrubbed_git_env` established, plus `GIT_CEILING_DIRECTORIES`, `GIT_NAMESPACE`,
-/// the receive-hook-only `GIT_QUARANTINE_PATH`, and git's internal `GIT_IMPLICIT_WORK_TREE`), or --
-/// `GIT_CONFIG_PARAMETERS`, which only a parent `git -c` sets -- injects that parent's config (a
-/// `-c core.hooksPath=/dev/null` would silently skip every hook `git_commit` promises to run). A
-/// server launched from inside a git hook or `git rebase --exec` inherits exactly these.
-pub const scrubbed_git_env = [_][]const u8{
-    "GIT_DIR",                 "GIT_WORK_TREE",         "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",          "GIT_OBJECT_DIRECTORY",  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CEILING_DIRECTORIES", "GIT_NAMESPACE",         "GIT_QUARANTINE_PATH",
-    "GIT_IMPLICIT_WORK_TREE",  "GIT_CONFIG_PARAMETERS",
-};
+/// Inherited variables REMOVED before git runs live in `git_env.scrubbed_git_env`, shared with the
+/// `source_commit` build helper.
+const git_env = @import("git_env");
 
 fn buildEnv(gpa: Allocator, io: Io, kind: EnvKind) !std.process.Environ.Map {
     // Inherit the CURRENT process environment (PATH, HOME, SSH_AUTH_SOCK, credential-helper
@@ -275,7 +265,7 @@ fn buildEnvFrom(gpa: Allocator, inherited: ?[]const u8, kind: EnvKind) !std.proc
             try map.put(entry[0..eq], entry[eq + 1 ..]);
         }
     }
-    for (scrubbed_git_env) |key| _ = map.swapRemove(key);
+    for (git_env.scrubbed_git_env) |key| _ = map.swapRemove(key);
 
     try map.put("GIT_LITERAL_PATHSPECS", "1");
     try map.put("GIT_TERMINAL_PROMPT", "0");
@@ -365,9 +355,9 @@ pub const default_timeout_s: f64 = 60;
 
 /// `git commit`'s own bound: it runs the project's hooks, which may legitimately take minutes (a
 /// test-running pre-commit), so the 60 s read bound would kill real commits. It is still finite
-/// because a write holds the per-root lock and is not cancelable; the family-wide 900 s cap
+/// because a write holds the per-root lock and is not cancelable; the family-wide cap
 /// `wait`/`exe_run` use.
-pub const commit_timeout_s: f64 = 900;
+pub const commit_timeout_s: f64 = proc.max_timeout_s;
 
 /// Retained stdout for a call with no `stdout_cap`: past it the call fails (`error.StreamTooLong`)
 /// rather than returning a silently partial parse input.
@@ -2570,7 +2560,7 @@ test "A12: the git environment drops every inherited repository-relocating varia
         "GIT_SSH_COMMAND=ssh -i key\x00HOME=/home/u\x00";
     var map = try buildEnvFrom(gpa, inherited, .write);
     defer map.deinit();
-    for (scrubbed_git_env) |key| {
+    for (git_env.scrubbed_git_env) |key| {
         if (map.get(key) != null) {
             std.debug.print("{s} survived the scrub\n", .{key});
             return error.TestUnexpectedResult;
@@ -3379,15 +3369,6 @@ test "a handler's failure names the tool and the error" {
     const out = handler("git_status", read_ann, failingGitTool).call(.{}, gpa, testing.io, arena_state.allocator(), .{ .root = "/x" }, &cancel);
     try testing.expect(out.is_error);
     try testing.expectEqualStrings("git_status failed: Boom", out.text);
-}
-
-test "source_commit_main.zig clears every variable git_tools scrubs" {
-    const source = @embedFile("source_commit_main.zig");
-    for (scrubbed_git_env) |name| {
-        var needle: [64]u8 = undefined;
-        const quoted = try std.mem.print(&needle, "\"{s}\"", .{name});
-        try testing.expect(std.mem.find(u8, source, quoted) != null);
-    }
 }
 
 test "a cancelled git read ends its blocked git child and group within the cancel tick, not at the read's 60 s bound" {

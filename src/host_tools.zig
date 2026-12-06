@@ -203,9 +203,9 @@ pub const ProcessKillArgs = struct {
     grace_s: f64 = 0,
 };
 
-/// `grace_s`'s cap: the same 900 s every `timeout_s` carries (docs/server.md "Tool families"), the
-/// measured survivable stdio call.
-pub const max_grace_s: f64 = 900;
+/// `grace_s`'s cap: the same cap every `timeout_s` carries (docs/server.md "Tool families"), by
+/// intent, so it is that one constant rather than a second copy.
+pub const max_grace_s: f64 = proc.max_timeout_s;
 
 /// `lossy`: a `pid` kill's name, read from `/proc`, was not valid UTF-8 and has U+FFFD in place of
 /// each invalid sequence (a `name` kill echoes the caller's own name).
@@ -249,7 +249,7 @@ fn killRefusalText(e: proc.KillRefusal) []const u8 {
 
 /// `cancel` (null outside the server) ends the grace wait early; the signal itself is never undone.
 pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillArgs, cancel: ?*const mcp.Cancel) !Outcome(ProcessKillResult) {
-    const deadline = graceDeadline(io, args.grace_s) orelse return .{ .refused = refused("refused: grace_s must be between 0 and 900") };
+    const deadline = graceDeadline(io, args.grace_s) orelse return .{ .refused = refused(std.fmt.comptimePrint("refused: grace_s must be between 0 and {d}", .{max_grace_s})) };
     const cancel_check = proc.CancelCheck.ofOptional(cancel);
 
     if (args.target == .pid) {
@@ -414,9 +414,9 @@ pub const DiskUsageEntry = struct { path: []const u8, bytes: u64, lossy: bool = 
 /// limit rather than by the call stack or `EMFILE`. An implementation choice, not a measured need.
 pub const max_disk_usage_walk_depth: usize = 256;
 
-/// The walk's own time bound: the 900 s every `timeout_s` is capped at (docs/server.md), since
+/// The walk's own time bound: the cap every `timeout_s` carries (docs/server.md), since
 /// `disk_usage` takes none and must still be bounded like every other verb.
-pub const max_disk_usage_s: i64 = 900;
+pub const max_disk_usage_s: i64 = @intFromFloat(proc.max_timeout_s);
 
 const WalkFrame = struct {
     dir: Io.Dir,
@@ -1255,7 +1255,7 @@ test "entryInfo: an entry whose d_type is unknown is resolved by statting it, a 
     try testing.expectEqual(@as(u64, 1), (try entryInfo(io, tmp.dir, unknown("file"))).stat.?.size);
 }
 
-test "processKill: grace_s beyond 900, negative, or infinite is refused before any conversion; 900 itself is accepted (A10)" {
+test "processKill: grace_s beyond the cap, negative, or infinite is refused before any conversion; the cap itself is accepted (A10)" {
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1266,13 +1266,14 @@ test "processKill: grace_s beyond 900, negative, or infinite is refused before a
     defer _ = child.kill(io);
     const pid = platform.childPid(child.id.?);
 
-    for ([_]f64{ 1e300, std.math.inf(f64), 900.001, -1 }) |g| {
+    for ([_]f64{ 1e300, std.math.inf(f64), max_grace_s + 0.001, -1 }) |g| {
         const r = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = pid } }, .signal = .kill, .grace_s = g }, null);
         try testing.expect(r == .refused);
+        try testing.expectEqualStrings(std.fmt.comptimePrint("refused: grace_s must be between 0 and {d}", .{max_grace_s}), r.refused.detail);
     }
     try testing.expect((try proc.startTime(gpa, io, pid)) != null); // nothing was signalled
 
-    const ok = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = pid } }, .signal = .kill, .grace_s = 900 }, null);
+    const ok = try processKill(gpa, io, arena, .{ .target = .{ .pid = .{ .pid = pid } }, .signal = .kill, .grace_s = max_grace_s }, null);
     try testing.expect(ok == .ok);
     try testing.expectEqual(@as(usize, 1), ok.ok.exited.len);
 }

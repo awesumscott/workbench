@@ -101,10 +101,6 @@ fn refused(detail: []const u8) Refused {
 const jsonOk = mcp.jsonOk;
 const jsonErr = mcp.jsonErr;
 
-/// docs/server.md: "every `timeout_s` is required, and is capped at 900 s, the measured survivable
-/// stdio call (01M2GTT47), raised only by measuring a longer one."
-pub const max_timeout_s: f64 = 900;
-
 /// Fixed short poll interval for the ONLY case docs/server.md names for it: a condition where
 /// inotify could not be established (a `/mnt/` DrvFs path, or a failed `inotify_add_watch`). Every
 /// other condition blocks in the shared `poll(2)` call up to the full remaining deadline -- this
@@ -193,6 +189,14 @@ pub const WaitCondition = union(enum) {
     file_line: FileLine,
     http_ok: HttpOk,
     any_of: []const AnyOfMember,
+};
+
+/// Every `WaitCondition` variant, comma-separated, for the tool description: a condition added to
+/// the union is listed without a second edit.
+const conditionNames = blk: {
+    var s: []const u8 = "";
+    for (std.meta.fieldNames(WaitCondition), 0..) |name, i| s = s ++ (if (i == 0) "" else ", ") ++ name;
+    break :blk s;
 };
 
 pub const WaitArgs = struct {
@@ -572,7 +576,7 @@ fn elapsedSecs(from: Io.Timestamp, io: Io) f64 {
 /// `cancel_check_ms`, so a cancellation is observed within that bound.
 pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*const mcp.Cancel) !Outcome(WaitResult) {
     if (args.timeout_s < 0) return .{ .refused = refused("timeout_s must not be negative") };
-    if (args.timeout_s > max_timeout_s) return .{ .refused = refused(try arena.print("timeout_s exceeds the {d}s cap", .{@as(u32, @intFromFloat(max_timeout_s))})) };
+    if (args.timeout_s > proc.max_timeout_s) return .{ .refused = refused(try arena.print("timeout_s exceeds the {d}s cap", .{proc.max_timeout_s})) };
 
     var watcher: Watcher = .{};
     defer watcher.deinit();
@@ -789,7 +793,7 @@ fn waitHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs,
 }
 
 pub const tool_table = [_]mcp.Tool(Ctx){
-    mcp.def(Ctx, WaitArgs, "wait", std.fmt.comptimePrint("Blocks until a typed condition (process_exits, file_exists, file_line, http_ok, or any_of them, at most {d} members) holds or timeout_s (at most {d} s) passes. A timeout is a result (timed_out: true), never an error.", .{ max_any_of_members, @as(u32, @intFromFloat(max_timeout_s)) }), .{ .read_only = true }, waitHandler),
+    mcp.def(Ctx, WaitArgs, "wait", std.fmt.comptimePrint("Blocks until a typed condition (one of {s}; any_of takes at most {d} members, each one of the others) holds or timeout_s (at most {d} s) passes. A timeout is a result (timed_out: true), never an error.", .{ conditionNames, max_any_of_members, proc.max_timeout_s }), .{ .read_only = true }, waitHandler),
 };
 
 // ---- tests -------------------------------------------------------------------------------------
@@ -1094,7 +1098,7 @@ test "wait: any_of returns via file_line when the write wins the race" {
     try testing.expectEqualStrings("immediate", result.ok.mode.?); // already true before the first check
 }
 
-test "wait: refuses timeout_s beyond the 900s cap, and a negative timeout_s" {
+test "wait: refuses timeout_s beyond the cap, and a negative timeout_s" {
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1103,9 +1107,10 @@ test "wait: refuses timeout_s beyond the 900s cap, and a negative timeout_s" {
 
     const too_long = try wait(gpa, io, arena, .{
         .condition = .{ .file_exists = .{ .path = "/nonexistent-xyz" } },
-        .timeout_s = 901,
+        .timeout_s = proc.max_timeout_s + 1,
     }, null);
     try testing.expect(too_long == .refused);
+    try testing.expectEqualStrings(std.fmt.comptimePrint("timeout_s exceeds the {d}s cap", .{proc.max_timeout_s}), too_long.refused.detail);
 
     const negative = try wait(gpa, io, arena, .{
         .condition = .{ .file_exists = .{ .path = "/nonexistent-xyz" } },
@@ -1988,4 +1993,12 @@ test "wait: any_of(http_ok, process_exits) is satisfied by whichever fires first
     try testing.expect(r == .ok);
     try testing.expect(r.ok.satisfied);
     try testing.expectEqualStrings("http_ok", r.ok.which.?);
+}
+
+test "wait's description names every condition variant, any_of included, and its member and timeout caps" {
+    const desc = tool_table[0].description;
+    for (std.meta.fieldNames(WaitCondition)) |name| try testing.expect(std.mem.find(u8, desc, name) != null);
+    var buf: [64]u8 = undefined;
+    try testing.expect(std.mem.find(u8, desc, try std.fmt.bufPrint(&buf, "at most {d} members", .{max_any_of_members})) != null);
+    try testing.expect(std.mem.find(u8, desc, try std.fmt.bufPrint(&buf, "at most {d} s", .{proc.max_timeout_s})) != null);
 }

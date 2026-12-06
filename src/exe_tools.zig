@@ -78,13 +78,13 @@ const platform = @import("platform");
 /// since the allowlist's host half cannot be located.
 const Ctx = @import("ctx").Ctx;
 
-/// `docs/server.md`: "every `timeout_s` is required, and is capped at 900 s, the measured
-/// survivable stdio call (01M2GTT47)".
-pub const max_timeout_s: f64 = 900;
-
 /// Default stdout/stderr capture bound when the caller does not name one -- `proc.runWindowsExe`'s
 /// own default.
-const default_stdout_max_bytes: usize = 1 << 20;
+pub const default_stdout_max_bytes: usize = 1 << 20;
+comptime {
+    // The description and docs/server.md state it in whole MiB.
+    std.debug.assert(default_stdout_max_bytes % (1 << 20) == 0);
+}
 
 pub const ExeRunResult = struct {
     /// Null when the process never actually exited within this call (`timed_out`, `cancelled`, or
@@ -182,7 +182,7 @@ fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.E
 
 /// Every refusal the `ExeRunArgs` type cannot express, each naming the JSON path it is about in the
 /// strict parser's own `<path>: <message>` form: an absolute `exe`, `cwd` and `path` value; an env
-/// key that is valid and not `WSLENV`; `timeout_s` within 0..900; a positive `stdout_max_bytes`.
+/// key that is valid and not `WSLENV`; `timeout_s` within 0..`proc.max_timeout_s`; a positive `stdout_max_bytes`.
 fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
     if (!Io.Dir.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be {s}", .{abs_path_noun});
 
@@ -211,7 +211,7 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
     }
 
     if (!(a.timeout_s >= 0)) return refuse(arena, "timeout_s: must not be negative", .{});
-    if (a.timeout_s > max_timeout_s) return refuse(arena, "timeout_s: exceeds the 900 s cap", .{});
+    if (a.timeout_s > proc.max_timeout_s) return refuse(arena, "timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s});
     if (a.stdout_max_bytes == 0) return refuse(arena, "stdout_max_bytes: must be positive", .{});
 
     return .{ .ok = .{ .exe = a.exe, .args = args, .cwd = a.cwd, .env = env, .timeout_s = a.timeout_s, .stdout_max_bytes = a.stdout_max_bytes } };
@@ -221,8 +221,8 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
 
 /// The whole settle window's budget: every `tasklist.exe` run and every pause between them fits
 /// inside it, so a timed-out or cancelled call returns at most this long after its own bound
-/// (wave-2 review A28: five checks of up to 10 s each could add ~51 s past the 900 s cap).
-const settle_budget_ms: i64 = 5000;
+/// (wave-2 review A28: five checks of up to 10 s each could add ~51 s past the `proc.max_timeout_s` cap).
+pub const settle_budget_ms: i64 = 5000;
 const settle_attempts: usize = 5;
 const settle_pause_ms: i64 = 200;
 
@@ -382,7 +382,7 @@ pub const tool_table = [_]mcp.Tool(Ctx){
         Ctx,
         ExeRunArgs,
         "exe_run",
-        "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The program starts from the user's default Windows environment with `env` ([{key, value}]) layered on top; the server's own environment never crosses. `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
+        std.fmt.comptimePrint("Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {{\"path\": \"<absolute Linux path>\"}} translated by wslpath -w; nothing else is ever translated. The program starts from the user's default Windows environment with `env` ([{{key, value}}]) layered on top; the server's own environment never crosses. `timeout_s` is required and capped at {d}; `stdout_max_bytes` caps stdout and stderr each (default {d} MiB).", .{ proc.max_timeout_s, default_stdout_max_bytes >> 20 }),
         .{ .read_only = false, .destructive = false },
         exeRunHandler,
     ),
@@ -508,7 +508,7 @@ test "exe_run args: an env entry's value is a string or {path: ...}, required, a
 
 test "exe_run args: timeout_s bounds and stdout_max_bytes validation" {
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": -1}", "timeout_s: must not be negative");
-    try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 901}", "timeout_s: exceeds the 900 s cap");
+    try expectRefused(std.fmt.comptimePrint("{{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": {d}}}", .{proc.max_timeout_s + 1}), std.fmt.comptimePrint("timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s}));
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": \"5\"}", "timeout_s: expected a number, got \"5\"");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": 0}", "stdout_max_bytes: must be positive");
     try expectRefused("{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 5, \"stdout_max_bytes\": -1}", "stdout_max_bytes: out of range for usize: got -1");
@@ -517,7 +517,7 @@ test "exe_run args: timeout_s bounds and stdout_max_bytes validation" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const res = try resolveArgs(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 900, \"stdout_max_bytes\": 4096}");
+    const res = try resolveArgs(arena, std.fmt.comptimePrint("{{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": {d}, \"stdout_max_bytes\": 4096}}", .{proc.max_timeout_s}));
     try testing.expect(res == .ok);
     try testing.expectEqual(@as(usize, 4096), res.ok.stdout_max_bytes);
     const defaulted = try resolveArgs(arena, "{\"exe\": \"/mnt/c/x.exe\", \"timeout_s\": 0}");

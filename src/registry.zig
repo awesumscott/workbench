@@ -177,3 +177,7 @@ test "registry: git_push is orchestrator-only while every other git_* tool (incl
         }
     }
 }
+
+test {
+    _ = @import("tool_facts.zig");
+}
