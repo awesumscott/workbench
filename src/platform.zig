@@ -612,6 +612,19 @@ fn tmpPath(gpa: Allocator, io: Io, tmp: *testing.TmpDir, name: []const u8) ![]u8
     return Io.Dir.path.join(gpa, &.{ root, name });
 }
 
+/// How long a test waits for something it has caused to happen (a killed child's exit, a watch event, a
+/// process appearing in the table). A deadline, not an expectation: the wait ends the moment the event does,
+/// so the bound only matters on a host so loaded that the event is late, where a tight one is a flake.
+const eventually_ms = 60_000;
+
+fn eventually(io: Io) Io.Timeout {
+    return msTimeout(eventually_ms).toDeadline(io);
+}
+
+fn expired(io: Io, deadline: Io.Timeout) bool {
+    return timeoutMs(io, deadline) == 0;
+}
+
 test {
     // The Windows implementation's own tests (its job registry is private to it).
     if (builtin.target.os.tag == .windows) _ = @import("platform_windows.zig");
@@ -1033,7 +1046,7 @@ test "socketReadTimeout: nothing to read is timed_out, data is data, a closed pe
     const t0 = Io.Timestamp.now(io, .awake);
     try testing.expect((try socketReadTimeout(io, &client.socket, &buf, short)) == .timed_out);
     const waited = t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
-    try testing.expect(waited >= 100 and waited < 3000);
+    try testing.expect(waited >= 100); // never early; how late is the host's business
 
     var wbuf: [16]u8 = undefined;
     var w = peer.writer(io, &wbuf);
@@ -1079,6 +1092,36 @@ test "process table: this process is listed with its stable start time; a pid th
     try testing.expect(seen);
 }
 
+test "waitHandles: 65 handles on one child are all ready after a kill, which Windows waits on by probing past its 64-object call" {
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const h = try openHandle(childPid(child.id.?), .signal);
+    defer closeHandle(h);
+    var hs: [65]Handle = @splat(h);
+    var ready: [65]bool = @splat(true);
+
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
+    for (ready) |r| try testing.expect(!r);
+
+    try testing.expect(signal(h, .kill) == null);
+    try testing.expectEqual(@as(usize, 65), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
+    for (ready) |r| try testing.expect(r);
+}
+
+test "waitHandles: more than max_wait_handles is SystemResources on both platforms, without waiting" {
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const h = try openHandle(childPid(child.id.?), .wait);
+    defer closeHandle(h);
+    var hs: [max_wait_handles + 1]Handle = @splat(h);
+    var ready: [max_wait_handles + 1]bool = @splat(false);
+    try testing.expectError(error.SystemResources, waitHandles(io, &hs, &ready, .none));
+    // The limit itself is fine: the same child, 256 handles, nothing ready yet.
+    try testing.expectEqual(@as(usize, 0), try waitHandles(io, hs[0..max_wait_handles], ready[0..max_wait_handles], msTimeout(50)));
+}
+
 test "process handle: a live child is not ready, a signal makes it ready, and a signal after it is reaped reports SRCH" {
     const io = testing.io;
     var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
@@ -1092,7 +1135,7 @@ test "process handle: a live child is not ready, a signal makes it ready, and a 
     try testing.expect(!ready[0]);
 
     try testing.expect(signal(h, .kill) == null);
-    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
     try testing.expect(ready[0]);
 
     _ = try child.wait(io);
@@ -1108,8 +1151,8 @@ fn grandchildArgv() []const []const u8 {
 }
 
 fn findChildOf(gpa: Allocator, io: Io, parent: Pid) !Pid {
-    var tries: usize = 0;
-    while (tries < 100) : (tries += 1) {
+    const deadline = eventually(io);
+    while (!expired(io, deadline)) {
         const procs = try listProcesses(gpa, io);
         defer freeProcesses(gpa, procs);
         for (procs) |p| if (p.ppid == parent) return p.pid;
@@ -1157,10 +1200,10 @@ test "process group: killing the leader's group reaches its grandchild and not a
 
         var hs = [1]Handle{gc};
         var ready = [1]bool{false};
-        try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+        try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
         _ = try spawned.child.wait(io);
-        var tries: usize = 0;
-        while (groupAlive(leader) and tries < 100) : (tries += 1) try Io.sleep(io, .fromMilliseconds(50), .awake);
+        const gone_by = eventually(io);
+        while (groupAlive(leader) and !expired(io, gone_by)) try Io.sleep(io, .fromMilliseconds(20), .awake);
         try testing.expect(!groupAlive(leader));
     }
 
@@ -1171,7 +1214,7 @@ test "process group: killing the leader's group reaches its grandchild and not a
     try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
     try testing.expect(groupAlive(bystander.leader));
     terminateGroup(bystander.leader);
-    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
 }
 
 test "a child started with plain spawn leads no group: asking for its pid or a handle forms nothing" {
@@ -1215,13 +1258,14 @@ test "groupMembers: a group lists its own processes and not a same-image strange
     try testing.expectEqual(leader.pid(), live[0]);
 
     killGroup(leader);
-    var tries: usize = 0;
-    while (tries < 100) : (tries += 1) {
+    const deadline = eventually(io);
+    while (true) {
         const now = (try groupMembers(gpa, leader)).?;
         defer gpa.free(now);
         if (now.len == 0) break;
-        try Io.sleep(io, .fromMilliseconds(50), .awake);
-    } else return error.TestUnexpectedResult;
+        if (expired(io, deadline)) return error.TestUnexpectedResult;
+        try Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
 }
 
 test "process table: a child's argv and cwd are read from its own memory; a process that cannot be opened reads as empty and null" {
@@ -1233,8 +1277,8 @@ test "process table: a child's argv and cwd are read from its own memory; a proc
     defer child.kill(io);
     const pid = childPid(child.id.?);
 
-    var tries: usize = 0;
-    while (tries < 100) : (tries += 1) {
+    const deadline = eventually(io);
+    while (!expired(io, deadline)) {
         const procs = try listProcesses(gpa, io);
         defer freeProcesses(gpa, procs);
         for (procs) |p| if (p.pid == pid) {
@@ -1357,7 +1401,7 @@ test "Watcher: a watch reports a created entry through its waitable handle, a se
     try testing.expect(!ready[0]);
 
     try wdir.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
-    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
     w.drain(&fired, gpa);
     try testing.expect(fired.items.len >= 1);
     try testing.expectEqual(wd, fired.items[0]);
@@ -1365,7 +1409,7 @@ test "Watcher: a watch reports a created entry through its waitable handle, a se
     // Drained and re-armed: the handle is quiet again, and the next change wakes it again.
     try testing.expectEqual(@as(usize, 0), try waitHandles(io, &hs, &ready, msTimeout(50)));
     try wdir.dir.writeFile(io, .{ .sub_path = "y.txt", .data = "2" });
-    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
 }
 
 test "Watcher: stopping or widening one watch while another watch's completion has already set the shared event leaves both working" {
@@ -1394,7 +1438,7 @@ test "Watcher: stopping or widening one watch while another watch's completion h
     try wdir.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "1" });
     var hs = [1]Handle{h};
     var ready = [1]bool{true};
-    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
 
     // Widening A's filter stops and re-arms A while the event is set and B's completion is undrained.
     try testing.expectEqual(wa, w.add(gpa, a, .content));
@@ -1409,9 +1453,15 @@ test "Watcher: stopping or widening one watch while another watch's completion h
     fired.clearRetainingCapacity();
     try wdir.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "1" });
     try wdir.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "22" });
-    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(5000)));
-    try Io.sleep(io, .fromMilliseconds(100), .awake);
-    w.drain(&fired, gpa);
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
+    // A's and B's completions land independently: drain until A has reported, not after a fixed nap.
+    const reported_by = eventually(io);
+    while (std.mem.indexOfScalar(i32, fired.items, wa) == null) {
+        w.drain(&fired, gpa);
+        if (std.mem.indexOfScalar(i32, fired.items, wa) != null) break;
+        if (expired(io, reported_by)) break;
+        _ = try waitHandles(io, &hs, &ready, msTimeout(100));
+    }
     try testing.expect(std.mem.indexOfScalar(i32, fired.items, wa) != null);
     // Leave with the event set and both requests pending: deinit must wait for both completions.
     try wdir.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "333" });

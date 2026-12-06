@@ -1501,7 +1501,7 @@ test "job registry: a stale entry carrying another process's job is not used for
     }
 
     try std.testing.expect(signalGroup(b.id.?, .kill) == null);
-    try std.testing.expectEqual(WAIT_OBJECT_0, WaitForSingleObject(b.id.?, 5000));
+    try std.testing.expectEqual(WAIT_OBJECT_0, WaitForSingleObject(b.id.?, 60_000));
     try std.testing.expectEqual(WAIT_TIMEOUT, WaitForSingleObject(a.id.?, 100)); // A's group was not touched
     // By pid alone, B's process is gone-or-exited and its own entry (not the stale one) is its group.
     try std.testing.expect(!groupAlive(@fromBackingInt(@intCast(b_pid))));
@@ -1537,7 +1537,7 @@ test "job registry: a by-pid lookup after the leader's pid was reused reaches th
 
     try std.testing.expect(groupAlive(c_leader)); // the old group, found though the pid names C
     killGroup(c_leader);
-    try std.testing.expectEqual(WAIT_OBJECT_0, WaitForSingleObject(a.id.?, 5000));
+    try std.testing.expectEqual(WAIT_OBJECT_0, WaitForSingleObject(a.id.?, 60_000));
     try std.testing.expectEqual(WAIT_TIMEOUT, WaitForSingleObject(c.id.?, 100)); // the stranger lives
     // With no entry at all, killGroup does nothing to the stranger.
     lockJobs();

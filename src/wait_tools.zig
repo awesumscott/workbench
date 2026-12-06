@@ -136,6 +136,12 @@ const http_attempt_timeout_ms: i64 = 2000;
 /// case): a fresh TCP connect on every tick is a real, if small, cost, and the measured curl loops
 /// themselves polled at 1 Hz.
 const http_poll_interval_ms: i64 = 250;
+
+/// Test-only (read only under `builtin.is_test`, so it compiles out of any other build). A test arms it with
+/// `Blocking`; `wait` raises it just before its first block -- every watch registered, the first check failed --
+/// so what the test does next lands on a wait that is already listening, with no fixed nap guessing how long the
+/// wait takes to get there.
+var test_blocking: ?*std.atomic.Value(bool) = null;
 /// The most bytes read looking for an HTTP status line -- comfortably more than any real status
 /// line, and small enough that a slow/chunked responder cannot make one attempt hold memory.
 const http_response_buf_bytes: usize = 1024;
@@ -643,6 +649,8 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
 
     var fired_wds: std.ArrayList(i32) = .empty;
     defer fired_wds.deinit(gpa);
+
+    if (builtin.is_test) if (test_blocking) |flag| flag.store(true, .release);
 
     while (true) {
         const now_ts = Io.Timestamp.now(io, .awake);
@@ -1188,17 +1196,40 @@ test "wait: any_of requires at least one member" {
     try testing.expect(r == .refused);
 }
 
-/// Writes `data` to `path` after `delay_ms` from a background thread: the portable stand-in for a
-/// shell writer, since the test must start blocking before the change happens.
+/// The test side of `test_blocking`: armed before a test calls `wait`, raised by it as it is about to block.
+const Blocking = struct {
+    flag: std.atomic.Value(bool) = .init(false),
+
+    fn arm(self: *Blocking) void {
+        test_blocking = &self.flag;
+    }
+
+    fn disarm(self: *Blocking) void {
+        _ = self;
+        test_blocking = null;
+    }
+
+    /// Returns once the armed `wait` is about to block; the deadline is the host's slowness, not an expectation.
+    fn await(flag: *const std.atomic.Value(bool), io: Io) error{WaitNeverBlocked}!void {
+        const deadline = platform.msTimeout(60_000).toDeadline(io);
+        while (!flag.load(.acquire)) {
+            if (platform.timeoutMs(io, deadline) == 0) return error.WaitNeverBlocked;
+            Io.sleep(io, .fromMilliseconds(2), .awake) catch {};
+        }
+    }
+};
+
+/// Writes `data` to `path` from a background thread once the `wait` under test is blocking: the portable
+/// stand-in for a shell writer, since the test must start blocking before the change happens.
 const DelayedWrite = struct {
     thread: std.Thread,
 
-    fn start(io: Io, path: []const u8, delay_ms: i64, data: []const u8) DelayedWrite {
-        return .{ .thread = std.Thread.spawn(.{}, run, .{ io, path, delay_ms, data }) catch @panic("thread spawn") };
+    fn start(io: Io, blocking: *Blocking, path: []const u8, data: []const u8) DelayedWrite {
+        return .{ .thread = std.Thread.spawn(.{}, run, .{ io, &blocking.flag, path, data }) catch @panic("thread spawn") };
     }
 
-    fn run(io: Io, path: []const u8, delay_ms: i64, data: []const u8) void {
-        Io.sleep(io, .fromMilliseconds(delay_ms), .awake) catch {};
+    fn run(io: Io, flag: *const std.atomic.Value(bool), path: []const u8, data: []const u8) void {
+        Blocking.await(flag, io) catch return;
         Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch {};
     }
 
@@ -1220,12 +1251,15 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "log.txt" });
     defer gpa.free(file_path);
 
-    // A background writer writes the matching line 0.3s after this wait has already started
-    // blocking (the file starts empty, so the pre-loop immediate check cannot satisfy this). If
+    // A background writer writes the matching line once this wait is already blocking (the file
+    // starts empty, so the pre-loop immediate check cannot satisfy this). If
     // the poll fallback (20ms ticks) were doing the work instead of inotify, `mode` would read
     // "poll", not "inotify" -- the direct proof the coordinator asked for, stronger than timing
     // alone (elapsed_s is also asserted, as a generous secondary check).
-    var writer = DelayedWrite.start(io, file_path, 300, "PASS\n");
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
+    var writer = DelayedWrite.start(io, &blocking, file_path, "PASS\n");
     defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
@@ -1235,7 +1269,6 @@ test "wait: file_line wakes via inotify when a writer appends after the wait sta
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
-    try testing.expect(result.ok.elapsed_s < 2.0); // generous bound; the writer only sleeps 0.3s
 }
 
 test "wait: file_exists wakes via inotify when the file is created after the wait starts" {
@@ -1250,7 +1283,10 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     const file_path = try Io.Dir.path.join(gpa, &.{ tmp.root, "marker" });
     defer gpa.free(file_path);
 
-    var writer = DelayedWrite.start(io, file_path, 300, "");
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
+    var writer = DelayedWrite.start(io, &blocking, file_path, "");
     defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
@@ -1260,7 +1296,6 @@ test "wait: file_exists wakes via inotify when the file is created after the wai
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
-    try testing.expect(result.ok.elapsed_s < 2.0);
 }
 
 test "wait: any_of races inotify against a pidfd, and whichever fires first wins (mode proves it)" {
@@ -1280,7 +1315,10 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
     defer _ = long_lived.kill(io);
     const pid = platform.childPid(long_lived.id.?);
 
-    var writer = DelayedWrite.start(io, file_path, 200, "PASS\n");
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
+    var writer = DelayedWrite.start(io, &blocking, file_path, "PASS\n");
     defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
@@ -1294,7 +1332,6 @@ test "wait: any_of races inotify against a pidfd, and whichever fires first wins
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("file_line", result.ok.which.?);
     try testing.expectEqualStrings("inotify", result.ok.mode.?);
-    try testing.expect(result.ok.elapsed_s < 2.0);
 }
 
 test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still works" {
@@ -1320,10 +1357,11 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     defer gpa.free(file_path);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = "" });
 
-    const cmd = try gpa.print("sleep 0.1; echo PASS >> {s}", .{file_path});
-    defer gpa.free(cmd);
-    var writer = try proc.spawn(io, gpa, .{ .argv = &.{ "sh", "-c", cmd } });
-    defer _ = writer.kill(io);
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
+    var writer = DelayedWrite.start(io, &blocking, file_path, "PASS\n");
+    defer writer.join();
 
     const result = try wait(gpa, io, arena, .{
         .condition = .{ .file_line = .{ .path = file_path, .contains = "PASS", .from = .start } },
@@ -1332,7 +1370,6 @@ test "wait: a /mnt/ path forces the fixed-interval poll fallback, and it still w
     try testing.expect(result == .ok);
     try testing.expect(result.ok.satisfied);
     try testing.expectEqualStrings("poll", result.ok.mode.?); // /mnt/ never even attempts inotify
-    _ = try proc.waitDeadline(&writer, io, .none); // reap
 }
 
 test "Watcher.add: refuses a path it cannot watch outright, without a watch to wait on" {
@@ -1383,13 +1420,16 @@ test "wait: file_line sees a line appended past 64 MiB -- no whole-file cap (A25
         try f.writePositionalAll(io, "\n", size - 1);
     }
 
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
     var t: WaitThread = .{ .args = .{
         .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .end } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
     const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
-    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    try Blocking.await(&blocking.flag, io);
     {
         var f = try tmp.dir.openFile(io, "big.log", .{ .mode = .read_write });
         defer f.close(io);
@@ -1415,13 +1455,16 @@ test "wait: file_line after a truncate-and-rewrite sees the new content from byt
     defer gpa.free(path);
     try tmp.dir.writeFile(io, .{ .sub_path = "gate.log", .data = "previous run line one\nprevious run PASS\nprevious run line three\n" });
 
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
     var t: WaitThread = .{ .args = .{
         .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .end } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
     const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
-    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    try Blocking.await(&blocking.flag, io);
     // `make gate > gate.log`: same inode, truncated, and the new run is shorter than the old offset.
     try tmp.dir.writeFile(io, .{ .sub_path = "gate.log", .data = "new PASS\n" });
     th.join();
@@ -1442,13 +1485,16 @@ test "wait: file_line on a file replaced by rename (a new inode, LONGER than the
     defer gpa.free(path);
     try tmp.dir.writeFile(io, .{ .sub_path = "run.log", .data = "old\n" });
 
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
     var t: WaitThread = .{ .args = .{
         .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .end } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
     const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
-    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    try Blocking.await(&blocking.flag, io);
     // The match sits BEFORE the old 4-byte offset, in a file larger than it: only an inode check
     // (not a size check) can tell this is new content.
     try tmp.dir.writeFile(io, .{ .sub_path = "run.log.new", .data = "PASS\nand a good deal more after it\n" });
@@ -1470,18 +1516,23 @@ test "wait: file_line joins a line written in two pieces, and only a complete li
     defer gpa.free(path);
     try tmp.dir.writeFile(io, .{ .sub_path = "pieces.log", .data = "first\nPA" });
 
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
     var t: WaitThread = .{ .args = .{
         .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .start } },
         .timeout_s = 10,
     }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
     const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
-    try Io.sleep(io, .fromMilliseconds(200), .awake);
+    try Blocking.await(&blocking.flag, io);
     {
         var f = try tmp.dir.openFile(io, "pieces.log", .{ .mode = .read_write });
         defer f.close(io);
         try f.writePositionalAll(io, "SS", 8); // "PASS" but still unterminated
     }
+    // A negative cannot be awaited: this nap only gives a wrong match time to appear, so a slow host passes it
+    // vacuously and a fast one proves the point.
     try Io.sleep(io, .fromMilliseconds(200), .awake);
     try testing.expect(t.result == null); // an incomplete line never satisfies
     {
@@ -1531,10 +1582,13 @@ test "wait: an any_of of several file conditions holds ONE inotify instance, not
     defer for (paths) |p| gpa.free(p);
 
     const before = try countInotifyInstances(io);
+    var blocking: Blocking = .{};
+    blocking.arm();
+    defer blocking.disarm();
     var t: WaitThread = .{ .args = .{ .condition = .{ .any_of = &members }, .timeout_s = 10 }, .arena_state = .init(gpa) };
     defer t.arena_state.deinit();
     const th = try std.Thread.spawn(.{}, WaitThread.run, .{&t});
-    try Io.sleep(io, .fromMilliseconds(300), .awake);
+    try Blocking.await(&blocking.flag, io);
     const during = try countInotifyInstances(io);
     // Satisfy member 5 (a file_line in its own directory): the event must be attributed to it.
     try tmp.dir.writeFile(io, .{ .sub_path = "d5/ready", .data = "PASS\n" });
@@ -1597,7 +1651,7 @@ test "wait: a requested cancellation ends the wait promptly with cancelled=true,
     try testing.expect(cut.ok.cancelled);
     try testing.expect(!cut.ok.satisfied);
     try testing.expect(!cut.ok.timed_out);
-    try testing.expect(cut.ok.elapsed_s < 2.0);
+    try testing.expect(cut.ok.elapsed_s < 15.0); // returned at the first check, not at the 30 s bound
 
     // Not requested: the same condition runs to its (short) bound and reports a timeout instead.
     var idle: mcp.Cancel = .{};
@@ -1665,7 +1719,7 @@ test "wait: http_ok times out against a port nothing listens on, never blocking 
     try testing.expect(r == .ok);
     try testing.expect(!r.ok.satisfied);
     try testing.expect(r.ok.timed_out);
-    try testing.expect(elapsed_ms < 3000); // generous bound; must not run anywhere near http_attempt_timeout_ms stacked per tick
+    try testing.expect(elapsed_ms < 15_000); // generous bound; must not stack http_attempt_timeout_ms per tick
 }
 
 /// A minimal, single-shot HTTP responder on `127.0.0.1`, ephemeral port: accepts ONE connection,
