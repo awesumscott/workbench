@@ -43,7 +43,7 @@ const proc = @import("proc");
 const platform = @import("platform");
 
 /// Test-only: makes the `spawned.json` write fail. `void` outside tests, so production carries no seam.
-var test_fail_spawned_write: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+pub var test_fail_spawned_write: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 pub const format_version: u32 = 1;
 
@@ -84,6 +84,9 @@ pub const Kind = enum {
     signalled,
     unknown,
     spawn_failed,
+    /// `start` never announced the shim (`spawned.json` naming it) within `runs_shim.announce_timeout_ms`,
+    /// so the shim ended the run without launching the command.
+    not_announced,
     /// The command ended after a `cancel.json` request, however it ended; `exit_code`/`signal`
     /// still say how (a command that ignored SIGTERM shows the shim's SIGKILL).
     cancelled,
@@ -564,7 +567,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     // From here the shim runs unannounced until `spawned.json` exists. A failure to write it kills the
     // shim (below) and removes the run, so the caller sees a failed start, never a run nothing can find.
     // Past the write nothing can fail, and the `deleteTree` above can no longer run on a directory
-    // that is the shim's now.
+    // that is the shim's now (the shim launches nothing until the write is done).
 
     const pid = platform.childPid(child.id.?);
     // Read BEFORE the reaper thread is even spawned: the tightest this parent can get to the
@@ -587,8 +590,8 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
     };
     announced catch |e| {
         // Nothing names this shim, so a reader would find the run `.crashed` while it ran: stop it
-        // and let the errdefers remove the run directory. (A command it already launched leads its
-        // own process group; the run's `process.json`, when written, is what would name it.)
+        // and let the errdefers remove the run directory. The shim launches the command only after
+        // `spawned.json` names it (`runs_shim.announced`), so nothing has been launched to orphan.
         child.kill(io);
         return e;
     };

@@ -668,6 +668,56 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
     try std.testing.expectEqual(runs.Kind.cancelled, (try alreadyTerminalOf(again)).kind);
 }
 
+test "announce: a shim that is never announced launches nothing and ends the run as not_announced" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+    const marker = try Io.Dir.path.join(gpa, &.{ root, "marker" });
+    defer gpa.free(marker);
+    const touch = try gpa.print(if (ts.is_windows) "echo x > {s}" else "touch {s}", .{marker});
+    defer gpa.free(touch);
+
+    try tmp.dir.createDirPath(io, "t/r1");
+    var dir = try tmp.dir.openDir(io, "t/r1", .{});
+    defer dir.close(io);
+    const argv: []const []const u8 = if (ts.is_windows) &.{ "cmd", "/c", touch } else &.{ "sh", "-c", touch };
+    try runs.record.writeRunRecord(gpa, io, dir, .{ .repo_key = "t", .argv = argv, .created_ms = 1 });
+
+    runs.shim.test_announce_timeout_ms = 150;
+    defer runs.shim.test_announce_timeout_ms = null;
+    const dir_path = try absPathOf(dir);
+    defer gpa.free(dir_path);
+    try std.testing.expectError(error.NotAnnounced, runs.runMain(gpa, io, dir_path));
+    const exit_info = (try runs.record.readExitInfo(gpa, io, dir)).?;
+    try std.testing.expectEqual(runs.Kind.not_announced, exit_info.kind);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "marker", .{}));
+}
+
+test "announce: a start whose spawned.json cannot be written never lets the command run" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+    const marker = try Io.Dir.path.join(gpa, &.{ root, "marker" });
+    defer gpa.free(marker);
+    const touch = try gpa.print(if (ts.is_windows) "echo x > {s}" else "touch {s}", .{marker});
+    defer gpa.free(touch);
+
+    runs.record.test_fail_spawned_write = true;
+    defer runs.record.test_fail_spawned_write = false;
+    try std.testing.expectError(error.InjectedFault, runs.start(gpa, io, .{
+        .root = root,
+        .repo_key = "t",
+        .argv = if (ts.is_windows) &.{ "cmd", "/c", touch } else &.{ "sh", "-c", touch },
+        .shim_exe = build_options.test_shim_path,
+        .shim_prefix_args = &.{"run"},
+    }));
+    // Long enough for an unordered shim to have launched the command.
+    try Io.sleep(io, .fromMilliseconds(500), .awake);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "marker", .{}));
+}
+
 test "cancel: a cancel.json that cannot be parsed uses the default grace and says so in exit.json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

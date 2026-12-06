@@ -1024,7 +1024,10 @@ repository key are parameters on every call.
   shim to acquire its lock or for the run to finish. A failure before the spawn removes the run
   directory it created, so no run is left for `list` to show as crashed; the start time is best
   effort, but a `spawned.json` that cannot be written kills the shim and fails the start with that error
-  and the run directory removed, because a run nothing names would read as crashed while it ran. Right after the spawn `start` writes `spawned.json` (the
+  and the run directory removed, because a run nothing names would read as crashed while it ran. That kill
+  orphans nothing: the shim writes `started`, then waits (bounded, `announce_timeout_ms`, 10 s) for
+  `spawned.json` to name its own pid, and launches the command only after that. A shim that never sees the
+  announcement ends the run with the terminal kind `not_announced` and launches nothing. Right after the spawn `start` writes `spawned.json` (the
   shim's pid and start time), which is what lets a reader tell a shim that has not taken its lock yet
   from one that died first (`runs_read.zig`). `shim_start_time` is the shim's own `/proc` start
   time, read right after `spawn` returns, so a caller that watches the shim before its lock exists
@@ -1076,7 +1079,7 @@ repository key are parameters on every call.
   `start` returning and the shim's lock there is a window of an exec plus runtime start-up
   (milliseconds, longer on Windows), which `spawned.json` makes visible as `starting`. Two events are appended to
   `events.jsonl` per run: `started`, then exactly one terminal event (`exited` / `signalled` /
-  `unknown` / `spawn_failed` / `cancelled`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
+  `unknown` / `spawn_failed` / `not_announced` / `cancelled`) carrying `exit_code`/`signal` as JSON `{seq, ts_ms, kind, terminal,
   exit_code, signal}`, `kind` a Zig enum (`runs.Kind`) rather than a string, which sidesteps the
   string-lifetime hazard of the JSON parser's default `.alloc_if_needed` (a short-lived read buffer
   freed out from under an unparsed string reference) rather than requiring every caller to remember
