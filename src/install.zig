@@ -232,7 +232,12 @@ fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []
             var n: u32 = 0;
             const retired = while (true) : (n += 1) {
                 const candidate = try gpa.print("{s}{s}{d}", .{ p.current, retired_marker, n });
-                if (!platform.fileExists(io, candidate)) break candidate;
+                // A free name is one that does not exist; a stat that fails any other way (a name too
+                // long, a permission refusal) is not "taken", and looking on would never end.
+                _ = Io.Dir.cwd().statFile(io, candidate, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => break candidate,
+                    else => |other| return other,
+                };
             };
             try platform.hardLink(to, retired);
             try fault.at(retire_fault_step);
@@ -317,7 +322,12 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
     // name.
     deleteIfExists(io, p.prev_new);
     if (platform.fileExists(io, p.current)) {
-        const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch null;
+        // An absent sidecar is nothing to carry over; one that exists but cannot be read is an error,
+        // not "absent" (it would be dropped from `prev` without a word).
+        const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => return e,
+        };
         try platform.hardLink(p.current, p.prev_new);
         try fault.at(1);
         try renameOverRetiring(gpa, io, p, p.prev_new, p.prev, fault);
@@ -801,6 +811,45 @@ test "promote: an uninterrupted install makes staging current and the old curren
     try expectContent(gpa, io, first.current, "NEW");
     try testing.expect(!platform.fileExists(io, first.prev));
     try testing.expect(!platform.fileExists(io, first.prev_meta));
+}
+
+test "renameOverRetiring: a retired name that cannot be examined (AccessDenied) is returned, not searched past forever" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root searches a 000 directory
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "retire-denied");
+    // The replace is refused (the seam), and the retired-name candidates sit in a directory that
+    // cannot be searched, so no stat of one can say "absent" or "present".
+    try tmp.dir.setFilePermissions(io, "retire-denied/bin", @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, "retire-denied/bin", @fromBackingInt(@intCast(0o755)), .{}) catch {};
+    test_rename_denials = 1;
+    defer test_rename_denials = 0;
+    try testing.expectError(error.AccessDenied, renameOverRetiring(gpa, io, p, p.staging, p.current, .{}));
+}
+
+test "promote: an unreadable current sidecar is an error, not an absent one dropped from prev" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root reads a 000 file
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p = try fixturePaths(gpa, io, &tmp, "promote-meta");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = p.staging, .data = "NEW" });
+    const meta_rel = try gpa.print("promote-meta/bin/{s}", .{Io.Dir.path.basename(p.cur_meta)});
+    try tmp.dir.setFilePermissions(io, meta_rel, @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, meta_rel, @fromBackingInt(@intCast(0o644)), .{}) catch {};
+    try testing.expectError(error.AccessDenied, promote(gpa, io, p, "{}", .{}));
+    try expectContent(gpa, io, p.current, "OLD");
 }
 
 test "renameOverRetiring: a replace refused twice removes the retired name, returns the refusal and leaves the target untouched; refused once it retires and replaces" {

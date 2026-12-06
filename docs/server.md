@@ -94,7 +94,9 @@ new ones.
   inode, so live sessions keep working; a new session or `/mcp` reconnect starts the new build. This is
   why a single static binary replaced by rename is safe where session-rag's in-place publish over lazily
   loaded assemblies was not (finding-20260613224612). A failed self-test leaves the installed binary
-  untouched and returns the transcript.
+  untouched and returns the transcript. An install fails, rather than guessing, when the filesystem refuses to say whether a
+  retired-name candidate or the current build's sidecar exists (a permission refusal): only a missing
+  sidecar means there is none to carry to `prev`.
 - **An install is crash-atomic: `workbench` exists at every instant.** Renaming current to
   `workbench.prev` and then the new build over current left a gap in which a crash removed the binary
   every session in every project starts. So no step removes the current name: current is hard-linked
