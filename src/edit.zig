@@ -1104,7 +1104,7 @@ fn previewAlloc(gpa: Allocator, s: []const u8) Allocator.Error![]const u8 {
             n += 3;
             break;
         }
-        if (c == '\n' or c == '\t' or c == ' ') {
+        if (c == '\n' or c == '\r' or c == '\t' or c == ' ') {
             if (!sp and n > 0) {
                 buf[n] = ' ';
                 n += 1;
@@ -1396,15 +1396,13 @@ fn matchesSegsAt(path: []const u8, pat: []const u8) bool {
 /// the exact same bare-vs-slash matching rule so a project entry is indistinguishable from a built-in
 /// one once loaded.
 pub fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
-    for (default_excluded_dirs) |p| {
-        if (std.mem.findScalar(u8, p, '/') != null) {
-            if (matchesSegsAt(path, p)) return true;
-            continue;
-        }
-        var it: SegIter = .{ .rest = path };
-        while (it.next()) |seg| if (std.mem.eql(u8, seg, p)) return true;
-    }
-    for (extra) |p| {
+    return matchesEntry(path, &default_excluded_dirs) or matchesEntry(path, extra);
+}
+
+/// Whether `path` matches any of `entries`: a multi-segment entry (it holds a `/`) matches a run of
+/// whole segments at the start of `path`; a single name matches any one segment.
+fn matchesEntry(path: []const u8, entries: []const []const u8) bool {
+    for (entries) |p| {
         if (std.mem.findScalar(u8, p, '/') != null) {
             if (matchesSegsAt(path, p)) return true;
             continue;
@@ -1740,6 +1738,13 @@ pub fn verbHasParam(verb: VerbSpec, name: []const u8) bool {
 // ---- tests --------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "previewAlloc collapses CR, LF, tab and space runs to one space, so a CRLF file previews on one line" {
+    const gpa = testing.allocator;
+    const got = try previewAlloc(gpa, "head\r\n\tline two\r\n");
+    defer gpa.free(got);
+    try testing.expectEqualStrings("head line two ", got);
+}
 
 /// Test helper: run `validate`, free every returned buffer immediately, and hand back just the
 /// bool. Most `validate` tests below only care about `.ok` plus the `out` outcomes array they

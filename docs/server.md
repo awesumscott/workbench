@@ -584,7 +584,8 @@ groups, alternation, `{m,n}` and a reversed range (`[z-a]`). A search has a fixe
 pathological pattern on a large file is a per-edit refusal ("too complex") rather than a hang. Conflict
 markers are whole tokens (`=======` is the entire line, `<<<<<<<`/`>>>>>>>`/`|||||||` are followed by a
 space or end of line, so a setext `=========` is content). A diff3/zdiff3 `|||||||` base section is
-recognized and never written: `head_preview` and every `keep` exclude it. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
+recognized and never written: `head_preview` and every `keep` exclude it. A preview collapses each run of whitespace (CR and LF
+included) to one space, so a CRLF file previews on one line. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
 exception is `conflict`, whose `mode` becomes the identity of two tools, list and resolve. The two
 surfaces differ in exactly two declared ways, both removals of a shell-era affordance: `apply`'s plan is a
 file path on the CLI and an inline object over MCP, and an edit's `count` defaults to 1 on the CLI and is
