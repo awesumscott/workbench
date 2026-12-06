@@ -7,19 +7,16 @@
 //! file is workbench's own policy on top of them.
 //!
 //! **The argument-aware main-checkout policy** reads `.workbench.json`'s
-//! `scope.subagent_main_checkout_writes` (Enix 01M2G69M9's "config-git" lane, `config.zig`) via the
-//! `main_checkout_write_policy` seam below. The decision is about where a write can LAND, not the
-//! literal root: a call is checked against the main checkout enclosing its root, and an `edt_*`
-//! call additionally against the main checkout enclosing each `file` and anything each `glob` could
-//! match (`edtTargetsDenial`), since edt's root may be any directory. `configBackedPolicy` walks up
-//! from a main checkout path to its work tree top (`config.findWorkTreeTop`), reads that tree's `.workbench.json`
-//! (`config.loadProjectConfig`), and returns `.deny` for anything the doc's own "every failure path
-//! it can see denies" rule covers -- a `.workbench.json` that fails to parse, not just one that
-//! explicitly sets `deny` -- so a malformed config in a fan-out project fails CLOSED rather than
-//! silently falling back to the doc's stated default. An absent file (or an absent `scope` key) is
-//! the one case that is genuinely `.allow`, matching server.md's stated default. The seam stays
-//! overridable for tests (this file's own tests use that to exercise both directions without a real
-//! filesystem walk for the default-policy tests).
+//! `scope.subagent_main_checkout_writes` (`config.loadProjectConfig`) through `Options.policy`. The
+//! decision is about where a write can LAND, not the literal root: a call is checked against the
+//! main checkout enclosing its root, and an `edt_*` call additionally against the main checkout
+//! enclosing each `file` and anything each `glob` could match (`edtTargetsDenial`), since edt's root
+//! may be any directory. `configBackedPolicy` returns `.deny` for anything the doc's own "every
+//! failure path it can see denies" rule covers -- a `.workbench.json` that fails to parse, not just
+//! one that explicitly sets `deny` -- so a malformed config in a fan-out project fails CLOSED rather
+//! than silently falling back to the doc's stated default. An absent file (or an absent `scope` key)
+//! is the one case that is genuinely `.allow`, matching server.md's stated default. A test passes its
+//! own `Options` to exercise both directions without a real `.workbench.json`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -49,19 +46,29 @@ fn isArgumentAware(name: []const u8) bool {
 }
 
 pub const MainCheckoutPolicy = enum { allow, deny };
-pub const PolicyFn = *const fn (arena: Allocator, io: Io, root_real: []const u8) MainCheckoutPolicy;
+pub const PolicyFn = *const fn (arena: Allocator, io: Io, main_top: []const u8) MainCheckoutPolicy;
 
-/// `.workbench.json`'s `scope.subagent_main_checkout_writes`, discovered from `root_real`'s
-/// enclosing work tree top (`config.findWorkTreeTop`) exactly as `config.loadProjectConfig`'s own
-/// doc comment specifies. Absent file (or absent `scope` key) -> `.allow`, server.md's own stated
-/// default. A file that exists but fails to parse -> `.deny`: this policy runs on the fail-closed
-/// `scope-check` path, where "every failure path it can see denies" (docs/server.md) applies to a
-/// config read exactly as it does to an unresolvable root -- an agent cannot make a malformed
-/// `.workbench.json` (its own or a sibling lane's) buy back a main-checkout write by breaking the
-/// file that would have denied it.
-fn configBackedPolicy(arena: Allocator, io: Io, root_real: []const u8) MainCheckoutPolicy {
-    const tree_top = (config.findWorkTreeTop(io, arena, root_real) catch return .deny) orelse root_real;
-    const result = config.loadProjectConfig(io, arena, tree_top) catch return .deny;
+/// What one `decide` call consults beyond its arguments. Production passes `.{}`; a test passes its
+/// own to reach a policy or a limit without a real `.workbench.json` or a huge tree.
+pub const Options = struct {
+    /// Decides a main checkout's write policy (`main_top` is a work tree top whose `.git` is a
+    /// directory). The default reads that tree's `.workbench.json`.
+    policy: PolicyFn = configBackedPolicy,
+    /// The most directories one glob check walks before denying the call as too broad to verify. The
+    /// walk prunes by the pattern itself, so this is reached only by a `**` pattern over a very large
+    /// tree; denying there keeps the hook bounded (a hook that overran its own timeout would not
+    /// block).
+    max_glob_check_dirs: usize = 100_000,
+};
+
+/// `.workbench.json`'s `scope.subagent_main_checkout_writes` for the main checkout `main_top`.
+/// Absent file (or absent `scope` key) -> `.allow`, server.md's own stated default. A file that
+/// exists but fails to parse -> `.deny`: this policy runs on the fail-closed `scope-check` path,
+/// where "every failure path it can see denies" (docs/server.md) applies to a config read exactly as
+/// it does to an unresolvable root -- an agent cannot make a malformed `.workbench.json` (its own or
+/// a sibling lane's) buy back a main-checkout write by breaking the file that would have denied it.
+fn configBackedPolicy(arena: Allocator, io: Io, main_top: []const u8) MainCheckoutPolicy {
+    const result = config.loadProjectConfig(io, arena, main_top) catch return .deny;
     return switch (result) {
         .invalid => .deny,
         .ok => |c| switch (c.scope.subagent_main_checkout_writes) {
@@ -71,52 +78,35 @@ fn configBackedPolicy(arena: Allocator, io: Io, root_real: []const u8) MainCheck
     };
 }
 
-/// The seam: overridable in tests so they can exercise both directions without a real `.git` +
-/// `.workbench.json` fixture on disk for every case (the real-fixture path is covered by this
-/// file's own "reads a real .workbench.json" test below).
-pub var main_checkout_write_policy: PolicyFn = configBackedPolicy;
-
-/// Is `<dir_abs>/.git` a directory (a main checkout's, as opposed to a linked worktree's or a
-/// submodule's `.git` file)?
-fn dotGitIsDirectory(io: Io, arena: Allocator, dir_abs: []const u8) bool {
-    const dotgit = Io.Dir.path.join(arena, &.{ dir_abs, ".git" }) catch return false;
-    const st = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch return false;
-    return st.kind == .directory;
-}
-
 /// The main checkout `path_abs` lies in, or null: the work tree top enclosing the real path of
-/// `path_abs`'s deepest existing ancestor, when that top's `.git` is a directory. Deciding on the
-/// ENCLOSING tree, never on `path_abs/.git` alone, is the point (review A4): a root of
-/// `<main>/docs` has no `.git` of its own and used to pass as "not a main checkout" while every
-/// write under it landed in main.
+/// `path_abs`'s deepest existing ancestor, when that top's `.git` is a directory (a symlink to one
+/// included -- an Android repo checkout). Deciding on the ENCLOSING tree, never on
+/// `path_abs/.git` alone, is the point (review A4): a root of `<main>/docs` has no `.git` of its own
+/// and used to pass as "not a main checkout" while every write under it landed in main. Any error
+/// reading a `.git` propagates, so the caller denies rather than treating it as "not main".
 fn enclosingMainCheckout(arena: Allocator, io: Io, path_abs: []const u8) !?[]const u8 {
     const real = try roots.resolveRoot(io, arena, path_abs);
-    const top = (try config.findWorkTreeTop(io, arena, real)) orelse return null;
-    return if (dotGitIsDirectory(io, arena, top)) top else null;
+    const top = (try config.findWorkTreeTop(io, real)) orelse return null;
+    return if ((try roots.dotGitKind(io, top)) == .dir) top else null;
 }
 
-fn policyDenial(arena: Allocator, io: Io, tool_name: []const u8, main_top: []const u8) ?[]const u8 {
-    if (main_checkout_write_policy(arena, io, main_top) == .allow) return null;
+fn policyDenial(arena: Allocator, io: Io, opts: Options, tool_name: []const u8, main_top: []const u8) ?[]const u8 {
+    if (opts.policy(arena, io, main_top) == .allow) return null;
     return arena.print("{s}: '{s}' is a main checkout, and its .workbench.json denies a subagent writing the main checkout -- use your own worktree as root", .{ tool_name, main_top }) catch
         "denied: main-checkout write policy";
 }
 
 /// A deny reason if `path_abs` lies in a main checkout whose policy denies, else null.
-fn pathDenial(arena: Allocator, io: Io, tool_name: []const u8, path_abs: []const u8) !?[]const u8 {
+fn pathDenial(arena: Allocator, io: Io, opts: Options, tool_name: []const u8, path_abs: []const u8) !?[]const u8 {
     const main_top = (try enclosingMainCheckout(arena, io, path_abs)) orelse return null;
-    return policyDenial(arena, io, tool_name, main_top);
+    return policyDenial(arena, io, opts, tool_name, main_top);
 }
 
-/// The most directories one glob check walks before denying the call as too broad to verify. The
-/// walk prunes by the pattern itself, so this is reached only by a `**` pattern over a very large
-/// tree; denying there keeps the hook bounded (a hook that overran its own timeout would not block).
-/// A `var` only so a test can reach it with a small tree.
-pub var max_glob_check_dirs: usize = 100_000;
-
-/// Could a file under the directory at `dir_rel` (relative to the glob's walk base, `/`-separated)
-/// match the pattern segments `pat`? Conservative: a `**` answers yes for everything beneath it.
+/// Could a file under the directory at `dir_rel` (relative to the glob's walk base, in the
+/// platform's own separators) match the pattern segments `pat`? Conservative: a `**` answers yes for
+/// everything beneath it.
 fn canMatchUnder(pat: []const []const u8, dir_rel: []const u8) bool {
-    var it = std.mem.tokenizeScalar(u8, dir_rel, '/');
+    var it: edt.edit.SegIter = .{ .rest = dir_rel };
     var i: usize = 0;
     while (it.next()) |seg| : (i += 1) {
         if (i >= pat.len) return false;
@@ -126,21 +116,18 @@ fn canMatchUnder(pat: []const []const u8, dir_rel: []const u8) bool {
     return i < pat.len; // a file needs at least one more segment
 }
 
-fn isDefaultExcludedDir(basename: []const u8) bool {
-    for (edt.edit.default_excluded_dirs) |d| if (std.mem.eql(u8, d, basename)) return true;
-    return false;
-}
-
 /// A deny reason if any file `glob` (relative to `root_real`, edt's `*`/`**` syntax) could match lies
 /// in a main checkout whose policy denies. The literal leading segments name a base directory, which
 /// is checked like a file target; the wildcard remainder is then walked (directories only, pruned by
 /// the pattern and by edt's built-in excluded directories, symlinks never followed -- edt's own walk
 /// follows none) for a nested main checkout the pattern could reach, so `root="/home/me/src"` with
-/// `glob="*/docs/*.md"` is caught as surely as `root="/home/me/src/app"`. The project's own
-/// `edt.exclude` is not applied, so the walk sees a superset of what edt would write.
-fn globDenial(arena: Allocator, io: Io, tool_name: []const u8, root_real: []const u8, glob: []const u8) !?[]const u8 {
+/// `glob="*/docs/*.md"` is caught as surely as `root="/home/me/src/app"`. The glob and the walker's
+/// paths are split by edt's own segment splitter, so a `\`-separated glob on Windows reads exactly
+/// as edt reads it. The project's own `edt.exclude` is not applied, so the walk sees a superset of
+/// what edt would write.
+fn globDenial(arena: Allocator, io: Io, opts: Options, tool_name: []const u8, root_real: []const u8, glob: []const u8) !?[]const u8 {
     var segs: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.tokenizeScalar(u8, glob, '/');
+    var it: edt.edit.SegIter = .{ .rest = glob };
     while (it.next()) |s| try segs.append(arena, s);
     var literal: usize = 0;
     while (literal < segs.items.len and std.mem.findScalar(u8, segs.items[literal], '*') == null) literal += 1;
@@ -149,11 +136,11 @@ fn globDenial(arena: Allocator, io: Io, tool_name: []const u8, root_real: []cons
     try base_parts.append(arena, root_real);
     try base_parts.appendSlice(arena, segs.items[0..literal]);
     const base = try Io.Dir.path.resolveAlloc(arena, base_parts.items);
-    if (try pathDenial(arena, io, tool_name, base)) |r| return r;
+    if (try pathDenial(arena, io, opts, tool_name, base)) |r| return r;
     if (literal == segs.items.len) return null; // no wildcard: the base IS the one target
     // edt prunes a built-in excluded directory at any depth of the walk from root, so a glob whose
     // literal prefix passes through one matches nothing.
-    for (segs.items[0..literal]) |s| if (isDefaultExcludedDir(s)) return null;
+    for (segs.items[0..literal]) |s| if (edt.edit.isExcludedDir(s, &.{})) return null;
 
     const pat = segs.items[literal..];
     const base_real = try roots.resolveRoot(io, arena, base);
@@ -167,16 +154,14 @@ fn globDenial(arena: Allocator, io: Io, tool_name: []const u8, root_real: []cons
     var visited: usize = 0;
     while (try walker.next(io)) |ent| {
         if (ent.kind != .directory) continue;
-        if (isDefaultExcludedDir(ent.basename)) continue;
+        if (edt.edit.isExcludedDir(ent.basename, &.{})) continue;
         if (!canMatchUnder(pat, ent.path)) continue;
         visited += 1;
-        if (visited > max_glob_check_dirs)
-            return try arena.print("{s}: glob '{s}' spans more than {d} directories under '{s}', too many to check against the main-checkout write policy -- narrow root or glob", .{ tool_name, glob, max_glob_check_dirs, base_real });
-        const nested_dotgit = try arena.print("{s}/.git", .{ent.basename});
-        const is_main = if (ent.dir.statFile(io, nested_dotgit, .{ .follow_symlinks = false })) |st| st.kind == .directory else |_| false;
-        if (is_main) {
-            const nested_abs = try Io.Dir.path.join(arena, &.{ base_real, ent.path });
-            if (policyDenial(arena, io, tool_name, nested_abs)) |r| return r;
+        if (visited > opts.max_glob_check_dirs)
+            return try arena.print("{s}: glob '{s}' spans more than {d} directories under '{s}', too many to check against the main-checkout write policy -- narrow root or glob", .{ tool_name, glob, opts.max_glob_check_dirs, base_real });
+        const nested_abs = try Io.Dir.path.join(arena, &.{ base_real, ent.path });
+        if ((try roots.dotGitKind(io, nested_abs)) == .dir) {
+            if (policyDenial(arena, io, opts, tool_name, nested_abs)) |r| return r;
         }
         try walker.enter(io, ent);
     }
@@ -187,23 +172,23 @@ fn globDenial(arena: Allocator, io: Io, tool_name: []const u8, root_real: []cons
 /// could write a main checkout whose policy denies. Per target, because edt's `root` is "any
 /// directory": `root="/"` with `file="home/me/main/CLAUDE.md"` sits in no work tree at the root
 /// yet writes main (review A4).
-fn edtTargetsDenial(arena: Allocator, io: Io, tool_name: []const u8, root_real: []const u8, tool_input: std.json.Value) !?[]const u8 {
+fn edtTargetsDenial(arena: Allocator, io: Io, opts: Options, tool_name: []const u8, root_real: []const u8, tool_input: std.json.Value) !?[]const u8 {
     if (tool_input != .object) return null;
-    if (try targetFieldsDenial(arena, io, tool_name, root_real, tool_input.object)) |r| return r;
+    if (try targetFieldsDenial(arena, io, opts, tool_name, root_real, tool_input.object)) |r| return r;
     if (tool_input.object.get("edits")) |edits| if (edits == .array) for (edits.array.items) |e| {
         if (e != .object) continue;
-        if (try targetFieldsDenial(arena, io, tool_name, root_real, e.object)) |r| return r;
+        if (try targetFieldsDenial(arena, io, opts, tool_name, root_real, e.object)) |r| return r;
     };
     return null;
 }
 
-fn targetFieldsDenial(arena: Allocator, io: Io, tool_name: []const u8, root_real: []const u8, obj: std.json.ObjectMap) !?[]const u8 {
+fn targetFieldsDenial(arena: Allocator, io: Io, opts: Options, tool_name: []const u8, root_real: []const u8, obj: std.json.ObjectMap) !?[]const u8 {
     if (obj.get("file")) |f| if (f == .string and f.string.len != 0) {
         const target = try Io.Dir.path.resolveAlloc(arena, &.{ root_real, f.string });
-        if (try pathDenial(arena, io, tool_name, target)) |r| return r;
+        if (try pathDenial(arena, io, opts, tool_name, target)) |r| return r;
     };
     if (obj.get("glob")) |g| if (g == .string and g.string.len != 0) {
-        if (try globDenial(arena, io, tool_name, root_real, g.string)) |r| return r;
+        if (try globDenial(arena, io, opts, tool_name, root_real, g.string)) |r| return r;
     };
     return null;
 }
@@ -217,14 +202,15 @@ fn rootArgOf(v: std.json.Value) ?[]const u8 {
     };
 }
 
-/// The whole scope decision for one call. `is_subagent` is `agent_id != null` -- a call WITHOUT an
-/// agent_id (the orchestrator) passes untouched, matching `docs/server.md`'s hook contract exactly.
 /// The prefix Claude Code puts on this server's tools in a PreToolUse hook's `tool_name`
 /// (`mcp__<server>__<tool>`); the hook matcher in docs/server.md is `mcp__workbench__.*`.
 pub const tool_name_prefix = "mcp__workbench__";
 
-pub fn decide(arena: Allocator, io: Io, raw_tool_name: []const u8, tool_input: std.json.Value, is_subagent: bool) mcp.Decision {
-    if (!is_subagent) return .allow;
+/// The whole scope decision for one call. `agent_id` is the hook input's own: null (the
+/// orchestrator) passes untouched, matching `docs/server.md`'s hook contract exactly; any id is a
+/// subagent.
+pub fn decide(arena: Allocator, io: Io, raw_tool_name: []const u8, tool_input: std.json.Value, agent_id: ?[]const u8, opts: Options) mcp.Decision {
+    if (agent_id == null) return .allow;
     // The scope table keys on the bare tool name; a hook delivers the prefixed form.
     const tool_name = if (std.mem.startsWith(u8, raw_tool_name, tool_name_prefix)) raw_tool_name[tool_name_prefix.len..] else raw_tool_name;
 
@@ -239,20 +225,18 @@ pub fn decide(arena: Allocator, io: Io, raw_tool_name: []const u8, tool_input: s
         if (rootArgOf(tool_input)) |root| {
             // Every failure path here denies (docs/server.md: "Every failure path it can see
             // denies") -- a root this policy check cannot even resolve is treated the same as one
-            // it CAN resolve and finds main, never allowed by default on uncertainty. A relative
-            // root is checked first: `resolveRoot` asserts an absolute path, so one used to crash
-            // this process, still denied by the hook's `|| exit 2` but with no reason given.
-            if (!Io.Dir.path.isAbsolute(root))
-                return .{ .deny = arena.print("{s}: root '{s}' is not an absolute path", .{ tool_name, root }) catch "root is not an absolute path" };
-            const resolved = roots.resolveRoot(io, arena, root) catch
-                return .{ .deny = arena.print("{s}: root '{s}' could not be resolved", .{ tool_name, root }) catch "root could not be resolved" };
+            // it CAN resolve and finds main, never allowed by default on uncertainty.
+            const resolved = roots.resolveRoot(io, arena, root) catch |e| switch (e) {
+                error.RelativePath => return .{ .deny = arena.print("{s}: root '{s}' is not an absolute path", .{ tool_name, root }) catch "root is not an absolute path" },
+                else => return .{ .deny = arena.print("{s}: root '{s}' could not be resolved", .{ tool_name, root }) catch "root could not be resolved" },
+            };
             // The root's own enclosing tree: covers every argument-aware tool, and is the whole
             // check for `git_*`, whose root must be a work tree top and whose paths cannot leave it.
-            const root_denial = pathDenial(arena, io, tool_name, resolved) catch |e|
+            const root_denial = pathDenial(arena, io, opts, tool_name, resolved) catch |e|
                 return .{ .deny = arena.print("{s}: could not check root '{s}' against the main-checkout write policy: {s}", .{ tool_name, root, @errorName(e) }) catch "main-checkout check failed" };
             if (root_denial) |r| return .{ .deny = r };
             if (std.mem.startsWith(u8, tool_name, "edt_")) {
-                const target_denial = edtTargetsDenial(arena, io, tool_name, resolved, tool_input) catch |e|
+                const target_denial = edtTargetsDenial(arena, io, opts, tool_name, resolved, tool_input) catch |e|
                     return .{ .deny = arena.print("{s}: could not check its file/glob targets against the main-checkout write policy: {s}", .{ tool_name, @errorName(e) }) catch "main-checkout check failed" };
                 if (target_denial) |r| return .{ .deny = r };
             }
@@ -264,6 +248,7 @@ pub fn decide(arena: Allocator, io: Io, raw_tool_name: []const u8, tool_input: s
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const test_agent: ?[]const u8 = "agent-1";
 const ts = @import("test_support");
 
 fn rootInputValue(arena: Allocator, root: []const u8) !std.json.Value {
@@ -278,8 +263,8 @@ test "scope: a call without agent_id passes untouched, regardless of tool" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expect(decide(arena, io, "server_install", .null, false) == .allow);
-    try testing.expect(decide(arena, io, "totally_unknown_tool", .null, false) == .allow);
+    try testing.expect(decide(arena, io, "server_install", .null, null, .{}) == .allow);
+    try testing.expect(decide(arena, io, "totally_unknown_tool", .null, null, .{}) == .allow);
 }
 
 test "scope: a subagent calling an orchestrator-only tool is denied with a reason; a subagent-callable tool is allowed" {
@@ -289,11 +274,11 @@ test "scope: a subagent calling an orchestrator-only tool is denied with a reaso
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const denied = decide(arena, io, "server_install", .null, true);
+    const denied = decide(arena, io, "server_install", .null, test_agent, .{});
     try testing.expect(denied == .deny);
     try testing.expect(std.mem.find(u8, denied.deny, "orchestrator-only") != null);
 
-    const allowed = decide(arena, io, "server_info", .null, true);
+    const allowed = decide(arena, io, "server_info", .null, test_agent, .{});
     try testing.expect(allowed == .allow);
 }
 
@@ -304,12 +289,12 @@ test "scope: the prefixed name a PreToolUse hook delivers (mcp__workbench__<tool
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expect(decide(arena, io, "mcp__workbench__server_info", .null, true) == .allow);
-    const denied = decide(arena, io, "mcp__workbench__server_install", .null, true);
+    try testing.expect(decide(arena, io, "mcp__workbench__server_info", .null, test_agent, .{}) == .allow);
+    const denied = decide(arena, io, "mcp__workbench__server_install", .null, test_agent, .{});
     try testing.expect(denied == .deny);
     try testing.expect(std.mem.find(u8, denied.deny, "orchestrator-only") != null);
     // Another server's prefix is not stripped, so it stays unknown to this table.
-    try testing.expect(decide(arena, io, "mcp__other__server_info", .null, true) == .deny);
+    try testing.expect(decide(arena, io, "mcp__other__server_info", .null, test_agent, .{}) == .deny);
 }
 
 test "scope: an unknown tool name is denied for a subagent" {
@@ -319,7 +304,7 @@ test "scope: an unknown tool name is denied for a subagent" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const denied = decide(arena, io, "totally_bogus_tool_xyz", .null, true);
+    const denied = decide(arena, io, "totally_bogus_tool_xyz", .null, test_agent, .{});
     try testing.expect(denied == .deny);
     try testing.expect(std.mem.find(u8, denied.deny, "unknown") != null);
 }
@@ -331,11 +316,11 @@ test "scope: a subagent git_push is denied (orchestrator-only) while git_commit 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const push_denied = decide(arena, io, "git_push", .null, true);
+    const push_denied = decide(arena, io, "git_push", .null, test_agent, .{});
     try testing.expect(push_denied == .deny);
     try testing.expect(std.mem.find(u8, push_denied.deny, "orchestrator-only") != null);
 
-    try testing.expect(decide(arena, io, "git_commit", .null, true) == .allow);
+    try testing.expect(decide(arena, io, "git_commit", .null, test_agent, .{}) == .allow);
 }
 
 test "scope: both directions for every row in the scope table" {
@@ -346,10 +331,10 @@ test "scope: both directions for every row in the scope table" {
     const arena = arena_state.allocator();
     for (registry.scope_table) |entry| {
         // Orchestrator direction: always allowed, regardless of scope class.
-        try testing.expect(decide(arena, io, entry.name, .null, false) == .allow);
+        try testing.expect(decide(arena, io, entry.name, .null, null, .{}) == .allow);
         // Subagent direction: allowed iff subagent-callable (no `root` argument here, so the
         // argument-aware add-on never fires -- that direction is its own dedicated test below).
-        const d = decide(arena, io, entry.name, .null, true);
+        const d = decide(arena, io, entry.name, .null, test_agent, .{});
         switch (entry.scope) {
             .subagent => try testing.expect(d == .allow),
             .orchestrator_only => try testing.expect(d == .deny),
@@ -374,20 +359,11 @@ test "scope: the argument-aware main-checkout rule denies a subagent's edt_* wri
     const input = try rootInputValue(arena, root);
 
     // Default policy (allow): the same call is permitted.
-    try testing.expect(decide(arena, io, "edt_apply", input, true) == .allow);
+    try testing.expect(decide(arena, io, "edt_apply", input, test_agent, .{}) == .allow);
 
-    // Override the seam to deny, exactly as a future `.workbench.json`'s `deny` setting would.
-    const saved = main_checkout_write_policy;
-    defer main_checkout_write_policy = saved;
-    main_checkout_write_policy = struct {
-        fn f(a: Allocator, i: Io, r: []const u8) MainCheckoutPolicy {
-            _ = a;
-            _ = i;
-            _ = r;
-            return .deny;
-        }
-    }.f;
-    const denied = decide(arena, io, "edt_apply", input, true);
+    // A policy that denies, as a `.workbench.json` `deny` setting does.
+    const deny_opts: Options = .{ .policy = denyAllPolicy };
+    const denied = decide(arena, io, "edt_apply", input, test_agent, deny_opts);
     try testing.expect(denied == .deny);
     try testing.expect(std.mem.find(u8, denied.deny, "main checkout") != null);
 
@@ -398,7 +374,7 @@ test "scope: the argument-aware main-checkout rule denies a subagent's edt_* wri
     const wt = try Io.Dir.path.join(gpa, &.{ root, "wt" });
     defer gpa.free(wt);
     const input2 = try rootInputValue(arena, wt);
-    try testing.expect(decide(arena, io, "edt_apply", input2, true) == .allow);
+    try testing.expect(decide(arena, io, "edt_apply", input2, test_agent, deny_opts) == .allow);
 }
 
 fn denyAllPolicy(a: Allocator, i: Io, r: []const u8) MainCheckoutPolicy {
@@ -429,20 +405,18 @@ test "scope: a SUBDIRECTORY of a main checkout is denied as root, for edt_* and 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const saved = main_checkout_write_policy;
-    defer main_checkout_write_policy = saved;
-    main_checkout_write_policy = denyAllPolicy;
+    const deny_opts: Options = .{ .policy = denyAllPolicy };
 
     const docs = try rootInputValue(arena, try arena.print("{s}/docs/deep", .{root}));
-    try expectDeniedMain(decide(arena, io, "edt_apply", docs, true));
-    try expectDeniedMain(decide(arena, io, "git_add", docs, true));
+    try expectDeniedMain(decide(arena, io, "edt_apply", docs, test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "git_add", docs, test_agent, deny_opts));
     // A root that does not exist yet under main still lands in main.
     const missing = try rootInputValue(arena, try arena.print("{s}/not/yet", .{root}));
-    try expectDeniedMain(decide(arena, io, "edt_replace", missing, true));
+    try expectDeniedMain(decide(arena, io, "edt_replace", missing, test_agent, deny_opts));
 
     const wt_src = try rootInputValue(arena, try arena.print("{s}/wt/src", .{root}));
-    try testing.expect(decide(arena, io, "edt_apply", wt_src, true) == .allow);
-    try testing.expect(decide(arena, io, "git_add", wt_src, true) == .allow);
+    try testing.expect(decide(arena, io, "edt_apply", wt_src, test_agent, deny_opts) == .allow);
+    try testing.expect(decide(arena, io, "git_add", wt_src, test_agent, deny_opts) == .allow);
 }
 
 test "scope: an edt_* file or glob target that lands in a main checkout is denied even when root lies above it (root \"/\" included); targets that stay out are allowed (review A4)" {
@@ -465,9 +439,7 @@ test "scope: an edt_* file or glob target that lands in a main checkout is denie
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const saved = main_checkout_write_policy;
-    defer main_checkout_write_policy = saved;
-    main_checkout_write_policy = denyAllPolicy;
+    const deny_opts: Options = .{ .policy = denyAllPolicy };
 
     const Case = struct { json: []const u8, denied: bool };
     const cases = comptime [_]Case{
@@ -486,7 +458,7 @@ test "scope: an edt_* file or glob target that lands in a main checkout is denie
     inline for (cases) |c| {
         const text = try arena.print(c.json, .{std.json.fmt(outer, .{})});
         const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
-        const d = decide(arena, io, "edt_apply", input, true);
+        const d = decide(arena, io, "edt_apply", input, test_agent, deny_opts);
         if (c.denied) {
             expectDeniedMain(d) catch |e| {
                 std.debug.print("expected deny: {s}\n", .{text});
@@ -502,7 +474,7 @@ test "scope: an edt_* file or glob target that lands in a main checkout is denie
     // no volume on Windows, so this shape is POSIX-only there.
     if (!ts.is_windows) {
         const from_slash = try arena.print("{{\"root\":\"/\",\"file\":{f}}}", .{std.json.fmt(try std.fmt.allocPrint(arena, "{s}/proj/CLAUDE.md", .{outer[1..]}), .{})});
-        try expectDeniedMain(decide(arena, io, "edt_replace", try std.json.parseFromSliceLeaky(std.json.Value, arena, from_slash, .{}), true));
+        try expectDeniedMain(decide(arena, io, "edt_replace", try std.json.parseFromSliceLeaky(std.json.Value, arena, from_slash, .{}), test_agent, deny_opts));
     }
 }
 
@@ -521,15 +493,12 @@ test "scope: a glob whose walk exceeds max_glob_check_dirs is denied as too broa
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const saved = max_glob_check_dirs;
-    defer max_glob_check_dirs = saved;
 
     const text = try arena.print("{{\"root\":{f},\"glob\":\"**/*.md\"}}", .{std.json.fmt(buf[0..n], .{})});
     const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
-    max_glob_check_dirs = 4; // exactly the four directories: still checked, allowed
-    try testing.expect(decide(arena, io, "edt_apply", input, true) == .allow);
-    max_glob_check_dirs = 3;
-    const d = decide(arena, io, "edt_apply", input, true);
+    // Exactly the four directories: still checked, allowed.
+    try testing.expect(decide(arena, io, "edt_apply", input, test_agent, .{ .max_glob_check_dirs = 4 }) == .allow);
+    const d = decide(arena, io, "edt_apply", input, test_agent, .{ .max_glob_check_dirs = 3 });
     try testing.expect(d == .deny);
     try testing.expect(std.mem.find(u8, d.deny, "narrow root or glob") != null);
 }
@@ -541,12 +510,12 @@ test "scope: a relative or empty root on an argument-aware call is denied with a
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_][]const u8{ "main", "", "src/x" }) |r| {
-        const d = decide(arena, io, "git_commit", try rootInputValue(arena, r), true);
+        const d = decide(arena, io, "git_commit", try rootInputValue(arena, r), test_agent, .{});
         try testing.expect(d == .deny);
         try testing.expect(std.mem.find(u8, d.deny, "not an absolute path") != null);
     }
     // Paired: the orchestrator's identical call is untouched.
-    try testing.expect(decide(arena, io, "git_commit", try rootInputValue(arena, "main"), false) == .allow);
+    try testing.expect(decide(arena, io, "git_commit", try rootInputValue(arena, "main"), null, .{}) == .allow);
 }
 
 test "scope: the default (config-backed) policy reads a real .workbench.json -- deny denies git_commit and edt_apply in a main checkout, allow and no-file both permit it" {
@@ -565,25 +534,25 @@ test "scope: the default (config-backed) policy reads a real .workbench.json -- 
     const input = try rootInputValue(arena, root);
 
     // No .workbench.json at all: allowed (server.md's stated default).
-    try testing.expect(decide(arena, io, "git_commit", input, true) == .allow);
-    try testing.expect(decide(arena, io, "edt_apply", input, true) == .allow);
+    try testing.expect(decide(arena, io, "git_commit", input, test_agent, .{}) == .allow);
+    try testing.expect(decide(arena, io, "edt_apply", input, test_agent, .{}) == .allow);
 
     // scope.subagent_main_checkout_writes: "allow" -- explicit, still allowed.
     try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"scope\":{\"subagent_main_checkout_writes\":\"allow\"}}" });
-    try testing.expect(decide(arena, io, "git_commit", input, true) == .allow);
-    try testing.expect(decide(arena, io, "edt_apply", input, true) == .allow);
+    try testing.expect(decide(arena, io, "git_commit", input, test_agent, .{}) == .allow);
+    try testing.expect(decide(arena, io, "edt_apply", input, test_agent, .{}) == .allow);
 
     // scope.subagent_main_checkout_writes: "deny" -- denies both edt_* and the argument-aware git_*.
     try tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"scope\":{\"subagent_main_checkout_writes\":\"deny\"}}" });
-    const commit_denied = decide(arena, io, "git_commit", input, true);
+    const commit_denied = decide(arena, io, "git_commit", input, test_agent, .{});
     try testing.expect(commit_denied == .deny);
     try testing.expect(std.mem.find(u8, commit_denied.deny, "main checkout") != null);
-    const apply_denied = decide(arena, io, "edt_apply", input, true);
+    const apply_denied = decide(arena, io, "edt_apply", input, test_agent, .{});
     try testing.expect(apply_denied == .deny);
     try testing.expect(std.mem.find(u8, apply_denied.deny, "main checkout") != null);
 
     // A read (not argument-aware) is unaffected either way.
-    try testing.expect(decide(arena, io, "git_status", input, true) == .allow);
+    try testing.expect(decide(arena, io, "git_status", input, test_agent, .{}) == .allow);
 }
 
 test "scope: the default policy fails CLOSED (deny) when .workbench.json exists but is malformed" {
@@ -602,6 +571,83 @@ test "scope: the default policy fails CLOSED (deny) when .workbench.json exists 
     const arena = arena_state.allocator();
     const input = try rootInputValue(arena, root);
 
-    const denied = decide(arena, io, "edt_apply", input, true);
+    const denied = decide(arena, io, "edt_apply", input, test_agent, .{});
     try testing.expect(denied == .deny);
+}
+
+test "scope: a main checkout whose .git is a SYMLINK to a directory is still a main checkout -- denied as root, as an edt file target and as a glob-reached nested main" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // outer/ is a linked worktree; outer/android/ is a main checkout whose `.git` links to a directory.
+    try tmp.dir.createDirPath(io, "outer/android/docs");
+    try tmp.dir.createDirPath(io, "outer/store/gitdir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/.git", .data = "gitdir: /nonexistent/.git/worktrees/outer\n" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const outer = try Io.Dir.path.join(gpa, &.{ buf[0..n], "outer" });
+    defer gpa.free(outer);
+    const link = try Io.Dir.path.join(gpa, &.{ outer, "android", ".git" });
+    defer gpa.free(link);
+    try ts.dirLink(io, "../store/gitdir", link);
+    const android = try Io.Dir.path.join(gpa, &.{ outer, "android" });
+    defer gpa.free(android);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deny_opts: Options = .{ .policy = denyAllPolicy };
+
+    try expectDeniedMain(decide(arena, io, "edt_apply", try rootInputValue(arena, android), test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "git_add", try rootInputValue(arena, android), test_agent, deny_opts));
+    const file_in = try arena.print("{{\"root\":{f},\"file\":\"android/docs/x.md\"}}", .{std.json.fmt(outer, .{})});
+    try expectDeniedMain(decide(arena, io, "edt_apply", try std.json.parseFromSliceLeaky(std.json.Value, arena, file_in, .{}), test_agent, deny_opts));
+    const glob_in = try arena.print("{{\"root\":{f},\"glob\":\"*/docs/*.md\"}}", .{std.json.fmt(outer, .{})});
+    try expectDeniedMain(decide(arena, io, "edt_apply", try std.json.parseFromSliceLeaky(std.json.Value, arena, glob_in, .{}), test_agent, deny_opts));
+}
+
+test "scope: a `\\`-separated glob and a `*x/**` glob over a nested main are denied like their `/` spelling (the Windows walker joins with `\\`)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Creating a `.git` file fails with DELETE_PENDING on a `\\wsl.localhost` share (passes on a drive letter).
+    try ts.skipIfUnc(io, tmp.dir);
+    try tmp.dir.createDirPath(io, "outer/proj/.git");
+    try tmp.dir.createDirPath(io, "outer/proj/docs");
+    try tmp.dir.createDirPath(io, "outer/ax/y/.git");
+    try tmp.dir.createDirPath(io, "outer/notes/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/.git", .data = "gitdir: /nonexistent/.git/worktrees/outer\n" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const outer = try Io.Dir.path.join(gpa, &.{ buf[0..n], "outer" });
+    defer gpa.free(outer);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deny_opts: Options = .{ .policy = denyAllPolicy };
+
+    for ([_]struct { glob: []const u8, denied: bool }{
+        .{ .glob = "proj\\docs\\*.md", .denied = true },
+        .{ .glob = "proj/docs\\*.md", .denied = true },
+        .{ .glob = "*x/**", .denied = true },
+        .{ .glob = "*x\\**", .denied = true },
+        .{ .glob = "a*\\y\\*.md", .denied = true },
+        .{ .glob = "notes\\**\\*.md", .denied = false },
+        .{ .glob = "n*\\sub\\*.md", .denied = false },
+    }) |c| {
+        const text = try arena.print("{{\"root\":{f},\"glob\":{f}}}", .{ std.json.fmt(outer, .{}), std.json.fmt(c.glob, .{}) });
+        const d = decide(arena, io, "edt_apply", try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}), test_agent, deny_opts);
+        if (c.denied) {
+            expectDeniedMain(d) catch |e| {
+                std.debug.print("expected deny: {s}\n", .{text});
+                return e;
+            };
+        } else if (d != .allow) {
+            std.debug.print("expected allow: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+    }
 }

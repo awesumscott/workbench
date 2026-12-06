@@ -89,10 +89,8 @@ fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) Allocator.Error!ExcludeLo
     const n = dir.realPath(io, &buf) catch |e| return .{ .unreadable = @errorName(e) };
     const root_real = buf[0..n];
 
-    const tree_top = (config.findWorkTreeTop(io, gpa, root_real) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .unreadable = @errorName(e) },
-    }) orelse root_real;
+    const tree_top = (config.findWorkTreeTop(io, root_real) catch |e|
+        return .{ .unreadable = @errorName(e) }) orelse root_real;
 
     const workbench_path = try Io.Dir.path.join(gpa, &.{ tree_top, config.project_config_filename });
 
@@ -107,7 +105,11 @@ fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) Allocator.Error!ExcludeLo
     switch (result) {
         .invalid => |p| return .{ .invalid = p },
         .ok => |c| {
-            const rebased = try config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real);
+            const rebased = config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Both paths come from realPath, so this cannot happen; it is still a refusal, not UB.
+                error.RelativePath => return .{ .unreadable = @errorName(e) },
+            };
             return .{ .ok = .{ .excludes = rebased, .files_read = try oneFile(gpa, workbench_path) } };
         },
     }
@@ -127,11 +129,13 @@ fn errFmt(arena: Allocator, comptime fmt: []const u8, args: anytype) mcp.Outcome
     return mcp.Outcome.err(text);
 }
 
-/// `root` must be absolute and resolve to an existing directory (docs/server.md's edt_* row:
-/// "any directory"). `roots.resolveRoot` itself never refuses; the absolute/exists check is here.
+/// `root` must be absolute (docs/server.md's edt_* row: "any directory"); `roots.resolveRoot`
+/// answers `error.RelativePath` for one that is not, which the callers map to `RootNotAbsolute`.
 fn resolveEdtRoot(io: Io, gpa: Allocator, root: []const u8) ![]const u8 {
-    if (!Io.Dir.path.isAbsolute(root)) return error.RootNotAbsolute;
-    return roots.resolveRoot(io, gpa, root);
+    return roots.resolveRoot(io, gpa, root) catch |e| switch (e) {
+        error.RelativePath => error.RootNotAbsolute,
+        else => e,
+    };
 }
 
 /// One `file`/`glob` field's refusal message, or null if clean. `check_symlink_escape` is true only
@@ -140,9 +144,18 @@ fn checkRelPath(arena: Allocator, io: Io, root_real: []const u8, value: []const 
     if (value.len == 0) return null;
     if (Io.Dir.path.isAbsolute(value))
         return try arena.print("{s}: an absolute path is refused; it must be relative to root", .{field});
-    var it = std.mem.splitScalar(u8, value, '/');
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+    // A `file` is opened through the OS, which splits on the platform's separators; a `glob` is
+    // matched by edt's own splitter, which treats `\` as a separator on every platform.
+    if (check_symlink_escape) {
+        var it = std.mem.splitAny(u8, value, roots.path_seps);
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+        }
+    } else {
+        var it: edt.edit.SegIter = .{ .rest = value };
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+        }
     }
     if (!check_symlink_escape) return null;
     const joined = try Io.Dir.path.join(arena, &.{ root_real, value });
@@ -885,6 +898,45 @@ fn existsNoFollowAbs(io: Io, base: []const u8, rel: []const u8) !bool {
         else => return err,
     };
     return true;
+}
+
+test "edt_tools: a glob with a '..' segment (either separator on Windows) or an absolute glob is refused, and a relative root is RootNotAbsolute" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello" });
+
+    const sep = Io.Dir.path.sep_str;
+    const abs_glob = if (ts.is_windows) "C:\\Windows\\*.ini" else "/etc/*.conf";
+    for ([_]struct { glob: []const u8, says: []const u8 }{
+        .{ .glob = "../*.txt", .says = ".." },
+        .{ .glob = "sub/../../*.txt", .says = ".." },
+        .{ .glob = ".." ++ sep ++ "*.txt", .says = ".." },
+        .{ .glob = "sub" ++ sep ++ ".." ++ sep ++ ".." ++ sep ++ "*.txt", .says = ".." },
+        .{ .glob = abs_glob, .says = "absolute" },
+        // `\` separates a glob's segments on every platform, so these are `..` on Linux too.
+        .{ .glob = "..\\x\\*.md", .says = ".." },
+        .{ .glob = "sub\\..\\..\\*.md", .says = ".." },
+    }) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = root, .edits = &.{.{ .glob = c.glob, .find = "hello", .replace = "bye", .count = 1 }} }, undefined);
+        try testing.expect(out.is_error);
+        if (std.mem.find(u8, out.text, c.says) == null) {
+            std.debug.print("glob '{s}' refused with: {s}\n", .{ c.glob, out.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const out = edtApplyHandler(.{}, gpa, io, arena_state.allocator(), .{ .root = "rel/dir", .edits = &.{.{ .file = "a.txt", .find = "hello", .replace = "bye", .count = 1 }} }, undefined);
+    try testing.expect(out.is_error);
+    try testing.expect(std.mem.find(u8, out.text, "RootNotAbsolute") != null);
 }
 
 test "edt_tools: root rule refuses an absolute file and a '..' segment; a clean call under testing.tmpDir applies" {

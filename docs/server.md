@@ -422,8 +422,8 @@ What a root must be, per family:
 
 | Family | `root` | Other path parameters | Refused |
 |---|---|---|---|
-| `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file`; a `file` or `glob` containing a `..` segment; a `file` whose real path (following symlinks) leaves root |
-| `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains `..` or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
+| `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file` or `glob`; a `file` containing a `..` segment (split on `/`, and on `\` too on Windows); a `glob` containing one (split on both `/` and `\` on every platform); a `file` whose real path (following symlinks) leaves root |
+| `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory, or a symlink to one), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains a `..` segment (either separator on Windows) or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
 | `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only; `wait`'s `http_ok` takes a `url` instead of a path (below) | a relative path |
 | `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
 | `bin_inspect` | none | each `tool` variant's own `path`, an absolute Linux path to the ELF to inspect | a relative `path` |
@@ -431,6 +431,10 @@ What a root must be, per family:
 
 On Windows both `/` and `\` separate segments everywhere a path is split: the `..` check, the root and scratch
 confinement checks, and the glob and scratch entry rules, so a `\`-spelled `..` is refused like a `/`-spelled one.
+An `edt` `glob` is the exception that holds on every platform: edt matches it by its own splitter, where `\`
+always separates segments, so on Linux too `proj\docs\*.md` is `proj/docs/*.md` (a `\` in a glob used to be an
+ordinary character there and never matched a nested path; a file whose name contains a backslash can no longer
+be reached by a glob).
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
 `edt` and git, and to the configured scratch roots for fs. Confinement is checked on real paths: the
@@ -467,7 +471,7 @@ wrong tree).
   - `scope.subagent_main_checkout_writes`: `allow` (the default) or `deny` (below, "Scope").
 - **Discovery walks up from the call's explicit path, never from cwd, and stops at the first work tree
   top level.** From `root` (or from an fs target's deepest existing ancestor), the server walks up to the
-  first directory containing `.git`, file or directory, and reads `.workbench.json` there only. Outside
+  first directory containing `.git` (a file, a directory, or a symlink to a directory), and reads `.workbench.json` there only. Outside
   any work tree it reads `.workbench.json` at root only. It never reads above a work tree's top, and never
   merges levels: a linked worktree reads its own tracked copy, which is correct, since a lane's push and
   exclude facts are its tree's. This settles the walk-up question the `edt` extraction left open, the
@@ -883,7 +887,8 @@ that is not UTF-8). Results name only paths derived from the call's own argument
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
-the link and never follows it. An overwrite never deletes the old `to` before its replacement is in place:
+the link (a directory symlink or junction included, on Windows too) and never follows it; a recursive
+`fs_cp` and the cross-device `fs_mv` copy a directory symlink as a directory symlink. An overwrite never deletes the old `to` before its replacement is in place:
 the new content is built beside it (a cross-filesystem move copies to a staged sibling), the old `to` is
 renamed aside, the new one renamed in, and only then is the old one deleted; a failure before the new one
 is in puts the old `to` back. If that put-back fails, the old `to` cannot go back: its tombstone is kept,
@@ -1105,15 +1110,16 @@ The subagent column is ruled as written (01M2HQBJW question 2).
 
 - **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
   `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage` or
-  `git_commit` that can write a main checkout (its `.git` a directory) is denied: in a fan-out project a
+  `git_commit` that can write a main checkout (its `.git` a directory, or a symlink to one) is denied: in a fan-out project a
   lane writing main is the false-green `enixdev.md`'s own argument-aware rule exists for. The default is
   `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project
   without it a subagent editing the only checkout is the normal case. "Can write" is decided on where a
   write lands, never on the literal root: the check takes the work tree enclosing the root, so a
   subdirectory of main is main; and because an `edt` root may be any directory, it also takes the tree
   enclosing each `file`, and walks each `glob`'s wildcard part for a main checkout the pattern could
-  reach, so a root above a repository does not step around the rule. The policy read is the one in the
-  main checkout found. A glob too broad to walk within the hook's bound is denied with the reason to
+  reach, so a root above a repository does not step around the rule. A `glob` is split by `edt`'s own
+  segment splitter (`/` and `\`), so a `\`-separated glob is checked exactly as its `/` spelling. The
+  policy read is the one in the main checkout found. A glob too broad to walk within the hook's bound is denied with the reason to
   narrow it.
 - **Enforcement is `enixdev.md`'s** ("Verb scope"): a PreToolUse hook keyed on `agent_id`, asking the
   installed binary rather than restating the table, failing closed. workbench ships the decision as its
