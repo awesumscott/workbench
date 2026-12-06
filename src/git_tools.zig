@@ -528,18 +528,24 @@ fn detectInProgress(gpa: Allocator, io: Io, root_abs: []const u8, cancel: ?proc.
         else => return e,
     };
     defer gpa.free(gd);
-    const check = struct {
-        fn has(a: Allocator, iox: Io, dir: []const u8, name: []const u8) bool {
-            const p = Io.Dir.path.join(a, &.{ dir, name }) catch return false;
+    return inProgressIn(gpa, io, gd);
+}
+
+/// Which operation the markers in git dir `gd` say is in progress.
+fn inProgressIn(gpa: Allocator, io: Io, gd: []const u8) !InProgress {
+    // A stat that fails any way but "not there" (AccessDenied, I/O) is an error, never a marker's presence.
+    const has = struct {
+        fn f(a: Allocator, iox: Io, dir: []const u8, name: []const u8) !bool {
+            const p = try Io.Dir.path.join(a, &.{ dir, name });
             defer a.free(p);
-            return platform.fileExists(iox, p);
+            return platform.pathExists(iox, p);
         }
-    };
-    if (check.has(gpa, io, gd, "MERGE_HEAD")) return .merge;
-    if (check.has(gpa, io, gd, "CHERRY_PICK_HEAD")) return .cherry_pick;
-    if (check.has(gpa, io, gd, "REVERT_HEAD")) return .revert;
-    if (check.has(gpa, io, gd, "rebase-merge") or check.has(gpa, io, gd, "rebase-apply")) return .rebase;
-    if (check.has(gpa, io, gd, "BISECT_LOG")) return .bisect;
+    }.f;
+    if (try has(gpa, io, gd, "MERGE_HEAD")) return .merge;
+    if (try has(gpa, io, gd, "CHERRY_PICK_HEAD")) return .cherry_pick;
+    if (try has(gpa, io, gd, "REVERT_HEAD")) return .revert;
+    if (try has(gpa, io, gd, "rebase-merge") or try has(gpa, io, gd, "rebase-apply")) return .rebase;
+    if (try has(gpa, io, gd, "BISECT_LOG")) return .bisect;
     return .none;
 }
 
@@ -1157,7 +1163,17 @@ pub fn gitUnstage(gpa: Allocator, io: Io, arena: Allocator, args: UnstageArgs) !
 pub const CommitArgs = struct { root: []const u8, message: []const u8, paths: []const []const u8 };
 /// `lossy`: the branch name was not valid UTF-8 and has U+FFFD in place of each invalid sequence
 /// (`paths` are the caller's own, and JSON strings are always UTF-8).
-pub const CommitResult = struct { sha: []const u8, branch: ?[]const u8, paths: []const []const u8, lossy: bool = false };
+///
+/// `leftover_lock` and `leftover_lock_error`: the commit is done but its `index.lock` could not be removed;
+/// the path to delete by hand, and why the delete failed. Null on a clean exit.
+pub const CommitResult = struct {
+    sha: []const u8,
+    branch: ?[]const u8,
+    paths: []const []const u8,
+    lossy: bool = false,
+    leftover_lock: ?[]const u8 = null,
+    leftover_lock_error: ?[]const u8 = null,
+};
 
 /// A trailer key is present in `message` iff some line reads `<Key>:` with the key matched the way
 /// git's own trailer parser matches it: case-insensitively, and with whitespace allowed before the
@@ -1188,6 +1204,8 @@ const Inject = if (builtin.is_test) struct {
     post_commit_fault: ?anyerror = null,
     /// Raised by the index publish on the post-landing error path.
     publish_fault: ?anyerror = null,
+    /// Raised in place of removing the index lock once the call is done.
+    lock_delete_fault: ?anyerror = null,
 } else struct {};
 
 const CommitOpts = struct {
@@ -1258,7 +1276,54 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
         else => return e,
     };
     lock_file.close(io);
-    defer cwd.deleteFile(io, lock_path) catch {};
+
+    const outcome = commitUnderLock(gpa, io, arena, args, opts, index_path, private_path, private_lock_path, message_path) catch |e| {
+        // The call ends in an error either way; a lock that cannot then be removed must still be said.
+        if (removeIndexLock(io, lock_path, opts)) |lock_err| return .{ .refused = try refusedFmt(
+            arena,
+            "{s}; and the index lock '{s}' could not be removed ({s}): delete it by hand",
+            .{ @errorName(e), lock_path, @errorName(lock_err) },
+        ) };
+        return e;
+    };
+    if (removeIndexLock(io, lock_path, opts)) |lock_err| return switch (outcome) {
+        .ok => |r| blk: {
+            var with_lock = r;
+            with_lock.leftover_lock = lock_path;
+            with_lock.leftover_lock_error = @errorName(lock_err);
+            break :blk .{ .ok = with_lock };
+        },
+        .refused => |r| .{ .refused = .{
+            .detail = try arena.print("{s}; the index lock '{s}' could not be removed ({s}): delete it by hand", .{ r.detail, lock_path, @errorName(lock_err) }),
+            .lossy = r.lossy,
+        } },
+    };
+    return outcome;
+}
+
+/// Removes the index lock this call took; the error when that fails (a missing lock is gone, not an error).
+fn removeIndexLock(io: Io, lock_path: []const u8, opts: CommitOpts) ?anyerror {
+    if (builtin.is_test) if (opts.inject.lock_delete_fault) |e| return e;
+    Io.Dir.cwd().deleteFile(io, lock_path) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    };
+    return null;
+}
+
+/// Everything after the real index's lock is held; the caller removes the lock whatever this returns.
+fn commitUnderLock(
+    gpa: Allocator,
+    io: Io,
+    arena: Allocator,
+    args: CommitArgs,
+    opts: CommitOpts,
+    index_path: []const u8,
+    private_path: []const u8,
+    private_lock_path: []const u8,
+    message_path: []const u8,
+) !Outcome(CommitResult) {
+    const cwd = Io.Dir.cwd();
 
     // A leftover private index from a crashed call is stale by definition; start from the real one.
     for ([_][]const u8{ private_path, private_lock_path, message_path }) |p| cwd.deleteFile(io, p) catch |e| switch (e) {
@@ -1902,6 +1967,24 @@ fn processGone(pid_text: []const u8) !bool {
     // zombie read as alive); null is a pid that is gone, a 'Z' state a zombie.
     const stat = (try proc.statFields(testing.allocator, testing.io, pid)) orelse return true;
     return stat.state == 'Z';
+}
+
+test "inProgressIn: a marker that cannot be examined is an error, never a marker's presence" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root searches a 000 directory
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "gd", .default_dir);
+    const gd = try tmp.dir.realPathFileAlloc(io, "gd", gpa);
+    defer gpa.free(gd);
+    try testing.expectEqual(InProgress.none, try inProgressIn(gpa, io, gd));
+    try tmp.dir.writeFile(io, .{ .sub_path = "gd/MERGE_HEAD", .data = "x\n" });
+    try testing.expectEqual(InProgress.merge, try inProgressIn(gpa, io, gd));
+    try tmp.dir.setFilePermissions(io, "gd", @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, "gd", @fromBackingInt(@intCast(0o755)), .{}) catch {};
+    try testing.expectError(error.AccessDenied, inProgressIn(gpa, io, gd));
 }
 
 test "tool_table: one entry per docs/server.md git row" {
@@ -2816,6 +2899,31 @@ test "A18: a hook that stages into the commit is reported after the commit lands
     const staged = try repo.gitOut(gpa, io, &.{ "diff", "--cached", "--name-only" });
     defer gpa.free(staged);
     try testing.expectEqualStrings("", staged);
+}
+
+test "git_commit: an index.lock that cannot be removed afterwards is reported -- on a landed commit and on an error -- never swallowed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    const landed = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .inject = .{ .lock_delete_fault = error.AccessDenied } });
+    try testing.expect(landed == .ok);
+    try testing.expect(landed.ok.leftover_lock != null);
+    try testing.expect(std.mem.endsWith(u8, landed.ok.leftover_lock.?, ".git/index.lock"));
+    try testing.expectEqualStrings("AccessDenied", landed.ok.leftover_lock_error.?);
+
+    // The same fault after a call that ends in an error: the lock is named in the refusal.
+    try repo.tmp.dir.deleteFile(io, ".git/index.lock");
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "b\n" });
+    const failed = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add b", .paths = &.{"b.txt"} }, .{ .inject = .{ .post_commit_fault = error.InjectedFault, .lock_delete_fault = error.AccessDenied } });
+    try testing.expect(failed == .refused);
+    try testing.expect(std.mem.find(u8, failed.refused.detail, "index lock") != null);
+    try testing.expect(std.mem.find(u8, failed.refused.detail, "InjectedFault") != null);
 }
 
 test "A18: an existing index.lock refuses the commit and is left in place" {

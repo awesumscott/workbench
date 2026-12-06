@@ -418,11 +418,20 @@ pub fn readBounded(gpa: Allocator, io: Io, path: []const u8, max_bytes: usize, c
 }
 
 /// Whether `path` names anything (a symlink is not followed). `FileNotFound` and `NotDir` (a path
-/// component is not a directory, so the path names nothing) mean absent: any other failure (`AccessDenied`, ...) answers true, so the read that follows reports the real
-/// error instead of the file being treated as not there.
-pub fn fileExists(io: Io, path: []const u8) bool {
-    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| return e != error.FileNotFound and e != error.NotDir;
+/// component is not a directory, so the path names nothing) mean absent; any other failure
+/// (`AccessDenied`, an I/O error) is returned, because the answer is unknown, not "no".
+pub fn pathExists(io: Io, path: []const u8) Io.Dir.StatFileError!bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return e,
+    };
     return true;
+}
+
+/// `pathExists` for a caller that cannot return an error: a failure other than absence answers true,
+/// so the read that follows reports the real error instead of the file being treated as not there.
+pub fn fileExists(io: Io, path: []const u8) bool {
+    return pathExists(io, path) catch true;
 }
 
 /// Reads a whole file at an absolute `path` in a growing loop, never trusting `stat`'s size (a
