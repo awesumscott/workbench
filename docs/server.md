@@ -821,7 +821,8 @@ following wait passes that offset and never re-reads what it has seen; for `http
   interval where it does not (DrvFs under `/mnt`). A wait holds ONE inotify instance for all of its
   file conditions, since instances are a per-uid limit (default 128) that a wide `any_of` or many
   concurrent waits would otherwise exhaust for every program on the host; `any_of` takes at most `any_of_members`
-  members (Per-tool facts).
+  members (Per-tool facts). An allocation failure while recording a watch event fails the call with
+  `OutOfMemory`; an event is never dropped, which would leave the wait asleep past a change.
 - **Only a path that names nothing is "nothing yet".** A missing file (or a parent that is not a directory) keeps `file_exists` and
   `file_line` waiting; a path that cannot be examined or opened (a permission refusal, an I/O error) fails the
   call with that error rather than waiting out the bound.

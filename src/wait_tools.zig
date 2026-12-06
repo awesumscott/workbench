@@ -730,7 +730,7 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
             }
             // Drained every pass, whether or not poll saw it: level-triggered readiness would
             // otherwise spin the loop.
-            watcher.drain(&fired_wds, gpa);
+            try watcher.drain(&fired_wds, gpa);
         } else {
             Io.sleep(io, .fromMilliseconds(bound_ms), .awake) catch {};
         }

@@ -1420,6 +1420,30 @@ const WatchDir = struct {
     }
 };
 
+test "Watcher: drain propagates an allocation failure instead of dropping the event" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var wdir = try WatchDir.init(gpa, io);
+    defer wdir.deinit(gpa, io);
+    const target = try Io.Dir.path.join(gpa, &.{ wdir.root, "x.txt" });
+    defer gpa.free(target);
+
+    var w: Watcher = .{};
+    defer w.deinit();
+    const wd = w.add(gpa, target, .appears);
+    try testing.expect(wd >= 0);
+    const h = w.handle() orelse return error.TestUnexpectedResult;
+    try wdir.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
+    var hs = [1]Handle{h};
+    var ready = [1]bool{true};
+    try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
+
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var fired: std.ArrayList(i32) = .empty;
+    defer fired.deinit(gpa);
+    try testing.expectError(error.OutOfMemory, w.drain(&fired, failing.allocator()));
+}
+
 test "Watcher: a watch reports a created entry through its waitable handle, a second watch on the directory shares the descriptor, and a directory that does not exist is refused" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1443,7 +1467,7 @@ test "Watcher: a watch reports a created entry through its waitable handle, a se
 
     var fired: std.ArrayList(i32) = .empty;
     defer fired.deinit(gpa);
-    w.drain(&fired, gpa);
+    try w.drain(&fired, gpa);
     try testing.expectEqual(@as(usize, 0), fired.items.len); // nothing happened yet
     var hs = [1]Handle{h};
     var ready = [1]bool{true};
@@ -1452,7 +1476,7 @@ test "Watcher: a watch reports a created entry through its waitable handle, a se
 
     try wdir.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "1" });
     try testing.expectEqual(@as(usize, 1), try waitHandles(io, &hs, &ready, msTimeout(eventually_ms)));
-    w.drain(&fired, gpa);
+    try w.drain(&fired, gpa);
     try testing.expect(fired.items.len >= 1);
     try testing.expectEqual(wd, fired.items[0]);
 
@@ -1495,7 +1519,7 @@ test "Watcher: stopping or widening one watch while another watch's completion h
 
     var fired: std.ArrayList(i32) = .empty;
     defer fired.deinit(gpa);
-    w.drain(&fired, gpa);
+    try w.drain(&fired, gpa);
     try testing.expect(std.mem.indexOfScalar(i32, fired.items, wb) != null);
     try testing.expect(std.mem.indexOfScalar(i32, fired.items, wa) == null);
 
@@ -1507,7 +1531,7 @@ test "Watcher: stopping or widening one watch while another watch's completion h
     // A's and B's completions land independently: drain until A has reported, not after a fixed nap.
     const reported_by = eventually(io);
     while (std.mem.indexOfScalar(i32, fired.items, wa) == null) {
-        w.drain(&fired, gpa);
+        try w.drain(&fired, gpa);
         if (std.mem.indexOfScalar(i32, fired.items, wa) != null) break;
         if (expired(io, reported_by)) break;
         _ = try waitHandles(io, &hs, &ready, msTimeout(100));
