@@ -1263,7 +1263,9 @@ child, the same split `git_tools.zig`'s `classifyPush` already uses in this repo
 doc comment states it carries no CLI verbs of its own for git or processes, and this is not an edit `edt`
 owns either. `zig build` installs it to `zig-out/bin/doclint` alongside the other two binaries -- the
 hook execs that path directly and fails loud (naming the missing binary and the fix) if it is not yet
-built, rather than silently passing.
+built, rather than silently passing. The hook, run in a linked worktree that has never been built, falls
+back to the main checkout's `zig-out/bin/doclint` (found through `git rev-parse --git-common-dir`) and
+refuses only when neither exists, naming both.
 
 `doclint check` reads each commit's paths with `git diff-tree -z`, so a path is the exact bytes git
 stores: under git's default `core.quotePath` a non-ASCII path such as `src/café.zig` is otherwise printed
