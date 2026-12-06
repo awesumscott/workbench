@@ -241,6 +241,10 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     });
     const mcp_test = b.addTest(.{ .root_module = mcp });
     _ = addTestRun(b, test_step, cross_step, mcp_test);
+    // The `edt` CLI parses a plan file with the same strict parser `edt_apply` uses
+    // (`mcp.parseArgsStrict`, pure), so `"op":2` is refused instead of read as an enum ordinal.
+    exe_mod.addImport("mcp", mcp);
+    main_test_mod.addImport("mcp", mcp);
 
     const proc = addMod(b, kind, "proc", .{
         .root_source_file = b.path("src/proc.zig"),

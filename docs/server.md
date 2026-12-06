@@ -483,7 +483,7 @@ raise one the same way, by measuring a real need for more.
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `lossy` (a glob-expanded file name) |
+| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `write_failed` (`{file, err}` or null), `lossy` (a glob-expanded file name) |
 | `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
@@ -509,6 +509,22 @@ asserts that every verb has a tool and that each tool's parameters equal its ver
 requiredness, apart from `root` and those declared differences, which it holds as data, so a new verb or
 parameter cannot ship without its tool. Before calling the module, the server
 applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
+
+**Writes are atomic per file, never across files.** Each file is written to a temp file beside it and renamed
+over it, keeping its mode (a symlink is written through; a read-only file is refused as `ReadOnlyFile`), so a
+file is replaced whole or not at all and is never left truncated. A failure on file 2 of 3 leaves file 1
+replaced and files 2 and 3 untouched; `apply` then returns `ok: false` with `write_failed` naming the file and
+the error, and `files_written` listing what was replaced, instead of a bare error. The CLI exits 3 for this
+(a refusal is exit 1, usage exit 2). `conflictResolve`'s write is atomic the same way. Errors are the real
+ones: a missing or unreadable file is `FileNotFound`, `AccessDenied` and so on, not a generic `CannotRead`.
+
+**The CLI refuses a flag its verb does not declare** (exit 2), checked against `verb_table`'s `params`:
+`apply --count 3`, `append --count 0`, `replace --until X`, `conflict list --keep head` and a stray positional
+are errors, not silently dropped. The typed API refuses the same (`ArgNotApplicable`). Messages are not
+length-limited: a 300-byte unknown flag or a 2 KB path prints in full. The verb is validated before
+`.workbench.json` is read, so `edt bogusverb` is usage even when the config is malformed. A plan file is
+parsed with the strict parser `edt_apply` uses, so `"op":2`, an unknown key or a mistyped field is refused;
+`conflict list` takes `--count` as an assertion like the MCP tool.
 
 #### git
 
