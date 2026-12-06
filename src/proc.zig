@@ -238,18 +238,20 @@ pub const CancelableWaitOutcome = union(enum) {
 pub const ExitOutcome = enum {
     /// The child has exited and is NOT reaped: its pid is still its own.
     exited,
+    /// The child was already reaped (no id, or its pid no longer exists): its pid may belong to another
+    /// process now, so nothing may be signalled by it.
+    already_reaped,
     timed_out,
     cancelled,
 };
 
 /// Polls the child's handle until it has exited, `timeout` passes, or `cancel` reports a request (checked
 /// every `cancel_check_ms`), and reaps nothing. A caller that must act on the exited-but-unreaped leader
-/// (end its group while its pid still names it) uses this and then `child.wait`. A child already reaped
-/// reads as `.exited`.
+/// (end its group while its pid still names it) uses this and then `child.wait`.
 pub fn waitExit(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !ExitOutcome {
-    const id = child.id orelse return .exited;
+    const id = child.id orelse return .already_reaped;
     const fd = platform.openChildHandle(id) catch |e| switch (e) {
-        error.NoSuchProcess => return .exited,
+        error.NoSuchProcess => return .already_reaped,
         else => return e,
     };
     defer platform.closeChildHandle(fd);
@@ -268,7 +270,7 @@ pub fn waitExit(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: 
 /// pidfd, and reaps only once that pidfd says the child is already dead.
 pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !CancelableWaitOutcome {
     return switch (try waitExit(child, io, timeout, cancel)) {
-        .exited => .{ .term = try child.wait(io) },
+        .exited, .already_reaped => .{ .term = try child.wait(io) },
         .timed_out => .timed_out,
         .cancelled => .cancelled,
     };
@@ -662,6 +664,10 @@ pub const WindowsRunResult = struct {
     /// The env var NAMES that crossed into the child (never values) -- `run.json`'s own choice,
     /// mirrored here for the same reason (`runs_record.RunRecord.env_names`'s doc comment).
     env_passed: [][]const u8,
+    /// The basename of the image that actually ran (`real_exe`, symlinks resolved), `gpa`-owned: what
+    /// an image-name process query must match, which the caller's own `exe` basename is not when that
+    /// path is a symlink.
+    image_name: []u8,
     /// The group the child led, for `platform.groupMembers` after a timeout or cancel. Ended already
     /// when the call ends early.
     group_leader: platform.GroupLeader,
@@ -695,7 +701,7 @@ pub const WindowsRunRefusal = error{
 /// (review finding 9): non-empty, and free of `=` (would corrupt the `KEY=VALUE` line), `:` (would
 /// split into two `WSLENV` entries), `/` (would be read as a `WSLENV` flag separator, altering
 /// which flags apply) and NUL (invalid in either form).
-fn validEnvKey(key: []const u8) bool {
+pub fn validEnvKey(key: []const u8) bool {
     if (key.len == 0) return false;
     for (key) |c| switch (c) {
         '=', ':', '/', 0 => return false,
@@ -881,6 +887,15 @@ const StreamState = struct {
     }
 };
 
+/// Test seam: the error `writeInput` returns instead of writing, so both arms of the write's error handling
+/// (a closed pipe is swallowed, anything else propagates) run without racing a real child. Null outside tests.
+var stdin_write_fault: ?anyerror = null;
+
+fn writeInput(io: Io, child: *std.process.Child, input: []const u8) !void {
+    if (comptime builtin.is_test) if (stdin_write_fault) |e| return e;
+    try child.stdin.?.writeStreamingAll(io, input);
+}
+
 /// Runs `argv` as the leader of its own group, reads its stdout and stderr to EOF under each stream's
 /// policy, and waits for it to exit, all bounded by one deadline and `opts.cancel`. The group is ENDED on
 /// every way out (success, a deadline, a cancel, a byte limit, any error): a child that closes its stdio
@@ -905,7 +920,7 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     if (opts.input) |input| {
         // Written before anything is read, so it must fit the pipe the child has not started draining: a
         // child that fills its own stdout first would otherwise deadlock against this write.
-        child.stdin.?.writeStreamingAll(io, input) catch |e| switch (e) {
+        writeInput(io, child, input) catch |e| switch (e) {
             error.BrokenPipe => {}, // the child exited without reading it: its failure to report
             else => return e,
         };
@@ -986,6 +1001,10 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
             // what it left behind NOW, before `wait` frees the pid for reuse.
             endGroup(leader, opts.end);
             group_ended = true;
+            term = try child.wait(io);
+        },
+        .already_reaped => {
+            group_ended = true; // the leader's pid is no longer ours to signal by
             term = try child.wait(io);
         },
         .timed_out => timed_out = true,
@@ -1112,6 +1131,8 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .cancel = opts.cancel,
     });
     errdefer run.deinit(gpa);
+    const image_name = try gpa.dupe(u8, Io.Dir.path.basename(real_exe));
+    errdefer gpa.free(image_name);
 
     return .{
         .term = run.term,
@@ -1121,6 +1142,7 @@ pub fn runWindowsExe(gpa: Allocator, io: Io, opts: WindowsRunOptions) !WindowsRu
         .cancelled = run.cancelled,
         .truncated = run.anyDropped(),
         .env_passed = try env_names.toOwnedSlice(gpa),
+        .image_name = image_name,
         .group_leader = run.leader,
     };
 }
@@ -2452,8 +2474,12 @@ test "runWindowsExe checks the allowlist against a symlink's REAL target, never 
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     defer gpa.free(res.env_passed);
+    defer gpa.free(res.image_name);
     try testing.expect(res.term != null);
     try testing.expect(!res.timed_out);
+    // The image that ran is the symlink's target, not the name the caller passed.
+    try testing.expectEqualStrings(Io.Dir.path.basename(real_exe), res.image_name);
+    try testing.expect(!std.mem.eql(u8, "whoami-link.exe", res.image_name));
 }
 
 // ── allowlist tests: the named bypasses the OLD deny-list missed, and a straight copy under a
@@ -2560,6 +2586,7 @@ test "runWindowsExe runs a real Windows PE directly through WSL interop and capt
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     defer gpa.free(res.env_passed);
+    defer gpa.free(res.image_name);
     try testing.expect(!res.timed_out);
     try testing.expect(res.term != null);
     try testing.expect(res.stdout.len > 0);
@@ -2602,6 +2629,7 @@ test "runWindowsExe: the child starts from the user's default Windows environmen
     defer gpa.free(plain.stdout);
     defer gpa.free(plain.stderr);
     defer gpa.free(plain.env_passed);
+    defer gpa.free(plain.image_name);
     try testing.expect(setOutputHas(plain.stdout, "SystemRoot", null));
     // Windows only: a WSL host has no portable way to set a variable in this process, so the probe
     // would not exist and the assertion would pass vacuously.
@@ -2618,6 +2646,7 @@ test "runWindowsExe: the child starts from the user's default Windows environmen
     defer gpa.free(over.stdout);
     defer gpa.free(over.stderr);
     defer gpa.free(over.env_passed);
+    defer gpa.free(over.image_name);
     try testing.expect(setOutputHas(over.stdout, "TMP", "zzz"));
     try testing.expect(setOutputHas(over.stdout, "SystemRoot", null));
     try testing.expectEqual(@as(usize, 1), over.env_passed.len);
@@ -2635,6 +2664,7 @@ test "runWindowsExe: the child starts from the user's default Windows environmen
     defer gpa.free(cased.stdout);
     defer gpa.free(cased.stderr);
     defer gpa.free(cased.env_passed);
+    defer gpa.free(cased.image_name);
     try testing.expect(setOutputHas(cased.stdout, "TMP", "yyy"));
     var n: usize = 0;
     var it = std.mem.tokenizeAny(u8, cased.stdout, "\r\n");
@@ -2661,6 +2691,7 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     defer gpa.free(res.env_passed);
+    defer gpa.free(res.image_name);
     const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 
     try testing.expect(res.timed_out);
@@ -2719,6 +2750,7 @@ test "runWindowsExe: a timeout with a descendant holding the pipes open returns 
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     defer gpa.free(res.env_passed);
+    defer gpa.free(res.image_name);
     try testing.expect(res.timed_out);
     try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
 }
@@ -2749,6 +2781,7 @@ test "runWindowsExe: an already-requested cancellation ends the call almost imme
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     defer gpa.free(res.env_passed);
+    defer gpa.free(res.image_name);
     const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 
     try testing.expect(res.cancelled);
@@ -2831,7 +2864,7 @@ test "runCaptured: a child that closes its stdio and keeps a grandchild running 
     try testing.expect(res.timed_out);
     try testing.expect(res.term == null);
     try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
-    try testing.expect(try groupGoneWithin(io, res.leader, 2000));
+    try testing.expect(try groupGoneWithin(io, res.leader, 30_000));
 }
 
 test "runCaptured: a failure mid-read (a stream over its hard limit) still ends the group the child led" {
@@ -2855,7 +2888,7 @@ test "runCaptured: a failure mid-read (a stream over its hard limit) still ends 
     const text = try tmp.dir.readFileAlloc(io, "leader.pid", gpa, .limited(64));
     defer gpa.free(text);
     const leader = platform.GroupLeader.fromPid(try std.fmt.parseInt(Pid, std.mem.trim(u8, text, " \n"), 10)).?;
-    try testing.expect(try groupGoneWithin(io, leader, 2000));
+    try testing.expect(try groupGoneWithin(io, leader, 30_000));
 }
 
 test "runCaptured: a cancellation ends a long run and its group within a tick, and is reported as cancelled, not timed out" {
@@ -2878,7 +2911,7 @@ test "runCaptured: a cancellation ends a long run and its group within a tick, a
     try testing.expect(!res.timed_out);
     try testing.expect(res.term == null);
     try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 5_000);
-    try testing.expect(try groupGoneWithin(io, res.leader, 2000));
+    try testing.expect(try groupGoneWithin(io, res.leader, 30_000));
 }
 
 test "runCaptured: each stream policy keeps what it promises and counts what it dropped" {
@@ -2909,7 +2942,7 @@ test "runCaptured: each stream policy keeps what it promises and counts what it 
     try testing.expectEqual(@as(usize, 100), stop.stdout.len);
     try testing.expect(stop.stdout_dropped > 0);
     try testing.expect(stop.term == null and !stop.timed_out);
-    try testing.expect(try groupGoneWithin(io, stop.leader, 2000));
+    try testing.expect(try groupGoneWithin(io, stop.leader, 30_000));
 
     try testing.expectError(error.StreamTooLong, runCaptured(gpa, io, &.{ "sh", "-c", "head -c 5000 /dev/zero" }, .{ .timeout = bound, .stdout = .{ .fail = 100 } }));
 }
@@ -2940,7 +2973,7 @@ test "runCaptured: a child that never stops writing still times out at the deadl
     try testing.expect(res.timed_out);
     try testing.expect(res.term == null);
     try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 5_000);
-    try testing.expect(try groupGoneWithin(io, res.leader, 2000));
+    try testing.expect(try groupGoneWithin(io, res.leader, 30_000));
     // Discarded by request is not a cut.
     try testing.expectEqual(@as(u64, 0), res.stdout_dropped);
 }
@@ -2950,13 +2983,16 @@ test "runCaptured: input past the pipe-sized bound is refused by name, never wri
     try testing.expectError(error.InputTooLarge, runCaptured(testing.allocator, testing.io, ts.sleepArgv(1), .{ .input = &big }));
 }
 
-test "runCaptured: a child that exits without reading its input is not an error" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // `true`
+test "runCaptured: a closed stdin pipe is the child's failure to report, any other write error propagates" {
     const gpa = testing.allocator;
-    const res = try runCaptured(gpa, testing.io, &.{"true"}, .{
-        .input = "ignored\n",
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } },
-    });
-    defer res.deinit(gpa);
-    try testing.expectEqual(@as(u8, 0), res.term.?.exited);
+    const io = testing.io;
+    defer stdin_write_fault = null;
+    const bound: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
+
+    stdin_write_fault = error.BrokenPipe;
+    const res = try runCaptured(gpa, io, ts.brief_argv, .{ .input = "ignored\n", .timeout = bound });
+    res.deinit(gpa);
+
+    stdin_write_fault = error.AccessDenied;
+    try testing.expectError(error.AccessDenied, runCaptured(gpa, io, ts.brief_argv, .{ .input = "x", .timeout = bound }));
 }

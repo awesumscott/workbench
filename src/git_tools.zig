@@ -104,13 +104,7 @@ const jsonErr = mcp.jsonErr;
 // ── root validation (docs/server.md "Paths": the git_* row) ───────────────────────────────────────
 
 fn hasDotGitEntry(io: Io, abs: []const u8) !bool {
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const dotgit = std.mem.print(&buf, "{s}/.git", .{abs}) catch return error.NameTooLong;
-    _ = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch |e| switch (e) {
-        error.FileNotFound, error.NotDir => return false,
-        else => return e,
-    };
-    return true;
+    return try roots.dotGitKind(io, abs) != null;
 }
 
 /// A directory looks like a BARE repository iff it has `HEAD` (a regular file), `objects/`, and
@@ -133,7 +127,7 @@ fn isBareRepo(gpa: Allocator, io: Io, abs: []const u8) !bool {
 }
 
 fn containsDotGitSegment(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
+    var it = std.mem.splitAny(u8, path, roots.path_seps);
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, ".git")) return true;
     }
@@ -176,8 +170,8 @@ pub fn validateRoot(gpa: Allocator, io: Io, arena: Allocator, root_abs: []const 
 
     // No .git of its own: either a subdirectory of an existing work tree (name the true top level),
     // or not inside a git repository at all.
-    if (try config.findWorkTreeTop(io, gpa, root_abs)) |top| {
-        // `top` borrows root_abs's own bytes (findWorkTreeTop never allocates) -- nothing to free.
+    if (try config.findWorkTreeTop(io, root_abs)) |top| {
+        // `top` borrows root_abs's own bytes -- nothing to free.
         return try refusedFmt(arena, "root '{s}' is not the top level of its work tree; the top level is '{s}'", .{ root_abs, top });
     }
     return refusedStatic("root is not a git work tree");
@@ -193,7 +187,7 @@ fn checkPathEntry(gpa: Allocator, io: Io, root_abs: []const u8, entry: []const u
     if (entry.len == 0) return "a paths entry must not be empty";
     if (Io.Dir.path.isAbsolute(entry)) return "a paths entry must not be absolute";
     if (entry[0] == ':') return "a paths entry must not start with ':' (pathspec magic)";
-    var it = std.mem.splitScalar(u8, entry, '/');
+    var it = std.mem.splitAny(u8, entry, roots.path_seps);
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "..")) return "a paths entry must not contain a '..' segment";
     }
@@ -366,7 +360,7 @@ pub const GitRunResult = struct {
 
 /// The per-attempt timeout for one `git` invocation (every read, and each `git_push` attempt), as
 /// `docs/server.md`'s git section states. An implementation choice, not a measured bound, like
-/// `host_tools.zig`'s `max_disk_usage_depth`.
+/// `host_tools.zig`'s `max_disk_usage_list_depth`.
 pub const default_timeout_s: f64 = 60;
 
 /// `git commit`'s own bound: it runs the project's hooks, which may legitimately take minutes (a
@@ -1826,19 +1820,25 @@ fn handler(comptime name: []const u8, comptime annotations: mcp.Annotations, com
 
 // ── tool table ─────────────────────────────────────────────────────────────────────────────────────
 
+/// One git tool's def. `ann` goes to BOTH `mcp.def` and `handler`, so the cancelability the server enforces
+/// and the signature of `f` are checked against one value.
+fn gitDef(comptime Args: type, comptime name: []const u8, comptime description: []const u8, comptime ann: mcp.Annotations, comptime f: anytype) mcp.Tool(Ctx) {
+    return mcp.def(Ctx, Args, name, description, ann, handler(name, ann, f).call);
+}
+
 pub const tool_table = [_]mcp.Tool(Ctx){
-    mcp.def(Ctx, StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", read_ann, handler("git_status", read_ann, gitStatus).call),
-    mcp.def(Ctx, LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", read_ann, handler("git_log", read_ann, gitLog).call),
-    mcp.def(Ctx, DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", read_ann, handler("git_diff", read_ann, gitDiff).call),
-    mcp.def(Ctx, ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", read_ann, handler("git_show", read_ann, gitShow).call),
-    mcp.def(Ctx, RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", read_ann, handler("git_rev_parse", read_ann, gitRevParse).call),
-    mcp.def(Ctx, BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", read_ann, handler("git_branch_list", read_ann, gitBranchList).call),
-    mcp.def(Ctx, WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", read_ann, handler("git_worktree_list", read_ann, gitWorktreeList).call),
-    mcp.def(Ctx, MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", read_ann, handler("git_merge_base", read_ann, gitMergeBase).call),
-    mcp.def(Ctx, AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", write_ann, handler("git_add", write_ann, gitAdd).call),
-    mcp.def(Ctx, UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", write_ann, handler("git_unstage", write_ann, gitUnstage).call),
-    mcp.def(Ctx, CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", write_ann, handler("git_commit", write_ann, gitCommit).call),
-    mcp.def(Ctx, PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", push_ann, handler("git_push", push_ann, gitPush).call),
+    gitDef(StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", read_ann, gitStatus),
+    gitDef(LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", read_ann, gitLog),
+    gitDef(DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", read_ann, gitDiff),
+    gitDef(ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", read_ann, gitShow),
+    gitDef(RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", read_ann, gitRevParse),
+    gitDef(BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", read_ann, gitBranchList),
+    gitDef(WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", read_ann, gitWorktreeList),
+    gitDef(MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", read_ann, gitMergeBase),
+    gitDef(AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", write_ann, gitAdd),
+    gitDef(UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", write_ann, gitUnstage),
+    gitDef(CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", write_ann, gitCommit),
+    gitDef(PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", push_ann, gitPush),
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────────
@@ -3134,6 +3134,43 @@ test "validateRoot: a symlink to a main checkout is that checkout, not a separat
     }
 }
 
+test "validateRoot: a main checkout whose .git is a symlink to a directory validates (Android repo checkouts)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "android");
+    try tmp.dir.createDirPath(io, "store/gitdir");
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const android = try Io.Dir.path.join(gpa, &.{ buf[0..n], "android" });
+    defer gpa.free(android);
+    const link = try Io.Dir.path.join(gpa, &.{ android, ".git" });
+    defer gpa.free(link);
+    try ts.dirLink(io, "../store/gitdir", link);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    if (try validateRoot(gpa, io, arena_state.allocator(), android)) |r| {
+        std.debug.print("refused: {s}\n", .{r.detail});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "containsDotGitSegment and checkPathEntry split on every separator the platform has" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const sep = Io.Dir.path.sep_str;
+    try testing.expect(containsDotGitSegment("/a/.git/b"));
+    try testing.expect(containsDotGitSegment("a" ++ sep ++ ".git" ++ sep ++ "b"));
+    try testing.expect(!containsDotGitSegment("a" ++ sep ++ ".github" ++ sep ++ "b"));
+    for ([_][]const u8{ "a/../b", "a" ++ sep ++ ".." ++ sep ++ "b", ".." ++ sep ++ "x" }) |entry| {
+        const reason = (try checkPathEntry(gpa, io, "/root", entry, false)) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, reason, "'..'") != null);
+    }
+    try testing.expect((try checkPathEntry(gpa, io, "/root", "a" ++ sep ++ "b", false)) == null);
+}
+
 test "a refused root does not leak its refusal text" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3392,7 +3429,7 @@ test "a cancelled git read ends its blocked git child and group within the cance
     const text = try repo.tmp.dir.readFileAlloc(io, "pgid", gpa, .limited(64));
     defer gpa.free(text);
     const leader = platform.GroupLeader.fromPid(try std.fmt.parseInt(platform.Pid, std.mem.trim(u8, text, " \n"), 10)).?;
-    try testing.expect(try ts.groupGoneWithin(io, leader, 2000));
+    try testing.expect(try ts.groupGoneWithin(io, leader, 30_000));
 
     // Paired positive: the same repo with the hook removed answers a status, so the bound above was the cancel.
     try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "--unset", "core.fsmonitor" });

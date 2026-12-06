@@ -475,6 +475,17 @@ pub const ApplyResult = struct {
     /// A file name a glob expanded to, or a note, was not valid UTF-8 and has U+FFFD in place of each
     /// invalid sequence -- set by the MCP front end's `mcp.jsonText`, never by this module.
     lossy: bool = false,
+    /// Free what `apply` allocated from `gpa` for this result: the outcomes, the empty-glob list and
+    /// the two path lists, each exactly sized. NOT the strings they point at (glob-matched file names,
+    /// temp paths): those are `gpa`'s too, and an arena -- the CLI's and the MCP server's way -- frees
+    /// everything at once. A caller on a real allocator that needs them freed one by one frees each
+    /// `leftover_temps` entry and the glob-matched `files_written` entries itself.
+    pub fn deinit(r: ApplyResult, gpa: Allocator) void {
+        gpa.free(r.outcomes);
+        gpa.free(r.empty_globs);
+        gpa.free(r.files_written);
+        gpa.free(r.leftover_temps);
+    }
 };
 
 /// Apply a plan atomically: expand every `glob` edit, validate every edit's anchor count (chaining
@@ -553,21 +564,28 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
     var written: std.ArrayList([]const u8) = .empty;
     try written.ensureTotalCapacityPrecise(gpa, nfiles);
 
+    // Real paths of the files staged so far: two literal names for one real file are refused (see
+    // `WriteError.AliasedTarget`). Freed at the end of the call.
+    var reals: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = reals.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        reals.deinit(gpa);
+    }
     var stage_failure: ?WriteFailure = null;
     for (vres.files.items) |fr| {
         defer gpa.free(fr.data);
         if (stage_failure != null) continue;
         var left: ?[]const u8 = null;
-        const st = stageFile(io, gpa, dir, fr.file, fr.data, &left) catch |err| switch (err) {
-            error.OutOfMemory => {
-                for (staged.items) |*x| discardStaged(io, gpa, x.*, &leftovers);
-                vres.files.deinit(gpa);
-                return error.OutOfMemory;
-            },
-            else => |e| {
-                stage_failure = .{ .file = fr.file, .err = e, .leftover_temp = left };
-                continue;
-            },
+        if (claimRealPath(io, gpa, dir, fr.file, &reals)) |_| {} else |err| {
+            stage_failure = .{ .file = fr.file, .err = err };
+            continue;
+        }
+        const st = stageFile(io, gpa, dir, fr.file, fr.data, &left) catch |err| {
+            // Out of memory is a stage failure like any other: the temps made so far are removed
+            // below and any that cannot be are reported, never dropped.
+            stage_failure = .{ .file = fr.file, .err = err, .leftover_temp = left };
+            continue;
         };
         staged.appendAssumeCapacity(st);
     }
@@ -581,7 +599,7 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
             .empty_globs = empty_slice,
             .files_written = &.{},
             .stage_failed = stage_failure,
-            .leftover_temps = leftovers.toOwnedSlice(gpa) catch leftovers.items,
+            .leftover_temps = try leftovers.toOwnedSlice(gpa),
         };
     }
 
@@ -607,10 +625,13 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
         .dry_run = false,
         .outcomes = outcomes,
         .empty_globs = empty_slice,
-        // Exactly sized, so a non-arena caller frees what it was given.
-        .files_written = written.toOwnedSlice(gpa) catch written.items,
+        // Exactly sized, so `deinit` frees what was allocated. When every file was written the list is
+        // already full and this allocates nothing; after a failure it SHRINKS an existing allocation,
+        // which an allocator does in place -- there is no fallback to a wrong-sized slice, and the error
+        // is propagated rather than swallowed.
+        .files_written = try written.toOwnedSlice(gpa),
         .write_failed = failure,
-        .leftover_temps = leftovers.toOwnedSlice(gpa) catch leftovers.items,
+        .leftover_temps = try leftovers.toOwnedSlice(gpa),
     };
 }
 
@@ -705,6 +726,11 @@ pub const WriteError = Io.Dir.StatFileError || Io.File.OpenError || Io.File.SetP
     ReadOnlyFile,
     /// Every randomly chosen temp name was already taken.
     TempNameExhausted,
+    /// Two names in one plan are the same real file (a symlink and its target, `a` and `d/../a`).
+    /// Validation chains edits per literal name, so staging both would rename two different results
+    /// onto one file and lose the first edit; the plan is refused instead.
+    AliasedTarget,
+    OutOfMemory,
 };
 
 const max_tmp_attempts = 8;
@@ -766,6 +792,9 @@ fn checkWritable(io: Io, dir: Io.Dir, sub_path: []const u8, real_buf: []u8) Writ
 /// exercised. Comptime-gated: outside a test build this is `void` and the check compiles away.
 var test_fail_rename_countdown: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
+/// Test-only fault: `discardTemp` behaves as if the delete failed. Comptime-gated like the rename one.
+var test_fail_delete: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
 /// One file's replacement, prepared but not yet visible: the temp is written, so only a rename
 /// remains. Owns `path` and `tmp` (both `gpa`'s).
 const Staged = struct {
@@ -781,6 +810,12 @@ const StageError = WriteError || Allocator.Error;
 
 /// Remove `tmp`; if that fails, hand the path to `leftover` (ownership moves) instead of dropping it.
 fn discardTemp(io: Io, gpa: Allocator, dir: Io.Dir, tmp: []u8, leftover: *?[]const u8) void {
+    if (comptime builtin.is_test) {
+        if (test_fail_delete) { // the temp really stays on disk, as if the delete had failed
+            leftover.* = tmp;
+            return;
+        }
+    }
     dir.deleteFile(io, tmp) catch {
         leftover.* = tmp;
         return;
@@ -793,6 +828,18 @@ fn discardStaged(io: Io, gpa: Allocator, st: Staged, leftovers: *std.ArrayList([
     discardTemp(io, gpa, st.dir, st.tmp, &left);
     if (left) |l| leftovers.appendAssumeCapacity(l);
     gpa.free(st.path);
+}
+
+/// Record `sub_path`'s real path in `reals`, or fail with `AliasedTarget` if another name of this plan
+/// already resolved to it. The key is `gpa`'s and is freed by the caller with the map.
+fn claimRealPath(io: Io, gpa: Allocator, dir: Io.Dir, sub_path: []const u8, reals: *std.StringHashMapUnmanaged(void)) StageError!void {
+    const real = try dir.realPathFileAlloc(io, sub_path, gpa);
+    errdefer gpa.free(real);
+    const key = try gpa.dupe(u8, real);
+    gpa.free(real);
+    errdefer gpa.free(key);
+    const gop = try reals.getOrPut(gpa, key);
+    if (gop.found_existing) return error.AliasedTarget;
 }
 
 /// Phase 1 of a replace: check the target is writable, then create a fresh temp in the target's own
@@ -1221,11 +1268,8 @@ fn globMatch(pat_segs: []const []const u8, path_segs: []const []const u8) bool {
 fn splitSegs(gpa: Allocator, s: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
-    var it = std.mem.splitScalar(u8, s, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0) continue; // tolerate a leading "./", a trailing "/", or "//"
-        try out.append(gpa, seg);
-    }
+    var it: SegIter = .{ .rest = s };
+    while (it.next()) |seg| try out.append(gpa, seg);
     return out.toOwnedSlice(gpa);
 }
 
@@ -1264,9 +1308,12 @@ pub const default_excluded_dirs = [_][]const u8{
     "zig-out",
 };
 
-/// One `/`- or `\`-separated path segment at a time, skipping empty ones so a leading `./`, a
-/// trailing `/`, a `//`, and a Windows-shaped `annex\prism\zig-out` all iterate identically.
-const SegIter = struct {
+/// One `/`- or `\`-separated path segment at a time (on every platform, matching `globFiles`'s own
+/// `\` normalization of the walker's paths), skipping empty ones so a leading `./`, a trailing `/`,
+/// a `//`, and a Windows-shaped `annex\prism\zig-out` all iterate identically. THE segment splitter:
+/// the glob pattern, the walker's relative paths, `isExcludedDir`, and `scope.zig`'s glob check all
+/// use it.
+pub const SegIter = struct {
     rest: []const u8,
 
     fn isSep(c: u8) bool {
@@ -1279,7 +1326,7 @@ const SegIter = struct {
         return self.rest.len > 0;
     }
 
-    fn next(self: *SegIter) ?[]const u8 {
+    pub fn next(self: *SegIter) ?[]const u8 {
         if (!self.seek()) return null;
         var i: usize = 0;
         while (i < self.rest.len and !isSep(self.rest[i])) i += 1;
@@ -1320,7 +1367,7 @@ fn matchesSegsAt(path: []const u8, pat: []const u8) bool {
 /// read from the project's `.workbench.json` `edt.exclude` (empty when there is none), checked with
 /// the exact same bare-vs-slash matching rule so a project entry is indistinguishable from a built-in
 /// one once loaded.
-fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
+pub fn isExcludedDir(path: []const u8, extra: []const []const u8) bool {
     for (default_excluded_dirs) |p| {
         if (std.mem.findScalar(u8, p, '/') != null) {
             if (matchesSegsAt(path, p)) return true;
@@ -2220,9 +2267,7 @@ test "apply: a correct plan writes the file and reports files_written" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo" });
     const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 }} }, .{});
-    defer gpa.free(res.outcomes);
-    defer gpa.free(res.empty_globs);
-    defer gpa.free(res.files_written);
+    defer res.deinit(gpa);
     try testing.expect(res.ok);
     try testing.expect(!res.dry_run);
     try testing.expectEqual(@as(usize, 1), res.files_written.len);
@@ -2239,9 +2284,7 @@ test "apply: a wrong-count plan returns ok=false and writes NOTHING" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo foo" });
     const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 }} }, .{});
-    defer gpa.free(res.outcomes);
-    defer gpa.free(res.empty_globs);
-    defer gpa.free(res.files_written);
+    defer res.deinit(gpa);
     try testing.expect(!res.ok);
     try testing.expectEqual(@as(usize, 0), res.files_written.len);
     try testing.expectEqual(@as(usize, 1), res.outcomes.len);
@@ -2274,9 +2317,7 @@ test "apply: dry_run validates without writing, even when the plan would have ap
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo" });
     const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar", .count = 1 }} }, .{ .dry_run = true });
-    defer gpa.free(res.outcomes);
-    defer gpa.free(res.empty_globs);
-    defer gpa.free(res.files_written);
+    defer res.deinit(gpa);
     try testing.expect(res.ok);
     try testing.expect(res.dry_run);
     try testing.expectEqual(@as(usize, 0), res.files_written.len);
@@ -2292,14 +2333,10 @@ test "simpleEdit: desugars into the same strict apply path -- correct count appl
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo foo" });
     const bad = try simpleEdit(io, gpa, tmp.dir, .{ .op = .replace, .file = "a.txt", .find = "foo", .replace = "bar", .count = 1 });
-    defer gpa.free(bad.outcomes);
-    defer gpa.free(bad.empty_globs);
-    defer gpa.free(bad.files_written);
+    defer bad.deinit(gpa);
     try testing.expect(!bad.ok);
     const good = try simpleEdit(io, gpa, tmp.dir, .{ .op = .replace, .file = "a.txt", .find = "foo", .replace = "bar", .count = 2 });
-    defer gpa.free(good.outcomes);
-    defer gpa.free(good.empty_globs);
-    defer gpa.free(good.files_written);
+    defer good.deinit(gpa);
     try testing.expect(good.ok);
     const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(1024));
     defer gpa.free(got);
@@ -2640,6 +2677,70 @@ test "apply: a writable file in a read-only directory as file 2 of 3 refuses the
     var d = try tmp.dir.openDir(io, "d", .{ .iterate = true });
     defer d.close(io);
     try expectEntries(io, d, "b.txt", 1);
+}
+
+test "apply: a symlink and its target in one plan are refused, not staged twice with the first edit lost" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // symlinks need privilege there
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one two" });
+    try tmp.dir.symLink(io, "a.txt", "link.txt", .{});
+
+    // `link.txt` is `a.txt`: both edits would be validated against the same on-disk content and the
+    // second rename would overwrite the first.
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "one", .replace = "1" },
+        .{ .target = .{ .file = "link.txt" }, .find = "two", .replace = "2" },
+    } }, .{});
+    try testing.expect(!res.ok);
+    try testing.expectEqual(@as(usize, 0), res.files_written.len);
+    try testing.expectEqualStrings("link.txt", res.stage_failed.?.file);
+    try testing.expectEqual(error.AliasedTarget, res.stage_failed.?.err);
+    try testing.expectEqualStrings("one two", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+
+    // The same file by a different spelling.
+    const res2 = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "one", .replace = "1" },
+        .{ .target = .{ .file = "d/../a.txt" }, .find = "two", .replace = "2" },
+    } }, .{});
+    try testing.expectEqual(error.AliasedTarget, res2.stage_failed.?.err);
+    try testing.expectEqualStrings("one two", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+}
+
+test "apply: a temp that cannot be removed is reported in leftover_temps and write_failed.leftover_temp" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "foo b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "foo c" });
+    test_fail_rename_countdown = 2; // b.txt's rename fails ...
+    test_fail_delete = true; // ... and so does removing its temp, and c.txt's
+    defer {
+        test_fail_rename_countdown = 0;
+        test_fail_delete = false;
+    }
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "b.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "c.txt" }, .find = "foo", .replace = "bar" },
+    } }, .{});
+    try testing.expectEqual(@as(usize, 1), res.files_written.len);
+    const own = res.write_failed.?.leftover_temp.?;
+    try testing.expect(std.mem.endsWith(u8, own, ".tmp") and std.mem.find(u8, own, ".edt-") != null);
+    try testing.expectEqual(@as(usize, 1), res.leftover_temps.len);
+    try testing.expect(std.mem.find(u8, res.leftover_temps[0], ".edt-") != null);
+    // They are real files: the report is accurate.
+    _ = try tmp.dir.statFile(io, own, .{});
+    _ = try tmp.dir.statFile(io, res.leftover_temps[0], .{});
 }
 
 test "writeFileAtomic: a rename that fails after the temp exists leaves the target intact and no temp behind" {

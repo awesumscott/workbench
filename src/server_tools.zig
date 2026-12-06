@@ -43,7 +43,7 @@ pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
     // never exists (eceac4c).
     const n = Io.Dir.cwd().realPathFile(io, ".", &buf) catch return null;
     const cwd_real = arena.dupe(u8, buf[0..n]) catch return null;
-    return config.findWorkTreeTop(io, arena, cwd_real) catch null;
+    return config.findWorkTreeTop(io, cwd_real) catch null;
 }
 
 /// `mcp.Server.root_key` for the workbench server: the lock key of a `lock = .root` call is its
@@ -71,7 +71,8 @@ pub const binary_name = "workbench" ++ (if (builtin.os.tag == .windows) ".exe" e
 pub const no_install_prefix_detail = "the install prefix ~/.local/share/workbench cannot be located: " ++ platform.no_home_detail;
 
 /// The install build, run in the source checkout; `install` appends the stage prefix.
-pub const build_argv = [_][]const u8{ "zig", "build", "-Doptimize=safe", "--prefix" };
+pub const build_program = "zig";
+pub const build_args = [_][]const u8{ "build", "-Doptimize=safe", "--prefix" };
 
 fn installTarget(ctx: Ctx) ?install.Target {
     return .{ .prefix = ctx.install_prefix orelse return null, .binary_name = binary_name };
@@ -99,7 +100,7 @@ pub fn installFromSource(arena: Allocator, io: Io, ctx: Ctx, source: []const u8)
     const request: install.Request = if (std.mem.eql(u8, source, "prev"))
         .prev
     else if (Io.Dir.path.isAbsolute(source))
-        .{ .build = .{ .argv = &build_argv, .cwd = source } }
+        .{ .build = .{ .program = build_program, .args = &build_args, .cwd = source } }
     else
         return .bad_source;
     const target = installTarget(ctx) orelse return .no_install_prefix;
@@ -136,11 +137,12 @@ pub const ServerInfoResult = struct {
 fn serverInfoHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ServerInfoArgs, _: *const mcp.Cancel) mcp.Outcome {
     _ = gpa;
     const config_files_read: []const []const u8 = if (args.root) |r| blk: {
-        // `roots.resolveRoot` asserts an absolute path. The protocol loop already refuses a
-        // relative root for every tool; this handler refuses one itself too, since it is also
-        // called directly.
-        if (!Io.Dir.path.isAbsolute(r)) return mcp.Outcome.err("server_info: root must be an absolute path");
-        const resolved = roots.resolveRoot(io, arena, r) catch break :blk &[_][]const u8{};
+        // A relative root is refused up front by the protocol loop for every tool, and by
+        // `resolveRoot` (`error.RelativePath`) when this handler is called directly.
+        const resolved = roots.resolveRoot(io, arena, r) catch |e| switch (e) {
+            error.RelativePath => return mcp.Outcome.err("server_info: root must be an absolute path"),
+            else => break :blk &[_][]const u8{},
+        };
         break :blk config.configFilesFor(io, arena, resolved) catch return mcp.Outcome.err("oom");
     } else &.{};
 

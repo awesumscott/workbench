@@ -60,20 +60,13 @@ pub const host_config_relpath = ".config/workbench/config.json";
 /// (itself included) containing a `.git` entry, file or directory -- a linked worktree's `.git`
 /// file counts exactly as a main checkout's `.git` directory does. Never walks above `/`. Returns
 /// a slice borrowed from `start_abs`.
-pub fn findWorkTreeTop(io: Io, gpa: Allocator, start_abs: []const u8) !?[]const u8 {
-    std.debug.assert(Io.Dir.path.isAbsolute(start_abs));
+pub fn findWorkTreeTop(io: Io, start_abs: []const u8) !?[]const u8 {
+    if (!Io.Dir.path.isAbsolute(start_abs)) return error.RelativePath;
     var cur: []const u8 = start_abs;
     while (true) {
-        const dot_git = try Io.Dir.path.join(gpa, &.{ cur, ".git" });
-        defer gpa.free(dot_git);
-        const found = blk: {
-            _ = Io.Dir.cwd().statFile(io, dot_git, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => break :blk false,
-                else => return err,
-            };
-            break :blk true;
-        };
-        if (found) return cur;
+        // A `.git` that is a symlink to a directory (an Android repo checkout) counts like the
+        // directory itself; `dotGitKind` follows it.
+        if (try paths.dotGitKind(io, cur) != null) return cur;
         if (std.mem.eql(u8, cur, "/")) return null;
         cur = Io.Dir.path.dirname(cur) orelse return null;
     }
@@ -129,7 +122,7 @@ pub fn exeAllowlistFor(io: Io, gpa: Allocator, target_exe_abs_path: []const u8, 
 const EntryKind = enum { scratch, exe };
 
 fn resolvedEntriesFor(comptime kind: EntryKind, io: Io, gpa: Allocator, target_abs_path: []const u8, home_abs: []const u8) !ConfigResult([]const []const u8) {
-    std.debug.assert(Io.Dir.path.isAbsolute(target_abs_path));
+    if (!Io.Dir.path.isAbsolute(target_abs_path)) return error.RelativePath;
 
     const host = switch (try loadHostConfig(io, gpa, home_abs)) {
         .invalid => |p| return .{ .invalid = p },
@@ -145,7 +138,7 @@ fn resolvedEntriesFor(comptime kind: EntryKind, io: Io, gpa: Allocator, target_a
 
     var project: ProjectConfig = .{};
     defer project.deinit(gpa);
-    if (try findWorkTreeTop(io, gpa, real_parent)) |top| switch (try loadProjectConfig(io, gpa, top)) {
+    if (try findWorkTreeTop(io, real_parent)) |top| switch (try loadProjectConfig(io, gpa, top)) {
         .invalid => |p| return .{ .invalid = p },
         .ok => |c| project = c,
     };
@@ -412,7 +405,7 @@ fn parseDocument(gpa: Allocator, file: []const u8, text: []const u8) !union(enum
 /// unknown key at any level, a value of the wrong shape) is `.invalid` naming the file and the key.
 /// The file is read once; every field, `scratch` and `exe` included, is parsed off that one document.
 pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !ConfigResult(ProjectConfig) {
-    std.debug.assert(Io.Dir.path.isAbsolute(tree_top_abs));
+    if (!Io.Dir.path.isAbsolute(tree_top_abs)) return error.RelativePath;
     const cfg_path = try Io.Dir.path.join(gpa, &.{ tree_top_abs, project_config_filename });
     defer gpa.free(cfg_path);
 
@@ -658,8 +651,7 @@ pub fn loadHostConfig(io: Io, gpa: Allocator, home_abs: []const u8) !ConfigResul
 /// could ever reach anyway). A bare (unanchored) entry is untouched -- it matches at any depth
 /// regardless of root, per `edit.zig`'s own `isExcludedDir` rule.
 pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config_dir_abs: []const u8, call_root_abs: []const u8) ![]const []const u8 {
-    std.debug.assert(Io.Dir.path.isAbsolute(config_dir_abs));
-    std.debug.assert(Io.Dir.path.isAbsolute(call_root_abs));
+    if (!Io.Dir.path.isAbsolute(config_dir_abs) or !Io.Dir.path.isAbsolute(call_root_abs)) return error.RelativePath;
 
     // The config's entries are always `/`-separated (docs/server.md "Config"); a Windows call root is
     // `\`-separated, so its tail is re-spelled with `/` to compare against them.
@@ -667,11 +659,10 @@ pub fn rebaseExcludesForRoot(gpa: Allocator, entries: []const []const u8, config
     defer if (rel_owned) |r| gpa.free(r);
     const rel_root: ?[]const u8 = blk: {
         if (std.mem.eql(u8, config_dir_abs, call_root_abs)) break :blk ""; // same directory: no rebase needed
-        if (call_root_abs.len > config_dir_abs.len and
-            std.mem.startsWith(u8, call_root_abs, config_dir_abs) and
-            Io.Dir.path.isSep(call_root_abs[config_dir_abs.len]))
-        {
-            const tail = try gpa.dupe(u8, call_root_abs[config_dir_abs.len + 1 ..]);
+        if (paths.isWithinOrEqual(config_dir_abs, call_root_abs)) {
+            // Trimmed rather than skipped by one byte: a config dir of `/` or `C:\` already ends in
+            // its separator.
+            const tail = try gpa.dupe(u8, std.mem.trimStart(u8, call_root_abs[config_dir_abs.len..], paths.path_seps));
             if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, tail, '\\', '/');
             rel_owned = tail;
             break :blk tail;
@@ -821,8 +812,8 @@ pub fn resetConfigFilesRecordForTest(io: Io) void {
 /// no observer, which is worse than no accounting, since an empty `server_info` result would then
 /// read as "nothing was read" when scope-check's own process, invisible to the query, did read it.
 pub fn loadProjectConfigForRoot(io: Io, gpa: Allocator, root_real: []const u8) !ConfigResult(ProjectConfig) {
-    std.debug.assert(Io.Dir.path.isAbsolute(root_real));
-    const tree_top = (try findWorkTreeTop(io, gpa, root_real)) orelse root_real;
+    if (!Io.Dir.path.isAbsolute(root_real)) return error.RelativePath;
+    const tree_top = (try findWorkTreeTop(io, root_real)) orelse root_real;
 
     const cfg_path = try Io.Dir.path.join(gpa, &.{ tree_top, project_config_filename });
     defer gpa.free(cfg_path);
@@ -861,7 +852,6 @@ test "configFilesFor: the returned list is the caller's own copy -- a later reco
 }
 
 test "findWorkTreeTop: absent .git at every level up to / returns null" {
-    const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -871,11 +861,10 @@ test "findWorkTreeTop: absent .git at every level up to / returns null" {
     // A zig-cache tmp dir is never inside a git work tree in this environment's test sandbox... but
     // to be independent of where `zig build test` happens to run, just assert the function reaches
     // "/" without error rather than asserting a specific null/non-null outcome.
-    _ = try findWorkTreeTop(io, gpa, root_real);
+    _ = try findWorkTreeTop(io, root_real);
 }
 
 test "findWorkTreeTop: a .git directory at the start itself is found immediately" {
-    const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -884,13 +873,12 @@ test "findWorkTreeTop: a .git directory at the start itself is found immediately
     const root_real = buf[0..n];
     try tmp.dir.createDir(io, ".git", .default_dir);
 
-    const top = try findWorkTreeTop(io, gpa, root_real);
+    const top = try findWorkTreeTop(io, root_real);
     try testing.expect(top != null);
     try testing.expectEqualStrings(root_real, top.?);
 }
 
 test "findWorkTreeTop: a .git FILE (linked worktree / submodule pointer) counts too" {
-    const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -899,7 +887,7 @@ test "findWorkTreeTop: a .git FILE (linked worktree / submodule pointer) counts 
     const root_real = buf[0..n];
     try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: ../elsewhere\n" });
 
-    const top = try findWorkTreeTop(io, gpa, root_real);
+    const top = try findWorkTreeTop(io, root_real);
     try testing.expect(top != null);
     try testing.expectEqualStrings(root_real, top.?);
 }
@@ -917,9 +905,30 @@ test "findWorkTreeTop: stops at the FIRST .git found walking up (nested repo nev
 
     const nested_abs = try Io.Dir.path.join(gpa, &.{ root_real, "nested" });
     defer gpa.free(nested_abs);
-    const top = try findWorkTreeTop(io, gpa, nested_abs);
+    const top = try findWorkTreeTop(io, nested_abs);
     try testing.expect(top != null);
     try testing.expectEqualStrings(nested_abs, top.?);
+}
+
+test "findWorkTreeTop: a .git that is a SYMLINK to a directory counts (Android repo checkouts); a relative start is error.RelativePath" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root_real = buf[0..n];
+    try tmp.dir.createDirPath(io, "proj/sub");
+    try tmp.dir.createDirPath(io, "store/gitdir");
+    const link = try std.fmt.allocPrint(testing.allocator, "{s}{c}proj{c}.git", .{ root_real, Io.Dir.path.sep, Io.Dir.path.sep });
+    defer testing.allocator.free(link);
+    try ts.dirLink(io, "../store/gitdir", link);
+
+    const start = try std.fmt.allocPrint(testing.allocator, "{s}{c}proj{c}sub", .{ root_real, Io.Dir.path.sep, Io.Dir.path.sep });
+    defer testing.allocator.free(start);
+    const top = (try findWorkTreeTop(io, start)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(start[0 .. start.len - "/sub".len], top);
+
+    try testing.expectError(error.RelativePath, findWorkTreeTop(io, "proj/sub"));
 }
 
 /// The `.ok` payload of a result the test expects to be `.ok`, or fails naming the problem.
@@ -1036,10 +1045,8 @@ test "the host-config readers refuse a non-absolute home as HomeNotAbsolute, nev
 }
 
 test "loadHostConfig: a non-absolute scratch or exe entry is a hard error naming the file and key, never a debug-assert crash (review finding 5)" {
-    // Before the fix, such an entry reached `roots.resolveRoot`'s `std.debug.assert(isAbsolute)`
-    // downstream -- an unrecoverable panic in ReleaseSafe. The check belongs at config-read time, so a
-    // malformed host config is an ordinary, catchable refusal instead of taking down the whole
-    // (user-scope, every-project) server on its first fs call.
+    // The check belongs at config-read time, so a malformed host config is an ordinary refusal naming
+    // the file and key, not a `RelativePath` surfacing from the first fs call that resolves it.
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1082,7 +1089,7 @@ fn makeDirOutsideEveryWorkTree(io: Io, gpa: Allocator) ![]const u8 {
         Io.Dir.cwd().deleteTree(io, real) catch {};
         gpa.free(real);
     }
-    if (try findWorkTreeTop(io, gpa, real)) |top| {
+    if (try findWorkTreeTop(io, real)) |top| {
         std.debug.print("fixture premise violated: {s} is inside the work tree {s}\n", .{ real, top });
         return error.FixtureInsideWorkTree;
     }
@@ -1432,6 +1439,15 @@ test "loadProjectConfig: invalid JSON syntax is a document-level problem (null k
     defer result.invalid.deinit(gpa);
     try testing.expect(result.invalid.key == null);
     try testing.expect(std.mem.endsWith(u8, result.invalid.file, project_config_filename));
+}
+
+test "parseDocument: an allocation failure is OutOfMemory, not a config problem; bad syntax still is one" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, parseDocument(failing.allocator(), "/x/.workbench.json", "{\"scratch\": []}"));
+
+    const bad = try parseDocument(testing.allocator, "/x/.workbench.json", "{ not json");
+    try testing.expect(bad == .invalid);
+    bad.invalid.deinit(testing.allocator);
 }
 
 test "loadProjectConfig: an invalid scope value is refused, naming scope.subagent_main_checkout_writes" {

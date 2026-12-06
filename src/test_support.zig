@@ -98,6 +98,22 @@ pub fn symLink(io: Io, target: []const u8, link: []const u8, flags: Io.Dir.SymLi
     Io.Dir.cwd().symLink(io, target, link, flags) catch |e| return skipIfNoSymlink(e);
 }
 
+/// A link at `link_abs` to the directory `rel_target` names (relative to `link_abs`'s own directory),
+/// that a test can follow without privilege: a symlink on POSIX; on Windows a junction (`mklink /J`),
+/// which needs no `SeCreateSymbolicLinkPrivilege` and takes an absolute target, so `rel_target` is
+/// resolved here. Skips where `cmd.exe` cannot make one (a `\\wsl.localhost` working directory).
+pub fn dirLink(io: Io, rel_target: []const u8, link_abs: []const u8) !void {
+    if (!is_windows) return symLink(io, rel_target, link_abs, .{ .is_directory = true });
+    const gpa = std.testing.allocator;
+    const parent = Io.Dir.path.dirname(link_abs) orelse return error.SkipZigTest;
+    const target = try Io.Dir.path.resolveAlloc(gpa, &.{ parent, rel_target });
+    defer gpa.free(target);
+    const r = try std.process.run(gpa, io, .{ .argv = &.{ system32("cmd.exe"), "/c", "mklink", "/J", link_abs, target } });
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
+}
+
 /// Skips on Windows when `dir` is a UNC path (`\\wsl.localhost\...`), which is where a checkout lives
 /// when the Windows tests are run from WSL. Git for Windows (`git init` succeeds, the next command
 /// says `fatal: not in a git directory`) and `cmd.exe` (it falls back to `C:\Windows` as its working

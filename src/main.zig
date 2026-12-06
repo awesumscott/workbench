@@ -159,7 +159,7 @@ const ExcludeLoadOutcome = union(enum) {
 /// calling `std.process.exit` itself. No work tree found, or a work tree with no `.workbench.json`,
 /// is not an error -- `ok` with an empty list, meaning "no project excludes beyond the built-in set".
 fn loadExtraExcludesOutcome(io: Io, gpa: std.mem.Allocator, call_root_abs: []const u8) !ExcludeLoadOutcome {
-    const tree_top = config.findWorkTreeTop(io, gpa, call_root_abs) catch |e| {
+    const tree_top = config.findWorkTreeTop(io, call_root_abs) catch |e| {
         return .{ .failed = try gpa.print("cannot resolve work tree for '{s}': {s}", .{ call_root_abs, @errorName(e) }) };
     } orelse return .{ .ok = &[_][]const u8{} };
 

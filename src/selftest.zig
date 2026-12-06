@@ -73,7 +73,7 @@ fn checkScopeDecisions(gpa: Allocator, io: Io) ?SelftestResult {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for (scope_cases) |c| {
-        const decision = scope.decide(arena, io, c.tool_name, .null, true);
+        const decision = scope.decide(arena, io, c.tool_name, .null, "selftest", .{});
         const got: u8 = if (decision == .deny) 2 else 0;
         if (got != c.want_exit)
             return failAlloc(gpa, "canned scope-check: a subagent's {s} expected exit {d}, got {d}", .{ c.tool_name, c.want_exit, got });

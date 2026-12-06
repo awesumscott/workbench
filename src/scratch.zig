@@ -291,7 +291,7 @@ pub fn rm(io: Io, gpa: Allocator, home: []const u8, args: RmArgs) !RmOutcome {
     };
 
     switch (st.kind) {
-        .sym_link => try Io.Dir.deleteFileAbsolute(io, resolved), // removes the link; never follows it
+        .sym_link => try removeLink(io, resolved), // removes the link; never follows it
         .directory => {
             if (args.recursive) {
                 try Io.Dir.cwd().deleteTree(io, resolved);
@@ -334,6 +334,17 @@ fn existsNoFollow(io: Io, abs_path: []const u8) !bool {
     return true;
 }
 
+/// Remove the symlink dirent at `abs_path`, never following it. A Windows link to a directory (a
+/// directory symlink, a junction) is a directory entry: `deleteFile` answers `IsDir` for it (std
+/// 0.17.1), so that answer is retried as `deleteDir`, which removes the entry and leaves its target
+/// and everything inside it alone.
+fn removeLink(io: Io, abs_path: []const u8) RemoveError!void {
+    Io.Dir.deleteFileAbsolute(io, abs_path) catch |e| switch (e) {
+        error.IsDir => return Io.Dir.deleteDirAbsolute(io, abs_path),
+        else => return e,
+    };
+}
+
 /// Remove whatever dirent currently lives at `abs_path` (file, directory, or symlink -- never
 /// following the symlink case), so an overwrite can recreate it cleanly. Used only where the
 /// underlying write primitive (`copyFileAbsolute`'s own `.replace`, `renameAbsolute`'s own
@@ -342,6 +353,7 @@ fn removeAny(io: Io, abs_path: []const u8) RemoveError!void {
     const st = try Io.Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = false });
     switch (st.kind) {
         .directory => try Io.Dir.cwd().deleteTree(io, abs_path),
+        .sym_link => try removeLink(io, abs_path),
         else => try Io.Dir.deleteFileAbsolute(io, abs_path),
     }
 }
@@ -364,7 +376,18 @@ fn copySymlinkEntry(io: Io, from_abs: []const u8, dest_abs: []const u8) !void {
     // of a genuinely relative link (the common case, and the exact one review finding 19 is about)
     // never is. `Dir.symLink` places no such requirement on the target -- only `dest_abs` (this
     // symlink's OWN path) needs to be absolute, which it already is.
-    try Io.Dir.cwd().symLink(io, buf[0..n], dest_abs, .{});
+    //
+    // On Windows a link is a FILE link or a DIRECTORY link, fixed when it is created: the flag is
+    // read off what the source link resolves to, so a directory link stays one (a file link to a
+    // directory cannot be traversed). A dangling source resolves to nothing and is a file link. The
+    // flag is ignored on POSIX.
+    const is_directory = if (Io.Dir.cwd().statFile(io, from_abs, .{ .follow_symlinks = true })) |st|
+        st.kind == .directory
+    else |e| switch (e) {
+        error.FileNotFound, error.NotDir => false, // dangling: a file link
+        else => return e,
+    };
+    try Io.Dir.cwd().symLink(io, buf[0..n], dest_abs, .{ .is_directory = is_directory });
 }
 
 /// Recursive copy for `fs_cp`'s `recursive: true`: directories are recreated, symlinks are
@@ -397,15 +420,6 @@ fn copyTree(io: Io, gpa: Allocator, src_abs: []const u8, dst_abs: []const u8) !v
             else => return error.SpecialFileNotCopyable,
         }
     }
-}
-
-/// True if `b` is equal to `a`, or lies inside it (a further path segment beyond `a`'s own
-/// boundary) -- the same segment-aligned comparison `containingRoot` uses for the root-prefix
-/// trick, applied here between `from` and `to` (review finding 17) so `/root/scratch-evil` is never
-/// mistaken for being inside `/root/scratch`.
-fn isPathOrAncestor(a: []const u8, b: []const u8) bool {
-    if (std.mem.eql(u8, a, b)) return true;
-    return b.len > a.len and std.mem.startsWith(u8, b, a) and Io.Dir.path.isSep(b[a.len]);
 }
 
 /// Every filesystem step `cp` takes through a seam rather than directly; `.{}` is production.
@@ -468,7 +482,7 @@ fn cpWith(io: Io, gpa: Allocator, home: []const u8, args: CpArgs, seams: CpSeams
     // then fails to find it; `fs_cp(from=/s/a, to=/s/a/sub, recursive)` has `copyTree` create the
     // destination INSIDE the source it is still walking, descending into its own growing copy
     // until `NameTooLong`.
-    if (isPathOrAncestor(resolved_from, resolved_to) or isPathOrAncestor(resolved_to, resolved_from))
+    if (paths.isWithinOrEqual(resolved_from, resolved_to) or paths.isWithinOrEqual(resolved_to, resolved_from))
         return .{ .refused = try makeRefused(gpa, .source_dest_overlap, "to", args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
 
     // `to` acts on `resolved_to` (the CHECKED path) from here on, never the raw `args.to` (review
@@ -732,7 +746,7 @@ const RenameError = platform.RenameError;
 
 /// A tombstone removal of `mv` or `cp`, as a seam: production passes `removeAny`.
 const Remove = *const fn (io: Io, abs_path: []const u8) RemoveError!void;
-const RemoveError = Io.Dir.StatFileError || Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError;
+const RemoveError = Io.Dir.StatFileError || Io.Dir.DeleteTreeError || Io.Dir.DeleteFileError || Io.Dir.DeleteDirError;
 
 /// Every filesystem step `mv` takes through a seam rather than directly; `.{}` is production.
 const MvSeams = struct {
@@ -802,7 +816,7 @@ fn mvWith(io: Io, gpa: Allocator, home: []const u8, args: MvArgs, seams: MvSeams
     // Review-2 finding A7 (review finding 17's overlap guard, which `cp` had and `mv` lacked): with
     // `overwrite`, a `to` equal to `from` or an ancestor of it is replaced -- and `from` with it --
     // before the rename can run, and a `to` inside `from` is a directory moved into itself.
-    if (isPathOrAncestor(resolved_from, resolved_to) or isPathOrAncestor(resolved_to, resolved_from))
+    if (paths.isWithinOrEqual(resolved_from, resolved_to) or paths.isWithinOrEqual(resolved_to, resolved_from))
         return .{ .refused = try makeRefused(gpa, .source_dest_overlap, "to", args.to, "to and from overlap: one lies inside the other (or they are the same path)") };
 
     // Both ends act on their CHECKED path from here on, never the raw `args.from`/`args.to`
@@ -1245,6 +1259,76 @@ test "fs_rm: removes a symlink inside a root that points outside it, and never f
     }
     try testing.expect(!try existsNoFollow(io, link_path)); // the link is gone
     try testing.expect(try existsNoFollow(io, victim)); // its target is untouched
+}
+
+test "fs_rm: removes a symlink to a DIRECTORY (a directory link on Windows), leaving the directory and its contents alone" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const real_dir = try Io.Dir.path.join(gpa, &.{ env.outside, "realdir" });
+    defer gpa.free(real_dir);
+    try Io.Dir.createDirAbsolute(io, real_dir, .default_dir);
+    const inner = try Io.Dir.path.join(gpa, &.{ real_dir, "keep.txt" });
+    defer gpa.free(inner);
+    try touchFile(io, inner);
+
+    const link_path = try Io.Dir.path.join(gpa, &.{ env.root_a, "dir-link" });
+    defer gpa.free(link_path);
+    try ts.symLinkAbsolute(io, real_dir, link_path, .{ .is_directory = true });
+
+    // Recursive too: `deleteTree` must never be handed the link, or it would empty `real_dir`.
+    for ([_]bool{ false, true }) |recursive| {
+        const outcome = try rm(io, gpa, env.home, .{ .path = link_path, .recursive = recursive });
+        switch (outcome) {
+            .ok => |o| {
+                for (o.removed) |p| gpa.free(p);
+                gpa.free(o.removed);
+            },
+            .refused => |r| {
+                r.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expect(!try existsNoFollow(io, link_path));
+        try testing.expect(try existsNoFollow(io, inner));
+        if (!recursive) try ts.symLinkAbsolute(io, real_dir, link_path, .{ .is_directory = true });
+    }
+}
+
+test "fs_rm: removes a directory link that needs no privilege (a junction on Windows), leaving its target and the contents alone" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const real_dir = try Io.Dir.path.join(gpa, &.{ env.outside, "realdir" });
+    defer gpa.free(real_dir);
+    try Io.Dir.createDirAbsolute(io, real_dir, .default_dir);
+    const inner = try Io.Dir.path.join(gpa, &.{ real_dir, "keep.txt" });
+    defer gpa.free(inner);
+    try touchFile(io, inner);
+
+    const junction = try Io.Dir.path.join(gpa, &.{ env.root_a, "junction" });
+    defer gpa.free(junction);
+    try ts.dirLink(io, "../outside/realdir", junction);
+    for ([_]bool{ false, true }) |recursive| {
+        const outcome = try rm(io, gpa, env.home, .{ .path = junction, .recursive = recursive });
+        switch (outcome) {
+            .ok => |o| {
+                for (o.removed) |p| gpa.free(p);
+                gpa.free(o.removed);
+            },
+            .refused => |r| {
+                r.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expect(!try existsNoFollow(io, junction));
+        try testing.expect(try existsNoFollow(io, inner));
+        if (!recursive) try ts.dirLink(io, "../outside/realdir", junction);
+    }
 }
 
 test "fs_rm: a symlink-then-`..` escape is refused, not silently resolved to somewhere outside every root (review finding 1)" {
@@ -1849,6 +1933,99 @@ test "fs_cp/fs_mv: a scratch root itself is refused as cp `to`, mv `from` and mv
     const mv_inside = try Io.Dir.path.join(gpa, &.{ env.root_b, "inner" });
     defer gpa.free(mv_inside);
     try expectOk(gpa, try mv(io, gpa, env.home, .{ .from = inner_a, .to = mv_inside }));
+}
+
+test "fs_cp: a recursive copy keeps a directory symlink a directory symlink (a file link to a directory cannot be traversed on Windows)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "srcdir" });
+    defer gpa.free(src);
+    try Io.Dir.createDirAbsolute(io, src, .default_dir);
+    const sub = try Io.Dir.path.join(gpa, &.{ src, "sub" });
+    defer gpa.free(sub);
+    try Io.Dir.createDirAbsolute(io, sub, .default_dir);
+    const file_in_sub = try Io.Dir.path.join(gpa, &.{ sub, "f.txt" });
+    defer gpa.free(file_in_sub);
+    try touchFile(io, file_in_sub);
+    const link = try Io.Dir.path.join(gpa, &.{ src, "sublink" });
+    defer gpa.free(link);
+    try ts.symLink(io, "sub", link, .{ .is_directory = true });
+
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "destdir" });
+    defer gpa.free(to);
+    const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true });
+    switch (outcome) {
+        .ok => |o| {
+            for (o.copied) |e| {
+                gpa.free(e.from);
+                gpa.free(e.to);
+            }
+            gpa.free(o.copied);
+        },
+        .refused => |r| {
+            r.deinit(gpa);
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const copied_link = try Io.Dir.path.join(gpa, &.{ to, "sublink" });
+    defer gpa.free(copied_link);
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try Io.Dir.readLinkAbsolute(io, copied_link, &buf);
+    try testing.expectEqualStrings("sub", buf[0..n]);
+    // Opening it as a directory (and finding the file through it) only works for a directory link.
+    var d = try Io.Dir.openDirAbsolute(io, copied_link, .{});
+    defer d.close(io);
+    _ = try d.statFile(io, "f.txt", .{});
+}
+
+test "fs_cp: a recursive overwrite onto a directory LINK replaces the link itself, leaving the link's old target alone (removeAny's link arm)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "srcdir" });
+    defer gpa.free(src);
+    try Io.Dir.createDirAbsolute(io, src, .default_dir);
+    const new_file = try Io.Dir.path.join(gpa, &.{ src, "new.txt" });
+    defer gpa.free(new_file);
+    try touchFile(io, new_file);
+
+    const real_dir = try Io.Dir.path.join(gpa, &.{ env.root_b, "real" });
+    defer gpa.free(real_dir);
+    try Io.Dir.createDirAbsolute(io, real_dir, .default_dir);
+    const keep = try Io.Dir.path.join(gpa, &.{ real_dir, "keep.txt" });
+    defer gpa.free(keep);
+    try touchFile(io, keep);
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "to" });
+    defer gpa.free(to);
+    try ts.dirLink(io, "real", to);
+
+    const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true, .overwrite = true });
+    switch (outcome) {
+        .ok => |o| {
+            for (o.copied) |e| {
+                gpa.free(e.from);
+                gpa.free(e.to);
+            }
+            gpa.free(o.copied);
+        },
+        .refused => |r| {
+            std.debug.print("refused: {s}\n", .{r.detail});
+            r.deinit(gpa);
+            return error.TestUnexpectedResult;
+        },
+    }
+    const st = try Io.Dir.cwd().statFile(io, to, .{ .follow_symlinks = false });
+    try testing.expect(st.kind == .directory); // a real directory now, no longer the link
+    const copied = try Io.Dir.path.join(gpa, &.{ to, "new.txt" });
+    defer gpa.free(copied);
+    try testing.expect(try existsNoFollow(io, copied));
+    try testing.expect(try existsNoFollow(io, keep)); // the link's old target was never entered
 }
 
 test "fs_cp: a `from` symlink to a directory is overlap-checked on the directory it names, so a copy into that directory is refused (A7's sibling in cp)" {

@@ -432,8 +432,8 @@ What a root must be, per family:
 
 | Family | `root` | Other path parameters | Refused |
 |---|---|---|---|
-| `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file`; a `file` or `glob` containing a `..` segment; a `file` whose real path (following symlinks) leaves root |
-| `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains `..` or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
+| `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file` or `glob`; a `file` containing a `..` segment (split on `/`, and on `\` too on Windows); a `glob` containing one (split on both `/` and `\` on every platform); a `file` whose real path (following symlinks) leaves root |
+| `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory, or a symlink to one), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains a `..` segment (either separator on Windows) or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
 | `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only; `wait`'s `http_ok` takes a `url` instead of a path (below) | a relative path |
 | `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
 | `bin_inspect` | none | each `tool` variant's own `path`, an absolute Linux path to the ELF to inspect | a relative `path` |
@@ -441,6 +441,10 @@ What a root must be, per family:
 
 On Windows both `/` and `\` separate segments everywhere a path is split: the `..` check, the root and scratch
 confinement checks, and the glob and scratch entry rules, so a `\`-spelled `..` is refused like a `/`-spelled one.
+An `edt` `glob` is the exception that holds on every platform: edt matches it by its own splitter, where `\`
+always separates segments, so on Linux too `proj\docs\*.md` is `proj/docs/*.md` (a `\` in a glob used to be an
+ordinary character there and never matched a nested path; a file whose name contains a backslash can no longer
+be reached by a glob).
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
 `edt` and git, and to the configured scratch roots for fs. Confinement is checked on real paths: the
@@ -477,7 +481,7 @@ wrong tree).
   - `scope.subagent_main_checkout_writes`: `allow` (the default) or `deny` (below, "Scope").
 - **Discovery walks up from the call's explicit path, never from cwd, and stops at the first work tree
   top level.** From `root` (or from an fs target's deepest existing ancestor), the server walks up to the
-  first directory containing `.git`, file or directory, and reads `.workbench.json` there only. Outside
+  first directory containing `.git` (a file, a directory, or a symlink to a directory), and reads `.workbench.json` there only. Outside
   any work tree it reads `.workbench.json` at root only. It never reads above a work tree's top, and never
   merges levels: a linked worktree reads its own tracked copy, which is correct, since a lane's push and
   exclude facts are its tree's. This settles the walk-up question the `edt` extraction left open, the
@@ -505,7 +509,7 @@ wrong tree).
 Shapes at the level a builder needs. Every result is JSON; every failure of the verb itself is `isError`
 with the reason; every `timeout_s` is required, and is capped at 900 s, the measured survivable stdio call
 (01M2GTT47), raised only by measuring a longer one; `process_kill`'s `grace_s` carries the same cap.
-`disk_usage`'s `depth` is likewise capped, at 32 (`host_tools.max_disk_usage_depth`), and its walk at
+`disk_usage`'s `depth` is likewise capped, at 32 (`host_tools.max_disk_usage_list_depth`), and its walk at
 256 directory levels (`host_tools.max_disk_usage_walk_depth`) and 900 s; `wait`'s `any_of` takes at most
 16 members (`wait_tools.max_any_of_members`); `bin_inspect`'s `max_bytes` caps at 64 MiB
 (`bin_inspect_tools.max_max_bytes`) and `addr2line`'s `addresses` at 256
@@ -550,7 +554,7 @@ read-only file or directory, no space, anything -- deletes every temp and refuse
 replaced whole or not at all and is never left truncated, and only a rename failing partway can leave the tree
 partly changed: `apply` then returns `ok: false` with `write_failed` and `files_written` listing what was
 replaced, and the CLI exits 3 (exit 1 if the first rename failed, since nothing changed). A temp that cannot be
-removed is reported (`leftover_temps`, `leftover_temp`), never dropped. A symlink is written through.
+removed is reported (`leftover_temps`, and `leftover_temp` on `stage_failed` and `write_failed`), never dropped. Two names in one plan that are the same real file (a symlink and its target, `a` and `d/../a`) are refused as `AliasedTarget` in `stage_failed`, since each name is validated on its own and the second rename would lose the first edit; an out-of-memory error while staging is a `stage_failed` too. A caller on a non-arena allocator frees an `ApplyResult` with `deinit`. A symlink is written through.
 `conflictResolve` replaces one file the same way, so its write failure (`write_failed` in the result, any
 error) leaves the file unchanged and is exit 1, as is an unreadable `--file`. CLI exits: 0 ok, 1 refused with
 nothing written, 2 usage, 3 write failed with the tree partly changed; the legend is in the usage and in every
@@ -667,9 +671,9 @@ push, history rewriting) is not refused per call; it has no tool.
 | Tool | Inputs | Result |
 |---|---|---|
 | `process_list` | filters: `name` (exact; ASCII-case-insensitive on Windows, as `process_kill` matches), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
-| `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
+| `process_kill` | `target`, exactly one of `{"pid": {pid, start_time?}}` or `{"name": {name, count}}` (a `count` with a pid, or a `start_time` with a name, is a schema refusal rather than silently ignored); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
 | `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
-| `disk_usage` | `path`, `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |
+| `disk_usage` | `path` (a directory, or a file for its size; a symlink is refused, since the walk never follows one), `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |
 
 - **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
   to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
@@ -727,7 +731,10 @@ push, history rewriting) is not refused per call; it has no tool.
   goes through: an allocation failure is an error, never the `no such process` refusal, which must
   keep meaning that the process is not there.
 - **`disk_usage` refuses rather than reporting a partial total** when it is cancelled, meets a tree
-  deeper than its walk bound, or reaches 900 s.
+  deeper than its walk bound, or reaches 900 s. An entry whose kind the filesystem does not report
+  (`d_type` unknown) is resolved by statting it, never skipped. An entry that exists but cannot be statted
+  or opened (permission, I/O) refuses the call naming it, since the total would leave it out; only an
+  entry that vanished mid-walk is skipped.
 - **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
   reads that would otherwise argue for a generic command tool have a home.
 
@@ -745,7 +752,9 @@ tagged union ("The tool table is the schema"): `{"file_line": {"path": ..., "con
 | `http_ok` | `url` (`http://`, host a literal IPv4 address); optional `expect_status` | an HTTP response arrives (`expect_status` given: with exactly that status code) |
 | `any_of` | a list of the above | any member is satisfied |
 
-Result: `{satisfied, which, timed_out, elapsed_s, observed}`, where `observed` carries each condition's last
+Result: `{satisfied, which, mode, timed_out, elapsed_s, observed}`, where `mode` is how the satisfying
+observation was made (`immediate`, `pidfd`, `inotify` or `poll`) and null when nothing was satisfied (a
+timeout or a cancel), and `observed` carries each condition's last
 state: for `file_line` `{line, offset, lossy}`, the matched line and the byte `offset` after it, so a
 following wait passes that offset and never re-reads what it has seen; for `http_ok`, `{http_status}`.
 
@@ -867,6 +876,9 @@ output read so far, as `git_*` and `exe_run` do. A cancelled call ends the tool 
   fork 3) that a shell with a command argument is the generic `run_command` the arc rejected.
   `bin_inspect` avoids both shapes structurally: the closed four-member union picks the program, and
   every field becomes its own argv element, never text handed to a shell.
+- **No argument injection.** binutils expands `@file` and reads a leading `-` as an option, so
+  `addr2line` `addresses` are parsed to a `u64` (hex, optional `0x`) and passed back as `0x<hex>`
+  (anything else is refused), and an `objdump` `section` or `symbol` starting with `-` or `@` is refused.
 - **`nm` is not a presence proof.** Inlining hides symbols from `nm`'s table entirely, so a missing
   symbol does not prove code was eliminated or never existed (`docs/debugging.md` rule 5 in the Enix
   corpus this row's evidence comes from) -- the tool's own description carries that caveat.
@@ -889,7 +901,8 @@ that is not UTF-8). Results name only paths derived from the call's own argument
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
-the link and never follows it. An overwrite never deletes the old `to` before its replacement is in place:
+the link (a directory symlink or junction included, on Windows too) and never follows it; a recursive
+`fs_cp` and the cross-device `fs_mv` copy a directory symlink as a directory symlink. An overwrite never deletes the old `to` before its replacement is in place:
 the new content is built beside it (a cross-filesystem move copies to a staged sibling), the old `to` is
 renamed aside, the new one renamed in, and only then is the old one deleted; a failure before the new one
 is in puts the old `to` back. If that put-back fails, the old `to` cannot go back: its tombstone is kept,
@@ -1111,15 +1124,16 @@ The subagent column is ruled as written (01M2HQBJW question 2).
 
 - **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
   `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage` or
-  `git_commit` that can write a main checkout (its `.git` a directory) is denied: in a fan-out project a
+  `git_commit` that can write a main checkout (its `.git` a directory, or a symlink to one) is denied: in a fan-out project a
   lane writing main is the false-green `enixdev.md`'s own argument-aware rule exists for. The default is
   `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project
   without it a subagent editing the only checkout is the normal case. "Can write" is decided on where a
   write lands, never on the literal root: the check takes the work tree enclosing the root, so a
   subdirectory of main is main; and because an `edt` root may be any directory, it also takes the tree
   enclosing each `file`, and walks each `glob`'s wildcard part for a main checkout the pattern could
-  reach, so a root above a repository does not step around the rule. The policy read is the one in the
-  main checkout found. A glob too broad to walk within the hook's bound is denied with the reason to
+  reach, so a root above a repository does not step around the rule. A `glob` is split by `edt`'s own
+  segment splitter (`/` and `\`), so a `\`-separated glob is checked exactly as its `/` spelling. The
+  policy read is the one in the main checkout found. A glob too broad to walk within the hook's bound is denied with the reason to
   narrow it.
 - **Enforcement is `enixdev.md`'s** ("Verb scope"): a PreToolUse hook keyed on `agent_id`, asking the
   installed binary rather than restating the table, failing closed. workbench ships the decision as its
