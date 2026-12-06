@@ -30,7 +30,9 @@ const usage =
     \\times fails the WHOLE run and writes nothing. count:0 asserts absence (an idempotence check).
     \\Nothing is written unless every edit validates. --glob discovers the file set instead of naming
     \\it; count is then enforced PER FILE, and a glob matching zero files is its own refusal.
-;
+    \\
+    \\
+++ edit.exit_legend;
 
 fn wantsHelp(args: []const []const u8) bool {
     for (args) |a| if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return true;
@@ -87,14 +89,21 @@ fn renderApply(out: *Io.Writer, err_out: *Io.Writer, res: edit.ApplyResult) Io.W
             try w.print("{s} {s}  matches={d} required={d}\n", .{ mark, o.file, o.matches, o.required });
     }
     switch (verdict) {
-        .refused => try w.print("edt: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail}),
+        .refused => if (res.read_only_files.len != 0) {
+            for (res.read_only_files) |f| try w.print("  FAIL {s}  (read-only: cannot be opened for writing)\n", .{f});
+            try w.print("edt: REFUSED -- {d} file(s) are read-only; NOTHING was written.\n", .{res.read_only_files.len});
+        } else try w.print("edt: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail}),
         .dry_run => try w.writeAll("edt: DRY RUN -- all edits validated; nothing written.\n"),
         .applied => try w.print("edt: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len }),
         .write_failed => {
             const wf = res.write_failed.?;
-            try w.print("edt: WRITE FAILED on '{s}' ({s}) -- that file is unchanged; the plan is PARTLY APPLIED.\n", .{ wf.file, @errorName(wf.err) });
-            try w.print("edt: {d} file(s) were written before it:\n", .{res.files_written.len});
-            for (res.files_written) |f| try w.print("  wrote {s}\n", .{f});
+            if (res.files_written.len == 0) {
+                try w.print("edt: WRITE FAILED on '{s}' ({s}) -- that file is unchanged; nothing was written.\n", .{ wf.file, @errorName(wf.err) });
+            } else {
+                try w.print("edt: WRITE FAILED on '{s}' ({s}) -- that file is unchanged; the plan is PARTLY APPLIED.\n", .{ wf.file, @errorName(wf.err) });
+                try w.print("edt: {d} file(s) were written before it:\n", .{res.files_written.len});
+                for (res.files_written) |f| try w.print("  wrote {s}\n", .{f});
+            }
             try w.writeAll("edt: every file after the failed one was not attempted.\n");
         },
     }
@@ -204,9 +213,34 @@ const Flags = struct {
     count: ?usize = null,
     hunk: ?usize = null,
     keep: ?edit.KeepSide = null,
+    /// `keep` and `flip` joined (`edit.keepOf`); set for `conflict resolve`, which requires it.
+    keep_typed: ?edit.Keep = null,
     /// `conflict`'s `list`/`resolve` word.
     sub: ?[]const u8 = null,
 };
+
+fn isGiven(f: Flags, flag: Flag) bool {
+    return switch (flag) {
+        .plan => f.plan != null,
+        .file => f.file != null,
+        .glob => f.glob != null,
+        .find => f.find != null,
+        .until => f.until != null,
+        .to => true, // defaults to empty
+        .count => f.count != null,
+        .hunk => f.hunk != null,
+        .keep => f.keep != null,
+        .dry_run => f.dry_run,
+        .flip => f.flip,
+    };
+}
+
+/// A param name as its flag is spelled (`dry_run` -> `dry-run`), into a comptime-free static buffer-free
+/// form: only the names the table declares reach here, so a lookup table of literals is enough.
+fn dashed(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "dry_run")) return "dry-run";
+    return name;
+}
 
 const ParsedFlags = union(enum) {
     ok: Flags,
@@ -275,7 +309,27 @@ fn parseFlags(gpa: std.mem.Allocator, verb: edit.VerbSpec, args: []const []const
                 return usageMsg(gpa, "edt conflict list: {s} only applies to `conflict resolve`", .{r.name});
         } else if (!std.mem.eql(u8, sub, "resolve")) {
             return usageMsg(gpa, "edt conflict: subcommand must be `list` or `resolve`", .{});
+        } else {
+            // `flip` only means something under `--keep both`; the typed API makes the rest
+            // unrepresentable, so the refusal is made here, where the two flags are still separate.
+            f.keep_typed = edit.keepOf(f.keep, f.flip) catch |err| switch (err) {
+                error.FlipRequiresKeepBoth => return usageMsg(gpa, "edt: --flip only applies to --keep both (it selects which side comes FIRST)", .{}),
+                error.KeepRequired => null,
+            };
+            if (f.keep_typed == null) return usageMsg(gpa, "edt conflict resolve: --keep head|incoming|both is required", .{});
+            if (f.hunk == null) return usageMsg(gpa, "edt conflict resolve: --hunk N is required (see `conflict list`)", .{});
         }
+    }
+    // Required arguments, from the table, and the file/glob pair: all usage failures, so all of them
+    // come before any config is read.
+    for (verb.params) |p| {
+        if (!p.required or std.mem.eql(u8, p.name, "mode")) continue;
+        const flag = flagOf(p.name).?;
+        if (!isGiven(f, flag)) return usageMsg(gpa, "edt {s}: --{s} is required (try: edt {s} --help)", .{ verb.name, dashed(p.name), verb.name });
+    }
+    if (edit.verbHasParam(verb, "file") and edit.verbHasParam(verb, "glob")) {
+        if (f.file != null and f.glob != null) return usageMsg(gpa, "edt {s}: --file and --glob are mutually exclusive", .{verb.name});
+        if (f.file == null and f.glob == null) return usageMsg(gpa, "edt {s}: --file or --glob is required (try: edt {s} --help)", .{ verb.name, verb.name });
     }
     return .{ .ok = f };
 }
@@ -412,8 +466,7 @@ pub fn main(init: std.process.Init) !void {
     const extra_excludes = try loadExtraExcludes(io, gpa, err_out, call_root_abs);
 
     if (std.mem.eql(u8, verb.name, "conflict")) {
-        const file = flags.file orelse
-            die(err_out, 2, "edt conflict: --file is required (try: edt conflict --help)", .{});
+        const file = flags.file.?; // required: checked by `parseFlags`
         if (std.mem.eql(u8, flags.sub orelse "list", "list")) {
             const res = edit.conflictList(io, gpa, cwd, file) catch |err| switch (err) {
                 error.Unbalanced, error.Nested => die(err_out, 1, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.", .{ if (err == error.Nested) "nested" else "unbalanced", file }),
@@ -431,27 +484,23 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        // `flip` only means something under `--keep both`; the typed API makes the rest
-        // unrepresentable, so the refusal is made here, where the two flags are still separate.
-        const keep = edit.keepOf(flags.keep, flags.flip) catch |err| switch (err) {
-            error.FlipRequiresKeepBoth => die(err_out, 2, "edt: --flip only applies to --keep both (it selects which side comes FIRST)", .{}),
-            error.KeepRequired => die(err_out, 2, "edt conflict resolve: --keep head|incoming|both is required", .{}),
-        };
         const res = edit.conflictResolve(io, gpa, cwd, .{
             .file = file,
             .hunk = flags.hunk,
-            .keep = keep,
+            .keep = flags.keep_typed,
             .count = flags.count,
             .dry_run = flags.dry_run,
         }) catch |err| switch (err) {
             error.Unbalanced, error.Nested => die(err_out, 1, "edt: REFUSED -- {s} conflict markers in '{s}'; nothing written.", .{ if (err == error.Nested) "nested" else "unbalanced", file }),
-            error.KeepRequired => die(err_out, 2, "edt conflict resolve: --keep head|incoming|both is required", .{}),
-            error.HunkRequired => die(err_out, 2, "edt conflict resolve: --hunk N is required (see `conflict list`)", .{}),
-            error.ReadOnlyFile => die(err_out, 3, "edt: '{s}' is read-only; nothing written.", .{file}),
+            error.KeepRequired, error.HunkRequired => die(err_out, 2, "edt conflict resolve: --keep and --hunk are required", .{}),
             else => die(err_out, 2, "edt: conflict resolve on '{s}' failed: {s}", .{ file, @errorName(err) }),
         };
         switch (res) {
             .count_mismatch => |cm| die(err_out, 1, "edt: REFUSED -- '{s}' has {d} conflict(s), --count asserted {d}; nothing written.", .{ cm.file, cm.found, cm.wanted }),
+            // A single file is replaced atomically, so a failed write leaves it unchanged: nothing was
+            // written, which is exit 1 whatever the error (read-only, out of space, ...). Only `apply`
+            // can leave a tree partly changed (exit 3).
+            .write_failed => |wf| die(err_out, 1, "edt: WRITE FAILED on '{s}' ({s}) -- the file is unchanged; nothing written.", .{ wf.file, @errorName(wf.err) }),
             .hunk_out_of_range => |ho| die(err_out, 1, "edt: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.", .{ ho.file, ho.found, ho.requested }),
             .resolved => |r| {
                 const flipped = if (r.flipped) " (flipped)" else "";
@@ -465,7 +514,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, verb.name, "apply")) {
-        const p = flags.plan orelse die(err_out, 2, "edt apply: --plan <file.json> is required", .{});
+        const p = flags.plan.?; // required: checked by `parseFlags`
         const text = cwd.readFileAlloc(io, p, gpa, .limited(16 << 20)) catch |err|
             die(err_out, 2, "edt: cannot read plan '{s}': {s}", .{ p, @errorName(err) });
         const plan = switch (try parsePlan(gpa, p, text)) {
@@ -534,6 +583,23 @@ test "parseFlags: a flag the verb does not declare is refused, never parsed and 
     try expectUsage(&.{ "replace", "--file", "f", "--find", "a", "--plan", "p" }, "--plan does not apply");
     try expectUsage(&.{ "replace", "--file", "f", "--find", "a", "--flip" }, "--flip does not apply");
     try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--find", "a" }, "--find does not apply");
+}
+
+test "parseFlags: required arguments and keepOf are checked before any config is read" {
+    try expectUsage(&.{ "apply", "--dry-run" }, "--plan is required");
+    try expectUsage(&.{ "replace", "--find", "a" }, "--file or --glob is required");
+    try expectUsage(&.{ "replace", "--file", "f", "--glob", "g", "--find", "a" }, "mutually exclusive");
+    try expectUsage(&.{ "replace", "--file", "f" }, "--find is required");
+    try expectUsage(&.{ "replace_between", "--file", "f", "--find", "a" }, "--until is required");
+    try expectUsage(&.{ "append", "--to", "x" }, "--file or --glob is required");
+    try expectUsage(&.{ "conflict", "list" }, "--file is required");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0" }, "--keep");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--keep", "both" }, "--hunk N is required");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0", "--keep", "head", "--flip" }, "--flip only applies to --keep both");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const ok = try parseFlags(arena_state.allocator(), edit.findVerb("conflict").?, &.{ "resolve", "--file", "f", "--hunk", "0", "--keep", "both", "--flip" });
+    try testing.expect(ok.ok.keep_typed.?.both.flip);
 }
 
 test "parseFlags: a stray positional is refused for every verb but conflict" {
@@ -660,6 +726,26 @@ test "renderApply: a 2100-byte path reports the applied edit instead of failing 
     try testing.expect(std.mem.find(u8, out.written(), path) != null);
     try testing.expect(std.mem.find(u8, out.written(), "applied 1 edit(s) across 1 file(s)") != null);
     try testing.expectEqual(@as(usize, 0), err_out.written().len);
+}
+
+test "renderApply: a read-only refusal is exit 1 and says nothing was written; a first-file write failure says so too" {
+    const gpa = testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err_out: Io.Writer.Allocating = .init(gpa);
+    defer err_out.deinit();
+    const good = [_]edit.Outcome{.{ .file = "b", .matches = 1, .required = 1, .ok = true }};
+    const ro = [_][]const u8{"b"};
+    const refused = try renderApply(&out.writer, &err_out.writer, .{ .ok = false, .dry_run = false, .outcomes = &good, .empty_globs = &.{}, .files_written = &.{}, .read_only_files = &ro });
+    try testing.expectEqual(ApplyVerdict.refused, refused);
+    try testing.expectEqual(@as(u8, 1), refused.exitCode());
+    try testing.expect(std.mem.find(u8, err_out.written(), "read-only") != null);
+    try testing.expect(std.mem.find(u8, err_out.written(), "NOTHING was written") != null);
+    err_out.clearRetainingCapacity();
+    const failed = try renderApply(&out.writer, &err_out.writer, .{ .ok = false, .dry_run = false, .outcomes = &good, .empty_globs = &.{}, .files_written = &.{}, .write_failed = .{ .file = "b", .err = error.NoSpaceLeft } });
+    try testing.expectEqual(ApplyVerdict.write_failed, failed);
+    try testing.expect(std.mem.find(u8, err_out.written(), "nothing was written") != null);
+    try testing.expect(std.mem.find(u8, err_out.written(), "PARTLY APPLIED") == null);
 }
 
 test "renderApply: verdicts pick the stream and the exit code (refused 1, failed write 3, dry run 0)" {

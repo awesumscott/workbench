@@ -29,6 +29,10 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const rx = @import("rx.zig");
 
+/// The CLI's exit codes, appended to the top-level usage and to every verb help that can write.
+pub const exit_legend =
+    "exit: 0 ok | 1 refused, nothing written | 2 usage | 3 write failed, the tree may be partly changed";
+
 pub const Op = enum { replace, insert_after, insert_before, delete, append, regex, replace_between };
 
 /// One edit against one file or, with a `.glob` target, against every file the glob discovers -- see
@@ -452,6 +456,10 @@ pub const ApplyResult = struct {
     /// `dry_run`; on a `write_failed` it is the files written before the failure. This list is the
     /// ONLY thing that ever touched the filesystem for this call.
     files_written: []const []const u8,
+    /// Files the plan would have written that cannot be opened for writing (checked for EVERY file
+    /// before the first rename, so a predictable read-only file refuses the whole plan). Non-empty only
+    /// with `ok == false` and nothing written.
+    read_only_files: []const []const u8 = &.{},
     /// Set when a write failed partway through the final pass; the files after `write_failed.file` in
     /// `validate`'s order were not attempted. Atomicity is per FILE (temp file plus rename), never
     /// across files, so this is the one way an apply can leave the tree partly changed -- and it says
@@ -521,11 +529,42 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
         };
     }
 
+    // Every file is checked BEFORE the first rename, so a read-only file refuses the whole plan with
+    // nothing written (exit 1) rather than surfacing as a half-applied write failure (exit 3).
+    var read_only: std.ArrayList([]const u8) = .empty;
+    var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    for (vres.files.items) |fr| {
+        _ = checkWritable(io, dir, fr.file, &real_buf) catch |err| switch (err) {
+            error.ReadOnlyFile => {
+                try read_only.append(gpa, fr.file);
+                continue;
+            },
+            else => continue, // anything else is a real I/O problem: the write pass reports it
+        };
+    }
+    if (read_only.items.len != 0) {
+        for (vres.files.items) |fr| gpa.free(fr.data);
+        vres.files.deinit(gpa);
+        return .{
+            .ok = false,
+            .dry_run = false,
+            .outcomes = outcomes,
+            .empty_globs = try empty_globs.toOwnedSlice(gpa),
+            .files_written = &.{},
+            .read_only_files = read_only.items,
+        };
+    }
+
     // ONE write per distinct FILE (not per edit): `vres.files` already holds each file's content
     // with every edit that targeted it folded in, in order, by `validate` -- there is no separate
     // read-modify-write pass here to re-diverge from what was validated (01M125V5V). The content is
     // freed right after the write; `ApplyResult` only ever needs the PATH, not the bytes.
+    //
+    // Everything that can fail on memory is allocated BEFORE the first write: an OOM after file 1 was
+    // replaced would lose the report of it.
+    const empty_slice = try empty_globs.toOwnedSlice(gpa);
     var written: std.ArrayList([]const u8) = .empty;
+    try written.ensureTotalCapacityPrecise(gpa, vres.files.items.len);
     var failure: ?WriteFailure = null;
     for (vres.files.items) |fr| {
         defer gpa.free(fr.data);
@@ -534,15 +573,15 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
             failure = .{ .file = fr.file, .err = err };
             continue;
         };
-        try written.append(gpa, fr.file);
+        written.appendAssumeCapacity(fr.file);
     }
     vres.files.deinit(gpa);
     return .{
         .ok = failure == null,
         .dry_run = false,
         .outcomes = outcomes,
-        .empty_globs = try empty_globs.toOwnedSlice(gpa),
-        .files_written = try written.toOwnedSlice(gpa),
+        .empty_globs = empty_slice,
+        .files_written = written.items,
         .write_failed = failure,
     };
 }
@@ -661,6 +700,44 @@ fn permsWithReadOnly(p: Io.File.Permissions, read_only: bool) Io.File.Permission
     return p.setReadOnly(read_only);
 }
 
+/// Where a write to `sub_path` really lands, and what it must carry: a symlink is resolved to its
+/// real target (so the link survives), and the existing file's permissions are read.
+const WriteTarget = struct {
+    dir: Io.Dir,
+    path: []const u8,
+    permissions: Io.File.Permissions,
+};
+
+/// Resolve `sub_path` and refuse a file that cannot be written. Two checks, because neither alone is
+/// portable: the mode bits (which also bind root, who can open anything) and a probe open for write
+/// (the only reliable answer on Windows, where std's `stat` does not report the read-only attribute).
+/// The probe does not truncate. `real_buf` backs `path` when a symlink was resolved. This is what
+/// `apply` runs for every file before the first rename.
+fn checkWritable(io: Io, dir: Io.Dir, sub_path: []const u8, real_buf: []u8) WriteError!WriteTarget {
+    var t: WriteTarget = .{ .dir = dir, .path = sub_path, .permissions = undefined };
+    const lst = try dir.statFile(io, sub_path, .{ .follow_symlinks = false });
+    if (lst.kind == .sym_link) {
+        const n = try dir.realPathFile(io, sub_path, real_buf);
+        t.dir = Io.Dir.cwd();
+        t.path = real_buf[0..n];
+    }
+    const st = try t.dir.statFile(io, t.path, .{});
+    t.permissions = st.permissions;
+    if (permsReadOnly(st.permissions)) return error.ReadOnlyFile;
+    if (t.dir.openFile(io, t.path, .{ .mode = .write_only })) |probe| {
+        probe.close(io);
+    } else |e| switch (e) {
+        error.AccessDenied => return error.ReadOnlyFile,
+        else => return e,
+    }
+    return t;
+}
+
+/// Test-only fault: when nonzero, the Nth `writeFileAtomic` from now fails at its rename -- after the
+/// temp file exists -- with `NoSpaceLeft`, so both the cleanup path and a mid-pass failure are
+/// exercised. Comptime-gated: outside a test build this is `void` and the check compiles away.
+var test_fail_rename_countdown: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
 /// Replace `sub_path`'s content with `data` all-or-nothing: the bytes go to a fresh temp file in the
 /// SAME directory (so the rename cannot cross a filesystem), carrying the original's permissions, and
 /// the temp is then renamed over `sub_path`. A failure at any step -- out of space while writing, a
@@ -669,49 +746,47 @@ fn permsWithReadOnly(p: Io.File.Permissions, read_only: bool) Io.File.Permission
 ///
 /// A symlink is written THROUGH, as an in-place write would: the temp and rename happen beside the
 /// link's real target, so the link itself survives.
+///
+/// What "keeping the mode" does NOT keep: on POSIX, the owner and group (the file becomes the
+/// writer's) and hard links (the result is a separate file, so other names for the old inode keep the
+/// old content); on Windows nothing is carried -- attributes and the ACL are those of a new file.
 fn writeFileAtomic(io: Io, dir: Io.Dir, sub_path: []const u8, data: []const u8) WriteError!void {
     var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    var target_dir = dir;
-    var target_path: []const u8 = sub_path;
-    const lst = try dir.statFile(io, sub_path, .{ .follow_symlinks = false });
-    if (lst.kind == .sym_link) {
-        const n = try dir.realPathFile(io, sub_path, &real_buf);
-        target_dir = Io.Dir.cwd();
-        target_path = real_buf[0..n];
-    }
-    const st = try target_dir.statFile(io, target_path, .{});
-    // Two checks, because neither alone is portable: the mode bits (which also bind root, who can
-    // open anything) and a probe open for write (the only reliable answer on Windows, where std's
-    // `stat` does not report the read-only attribute). The probe does not truncate.
-    if (permsReadOnly(st.permissions)) return error.ReadOnlyFile;
-    if (target_dir.openFile(io, target_path, .{ .mode = .write_only })) |probe| {
-        probe.close(io);
-    } else |e| switch (e) {
-        error.AccessDenied => return error.ReadOnlyFile,
-        else => return e,
-    }
+    const t = try checkWritable(io, dir, sub_path, &real_buf);
 
+    // A fixed short basename in the target's own directory, so a long target basename cannot push the
+    // temp name past NAME_MAX.
     var name_buf: [Io.Dir.max_path_bytes + 32]u8 = undefined;
+    const parent = Io.Dir.path.dirname(t.path) orelse "";
     var attempt: u8 = 0;
     var tmp_name: []const u8 = undefined;
     const file = while (true) : (attempt += 1) {
         var rnd: u64 = undefined;
         io.random(@ptrCast(&rnd));
-        tmp_name = std.fmt.bufPrint(&name_buf, "{s}.edt-{x:0>16}.tmp", .{ target_path, rnd }) catch return error.NameTooLong;
-        break target_dir.createFile(io, tmp_name, .{ .exclusive = true, .permissions = st.permissions }) catch |e| switch (e) {
+        tmp_name = (if (parent.len == 0)
+            std.fmt.bufPrint(&name_buf, ".edt-{x:0>16}.tmp", .{rnd})
+        else
+            std.fmt.bufPrint(&name_buf, "{s}/.edt-{x:0>16}.tmp", .{ parent, rnd })) catch return error.NameTooLong;
+        break t.dir.createFile(io, tmp_name, .{ .exclusive = true, .permissions = t.permissions }) catch |e| switch (e) {
             error.PathAlreadyExists => if (attempt + 1 < max_tmp_attempts) continue else return error.TempNameExhausted,
             else => return e,
         };
     };
     var published = false;
-    defer if (!published) target_dir.deleteFile(io, tmp_name) catch {};
+    defer if (!published) t.dir.deleteFile(io, tmp_name) catch {};
     {
         defer file.close(io);
         // `createFile`'s mode is filtered by the umask; the original's mode is the contract.
-        try file.setPermissions(io, st.permissions);
+        try file.setPermissions(io, t.permissions);
         try file.writeStreamingAll(io, data);
     }
-    try target_dir.rename(tmp_name, target_dir, target_path, io);
+    if (comptime builtin.is_test) {
+        if (test_fail_rename_countdown != 0) {
+            test_fail_rename_countdown -= 1;
+            if (test_fail_rename_countdown == 0) return error.NoSpaceLeft;
+        }
+    }
+    try t.dir.rename(tmp_name, t.dir, t.path, io);
     published = true;
 }
 
@@ -959,6 +1034,9 @@ pub const ConflictResolveOutcome = union(enum) {
     resolved: Resolved,
     count_mismatch: CountMismatch,
     hunk_out_of_range: HunkOutOfRange,
+    /// The write failed (`ReadOnlyFile`, out of space, ...). The file is unchanged -- a single-file
+    /// replace is atomic -- so, unlike `apply`, nothing is ever left partly written.
+    write_failed: WriteFailure,
 };
 
 pub const ConflictResolveError = error{
@@ -968,7 +1046,7 @@ pub const ConflictResolveError = error{
     /// `hunk` was not given. Checked after `count`, matching the CLI's original order: a `--count`
     /// mismatch must win over "which hunk" when both are absent/wrong at once.
     HunkRequired,
-} || ConflictListError || WriteError;
+} || ConflictListError;
 
 /// Resolve exactly ONE hunk, leaving every other hunk and the rest of the file untouched. The
 /// validation order below -- read, parse, `keep` required, `count` mismatch, `hunk` required, `hunk`
@@ -989,7 +1067,7 @@ pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolv
     const next = try resolveHunk(gpa, src, hs.items[hn], keep);
     defer gpa.free(next);
     const remaining = hs.items.len - 1;
-    if (!args.dry_run) try writeFileAtomic(io, dir, args.file, next);
+    if (!args.dry_run) writeFileAtomic(io, dir, args.file, next) catch |err| return .{ .write_failed = .{ .file = args.file, .err = err } };
     const flipped = switch (keep) {
         .both => |b| b.flip,
         else => false,
@@ -1304,11 +1382,16 @@ pub const verb_table = [_]VerbSpec{
         \\duplicate `file`, or two `--glob`s whose matched sets overlap) can never validate against a
         \\stale snapshot and then silently double-apply on disk. This is a VALIDATION guarantee, not an
         \\I/O one, and the I/O half is atomic PER FILE only: each surviving file is written exactly once,
-        \\to a temp file beside it that is then renamed over it (mode kept; a read-only file is refused,
-        \\a symlink is written through), so a file is replaced whole or not at all and never left
-        \\truncated. A write failing partway through that final pass (out of space, permissions) leaves the
+        \\to a temp file beside it that is then renamed over it, so a file is replaced whole or not at all
+        \\and never left truncated. A symlink is written through. A file that cannot be opened for writing
+        \\(read-only) is found BEFORE the first rename and refuses the whole plan: nothing written, exit 1.
+        \\A write failing partway through the final pass (out of space, a vanished directory) leaves the
         \\files already replaced replaced and the rest untouched -- there is no cross-file transaction --
-        \\and the report names the files written and the file that failed (exit 1).
+        \\and the report names the files written and the file that failed (exit 3).
+        \\
+        \\"Mode kept" means the permission bits. It does NOT keep, on POSIX, the owner and group (the file
+        \\becomes the writer's) or hard links (the result is a separate file; other names for the old one
+        \\keep the old content); on Windows it keeps nothing -- attributes and the ACL are a new file's.
         \\
         \\  {"edits":[{"file":"src/x.zig","op":"replace","find":"old","replace":"new","count":1}]}
         \\
@@ -1337,7 +1420,7 @@ pub const verb_table = [_]VerbSpec{
         \\the cwd, or a single --file's own directory -- to the enclosing work tree's top level) -- so a
         \\project that keeps other agents' live worktrees under its tree lists them there, and a leading
         \\`**` cannot reach them.
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "replace",
@@ -1359,7 +1442,7 @@ pub const verb_table = [_]VerbSpec{
         \\
         \\  edt replace --file build.zig --find old_name --to new_name --count 3
         \\  edt replace --glob "src/**/*.zig" --find old_name --to new_name --count 1
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "regex",
@@ -1384,7 +1467,7 @@ pub const verb_table = [_]VerbSpec{
         \\them is an ERROR, because a silently mis-parsed pattern is a confidently wrong edit.
         \\
         \\  edt regex --file x.zig --find f[0-9]+ --to bar --count 2
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "replace_between",
@@ -1418,7 +1501,7 @@ pub const verb_table = [_]VerbSpec{
         \\count mismatch, i.e. a refusal, not a distinct error).
         \\
         \\  edt replace_between --file docs/CHANGELOG.md --find "## 2026-08-20" --until "## 2026-08-19" --to "- item\n" --count 1
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "append",
@@ -1435,7 +1518,7 @@ pub const verb_table = [_]VerbSpec{
         \\Append text to the end of a file. There is no anchor, so --count does not apply.
         \\
         \\  edt append --file docs/NOTES.md --to "a trailing line"
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
     .{
         .name = "conflict",
@@ -1469,7 +1552,7 @@ pub const verb_table = [_]VerbSpec{
         \\
         \\  edt conflict list --file Makefile
         \\  edt conflict resolve --file Makefile --hunk 0 --keep both --flip
-        ,
+        ++ "\n\n" ++ exit_legend,
     },
 };
 
@@ -2344,11 +2427,25 @@ fn setReadOnly(io: Io, dir: Io.Dir, sub_path: []const u8, read_only: bool) !void
     }
 }
 
-fn countEntries(io: Io, dir: Io.Dir) !usize {
-    var it = dir.iterate();
-    var n: usize = 0;
-    while (try it.next(io)) |_| n += 1;
-    return n;
+/// `dir` holds exactly `want` entries, one of which is `known`. If the listing does not even contain
+/// `known` the filesystem's directory listing is not trustworthy (a `\\wsl.localhost` share reached
+/// from Windows lists a different directory), and the test is skipped rather than failed. A delete is
+/// also not always visible to a listing at once, so a mismatch is re-read for up to a second.
+fn expectEntries(io: Io, dir: Io.Dir, known: []const u8, want: usize) !void {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        var it = dir.iterate();
+        var n: usize = 0;
+        var saw = false;
+        while (try it.next(io)) |e| {
+            n += 1;
+            if (std.mem.eql(u8, e.name, known)) saw = true;
+        }
+        if (!saw) return error.SkipZigTest;
+        if (n == want) return;
+        if (tries >= 20) return testing.expectEqual(want, n);
+        io.sleep(.fromMilliseconds(50), .awake) catch {};
+    }
 }
 
 test "apply: a write that fails on file 2 of 3 reports the files already written, leaves file 2 byte-identical, and never truncates" {
@@ -2361,9 +2458,9 @@ test "apply: a write that fails on file 2 of 3 reports the files already written
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "foo b" });
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "foo c" });
-    try setReadOnly(io, tmp.dir, "b.txt", true);
-    defer setReadOnly(io, tmp.dir, "b.txt", false) catch {};
 
+    test_fail_rename_countdown = 2; // the second file's rename fails, as ENOSPC would
+    defer test_fail_rename_countdown = 0;
     const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
         .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
         .{ .target = .{ .file = "b.txt" }, .find = "foo", .replace = "bar" },
@@ -2372,14 +2469,67 @@ test "apply: a write that fails on file 2 of 3 reports the files already written
     try testing.expect(!res.ok);
     try testing.expect(res.write_failed != null);
     try testing.expectEqualStrings("b.txt", res.write_failed.?.file);
-    try testing.expectEqual(error.ReadOnlyFile, res.write_failed.?.err);
+    try testing.expectEqual(error.NoSpaceLeft, res.write_failed.?.err);
     try testing.expectEqual(@as(usize, 1), res.files_written.len);
     try testing.expectEqualStrings("a.txt", res.files_written[0]);
 
     try testing.expectEqualStrings("bar a", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
     try testing.expectEqualStrings("foo b", try tmp.dir.readFileAlloc(io, "b.txt", gpa, .limited(100)));
     try testing.expectEqualStrings("foo c", try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(100)));
-    try testing.expectEqual(@as(usize, 3), try countEntries(io, tmp.dir)); // no temp file left behind
+    try expectEntries(io, tmp.dir, "a.txt", 3); // no temp file left behind
+}
+
+test "apply: a read-only file refuses the WHOLE plan before any rename -- nothing written, not a half apply" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "foo b" });
+    try setReadOnly(io, tmp.dir, "b.txt", true);
+    defer setReadOnly(io, tmp.dir, "b.txt", false) catch {};
+
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "bar" },
+        .{ .target = .{ .file = "b.txt" }, .find = "foo", .replace = "bar" },
+    } }, .{});
+    try testing.expect(!res.ok);
+    try testing.expect(res.write_failed == null);
+    try testing.expectEqual(@as(usize, 0), res.files_written.len);
+    try testing.expectEqual(@as(usize, 1), res.read_only_files.len);
+    try testing.expectEqualStrings("b.txt", res.read_only_files[0]);
+    try testing.expectEqualStrings("foo a", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100)));
+    try testing.expectEqualStrings("foo b", try tmp.dir.readFileAlloc(io, "b.txt", gpa, .limited(100)));
+    try expectEntries(io, tmp.dir, "a.txt", 2);
+}
+
+test "writeFileAtomic: a rename that fails after the temp exists leaves the target intact and no temp behind" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.txt", .data = "old" });
+    test_fail_rename_countdown = 1;
+    defer test_fail_rename_countdown = 0;
+    try testing.expectError(error.NoSpaceLeft, writeFileAtomic(io, tmp.dir, "t.txt", "new"));
+    const after = try tmp.dir.readFileAlloc(io, "t.txt", gpa, .limited(100));
+    defer gpa.free(after);
+    try testing.expectEqualStrings("old", after);
+    try expectEntries(io, tmp.dir, "t.txt", 1);
+}
+
+test "writeFileAtomic: a 250-byte basename does not overflow the temp name" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var name: [250]u8 = undefined;
+    @memset(&name, 'n');
+    try tmp.dir.writeFile(io, .{ .sub_path = &name, .data = "old" });
+    try writeFileAtomic(io, tmp.dir, &name, "new");
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("new", try tmp.dir.readFile(io, &name, &buf));
 }
 
 test "apply: a refusal or dry run has no write_failed and an empty files_written" {
@@ -2401,15 +2551,17 @@ test "writeFileAtomic: keeps the file's mode, replaces the content whole, leaves
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "run.sh", .data = "old", .flags = .{ .permissions = .fromMode(0o755) } });
-    try tmp.dir.setFilePermissions(io, "run.sh", .fromMode(0o755), .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.sh", .data = "old", .flags = .{ .permissions = .fromMode(0o666) } });
+    // 0o666: group/other write bits a typical umask (022) strips from a freshly created temp file, so
+    // only the explicit setPermissions in writeFileAtomic can keep them.
+    try tmp.dir.setFilePermissions(io, "run.sh", .fromMode(0o666), .{});
     try writeFileAtomic(io, tmp.dir, "run.sh", "new content");
     var buf: [32]u8 = undefined;
     const n = try tmp.dir.readFile(io, "run.sh", &buf);
     try testing.expectEqualStrings("new content", n);
     const st = try tmp.dir.statFile(io, "run.sh", .{});
-    try testing.expectEqual(@as(std.posix.mode_t, 0o755), st.permissions.toMode() & 0o777);
-    try testing.expectEqual(@as(usize, 1), try countEntries(io, tmp.dir));
+    try testing.expectEqual(@as(std.posix.mode_t, 0o666), st.permissions.toMode() & 0o777);
+    try expectEntries(io, tmp.dir, "run.sh", 1);
 }
 
 test "writeFileAtomic: a symlink is written through, the link survives" {
@@ -2424,7 +2576,7 @@ test "writeFileAtomic: a symlink is written through, the link survives" {
     try testing.expectEqualStrings("new", try tmp.dir.readFile(io, "real.txt", &buf));
     const lst = try tmp.dir.statFile(io, "link.txt", .{ .follow_symlinks = false });
     try testing.expectEqual(Io.File.Kind.sym_link, lst.kind);
-    try testing.expectEqual(@as(usize, 2), try countEntries(io, tmp.dir));
+    try expectEntries(io, tmp.dir, "real.txt", 2);
 }
 
 test "conflictResolve: a read-only file is refused as ReadOnlyFile and left byte-identical" {
@@ -2435,7 +2587,9 @@ test "conflictResolve: a read-only file is refused as ReadOnlyFile and left byte
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = CONFLICT });
     try setReadOnly(io, tmp.dir, "c.txt", true);
     defer setReadOnly(io, tmp.dir, "c.txt", false) catch {};
-    try testing.expectError(error.ReadOnlyFile, conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .head }));
+    const res = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .head });
+    try testing.expect(res == .write_failed);
+    try testing.expectEqual(error.ReadOnlyFile, res.write_failed.err);
     const after = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(1 << 20));
     defer gpa.free(after);
     try testing.expectEqualStrings(CONFLICT, after);
