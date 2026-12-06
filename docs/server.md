@@ -714,7 +714,9 @@ push, history rewriting) is not refused per call; it has no tool.
   keep meaning that the process is not there.
 - **`disk_usage` refuses rather than reporting a partial total** when it is cancelled, meets a tree
   deeper than its walk bound, or reaches 900 s. An entry whose kind the filesystem does not report
-  (`d_type` unknown) is resolved by statting it, never skipped.
+  (`d_type` unknown) is resolved by statting it, never skipped. An entry that exists but cannot be statted
+  or opened (permission, I/O) refuses the call naming it, since the total would leave it out; only an
+  entry that vanished mid-walk is skipped.
 - **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
   reads that would otherwise argue for a generic command tool have a home.
 

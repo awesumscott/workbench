@@ -18,7 +18,7 @@
 //! hand-rolled HTTP/1.0 GET over `connect`+`poll`+`read` (never `std.http.Client`, whose own
 //! `connectTcpOptions` never even reads its `ConnectTcpOptions.timeout` field). The `poll`+`read`
 //! half -- the phase that matters for a health check: a listener that accepted but never answers --
-//! is bounded by `budget_ms`, the same way every other condition here regains control. `connect`
+//! is bounded by the call's deadline, the same way every other condition here regains control. `connect`
 //! itself is NOT given a timeout: this Zig version's threaded `Io` backend `@panic`s on any
 //! non-`.none` connect timeout (measured directly -- every http_ok test crashed the test binary
 //! until this was reverted), a hard crash worse than an unbounded call, so it is never passed one.
@@ -128,7 +128,7 @@ pub const max_line_bytes: usize = 1 << 20;
 
 /// The bound on ONE `http_ok` attempt's connect, request-write and response-read -- matches the
 /// measured curl invocations' own `--max-time 2`. Also clamped to whatever is left of the whole
-/// `wait` call's deadline (`budget_ms`), so a hanging attempt can overrun this constant only when
+/// `wait` call's deadline (`deadline_ts`), so a hanging attempt can overrun this constant only when
 /// less of the deadline than this remains, never past it.
 const http_attempt_timeout_ms: i64 = 2000;
 /// The re-check cadence for an `http_ok` condition with no fd of its own to wait on -- courser than
@@ -386,19 +386,32 @@ fn parseStatusLine(buf: []const u8) ?u16 {
     return std.fmt.parseInt(u16, rest[0..3], 10) catch null;
 }
 
+/// Test-only record of every `http_ok` attempt's read deadline beside the call deadline it was clamped
+/// to. Outside a test build it is `void` and every use compiles away.
+const HttpLog = struct {
+    n: usize = 0,
+    read_end: [64]Io.Timestamp = undefined,
+    call_deadline: [64]Io.Timestamp = undefined,
+
+    fn record(self: *HttpLog, read_end: Io.Timestamp, call_deadline: Io.Timestamp) void {
+        if (self.n == self.read_end.len) return;
+        self.read_end[self.n] = read_end;
+        self.call_deadline[self.n] = call_deadline;
+        self.n += 1;
+    }
+};
+var test_http_log: if (builtin.is_test) HttpLog else void = if (builtin.is_test) .{} else {};
+
 /// One `http_ok` attempt: connect, write a minimal HTTP/1.0 GET, and read up to
 /// `http_response_buf_bytes` looking for a status line. The write+poll+read phase is bounded by ONE
-/// absolute deadline built from `@min(http_attempt_timeout_ms, budget_ms)`, so an attempt started
-/// with little of the whole `wait` call's own budget left cannot itself run past it; `connect` is
+/// absolute deadline, `@min(now + http_attempt_timeout_ms, call_deadline)` taken once connected, so an
+/// attempt started with little of the whole `wait` call's own time left cannot itself run past it; `connect` is
 /// NOT given that deadline (see this file's module doc comment for why -- this Zig version's `Io`
 /// backend panics on a non-`.none` connect timeout). `null` -- refused, unreachable, timed out, or
 /// an unparseable response -- means "not yet satisfied", the same as a `file_exists` stat failing: a
 /// connection refused while a health endpoint is still starting is the EXPECTED steady state
 /// mid-poll, never an error.
-fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) error{Canceled}!?u16 {
-    const bound_ms = @min(http_attempt_timeout_ms, @max(budget_ms, 0));
-    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(bound_ms), .clock = .awake } }).toDeadline(io);
-
+fn httpAttempt(io: Io, target: *const HttpTarget, call_deadline: Io.Timestamp) error{Canceled}!?u16 {
     // `ConnectOptions.timeout` is NOT passed here: this Zig version's threaded `Io` backend
     // (`Io/Threaded.zig`'s `netConnectIpPosix`) @panics -- "TODO implement ... with timeout" -- on
     // ANY non-`.none` value, crashing the whole server process, not just failing this one call
@@ -413,6 +426,14 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) error{Canceled
     var addr = target.addr;
     var stream = addr.connect(io, .{ .mode = .stream }) catch |e| return if (e == error.Canceled) error.Canceled else null;
     defer stream.close(io);
+
+    // Taken after the connect, which is not itself bounded, so the time it took is not given back to the
+    // read: the read ends at the sooner of the per-attempt bound and the call's own deadline.
+    const now = Io.Timestamp.now(io, .awake);
+    const attempt_end = now.addDuration(.fromMilliseconds(http_attempt_timeout_ms));
+    const read_end = if (attempt_end.nanoseconds < call_deadline.nanoseconds) attempt_end else call_deadline;
+    const deadline: Io.Timeout = .{ .deadline = read_end.withClock(.awake) };
+    if (comptime builtin.is_test) test_http_log.record(read_end, call_deadline);
 
     var wbuf: [512]u8 = undefined;
     var w = stream.writer(io, &wbuf);
@@ -450,10 +471,10 @@ fn appendPartial(gpa: Allocator, cond: *Cond, bytes: []const u8) !void {
 
 /// One non-blocking evaluation attempt. `null` means "not yet satisfied" -- the caller's `poll()`
 /// loop tries again once something wakes it (an fd of ITS OWN or another condition's, or the
-/// fixed-interval tick). The call's shared inotify fd is drained by the loop, not here. `budget_ms`
-/// is how much of the WHOLE `wait` call's own deadline is left -- read only by `http_ok`, whose one
-/// attempt must not itself outrun it.
-fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
+/// fixed-interval tick). The call's shared inotify fd is drained by the loop, not here. `call_deadline`
+/// is the WHOLE `wait` call's own deadline -- read only by `http_ok`, whose one attempt must not
+/// itself outrun it.
+fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, call_deadline: Io.Timestamp) !?Hit {
     switch (cond.kind) {
         .process_exits => {
             if (try proc.pollPidfd(io, cond.pidfd.?, zero_timeout)) return .process_exited;
@@ -505,7 +526,7 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, budget_ms: i64) !?Hit {
         },
         .http_ok => {
             const target = &cond.http.?;
-            const status = (try httpAttempt(io, target, budget_ms)) orelse return null;
+            const status = (try httpAttempt(io, target, call_deadline)) orelse return null;
             if (target.expect_status) |want| {
                 if (status != want) return null;
             }
@@ -595,9 +616,8 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
     // Checked once before ever blocking: a condition already true costs nothing and needs no
     // wait mechanism at all ("immediate" -- distinct from "poll", which means a fixed-interval
     // tick actually had to fire).
-    const pre_budget_ms = Io.Timestamp.now(io, .awake).durationTo(deadline_ts).toMilliseconds();
     for (owned) |*e| {
-        if (evalOnce(gpa, io, &e.cond, pre_budget_ms) catch |err| switch (err) {
+        if (evalOnce(gpa, io, &e.cond, deadline_ts) catch |err| switch (err) {
             error.TooComplex => return .{ .refused = refused(too_complex_refusal) },
             else => |other| return other,
         }) |hit| {
@@ -686,10 +706,10 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
         }
 
         for (owned, 0..) |*e, i| {
-            // The budget is whatever is left NOW, after the wait above and any earlier member's
-            // attempt: an `http_ok` attempt is clamped to it so it cannot run past the deadline.
-            const budget_ms = Io.Timestamp.now(io, .awake).durationTo(deadline_ts).toMilliseconds();
-            if (evalOnce(gpa, io, &e.cond, budget_ms) catch |err| switch (err) {
+            // The call's absolute deadline, not a duration computed before the wait: an `http_ok`
+            // attempt clamps its own read to it, so it cannot run past the deadline however long the
+            // wait above or an earlier member's attempt took.
+            if (evalOnce(gpa, io, &e.cond, deadline_ts) catch |err| switch (err) {
                 error.TooComplex => return .{ .refused = refused(too_complex_refusal) },
                 else => |other| return other,
             }) |hit| {
@@ -1717,26 +1737,26 @@ test "wait: http_ok times out against a port nothing listens on, never blocking 
     try testing.expect(elapsed_ms < 3000); // generous bound; must not run anywhere near http_attempt_timeout_ms stacked per tick
 }
 
-test "wait: an http_ok attempt started after a loop wait is clamped to what is left of the deadline, never overrunning it" {
+test "wait: every http_ok attempt's read deadline is clamped to the call's deadline" {
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Listening but never accepting: each connect succeeds from the backlog and the read hangs, so
-    // an attempt lasts exactly its budget. The first (pre-loop) attempt eats the 2 s attempt bound,
-    // leaving ~300 ms; the loop then waits up to 250 ms before the next attempt, whose budget must be
-    // recomputed after that wait (~50 ms), not the stale 300 ms (which ended the call ~250 ms late).
+    // Listening but never accepting: each connect succeeds from the backlog and the read hangs until
+    // its deadline. The call is far shorter than the 2 s per-attempt bound, so an unclamped attempt
+    // would record a read deadline well past the call's.
     var srv = try TestHttpServer.start(io);
     defer srv.server.deinit(io);
     const url = try arena.print("http://127.0.0.1:{d}/", .{srv.port});
-    const timeout_s: f64 = 2.3;
-    const start = Io.Timestamp.now(io, .awake);
-    const r = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = url } }, .timeout_s = timeout_s }, null);
-    const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+    test_http_log = .{};
+    const r = try wait(gpa, io, arena, .{ .condition = .{ .http_ok = .{ .url = url } }, .timeout_s = 0.3 }, null);
     try testing.expect(r.ok.timed_out);
-    try testing.expect(elapsed_ms < 2300 + 150);
+    try testing.expect(test_http_log.n >= 1);
+    for (0..test_http_log.n) |i| {
+        try testing.expect(test_http_log.read_end[i].nanoseconds <= test_http_log.call_deadline[i].nanoseconds);
+    }
 }
 
 /// A minimal, single-shot HTTP responder on `127.0.0.1`, ephemeral port: accepts ONE connection,

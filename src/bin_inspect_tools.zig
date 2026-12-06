@@ -175,7 +175,9 @@ fn looksLikeOption(s: []const u8) bool {
     return s.len > 0 and (s[0] == '-' or s[0] == '@');
 }
 
-const ValidateOutcome = union(enum) { ok: void, refused: []const u8 };
+/// `ok` carries the parsed `addr2line` addresses (empty for every other tool): argv is built from
+/// these, never from the caller's strings.
+const ValidateOutcome = union(enum) { ok: []const Address, refused: []const u8 };
 
 fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
     return .{ .refused = try arena.print(fmt, args) };
@@ -187,6 +189,7 @@ fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutc
     const path = pathOf(args.tool);
     if (!Io.Dir.path.isAbsolute(path)) return refuse(arena, "tool.{s}.path: must be an absolute path", .{@tagName(args.tool)});
 
+    var addresses: []const Address = &.{};
     switch (args.tool) {
         .objdump => |a| {
             if (a.section) |s| {
@@ -201,10 +204,12 @@ fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutc
         .addr2line => |a| {
             if (a.addresses.len == 0) return refuse(arena, "tool.addr2line.addresses: must contain at least one address", .{});
             if (a.addresses.len > max_addresses) return refuse(arena, "tool.addr2line.addresses: at most {d} addresses", .{max_addresses});
-            for (a.addresses, 0..) |addr, i| {
+            const parsed = try arena.alloc(Address, a.addresses.len);
+            for (a.addresses, parsed, 0..) |addr, *out, i| {
                 if (addr.len == 0) return refuse(arena, "tool.addr2line.addresses[{d}]: must not be empty", .{i});
-                if (Address.parse(addr) == null) return refuse(arena, "tool.addr2line.addresses[{d}]: must be a hex address such as 0x401020", .{i});
+                out.* = Address.parse(addr) orelse return refuse(arena, "tool.addr2line.addresses[{d}]: must be a hex address such as 0x401020", .{i});
             }
+            addresses = parsed;
         },
         .nm, .readelf => {},
     }
@@ -213,12 +218,12 @@ fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutc
     if (args.timeout_s > max_timeout_s) return refuse(arena, "timeout_s: exceeds the 900 s cap", .{});
     if (args.max_bytes == 0) return refuse(arena, "max_bytes: must be positive", .{});
     if (args.max_bytes > max_max_bytes) return refuse(arena, "max_bytes: exceeds the {d}-byte cap", .{max_max_bytes});
-    return .{ .ok = {} };
+    return .{ .ok = addresses };
 }
 
 /// The fixed argv for one call -- the union tag alone picks the program; every field below becomes
 /// its own argv element, never text interpolated into a joined command line.
-fn buildArgv(arena: Allocator, tool: BinInspectTool) (Allocator.Error || error{InvalidAddress})![]const []const u8 {
+fn buildArgv(arena: Allocator, tool: BinInspectTool, addresses: []const Address) Allocator.Error![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     switch (tool) {
         .objdump => |a| {
@@ -258,10 +263,7 @@ fn buildArgv(arena: Allocator, tool: BinInspectTool) (Allocator.Error || error{I
             if (a.functions) try argv.append(arena, "-f");
             if (a.demangle) try argv.append(arena, "-C");
             if (a.inlines) try argv.append(arena, "-i");
-            for (a.addresses) |text| {
-                const addr = Address.parse(text) orelse return error.InvalidAddress;
-                try argv.append(arena, try addr.format(arena));
-            }
+            for (addresses) |addr| try argv.append(arena, try addr.format(arena));
         },
     }
     return argv.toOwnedSlice(arena);
@@ -312,14 +314,11 @@ fn resultText(arena: Allocator, run: RunOutcome, max_bytes: usize) Allocator.Err
 }
 
 fn binInspectHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: BinInspectArgs, cancel: *const mcp.Cancel) mcp.Outcome {
-    switch (validate(arena, args) catch return mcp.Outcome.err("oom")) {
+    const addresses = switch (validate(arena, args) catch return mcp.Outcome.err("oom")) {
         .refused => |msg| return mcp.Outcome.err(msg),
-        .ok => {},
-    }
-    const argv = buildArgv(arena, args.tool) catch |e| switch (e) {
-        error.OutOfMemory => return mcp.Outcome.err("oom"),
-        error.InvalidAddress => return mcp.Outcome.err("tool.addr2line.addresses: invalid address"),
+        .ok => |a| a,
     };
+    const argv = buildArgv(arena, args.tool, addresses) catch return mcp.Outcome.err("oom");
     const run = runBinutils(gpa, io, argv, args.timeout_s, args.max_bytes, .of(cancel)) catch |e| switch (e) {
         error.FileNotFound => return mcp.Outcome.err("the requested binutils tool is not installed on this host (objdump/nm/readelf/addr2line, resolved via PATH)"),
         error.OutOfMemory => return mcp.Outcome.err("oom"),
@@ -484,7 +483,9 @@ test "Address: parses hex with or without 0x and formats back canonically; argv 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const argv = try buildArgv(arena, .{ .addr2line = .{ .path = "/x.elf", .addresses = &.{ "0X00ff", "10" }, .functions = false, .demangle = false } });
+    const tool: BinInspectTool = .{ .addr2line = .{ .path = "/x.elf", .addresses = &.{ "0X00ff", "10" }, .functions = false, .demangle = false } };
+    const checked = try validate(arena, .{ .tool = tool, .timeout_s = 1 });
+    const argv = try buildArgv(arena, tool, checked.ok);
     try testing.expectEqualStrings("0xff", argv[argv.len - 2]);
     try testing.expectEqualStrings("0x10", argv[argv.len - 1]);
 }

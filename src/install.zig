@@ -204,19 +204,23 @@ fn sweepRetired(gpa: Allocator, io: Io, p: Paths) void {
 /// Test-only seams (never reachable outside `builtin.is_test`): how many of the next renames
 /// `renameFile` refuses with `AccessDenied` (the Windows running-image refusal, which Linux never
 /// raises), and whether `recoverParked` reports an unrecoverable parked file.
-var test_rename_denials: u8 = 0;
-var test_recovery_fails: bool = false;
+var test_rename_denials: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {};
+var test_recovery_fails: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 fn renameFile(from: []const u8, to: []const u8) !void {
-    if (builtin.is_test and test_rename_denials > 0) {
-        test_rename_denials -= 1;
-        return error.AccessDenied;
+    if (comptime builtin.is_test) {
+        if (test_rename_denials > 0) {
+            test_rename_denials -= 1;
+            return error.AccessDenied;
+        }
     }
     return platform.rename(from, to, false);
 }
 
 fn recoverParked(gpa: Allocator, a: []const u8, b: []const u8) !void {
-    if (builtin.is_test and test_recovery_fails) return error.ExchangeNotRecovered;
+    if (comptime builtin.is_test) {
+        if (test_recovery_fails) return error.ExchangeNotRecovered;
+    }
     return platform.recoverExchange(gpa, a, b);
 }
 

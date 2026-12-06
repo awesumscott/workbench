@@ -421,12 +421,20 @@ const WalkFrame = struct {
 
 const WalkStop = enum { cancelled, too_deep, timed_out };
 
-/// An entry's kind, asking the file itself (never following a symlink) when the iterator could not say.
-/// Null when the entry vanished or cannot be statted.
-fn entryKind(io: Io, dir: Io.Dir, entry: Io.Dir.Entry) ?Io.File.Kind {
-    if (entry.kind != .unknown) return entry.kind;
-    const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch return null;
-    return st.kind;
+/// An entry that exists but could not be statted or opened (permission, I/O): the total would silently
+/// leave it out, so the walk stops and names it. Only an entry that vanished (`FileNotFound`) is skipped.
+const Unreadable = struct { path: []const u8, err: anyerror };
+
+/// An entry's kind, with the `Stat` that established it when the iterator could not say (std yields
+/// `.unknown` where the filesystem does not fill in `d_type`), so the caller does not stat it twice.
+/// Never follows a symlink. `error.FileNotFound` is an entry that vanished mid-walk; any other error is
+/// an entry that exists and cannot be read.
+const EntryInfo = struct { kind: Io.File.Kind, stat: ?Io.File.Stat };
+
+fn entryInfo(io: Io, dir: Io.Dir, entry: Io.Dir.Entry) !EntryInfo {
+    if (entry.kind != .unknown) return .{ .kind = entry.kind, .stat = null };
+    const st = try dir.statFile(io, entry.name, .{ .follow_symlinks = false });
+    return .{ .kind = st.kind, .stat = st };
 }
 
 /// Sums every regular file under `root` (symlinks never followed), appending an entry for each
@@ -434,7 +442,7 @@ fn entryKind(io: Io, dir: Io.Dir, entry: Io.Dir.Entry) ?Io.File.Kind {
 /// frame stack, so tree depth never becomes call-stack depth; checks `cancel` and the `bound_ms`
 /// time bound every 256 entries (wave-2 review NIT: the recursive walk was unbounded in depth and
 /// time and ignored cancellation). `root` is owned by the caller and closed there.
-fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, list_depth: u32, bound_ms: i64, cancel: ?*const mcp.Cancel, out: *std.ArrayList(DiskUsageEntry)) !union(enum) { total: u64, stopped: WalkStop } {
+fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, list_depth: u32, bound_ms: i64, cancel: ?*const mcp.Cancel, out: *std.ArrayList(DiskUsageEntry)) !union(enum) { total: u64, stopped: WalkStop, unreadable: Unreadable } {
     const start = Io.Timestamp.now(io, .awake);
     var stack: std.ArrayList(WalkFrame) = .empty;
     defer {
@@ -462,12 +470,18 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
         };
         // std yields `.unknown` when the filesystem does not fill in `d_type`; skipping those dropped
         // whole subtrees from a total reported as complete, so ask the file itself.
-        const kind = entryKind(io, top.dir, entry) orelse continue;
-        switch (kind) {
+        const info = entryInfo(io, top.dir, entry) catch |e| switch (e) {
+            error.FileNotFound => continue,
+            else => return .{ .unreadable = .{ .path = try unreadablePath(arena, top.path orelse root_path, entry.name), .err = e } },
+        };
+        switch (info.kind) {
             .directory => {
                 // Stack depth counts `root` as level 0, so a new frame is at level `stack.len`.
                 if (stack.items.len > max_disk_usage_walk_depth) return .{ .stopped = .too_deep };
-                const sub = top.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+                const sub = top.dir.openDir(io, entry.name, .{ .iterate = true }) catch |e| switch (e) {
+                    error.FileNotFound => continue,
+                    else => return .{ .unreadable = .{ .path = try unreadablePath(arena, top.path orelse root_path, entry.name), .err = e } },
+                };
                 const level = stack.items.len;
                 const path: ?[]const u8 = if (level <= list_depth and top.path != null)
                     Io.Dir.path.join(arena, &.{ top.path.?, entry.name }) catch |e| {
@@ -483,12 +497,21 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
             },
             .sym_link => {}, // never followed: avoids double-counting and symlink cycles
             else => {
-                const st = top.dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+                const st = info.stat orelse top.dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |e| switch (e) {
+                    error.FileNotFound => continue,
+                    else => return .{ .unreadable = .{ .path = try unreadablePath(arena, top.path orelse root_path, entry.name), .err = e } },
+                };
                 top.total += st.size;
             },
         }
     }
     unreachable;
+}
+
+/// The path of an unreadable entry: below the listing depth a frame has no path, so this is the nearest
+/// listed ancestor plus the entry's name -- enough to find it.
+fn unreadablePath(arena: Allocator, parent: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    return Io.Dir.path.join(arena, &.{ parent, name });
 }
 
 fn lessDesc(_: void, a: DiskUsageEntry, b: DiskUsageEntry) bool {
@@ -523,6 +546,9 @@ pub fn diskUsage(gpa: Allocator, io: Io, arena: Allocator, args: DiskUsageArgs, 
             defer dir.close(io);
             break :blk switch (try walkTotals(arena, io, dir, root_path, depth, max_disk_usage_s * std.time.ms_per_s, cancel, &out)) {
                 .total => |t| t,
+                .unreadable => |u| return .{ .refused = .{
+                    .detail = try arena.print("refused: could not read '{s}': {t} -- the total would leave it out", .{ u.path, u.err }),
+                } },
                 .stopped => |why| return .{ .refused = refused(switch (why) {
                     .cancelled => "refused: disk_usage was cancelled before the walk finished",
                     .too_deep => try arena.print("refused: the tree is deeper than {d} directory levels below `path`", .{max_disk_usage_walk_depth}),
@@ -552,7 +578,7 @@ pub const tool_table = [_]mcp.Tool(Ctx){
     mcp.def(Ctx, ProcessListArgs, "process_list", "Lists live processes with optional filters (exact name, argv substring, ppid, descendants_of, uid).", .{ .read_only = true }, processListHandler),
     mcp.def(Ctx, ProcessKillArgs, "process_kill", "Signals a process by pid (with optional start_time check) or by exact executable name (with a required, asserted count). Refuses pid 1, the server itself and its ancestors, another uid's process, a start_time mismatch, and a name/count mismatch.", .{ .destructive = true }, processKillHandler),
     mcp.def(Ctx, SystemStatusArgs, "system_status", "Load average, uptime, memory/swap, and per-mount disk size/used/available for the given absolute mount paths.", .{ .read_only = true }, systemStatusHandler),
-    mcp.def(Ctx, DiskUsageArgs, "disk_usage", "Recursive directory byte totals down to `depth` levels (like `du -d depth`), sorted descending.", .{ .read_only = true }, diskUsageHandler),
+    mcp.def(Ctx, DiskUsageArgs, "disk_usage", "Recursive directory byte totals down to `depth` levels (like `du -d depth`), sorted descending. `path` is a directory or a file; a symlink `path` is refused (symlinks are never followed), as is a tree with an unreadable entry, rather than reporting a total that leaves it out.", .{ .read_only = true }, diskUsageHandler),
 };
 
 // ---- tests -------------------------------------------------------------------------------------
@@ -1099,6 +1125,34 @@ test "diskUsage: a symlink path is refused, a plain file path reports its size, 
     try testing.expectEqual(@as(u64, 5), walked.ok[0].bytes);
 }
 
+test "diskUsage: an unreadable subdirectory refuses, naming it, rather than reporting a total that leaves it out" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // POSIX mode bits
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root reads mode 000
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "open");
+    try tmp.dir.writeFile(io, .{ .sub_path = "open/f", .data = "123" });
+    try tmp.dir.createDirPath(io, "locked");
+    try tmp.dir.writeFile(io, .{ .sub_path = "locked/g", .data = "456789" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const ok = try diskUsage(gpa, io, arena, .{ .path = root }, null);
+    try testing.expectEqual(@as(u64, 9), ok.ok[0].bytes);
+
+    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "locked", .fromMode(0o755), .{}) catch {};
+    const r = try diskUsage(gpa, io, arena, .{ .path = root }, null);
+    try testing.expect(r == .refused);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "locked") != null);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "AccessDenied") != null);
+}
+
 test "walkTotals: a zero time bound stops with timed_out, never a total" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1118,7 +1172,7 @@ test "walkTotals: a zero time bound stops with timed_out, never a total" {
     try testing.expectEqual(@as(u64, 3), done.total);
 }
 
-test "entryKind: an entry whose d_type is unknown is resolved by statting it, a symlink staying a symlink" {
+test "entryInfo: an entry whose d_type is unknown is resolved by statting it, a symlink staying a symlink" {
     if (builtin.os.tag == .windows) return error.SkipZigTest; // symlink creation needs privilege
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1131,12 +1185,16 @@ test "entryKind: an entry whose d_type is unknown is resolved by statting it, a 
             return .{ .name = name, .kind = .unknown, .inode = 0 };
         }
     }.of;
-    try testing.expectEqual(Io.File.Kind.directory, entryKind(io, tmp.dir, unknown("sub")).?);
-    try testing.expectEqual(Io.File.Kind.file, entryKind(io, tmp.dir, unknown("file")).?);
-    try testing.expectEqual(Io.File.Kind.sym_link, entryKind(io, tmp.dir, unknown("link")).?);
-    try testing.expect(entryKind(io, tmp.dir, unknown("gone")) == null);
+    try testing.expectEqual(Io.File.Kind.directory, (try entryInfo(io, tmp.dir, unknown("sub"))).kind);
+    try testing.expectEqual(Io.File.Kind.file, (try entryInfo(io, tmp.dir, unknown("file"))).kind);
+    try testing.expectEqual(Io.File.Kind.sym_link, (try entryInfo(io, tmp.dir, unknown("link"))).kind);
+    try testing.expectError(error.FileNotFound, entryInfo(io, tmp.dir, unknown("gone")));
     // A known kind is taken as given, no stat.
-    try testing.expectEqual(Io.File.Kind.file, entryKind(io, tmp.dir, .{ .name = "gone", .kind = .file, .inode = 0 }).?);
+    const known = try entryInfo(io, tmp.dir, .{ .name = "gone", .kind = .file, .inode = 0 });
+    try testing.expectEqual(Io.File.Kind.file, known.kind);
+    try testing.expect(known.stat == null);
+    // An unknown entry carries the stat that resolved it.
+    try testing.expectEqual(@as(u64, 1), (try entryInfo(io, tmp.dir, unknown("file"))).stat.?.size);
 }
 
 test "processKill: grace_s beyond 900, negative, or infinite is refused before any conversion; 900 itself is accepted (A10)" {
