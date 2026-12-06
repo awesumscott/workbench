@@ -275,6 +275,56 @@ becomes `binaries(gpa, io, target, self_exe, .process)`, and a test that passed 
 kept, so a Windows consumer calls `install.pinSelfImage()` first thing in `main` (a consumer that does not reports `running.build_id` null,
 never a wrong id). `install.Outcome` also gains `recovery_failed`, and `installOrSwap`'s `prev` request no longer refuses on Windows.
 
+**Migrating to 2.0.0 (the whole-tree review, trk arc `01M945E8J`).** Exported modules whose public API changed:
+
+- `mcp`:
+  - `Annotations.is_write` is gone. A tool declares `.cancel` (`.cancelable` or `.runs_to_completion`) and `.lock` (`.none` or `.root`). `def` refuses at compile time a `.lock = .root` tool whose `Args` lacks a required `root: []const u8`.
+  - A handler's first parameter is the server's `Ctx`. The `void` form is gone.
+  - `Server` takes a `root_key` callback that keys the per-root lock.
+- `proc`:
+  - Every spawn, read and deadline loop is `runCaptured`, which ends the process group on every exit path. Groups are named by `platform.GroupLeader`, never a bare pid.
+  - `WindowsRunResult.group_leader` is a required `GroupLeader`, and `image_name` is a new gpa-owned field the caller frees.
+  - `openPidfd(pid, use)` takes a `platform.HandleUse`.
+  - `SendFailure.reason` and `KillPidCheckedResult.send_error` are `platform.SignalError` (`.gone`, `.access_denied`, `.invalid`, `.other`) instead of an errno.
+  - `KillByNameOutcome` gains `.too_many_matches`.
+  - `ProcReadError.ProcessGone` is `Absent`.
+  - `StatFields.rss_kb` is `?u64`.
+  - `waitDeadlineCancelable` returns `error.ChildAlreadyReaped` for a child reaped elsewhere, and `Captured.term` is null in that case.
+  - `listProcesses`, `selfAndAncestors` and `translateWindowsPath` have named error sets.
+  - Added: `ProcessInfo.deinit` and `max_timeout_s`.
+- `runs`:
+  - `start`'s `env` is `[]const EnvVar{ name, value }`.
+  - `readExitInfo` returns `?ExitInfo`, and `RunStatus.state` is a union whose `.exited` and `.cancelled` carry the `ExitInfo`.
+  - `RunState` gains `.starting`.
+  - `FeedServer` has one `deinit` that stops and frees.
+  - `CancelOutcome.send_failed` carries `platform.SignalError`.
+  - A run id is validated (`error.InvalidRunId`).
+- `edt` (`edit`):
+  - `Edit` carries `target: Target`. JSON plans go through `PlanEdit`/`planOf`.
+  - `Keep` is a union whose `both` carries `flip`.
+  - `apply`, `simpleEdit`, `conflictList` and `conflictResolve` have explicit error sets.
+  - `ApplyResult` gains `stage_failed`, `write_failed` and `leftover_temps`, and `deinit` frees a non-arena result.
+  - `matchCount`, `regionsOf`, `applyToBuf`, `validate`, `hunksOf`, `resolveHunk` and `globFiles` are private.
+  - `SegIter` and `isExcludedDir` are public.
+  - A glob splits on `\` as well as `/` on every platform.
+- `install`: `Build.argv` is `program` plus `args`.
+- `roots`:
+  - `resolveRoot`, `resolveForContainment` and `resolveForWriteThrough` return `error.RelativePath` instead of asserting.
+  - `Resolver.resolve` always returns an arena copy.
+  - A `.git` symlink to a directory is a main checkout.
+  - Added: `dotGitKind` and `isWithinOrEqual`.
+
+Tool and CLI contracts that changed (no module API, but a client sees them):
+- `process_kill`'s arguments are `target: { pid: {pid, start_time?} } | { name: {name, count} }`, and `failed[].error` reads `gone`/`access_denied`/`invalid`/`other`.
+- `git_show` `mode: stat` returns numstat entries instead of text.
+- `server_install` and `git_push` run to completion (a cancel no longer drops their answer).
+- `disk_usage` refuses a symlink `path` and a tree with an unreadable entry.
+- `fs_*` refuse a config problem as `config_invalid` and name a failure's error.
+- `edt` CLI:
+  - exit 3 means a write failed after something was replaced;
+  - a flag a verb does not take is a usage error;
+  - a plan is parsed strictly.
+
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
 immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
