@@ -1496,11 +1496,12 @@ test "wait: file_line propagates a hard read failure, and treats a retryable Una
     platform.impl.setPositionalFaultForTest(.IO, 1);
     try testing.expectError(error.ReadFailed, wait(gpa, io, arena_state.allocator(), args, null));
 
-    // ENODATA is "not yet": the pre-loop check sees nothing, the wait runs to its bound and reports a timeout.
+    // ENODATA is "not yet", never an error: the first read sees nothing, and a later check (the final one at
+    // the bound at latest) reads the file and finds the line.
     platform.impl.setPositionalFaultForTest(.NODATA, 1);
     const r = try wait(gpa, io, arena_state.allocator(), args, null);
     try testing.expect(r == .ok);
-    try testing.expect(r.ok.timed_out);
+    try testing.expect(r.ok.satisfied);
 }
 
 test "wait: file_line sees a line appended past 64 MiB -- no whole-file cap (A25)" {
