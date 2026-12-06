@@ -180,12 +180,6 @@ fn deleteIfExists(io: Io, path: []const u8) void {
     Io.Dir.deleteFileAbsolute(io, path) catch {};
 }
 
-/// Every rename here is `platform.rename`: Windows' `MoveFileExW` renames a running image, which std's
-/// rename (it opens the source with delete access) answers `FileBusy`.
-fn renameOver(from: []const u8, to: []const u8) !void {
-    try platform.rename(from, to, false);
-}
-
 /// The suffix of the name a running `prev` is moved to when it cannot be replaced.
 const retired_marker = ".retired.";
 
@@ -295,12 +289,6 @@ fn syncPath(io: Io, path: []const u8) !void {
     try f.sync(io);
 }
 
-/// A directory sync makes a completed rename durable; failing it cannot un-rename anything, so it
-/// never turns a completed install into a reported failure.
-fn syncDir(io: Io, dir_path: []const u8) void {
-    platform.syncDir(io, dir_path);
-}
-
 /// Writes `data` to `<path>.tmp`, fsyncs it, and renames it over `path`: a reader (or a crash) sees
 /// the old content or the new, never a truncated sidecar.
 fn writeTextAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !void {
@@ -311,18 +299,7 @@ fn writeTextAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !
         try f.writeStreamingAll(io, data);
         try f.sync(io);
     }
-    try renameOver(tmp, path);
-}
-
-pub const SwapError = error{
-    /// The filesystem under the prefix offers neither an atomic exchange of two paths (`renameat2` with
-    /// `RENAME_EXCHANGE`) nor the hard links Windows' three-rename exchange is built on; nothing was
-    /// changed.
-    ExchangeUnsupported,
-};
-
-fn exchange(gpa: Allocator, a: []const u8, b: []const u8) !void {
-    return platform.renameExchange(gpa, a, b);
+    try platform.rename(tmp, path, false);
 }
 
 /// Test-only crash injection: `promote`/`swapPrev` return `error.InjectedCrash` right after step
@@ -356,10 +333,10 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
         if (cur_meta) |m| try writeTextAtomic(gpa, io, p.prev_meta, m) else deleteIfExists(io, p.prev_meta);
         try fault.at(3);
     }
-    try renameOver(p.staging, p.current);
+    try platform.rename(p.staging, p.current, false);
     try fault.at(4);
     try writeTextAtomic(gpa, io, p.cur_meta, sidecar_json);
-    syncDir(io, p.bin_dir);
+    platform.syncDir(io, p.bin_dir);
 }
 
 /// Makes `p.prev` current. With a current binary present the two are exchanged by `platform.renameExchange`:
@@ -372,26 +349,26 @@ fn swapPrev(gpa: Allocator, io: Io, p: Paths, fault: Fault) !void {
     const cur_meta_exists = fileExists(io, p.cur_meta);
     const prev_meta_exists = fileExists(io, p.prev_meta);
     if (fileExists(io, p.current)) {
-        try exchange(gpa, p.current, p.prev);
+        try platform.renameExchange(gpa, p.current, p.prev);
         try fault.at(1);
         if (cur_meta_exists and prev_meta_exists) {
-            try exchange(gpa, p.cur_meta, p.prev_meta);
+            try platform.renameExchange(gpa, p.cur_meta, p.prev_meta);
         } else if (prev_meta_exists) {
-            try renameOver(p.prev_meta, p.cur_meta);
+            try platform.rename(p.prev_meta, p.cur_meta, false);
         } else if (cur_meta_exists) {
-            try renameOver(p.cur_meta, p.prev_meta);
+            try platform.rename(p.cur_meta, p.prev_meta, false);
         }
         try fault.at(2);
     } else {
-        try renameOver(p.prev, p.current);
+        try platform.rename(p.prev, p.current, false);
         try fault.at(1);
         if (prev_meta_exists) {
-            try renameOver(p.prev_meta, p.cur_meta);
+            try platform.rename(p.prev_meta, p.cur_meta, false);
         } else {
             deleteIfExists(io, p.cur_meta);
         }
     }
-    syncDir(io, p.bin_dir);
+    platform.syncDir(io, p.bin_dir);
 }
 
 // ── the bounded build ────────────────────────────────────────────────────────────────────────────
@@ -431,7 +408,7 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
 // ── source provenance ────────────────────────────────────────────────────────────────────────────
 
 /// One line of `git <args>` output in `cwd`, trimmed; null when git fails or cannot run.
-pub fn gitLine(gpa: Allocator, io: Io, cwd: []const u8, args: []const []const u8) ?[]const u8 {
+pub fn gitOutput(gpa: Allocator, io: Io, cwd: []const u8, args: []const []const u8) ?[]const u8 {
     const argv = std.mem.concat(gpa, []const u8, &.{ &.{"git"}, args }) catch return null;
     const r = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = cwd } }) catch return null;
     switch (r.term) {
@@ -442,10 +419,10 @@ pub fn gitLine(gpa: Allocator, io: Io, cwd: []const u8, args: []const []const u8
 }
 
 pub fn sourceInfo(gpa: Allocator, io: Io, root: []const u8) SourceInfo {
-    const status = gitLine(gpa, io, root, &.{ "status", "--porcelain", "--untracked-files=no" });
+    const status = gitOutput(gpa, io, root, &.{ "status", "--porcelain", "--untracked-files=no" });
     return .{
-        .commit = gitLine(gpa, io, root, &.{ "rev-parse", "HEAD" }),
-        .tree = gitLine(gpa, io, root, &.{ "rev-parse", "HEAD^{tree}" }),
+        .commit = gitOutput(gpa, io, root, &.{ "rev-parse", "HEAD" }),
+        .tree = gitOutput(gpa, io, root, &.{ "rev-parse", "HEAD^{tree}" }),
         .dirty = if (status) |s| s.len != 0 else null,
     };
 }
@@ -496,7 +473,7 @@ pub const Outcome = union(enum) {
     selftest_failed: []const u8,
     /// A `prev` request with no `<name>.prev` installed.
     no_prev,
-    /// A `prev` request on a filesystem with neither `RENAME_EXCHANGE` nor hard links (`SwapError`); nothing was changed.
+    /// A `prev` request on a filesystem with neither `RENAME_EXCHANGE` nor hard links (`error.ExchangeUnsupported`); nothing was changed.
     exchange_unsupported,
     /// Another install holds `<prefix>/install.lock`.
     install_in_progress,
@@ -571,7 +548,7 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
     }
 
     const built = try Io.Dir.path.join(gpa, &.{ p.stage_prefix, "bin", target.binary_name });
-    renameOver(built, p.staging) catch |e|
+    platform.rename(built, p.staging, false) catch |e|
         return .{ .stage_failed = try gpa.print("the build exited 0 but {s} could not be staged: {t}", .{ built, e }) };
 
     const st = try selftest.run(selftest.context, gpa, io, p.staging);
@@ -1309,7 +1286,7 @@ fn fixtureCheckout(gpa: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
         &.{ "add", "README" },
         &(git_id ++ [_][]const u8{ "commit", "-q", "-m", "base" }),
     }) |args| {
-        if (gitLine(gpa, io, root, args) == null) return error.FixtureGitFailed;
+        if (gitOutput(gpa, io, root, args) == null) return error.FixtureGitFailed;
     }
     return root;
 }
@@ -1378,7 +1355,7 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
     try testing.expectEqualStrings(&(try hashFile(io, p.current)), first.installed.build_id);
     try testing.expect(first.installed.prev_build_id == null);
     try testing.expectEqual(@as(?bool, false), first.installed.source.dirty);
-    try testing.expectEqualStrings(gitLine(gpa, io, src, &.{ "rev-parse", "HEAD" }).?, first.installed.source.commit.?);
+    try testing.expectEqualStrings(gitOutput(gpa, io, src, &.{ "rev-parse", "HEAD" }).?, first.installed.source.commit.?);
     try expectContent(gpa, io, try Io.Dir.path.join(gpa, &.{ home, "build-env" }), "caller-env\n");
     try expectPair(gpa, io, p.current, p.cur_meta, first.installed.source.commit.?);
     // The stage is gone; nothing but the promoted names remain.

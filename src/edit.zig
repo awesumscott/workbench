@@ -1737,14 +1737,6 @@ pub fn verbHasParam(verb: VerbSpec, name: []const u8) bool {
     return false;
 }
 
-/// Verb names in table order -- what `verbs` used to be, now derived so it cannot drift from
-/// `verb_table`.
-pub fn verbNames() [verb_table.len][]const u8 {
-    var names: [verb_table.len][]const u8 = undefined;
-    for (verb_table, 0..) |v, i| names[i] = v.name;
-    return names;
-}
-
 // ---- tests --------------------------------------------------------------------------------------
 
 const testing = std.testing;
