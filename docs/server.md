@@ -870,7 +870,8 @@ that is not UTF-8). Results name only paths derived from the call's own argument
 
 A scratch root is an absolute entry from the user config or a `scratch` entry of the enclosing work tree's
 `.workbench.json`; the allowlist is config and never a parameter (01M2GTVYS). `fs_rm` on a symlink removes
-the link and never follows it. An overwrite never deletes the old `to` before its replacement is in place:
+the link (a directory symlink or junction included, on Windows too) and never follows it; a recursive
+`fs_cp` and the cross-device `fs_mv` copy a directory symlink as a directory symlink. An overwrite never deletes the old `to` before its replacement is in place:
 the new content is built beside it (a cross-filesystem move copies to a staged sibling), the old `to` is
 renamed aside, the new one renamed in, and only then is the old one deleted; a failure before the new one
 is in puts the old `to` back. If that put-back fails, the old `to` cannot go back: its tombstone is kept,
