@@ -2649,9 +2649,9 @@ test "processGone: a live process is not gone; its unreaped zombie is" {
     const pid_text = try std.mem.print(&buf, "{d}", .{pid});
     try testing.expect(!(try processGone(pid_text)));
 
-    const h = try platform.openHandle(pid);
+    const h = try platform.openHandle(pid, .signal);
     defer platform.closeHandle(h);
-    try testing.expectEqual(@as(?platform.E, null), platform.signal(h, .kill));
+    try testing.expectEqual(@as(?platform.SignalError, null), platform.signal(h, .kill));
     // Not reaped: /proc/<pid> stays, in state Z, until `child.kill` waits it.
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {

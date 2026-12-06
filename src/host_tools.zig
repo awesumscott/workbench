@@ -211,8 +211,8 @@ pub const max_grace_s: f64 = 900;
 /// each invalid sequence (a `name` kill echoes the caller's own name).
 pub const KillSignalled = struct { pid: i32, name: []const u8, lossy: bool = false };
 
-/// A match whose signal delivery failed: `error` is the errno name (`SRCH`: it exited between the
-/// identity check and the send; `PERM`: the kernel refused it). Nothing was delivered to it.
+/// A match whose signal delivery failed: `error` is the `platform.SignalError` name (`gone`: it exited
+/// between the identity check and the send; `access_denied`: the OS refused it). Nothing was delivered to it.
 pub const KillFailed = struct { pid: i32, @"error": []const u8 };
 
 pub const ProcessKillResult = struct {
@@ -269,7 +269,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
             else => return e,
         };
         if (result.send_error) |errno| {
-            if (errno == .SRCH) return .{ .refused = refused(killRefusalText(error.RefusedNoSuchProcess)) };
+            if (errno == .gone) return .{ .refused = refused(killRefusalText(error.RefusedNoSuchProcess)) };
             return .{ .refused = .{ .detail = try arena.print("refused: signal delivery failed ({t}) -- nothing was signalled", .{errno}) } };
         }
 
@@ -295,6 +295,10 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
             .detail = "refused: `name` matched a different number of processes than `count` asserted -- nothing was signalled",
             .matched = try arena.dupe(i32, res.matched),
         } },
+        .too_many_matches => return .{ .refused = .{
+            .detail = try arena.print("refused: `name` matched {d} processes, more than the {d} one call can signal and wait on -- nothing was signalled", .{ res.matched.len, platform.max_wait_handles }),
+            .matched = try arena.dupe(i32, res.matched),
+        } },
         .refused => |r| return .{ .refused = .{
             .detail = try arena.print("{s} (pid {d} of the {d} matches) -- nothing was signalled", .{ killRefusalText(r.reason), r.pid, res.matched.len }),
             .matched = try arena.dupe(i32, res.matched),
@@ -307,7 +311,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
             var signalled = try arena.alloc(KillSignalled, s.signalled.len);
             for (s.signalled, 0..) |pid, i| signalled[i] = .{ .pid = pid, .name = try arena.dupe(u8, name) };
             var failed = try arena.alloc(KillFailed, s.failed.len);
-            for (s.failed, 0..) |f, i| failed[i] = .{ .pid = f.pid, .@"error" = @tagName(f.errno) };
+            for (s.failed, 0..) |f, i| failed[i] = .{ .pid = f.pid, .@"error" = @tagName(f.reason) };
             return .{ .ok = .{
                 .signalled = signalled,
                 .exited = try arena.dupe(i32, s.exited),
@@ -358,9 +362,12 @@ pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatus
 
     var disks: std.ArrayList(DiskStatus) = .empty;
     for (args.mounts) |m| {
-        const sf = platform.fsStats(gpa, m) catch return .{ .refused = .{
-            .detail = try arena.print("refused: could not statfs '{s}'", .{m}),
-        } };
+        const sf = platform.fsStats(gpa, m) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .refused = .{
+                .detail = try arena.print("refused: could not statfs '{s}' ({t})", .{ m, e }),
+            } },
+        };
         try disks.append(arena, .{
             .mount = try arena.dupe(u8, m),
             .size = sf.total,
@@ -373,7 +380,7 @@ pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatus
         .load = load,
         .uptime_s = uptime_s,
         .mem = .{ .total = mi.mem_total, .available = mi.mem_available },
-        .swap = .{ .total = mi.swap_total, .used = mi.swap_total - mi.swap_free },
+        .swap = .{ .total = mi.swap_total, .used = mi.swap_used },
         .disks = disks.items,
     } };
 }
@@ -933,6 +940,22 @@ test "processKill: name form with an exact count kills and reports still_running
     try testing.expect(found_exited);
     try testing.expectEqual(@as(usize, 0), result.ok.still_running.len);
     _ = child.kill(io); // reap
+}
+
+test "systemStatus: a mount that does not exist is a named refusal" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const missing = try Io.Dir.path.join(arena, &.{ root, "no-such-mount" });
+    const r = try systemStatus(gpa, io, arena, .{ .mounts = &.{missing} });
+    try testing.expect(r == .refused);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "could not statfs") != null);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "FileNotFound") != null);
 }
 
 test "systemStatus: refuses a relative mount, and a real absolute mount reports plausible values" {

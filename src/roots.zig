@@ -24,6 +24,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const edt = @import("edt");
+const platform = @import("platform");
 
 /// The characters that separate path segments on this platform: `/` everywhere, and `\` too on
 /// Windows. Every segment split of a path in this layer uses these, never a bare `/`, so a `..`
@@ -126,7 +127,7 @@ pub const Resolver = struct {
             defer gpa.free(dotgit);
             if (try dotGitKind(io, dir)) |kind| {
                 if (kind == .dir) {
-                    self.common_dir = try realPath(gpa, io, dotgit);
+                    self.common_dir = try platform.realPathAlloc(gpa, io, dotgit);
                     self.main_root = try gpa.dupe(u8, dir);
                     return self;
                 }
@@ -147,7 +148,7 @@ pub const Resolver = struct {
                 defer gpa.free(rel);
                 const common = try Io.Dir.path.resolveAlloc(gpa, &.{ gitdir, rel });
                 defer gpa.free(common);
-                self.common_dir = try realPath(gpa, io, common);
+                self.common_dir = try platform.realPathAlloc(gpa, io, common);
                 if (std.mem.eql(u8, Io.Dir.path.basename(self.common_dir.?), ".git"))
                     self.main_root = try gpa.dupe(u8, Io.Dir.path.dirname(self.common_dir.?).?);
                 return self;
@@ -180,7 +181,7 @@ pub const Resolver = struct {
 
         const base = self.main_root orelse common;
         const joined = try Io.Dir.path.resolveAlloc(arena, &.{ base, tree });
-        const p = realPath(arena, io, joined) catch
+        const p = platform.realPathAlloc(arena, io, joined) catch
             return refuse(arena, msg, "tree '{s}' refused: no such directory", .{tree});
         if (self.main_root) |m| if (std.mem.eql(u8, p, m)) return p;
 
@@ -193,7 +194,7 @@ pub const Resolver = struct {
             return refuse(arena, msg, not_worktree, .{ tree, "its .git is a directory -- a separate repository" });
         const gitdir = readGitdirFile(arena, io, dotgit, p) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its .git file names no gitdir" });
-        const gitdir_real = realPath(arena, io, gitdir) catch
+        const gitdir_real = platform.realPathAlloc(arena, io, gitdir) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its gitdir does not exist" });
         const worktrees = try Io.Dir.path.join(arena, &.{ common, "worktrees" });
         if (!std.mem.eql(u8, Io.Dir.path.dirname(gitdir_real) orelse "", worktrees))
@@ -204,9 +205,9 @@ pub const Resolver = struct {
         const back = readTrimmed(arena, io, back_file) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository has no registration for it" });
         const back_abs = try Io.Dir.path.resolveAlloc(arena, &.{ gitdir_real, back });
-        const back_real = realPath(arena, io, back_abs) catch
+        const back_real = platform.realPathAlloc(arena, io, back_abs) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository's registration points at a missing path" });
-        const dotgit_real = realPath(arena, io, dotgit) catch
+        const dotgit_real = platform.realPathAlloc(arena, io, dotgit) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its .git could not be resolved" });
         if (!std.mem.eql(u8, back_real, dotgit_real))
             return refuse(arena, msg, not_worktree, .{ tree, "the repository registers that worktree at a different path" });
@@ -232,12 +233,6 @@ fn readTrimmed(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024));
     defer gpa.free(bytes);
     return gpa.dupe(u8, std.mem.trim(u8, bytes, " \t\r\n"));
-}
-
-fn realPath(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
-    const z = try Io.Dir.realPathFileAbsoluteAlloc(io, path, gpa);
-    defer gpa.free(z);
-    return gpa.dupe(u8, z);
 }
 
 // ── explicit-root confinement (docs/server.md "Paths") ────────────────────────────────────────────

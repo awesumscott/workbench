@@ -42,7 +42,7 @@ fn waitForState(root: []const u8, repo_key: []const u8, run_id: []const u8, want
 
 /// Kills the shim outright (SIGKILL; `TerminateProcess` on Windows) so its run is left crashed.
 fn killShim(pid: platform.Pid) !void {
-    const h = try platform.openHandle(pid);
+    const h = try platform.openHandle(pid, .signal);
     defer platform.closeHandle(h);
     if (platform.signal(h, .kill)) |_| return error.KillFailed;
 }
@@ -804,7 +804,7 @@ test "cancel: a leader that dies of SIGTERM does not spare a group member that i
     };
     if (!bg_gone) {
         // Do not leave it running for 30 s.
-        const h = try platform.openHandle(bg_pid);
+        const h = try platform.openHandle(bg_pid, .signal);
         defer platform.closeHandle(h);
         _ = platform.signal(h, .kill);
     }
