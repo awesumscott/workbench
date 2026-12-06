@@ -176,12 +176,12 @@ const poll_ms = 50;
 ///
 /// `platform.socketReadTimeout` is the bounded read that works on both platforms (std's timed
 /// `net_read` answers `ConcurrencyUnavailable` on Windows). Only a timeout means the client is
-/// still there; a failed wait or read ends the connection as well. Nothing here swallows an `Io`
-/// cancellation, which is one-shot: the next `Io` call of `serveEvents` reports it.
-fn clientDone(fs: *FeedServer, socket: *const net.Socket) bool {
+/// still there; a failed wait or read ends the connection as well. A cancellation is one-shot, so
+/// it is returned, never folded into the answer.
+fn clientDone(fs: *FeedServer, socket: *const net.Socket) error{Canceled}!bool {
     var sink: [64]u8 = undefined;
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(poll_ms), .clock = .awake } };
-    return switch (platform.socketReadTimeout(fs.io, socket, &sink, timeout)) {
+    return switch (try platform.socketReadTimeout(fs.io, socket, &sink, timeout)) {
         .timed_out => false,
         .data, .closed, .failed => true,
     };
@@ -244,6 +244,6 @@ fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, socket: *const net.S
             },
             .starting, .running => {},
         }
-        if (clientDone(fs, socket)) return;
+        if (try clientDone(fs, socket)) return;
     }
 }

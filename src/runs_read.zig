@@ -164,7 +164,10 @@ pub fn list(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8
         if (entry.kind != .directory) continue;
         var run_dir = repo_dir.openDir(io, entry.name, .{}) catch continue;
         defer run_dir.close(io);
-        const rec = record.readRunRecord(allocator, io, run_dir) catch continue;
+        const rec = record.readRunRecord(allocator, io, run_dir) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => continue,
+        };
         defer rec.deinit();
         const state = deriveState(allocator, io, run_dir) catch |e| switch (e) {
             error.OutOfMemory => return e,
