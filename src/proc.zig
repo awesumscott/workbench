@@ -268,9 +268,12 @@ pub fn waitExit(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: 
 /// `waitDeadline`, also ending early when `cancel` reports a request (checked every
 /// `cancel_check_ms`). Like `waitDeadline` it never cancels a blocking `child.wait`: it polls a
 /// pidfd, and reaps only once that pidfd says the child is already dead.
+/// A child that was already reaped (no id, or its pid no longer exists) has no status to report:
+/// `error.ChildAlreadyReaped`, never a `wait` that would assert or fail ECHILD.
 pub fn waitDeadlineCancelable(child: *std.process.Child, io: Io, timeout: Io.Timeout, cancel: ?CancelCheck) !CancelableWaitOutcome {
     return switch (try waitExit(child, io, timeout, cancel)) {
-        .exited, .already_reaped => .{ .term = try child.wait(io) },
+        .exited => .{ .term = try child.wait(io) },
+        .already_reaped => error.ChildAlreadyReaped,
         .timed_out => .timed_out,
         .cancelled => .cancelled,
     };
@@ -799,7 +802,8 @@ pub const CapturedOptions = struct {
 
 pub const Captured = struct {
     /// How the child ended. Null when `timed_out`, `cancelled` or a `.stop` policy ended the run first:
-    /// the child was ended by the group kill and its status is not a result.
+    /// the child was ended by the group kill and its status is not a result; also null when the leader was
+    /// reaped by someone else before this call could, which leaves no status to report.
     term: ?std.process.Child.Term,
     /// Caller-owned (`deinit`). A stream that is `.discard` is empty.
     stdout: []u8,
@@ -889,7 +893,15 @@ const StreamState = struct {
 
 /// Test seam: the error `writeInput` returns instead of writing, so both arms of the write's error handling
 /// (a closed pipe is swallowed, anything else propagates) run without racing a real child. Null outside tests.
-var stdin_write_fault: ?anyerror = null;
+var stdin_write_fault: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {};
+
+/// Test seam: the outcome `runCaptured`'s final `waitExit` reports instead of asking, for the arms (a leader
+/// reaped elsewhere) with no natural trigger. Null outside tests.
+/// Test seam: the group leader of the latest `runCaptured`, so a test can ask about its group after an error
+/// return that carries none. Null outside tests.
+var last_leader: if (builtin.is_test) ?platform.GroupLeader else void = if (builtin.is_test) null else {};
+
+var wait_exit_fault: if (builtin.is_test) ?ExitOutcome else void = if (builtin.is_test) null else {};
 
 fn writeInput(io: Io, child: *std.process.Child, input: []const u8) !void {
     if (comptime builtin.is_test) if (stdin_write_fault) |e| return e;
@@ -915,7 +927,13 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     });
     const child = &spawned.child;
     const leader = spawned.leader;
+    if (comptime builtin.is_test) last_leader = leader;
     defer child.kill(io); // runs last: reaps the leader once the group is gone; a no-op if already reaped
+    // Declared before anything below can return, so a failed input write ends the group too and no
+    // grandchild outlives the call. Once the leader is reaped its pid may be reused, so the group is not
+    // signalled again.
+    var group_ended = false;
+    defer if (!group_ended) endGroup(leader, opts.end);
 
     if (opts.input) |input| {
         // Written before anything is read, so it must fit the pipe the child has not started draining: a
@@ -932,10 +950,8 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     var mr: Io.File.MultiReader = undefined;
     mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer deinitReads(io, &mr);
-    // Declared after the reads' cleanup, so it runs BEFORE it on every exit: the group is ended first,
-    // and the cleanup then has nothing left holding a pipe (a leader's `child.kill` reaches no further).
-    var group_ended = false; // once the leader is reaped its pid may be reused, so the group is not signalled again
-    defer if (!group_ended) endGroup(leader, opts.end);
+    // `group_ended`'s defer (above) runs after the reads' cleanup here, but `settleReads` and the exit
+    // arms below end the group before any pipe is released on the paths that leave reads pending.
 
     var streams = [2]StreamState{ .{ .policy = opts.stdout }, .{ .policy = opts.stderr } };
     errdefer for (&streams) |*st| if (st.kept) |k| gpa.free(k);
@@ -995,7 +1011,7 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     // the same deadline and cancel. A child still running at either leaves via the group end above or
     // below.
     var term: ?std.process.Child.Term = null;
-    if (!(timed_out or cancelled or stopped)) switch (try waitExit(child, io, deadline, opts.cancel)) {
+    if (!(timed_out or cancelled or stopped)) switch (if (comptime builtin.is_test) (wait_exit_fault orelse try waitExit(child, io, deadline, opts.cancel)) else try waitExit(child, io, deadline, opts.cancel)) {
         .exited => {
             // The leader has exited but is not reaped, so its pid still names its group and no other: end
             // what it left behind NOW, before `wait` frees the pid for reuse.
@@ -1004,8 +1020,9 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
             term = try child.wait(io);
         },
         .already_reaped => {
-            group_ended = true; // the leader's pid is no longer ours to signal by
-            term = try child.wait(io);
+            // The leader was reaped by someone else: its status is gone (`wait` would assert on a null id
+            // or fail ECHILD), and its pid is no longer ours to signal by. `term` stays null.
+            group_ended = true;
         },
         .timed_out => timed_out = true,
         .cancelled => cancelled = true,
@@ -2993,6 +3010,23 @@ test "runCaptured: a closed stdin pipe is the child's failure to report, any oth
     const res = try runCaptured(gpa, io, ts.brief_argv, .{ .input = "ignored\n", .timeout = bound });
     res.deinit(gpa);
 
+    // The error return must still end the group: a grandchild the leader started would otherwise outlive it.
     stdin_write_fault = error.AccessDenied;
-    try testing.expectError(error.AccessDenied, runCaptured(gpa, io, ts.brief_argv, .{ .input = "x", .timeout = bound }));
+    try testing.expectError(error.AccessDenied, runCaptured(gpa, io, ts.descendantArgv(60), .{ .input = "x", .timeout = bound }));
+    try testing.expect(try groupGoneWithin(io, last_leader.?, 30_000));
+}
+
+test "a leader reaped elsewhere has no status to report: runCaptured's term is null, waitDeadlineCancelable names it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    defer wait_exit_fault = null;
+    wait_exit_fault = .already_reaped;
+    const res = try runCaptured(gpa, io, ts.brief_argv, .{ .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } } });
+    defer res.deinit(gpa);
+    try testing.expect(res.term == null);
+    try testing.expect(!res.timed_out and !res.cancelled);
+
+    var child = try spawn(io, gpa, .{ .argv = ts.true_argv });
+    _ = try child.wait(io); // reaps it: the id is gone
+    try testing.expectError(error.ChildAlreadyReaped, waitDeadlineCancelable(&child, io, .none, null));
 }
