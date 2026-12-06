@@ -1272,7 +1272,7 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
         switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
             .invalid => |p| {
                 defer p.deinit(gpa);
-                return .{ .refused = try refusedFmt(arena, "{s}: {s} ({s})", .{ p.file, p.detail, p.key }) };
+                return .{ .refused = try refusedFmt(arena, "{f}", .{p}) };
             },
             .ok => |c| {
                 defer c.deinit(gpa);
@@ -1764,7 +1764,7 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
         switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
             .invalid => |p| {
                 defer p.deinit(gpa);
-                return .{ .refused = try refusedFmt(arena, "{s}: {s} ({s})", .{ p.file, p.detail, p.key }) };
+                return .{ .refused = try refusedFmt(arena, "{f}", .{p}) };
             },
             .ok => |c| project_cfg = c,
         }

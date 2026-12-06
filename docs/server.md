@@ -478,6 +478,10 @@ wrong tree).
   no project facts; a present file that is not valid JSON, has an unknown key, or has a value of the wrong
   shape is a hard error naming the file and the key, because a typo'd `remote` for `remotes` silently
   ignored is the silent-wrong class `design.md`'s malformed-config ruling already refuses.
+  The scratch roots every `fs_*` verb checks and the allowlist `exe_run` checks are read through this same
+  strict parser, host file and project file alike: a typo'd `scrach` or `exes` is refused as
+  `config <file> (key '<key>'): <detail>` (`fs_*`: reason `config_invalid`), never read as "no entries". A
+  document-level failure (invalid JSON) names the file only.
 - **No environment presets.** `exe_run`'s environment is the call's `env`, every time. A named preset
   would hide from the call what crossed into the Windows process, which is the exact thing the `WSLENV`
   incident could not see.

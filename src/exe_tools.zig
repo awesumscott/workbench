@@ -340,8 +340,17 @@ fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRu
     // never a caller-facing parameter, exactly as `scratch.zig`'s scratch roots are config, not an
     // argument, so an unlisted `exe` cannot be walked around by simply asking for it differently.
     const home = ctx.home orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
-    const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home) catch return mcp.Outcome.err("exe_run: could not read config");
-    defer config.freeExeAllowlist(gpa, allowlist);
+    const allowlist = switch (config.exeAllowlistFor(io, gpa, pa.exe, home) catch |e| switch (e) {
+        error.OutOfMemory => return mcp.Outcome.err("oom"),
+        else => return mcp.Outcome.err(arena.print("exe_run: could not read config: {s}", .{@errorName(e)}) catch return mcp.Outcome.err("oom")),
+    }) {
+        .ok => |list| list,
+        .invalid => |p| {
+            defer p.deinit(gpa);
+            return mcp.Outcome.err(arena.print("exe_run: {f}", .{p}) catch return mcp.Outcome.err("oom"));
+        },
+    };
+    defer config.freeStrings(gpa, allowlist);
 
     const start = Io.Timestamp.now(io, .awake);
     const timeout_ms: i64 = @intFromFloat(@round(pa.timeout_s * 1000.0));
@@ -675,6 +684,38 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
     try testing.expect(std.mem.find(u8, out.items, "not on the configured allowlist") != null);
+}
+
+test "exe_run: a typo'd key in the host or the project config is refused naming the file and the key, never a bare could-not-read" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = struct { in_host: bool, body: []const u8, key: []const u8 };
+    const cases = [_]Case{
+        .{ .in_host = true, .body = "{\"exes\": [\"/x.exe\"]}", .key = "exes" },
+        .{ .in_host = false, .body = "{\"exes\": [\"x.exe\"]}", .key = "exes" },
+    };
+    for (cases) |c| {
+        var fx = try allowlistHome(gpa, io, &.{});
+        defer fx.tmp.cleanup();
+        defer gpa.free(fx.home);
+        try fx.tmp.dir.createDir(io, ".git", .default_dir);
+        try fx.tmp.dir.writeFile(io, .{ .sub_path = if (c.in_host) ".config/workbench/config.json" else ".workbench.json", .data = c.body });
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const exe = try Io.Dir.path.join(arena, &.{ fx.home, "x.exe" });
+        const json_text = try arena.print("{{\"exe\": {f}, \"timeout_s\": 5}}", .{std.json.fmt(exe, .{})});
+        const args_json = try parseObj(arena, json_text);
+
+        var cancel: mcp.Cancel = .{};
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
+        try testing.expect(is_error);
+        try testing.expect(std.mem.find(u8, out.items, if (c.in_host) "config.json" else ".workbench.json") != null);
+        try testing.expect(std.mem.find(u8, out.items, "(key 'exes')") != null);
+    }
 }
 
 test "exe_run: bounded with timed_out, and the underlying Windows process is confirmed gone (measured, not assumed)" {

@@ -125,7 +125,7 @@ fn loadExtraExcludesOutcome(io: Io, gpa: std.mem.Allocator, call_root_abs: []con
     };
     const cfg = switch (result) {
         .ok => |c| c,
-        .invalid => |p| return .{ .refused = try gpa.print("config {s} (key '{s}'): {s}", .{ p.file, p.key, p.detail }) },
+        .invalid => |p| return .{ .refused = try gpa.print("{f}", .{p}) },
     };
     const rebased = config.rebaseExcludesForRoot(gpa, cfg.edt_exclude, tree_top, call_root_abs) catch |e| {
         return .{ .failed = try gpa.print("cannot rebase excludes: {s}", .{@errorName(e)}) };

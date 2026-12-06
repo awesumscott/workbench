@@ -62,11 +62,9 @@ pub const ExcludeSet = struct {
     files_read: []const []const u8,
 };
 
-pub const ExcludeProblem = struct { file: []const u8, key: []const u8, detail: []const u8 };
-
 pub const ExcludeLoadResult = union(enum) {
     ok: ExcludeSet,
-    invalid: ExcludeProblem,
+    invalid: config.ConfigProblem,
 };
 
 pub const ExcludeLoader = *const fn (io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult;
@@ -84,26 +82,26 @@ fn oneFile(gpa: Allocator, path: []const u8) []const []const u8 {
 
 fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) ExcludeLoadResult {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const n = dir.realPath(io, &buf) catch |e| return .{ .invalid = .{ .file = "", .key = "", .detail = @errorName(e) } };
+    const n = dir.realPath(io, &buf) catch |e| return .{ .invalid = .{ .file = "", .key = null, .detail = @errorName(e) } };
     const root_real = buf[0..n];
 
     const tree_top = (config.findWorkTreeTop(io, gpa, root_real) catch |e|
-        return .{ .invalid = .{ .file = "", .key = "", .detail = @errorName(e) } }) orelse root_real;
+        return .{ .invalid = .{ .file = "", .key = null, .detail = @errorName(e) } }) orelse root_real;
 
     const workbench_path = Io.Dir.path.join(gpa, &.{ tree_top, config.project_config_filename }) catch
-        return .{ .invalid = .{ .file = "", .key = "", .detail = "oom" } };
+        return .{ .invalid = .{ .file = "", .key = null, .detail = "oom" } };
 
     // No `.workbench.json` at the discovered tree top: no project facts at all (never a fallback to
     // a lone `.edt-exclude.json` -- the hard cutover above).
     if (!fileExists(io, workbench_path)) return .{ .ok = .{ .excludes = &.{}, .files_read = &.{} } };
 
     const result = config.loadProjectConfig(io, gpa, tree_top) catch |e|
-        return .{ .invalid = .{ .file = workbench_path, .key = "", .detail = @errorName(e) } };
+        return .{ .invalid = .{ .file = workbench_path, .key = null, .detail = @errorName(e) } };
     switch (result) {
-        .invalid => |p| return .{ .invalid = .{ .file = p.file, .key = p.key, .detail = p.detail } },
+        .invalid => |p| return .{ .invalid = p },
         .ok => |c| {
             const rebased = config.rebaseExcludesForRoot(gpa, c.edt_exclude, tree_top, root_real) catch
-                return .{ .invalid = .{ .file = workbench_path, .key = "edt.exclude", .detail = "oom" } };
+                return .{ .invalid = .{ .file = workbench_path, .key = null, .detail = "oom" } };
             return .{ .ok = .{ .excludes = rebased, .files_read = oneFile(gpa, workbench_path) } };
         },
     }
@@ -173,7 +171,7 @@ fn loadExcludesOrRefuse(io: Io, arena: Allocator, root_real: []const u8, dir: Io
             config.recordConfigFilesRead(io, root_real, set.files_read);
             break :blk .{ .ok = set.excludes };
         },
-        .invalid => |p| .{ .refused = errFmt(arena, "config {s} (key '{s}'): {s}", .{ p.file, p.key, p.detail }) },
+        .invalid => |p| .{ .refused = errFmt(arena, "{f}", .{p}) },
     };
 }
 
@@ -514,6 +512,24 @@ fn checkToolParity(comptime p: ToolParity) !void {
         if (param.required) return parityFail("{s}: declared make_required {s} is already required on the CLI", .{ p.tool, r });
     }
     if (p.diff.rename_from) |from| if (paramIn(spec, from) == null) return parityFail("{s}: declared rename {s} is not a param of {s}", .{ p.tool, from, p.verb });
+}
+
+test "configExcludes: invalid JSON in .workbench.json renders without an empty-key clause" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = config.project_config_filename, .data = "{ not json" });
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const res = configExcludes(io, arena, tmp.dir);
+    try testing.expect(res == .invalid);
+    try testing.expect(res.invalid.key == null);
+    const text = try arena.print("{f}", .{res.invalid});
+    try testing.expect(std.mem.find(u8, text, "(key") == null);
+    try testing.expect(std.mem.find(u8, text, "invalid JSON") != null);
 }
 
 test "edt_tools: every verb_table verb has a tool, every tool is a verb's, and each tool's params equal its verb's apart from the declared differences (review-2 A30)" {
