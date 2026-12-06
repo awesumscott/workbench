@@ -179,6 +179,12 @@ pub const ReachScope = enum {
 /// here.
 pub const linux_reach_allowlist = [_]struct { path: []const u8, scope: ReachScope, reason: []const u8 }{
     .{
+        .path = "src/test_support.zig",
+        .scope = .whole_file,
+        .reason = "imported by tests only and unreachable from an executable; its `mkfifo` fixture makes a FIFO " ++
+            "with `mknod(2)`, which `Io.Dir` has no wrapper for, and skips on Windows",
+    },
+    .{
         .path = "src/proc.zig",
         .scope = .from_first_test,
         .reason = "its test section's `linux` alias is used only by the host tests of the Linux implementation " ++

@@ -343,9 +343,9 @@ pub fn openCheckedPidfd(gpa: Allocator, io: Io, pid: Pid, want_start_time: ?u64)
 }
 
 pub const KillPidCheckedResult = struct {
-    /// Null when the signal was delivered; otherwise `pidfd_send_signal`'s errno, and nothing was
-    /// delivered (`.SRCH`: the process exited between the check and the send). Never assumed.
-    send_error: ?platform.E = null,
+    /// Null when the signal was delivered; otherwise why not (`platform.SignalError`), and nothing was
+    /// delivered (`.gone`: the process exited between the check and the send). Never assumed.
+    send_error: ?platform.SignalError = null,
     /// The pidfd turned readable (the process exited) within `grace`.
     exited: bool,
     /// `cancel` reported a request before `grace` ended; `exited` is what was observed by then.
@@ -358,7 +358,7 @@ pub const KillPidCheckedResult = struct {
 pub fn killPidChecked(gpa: Allocator, io: Io, pid: Pid, signal: Signal, want_start_time: ?u64, grace: Io.Timeout, cancel: ?CancelCheck) !KillPidCheckedResult {
     const fd = try openCheckedPidfd(gpa, io, pid, want_start_time);
     defer platform.closeHandle(fd);
-    if (sendSignal(fd, signal)) |e| return .{ .send_error = e, .exited = e == .SRCH };
+    if (sendSignal(fd, signal)) |e| return .{ .send_error = e, .exited = e == .gone };
     var fds = [1]platform.Handle{fd};
     var exited = [1]bool{false};
     const cancelled = try awaitExits(gpa, io, &fds, &exited, grace, cancel);
@@ -422,7 +422,7 @@ pub const KillByNameOutcome = union(enum) {
         signalled: []Pid,
         exited: []Pid,
         still_running: []Pid,
-        /// Matches whose `pidfd_send_signal` failed, with its errno (`.SRCH`: it exited between
+        /// Matches whose `pidfd_send_signal` failed, with why (`.gone`: it exited between
         /// the check and the send). Never in `signalled`.
         failed: []SendFailure,
         /// `cancel` ended the grace wait early; `exited`/`still_running` are what was seen by then.
@@ -430,7 +430,7 @@ pub const KillByNameOutcome = union(enum) {
     },
 };
 
-pub const SendFailure = struct { pid: Pid, errno: platform.E };
+pub const SendFailure = struct { pid: Pid, reason: platform.SignalError };
 
 pub const KillByNameResult = struct {
     /// Every exact-name match at list time, regardless of `outcome` -- "a mismatch changes
@@ -490,8 +490,8 @@ pub fn killByName(gpa: Allocator, io: Io, name: []const u8, count: usize, signal
     defer failed.deinit(gpa);
 
     for (matched.items, fds.items) |pid, fd| {
-        if (sendSignal(fd, signal)) |errno| {
-            try failed.append(gpa, .{ .pid = pid, .errno = errno });
+        if (sendSignal(fd, signal)) |reason| {
+            try failed.append(gpa, .{ .pid = pid, .reason = reason });
         } else {
             try signalled.append(gpa, pid);
             try signalled_fds.append(gpa, fd);
@@ -1485,7 +1485,7 @@ test "sendSignal: reports the errno of a failed delivery (ESRCH on a reaped proc
     const gone_fd = try openPidfd(platform.childPid(gone.id.?));
     defer _ = linux.close(gone_fd);
     _ = try gone.wait(io); // reaped: the pidfd now names no task at all
-    try testing.expectEqual(std.posix.E.SRCH, sendSignal(gone_fd, .term).?);
+    try testing.expectEqual(platform.SignalError.gone, sendSignal(gone_fd, .term).?);
 }
 
 /// Blocks until our child `pid` has actually entered a stop, as the kernel reports it to its parent

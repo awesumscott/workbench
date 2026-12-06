@@ -2651,7 +2651,7 @@ test "processGone: a live process is not gone; its unreaped zombie is" {
 
     const h = try platform.openHandle(pid);
     defer platform.closeHandle(h);
-    try testing.expectEqual(@as(?platform.E, null), platform.signal(h, .kill));
+    try testing.expectEqual(@as(?platform.SignalError, null), platform.signal(h, .kill));
     // Not reaped: /proc/<pid> stays, in state Z, until `child.kill` waits it.
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {

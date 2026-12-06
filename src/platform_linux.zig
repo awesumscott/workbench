@@ -26,7 +26,6 @@ const readBounded = P.readBounded;
 const max_cmdline_bytes = P.max_cmdline_bytes;
 
 pub const Handle = std.posix.fd_t;
-pub const E = std.posix.E;
 pub const own_group: ?std.posix.pid_t = 0;
 
 /// `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9, `include/uapi/linux/pidfd.h`): deliver to the process
@@ -241,7 +240,7 @@ pub fn selfUid() std.posix.uid_t {
 /// pid and every ancestor of it ... which relocates the old shell self-kill to the session itself")
 /// -- the POLICY of refusing them is the caller's (this module's own top-of-file doc comment); this
 /// is only the read.
-pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
+pub fn selfAndAncestors(gpa: Allocator, io: Io) error{OutOfMemory}![]Pid {
     var out: std.ArrayList(Pid) = .empty;
     errdefer out.deinit(gpa);
     var pid = selfPid();
@@ -253,6 +252,17 @@ pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
         try out.append(gpa, pid);
     }
     return out.toOwnedSlice(gpa);
+}
+
+/// The named reading of a failure to open or iterate `/proc` itself; anything else is `Unexpected`.
+fn listError(e: anyerror) P.ListProcessesError {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => error.SystemResources,
+        else => error.Unexpected,
+    };
 }
 
 /// One live snapshot of `/proc`. Best-effort, and a process table is inherently racing the kernel,
@@ -278,23 +288,17 @@ pub fn selfAndAncestors(gpa: Allocator, io: Io) ![]Pid {
 ///     that reads exactly like a quieter machine, and `process_kill`'s `count` ASSERTION
 ///     (docs/server.md) then compares against that under-count. Dropping a row must mean the pid was
 ///     not there.
-pub fn listProcesses(gpa: Allocator, io: Io) ![]ProcessInfo {
+pub fn listProcesses(gpa: Allocator, io: Io) P.ListProcessesError![]ProcessInfo {
     var out: std.ArrayList(ProcessInfo) = .empty;
     errdefer {
-        for (out.items) |p| {
-            gpa.free(p.comm);
-            if (p.exe) |e| gpa.free(e);
-            for (p.argv) |a| gpa.free(a);
-            gpa.free(p.argv);
-            if (p.cwd) |c| gpa.free(c);
-        }
+        for (out.items) |p| p.deinit(gpa);
         out.deinit(gpa);
     }
 
-    var dir = try Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true });
+    var dir = Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch |e| return listError(e);
     defer dir.close(io);
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
+    while (it.next(io) catch |e| return listError(e)) |entry| {
         if (entry.kind != .directory) continue;
         const pid = std.fmt.parseInt(Pid, entry.name, 10) catch continue;
 
@@ -454,7 +458,7 @@ pub fn closeHandle(h: Handle) void {
 /// so a process receiving signals more often than the bound (a profiler, a busy SIGCHLD stream)
 /// could hold a bounded wait open indefinitely (wave-2 review NIT). Returns the ready count; 0 when
 /// the deadline passed first.
-pub fn pollDeadline(io: Io, fds: []std.posix.pollfd, timeout: Io.Timeout) error{ SystemResources, Unexpected }!usize {
+pub fn pollDeadline(io: Io, fds: []std.posix.pollfd, timeout: Io.Timeout) P.WaitError!usize {
     const deadline = timeout.toDeadline(io);
     while (true) {
         const ms = timeoutMs(io, deadline);
@@ -470,7 +474,7 @@ pub fn pollDeadline(io: Io, fds: []std.posix.pollfd, timeout: Io.Timeout) error{
 
 /// One `poll(2)` over every handle (an fd that turns readable when its process exits, or a
 /// watcher's fd that has events). At most `P.max_wait_handles`.
-pub fn waitHandles(io: Io, handles: []const Handle, ready: []bool, timeout: Io.Timeout) error{ SystemResources, Unexpected }!usize {
+pub fn waitHandles(io: Io, handles: []const Handle, ready: []bool, timeout: Io.Timeout) P.WaitError!usize {
     std.debug.assert(handles.len == ready.len);
     if (handles.len > P.max_wait_handles) return error.SystemResources;
     var pfds: [P.max_wait_handles]std.posix.pollfd = undefined;
@@ -488,19 +492,23 @@ fn signalNumber(s: Signal) std.posix.SIG {
     };
 }
 
-/// `pidfd_send_signal`'s errno: `null` when the signal was delivered.
-pub fn signal(h: Handle, s: Signal) ?E {
-    return switch (std.posix.errno(linux.pidfd_send_signal(h, signalNumber(s), null, 0))) {
-        .SUCCESS => null,
-        else => |e| e,
-    };
+/// `pidfd_send_signal`'s errno as the platform-neutral reading: `null` when the signal was delivered.
+pub fn signal(h: Handle, s: Signal) ?P.SignalError {
+    return signalError(std.posix.errno(linux.pidfd_send_signal(h, signalNumber(s), null, 0)));
 }
 
 /// `signal`, delivered to the process group of the process the pidfd pins.
-pub fn signalGroup(h: Handle, s: Signal) ?E {
-    return switch (std.posix.errno(linux.pidfd_send_signal(h, signalNumber(s), null, PIDFD_SIGNAL_PROCESS_GROUP))) {
+pub fn signalGroup(h: Handle, s: Signal) ?P.SignalError {
+    return signalError(std.posix.errno(linux.pidfd_send_signal(h, signalNumber(s), null, PIDFD_SIGNAL_PROCESS_GROUP)));
+}
+
+pub fn signalError(e: std.posix.E) ?P.SignalError {
+    return switch (e) {
         .SUCCESS => null,
-        else => |e| e,
+        .SRCH => .gone,
+        .PERM, .ACCES => .access_denied,
+        .INVAL => .invalid,
+        else => .other,
     };
 }
 
@@ -557,7 +565,7 @@ pub fn ownGroupIs(pgid: Pid) bool {
 
 /// `/proc/self/exe` itself, not its target: reading or copying it yields the RUNNING image even
 /// after the file it was started from has been replaced on disk.
-pub fn selfExePath(gpa: Allocator, io: Io) ![]u8 {
+pub fn selfExePath(gpa: Allocator, io: Io) P.SelfExePathError![]u8 {
     _ = io;
     return gpa.dupe(u8, "/proc/self/exe");
 }
@@ -566,8 +574,14 @@ pub fn selfExePath(gpa: Allocator, io: Io) ![]u8 {
 pub fn pinSelfImage() void {}
 
 /// A fresh read-only handle on the file this process is running from. The caller closes it.
-pub fn openSelfImage(io: Io) !Io.File {
-    return Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+pub fn openSelfImage(io: Io) P.OpenSelfImageError!Io.File {
+    return Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{}) catch |e| switch (e) {
+        error.FileNotFound => error.FileNotFound,
+        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        error.Canceled => error.Canceled,
+        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => error.SystemResources,
+        else => error.Unexpected,
+    };
 }
 
 /// The environment, STREAMED from `/proc/self/environ` -- never `readFileAlloc` (procfs reports
@@ -588,7 +602,11 @@ pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeou
     const n = std.posix.read(handle, buf) catch |e| switch (e) {
         error.Canceled => return error.Canceled,
         error.ConnectionResetByPeer => return .closed,
-        else => return .{ .failed = e },
+        error.SystemResources => return .{ .failed = error.SystemResources },
+        error.InputOutput => return .{ .failed = error.InputOutput },
+        error.SocketUnconnected => return .{ .failed = error.SocketUnconnected },
+        error.WouldBlock => return .{ .failed = error.WouldBlock },
+        else => return .{ .failed = error.Unexpected },
     };
     if (n == 0) return .closed;
     return .{ .data = n };
@@ -617,6 +635,9 @@ pub fn renameExchange(gpa: Allocator, a: []const u8, b: []const u8) P.ExchangeEr
         .INVAL, .NOSYS, .OPNOTSUPP => error.ExchangeUnsupported,
         .NOENT => error.FileNotFound,
         .ACCES, .PERM => error.AccessDenied,
+        .NOTDIR => error.NotDir,
+        .NAMETOOLONG => error.NameTooLong,
+        .LOOP => error.SymLinkLoop,
         else => |e| std.posix.unexpectedErrno(e),
     };
 }
@@ -650,6 +671,10 @@ pub fn rename(from_abs: []const u8, to_abs: []const u8, noreplace: bool) P.Renam
         .PERM => error.PermissionDenied,
         .ROFS => error.ReadOnlyFileSystem,
         .IO => error.InputOutput,
+        .NAMETOOLONG => error.NameTooLong,
+        .LOOP => error.SymLinkLoop,
+        .BUSY => error.FileBusy,
+        .NOSPC, .DQUOT => error.NoSpaceLeft,
         else => |e| std.posix.unexpectedErrno(e),
     };
 }
@@ -670,6 +695,9 @@ pub fn hardLink(existing_abs: []const u8, new_abs: []const u8) P.HardLinkError!v
         // EPERM is also how a filesystem without hard links answers.
         .PERM, .MLINK, .OPNOTSUPP => error.HardLinksUnsupported,
         .ROFS => error.ReadOnlyFileSystem,
+        .NOTDIR => error.NotDir,
+        .LOOP => error.SymLinkLoop,
+        .NOSPC, .DQUOT => error.NoSpaceLeft,
         else => |e| std.posix.unexpectedErrno(e),
     };
 }
@@ -689,26 +717,25 @@ const StatFs = extern struct {
     f_spare: [4]i64,
 };
 
-pub fn fsStats(gpa: Allocator, path: []const u8) !P.FsStats {
+/// `statfs(2)`. The refusals a path can earn are named, so a missing mount is `FileNotFound` and not a
+/// stack dump from `std.posix.unexpectedErrno`.
+pub fn fsStats(gpa: Allocator, path: []const u8) P.FsStatsError!P.FsStats {
     const cpath = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(cpath);
     var out: StatFs = undefined;
     const rc = linux.syscall2(.statfs, @intFromPtr(cpath.ptr), @intFromPtr(&out));
     switch (std.posix.errno(rc)) {
         .SUCCESS => {},
+        .NOENT => return error.FileNotFound,
+        .ACCES, .PERM => return error.AccessDenied,
+        .NOTDIR => return error.NotDir,
+        .NAMETOOLONG => return error.NameTooLong,
+        .LOOP => return error.SymLinkLoop,
+        .NOMEM => return error.OutOfMemory,
         else => |e| return std.posix.unexpectedErrno(e),
     }
     const bsize: u64 = @intCast(out.f_bsize);
     return .{ .total = out.f_blocks * bsize, .free = out.f_bfree * bsize, .available = out.f_bavail * bsize };
-}
-
-/// A FIFO at `abs_path` (`mknod(2)`; `Io.Dir` has no wrapper).
-pub fn mkfifo(abs_path: []const u8) !void {
-    var buf = try std.posix.toPosixPath(abs_path);
-    switch (std.posix.errno(linux.mknod(&buf, linux.S.IFIFO | 0o600, 0))) {
-        .SUCCESS => {},
-        else => |e| return std.posix.unexpectedErrno(e),
-    }
 }
 
 pub fn fileId(st: Io.File.Stat) u64 {
@@ -728,7 +755,7 @@ pub fn parseFirstFloats(text: []const u8, comptime n: usize) ?[n]f64 {
     return out;
 }
 
-pub fn loadAverage(gpa: Allocator, io: Io) !?P.Load {
+pub fn loadAverage(gpa: Allocator, io: Io) P.HostReadError!?P.Load {
     // `try`, not a null-swallow: an allocator failure is not "the host's loadavg is unreadable"
     // (Enix 01M2KRTY7). Same below for uptime and meminfo.
     const text = (try P.readWholeFile(gpa, io, "/proc/loadavg", 4096)) orelse return error.ReadFailed;
@@ -737,7 +764,7 @@ pub fn loadAverage(gpa: Allocator, io: Io) !?P.Load {
     return .{ .one = f[0], .five = f[1], .fifteen = f[2] };
 }
 
-pub fn uptimeSeconds(gpa: Allocator, io: Io) !f64 {
+pub fn uptimeSeconds(gpa: Allocator, io: Io) P.HostReadError!f64 {
     const text = (try P.readWholeFile(gpa, io, "/proc/uptime", 4096)) orelse return error.ReadFailed;
     defer gpa.free(text);
     const f = parseFirstFloats(text, 1) orelse return error.ParseFailed;
@@ -758,14 +785,16 @@ pub fn meminfoFieldKb(text: []const u8, key: []const u8) ?u64 {
 }
 
 /// Memory and swap in BYTES.
-pub fn memInfo(gpa: Allocator, io: Io) !P.Meminfo {
+pub fn memInfo(gpa: Allocator, io: Io) P.HostReadError!P.Meminfo {
     const text = (try P.readWholeFile(gpa, io, "/proc/meminfo", 64 * 1024)) orelse return error.ReadFailed;
     defer gpa.free(text);
+    const swap_total = (meminfoFieldKb(text, "SwapTotal:") orelse 0) * 1024;
+    const swap_free = (meminfoFieldKb(text, "SwapFree:") orelse 0) * 1024;
     return .{
         .mem_total = (meminfoFieldKb(text, "MemTotal:") orelse return error.ParseFailed) * 1024,
         .mem_available = (meminfoFieldKb(text, "MemAvailable:") orelse 0) * 1024,
-        .swap_total = (meminfoFieldKb(text, "SwapTotal:") orelse 0) * 1024,
-        .swap_free = (meminfoFieldKb(text, "SwapFree:") orelse 0) * 1024,
+        .swap_total = swap_total,
+        .swap_used = swap_total -| swap_free,
     };
 }
 
@@ -775,8 +804,13 @@ pub fn memInfo(gpa: Allocator, io: Io) !P.Meminfo {
 /// Windows form of a Linux absolute path. `wslpath` is the authority because the automount root
 /// (`/mnt/c`, or a different drive letter/UNC layout) is host configuration this module has no
 /// business guessing at.
-pub fn translateWindowsPath(gpa: Allocator, io: Io, linux_abs_path: []const u8) ![]u8 {
-    const run = try std.process.run(gpa, io, .{ .argv = &.{ "wslpath", "-w", linux_abs_path } });
+pub fn translateWindowsPath(gpa: Allocator, io: Io, linux_abs_path: []const u8) P.TranslateError![]u8 {
+    // A `wslpath` that cannot be started or read is a failed translation, whatever std names the cause.
+    const run = std.process.run(gpa, io, .{ .argv = &.{ "wslpath", "-w", linux_abs_path } }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return error.PathTranslationFailed,
+    };
     defer gpa.free(run.stderr);
     errdefer gpa.free(run.stdout);
     const ok = switch (run.term) {
@@ -795,7 +829,7 @@ pub fn translateWindowsPath(gpa: Allocator, io: Io, linux_abs_path: []const u8) 
 }
 
 /// The `WSLENV` value that crosses `keys` from this Linux process into a spawned Windows process.
-pub fn crossingEnv(gpa: Allocator, keys: []const []const u8) !?[]u8 {
+pub fn crossingEnv(gpa: Allocator, keys: []const []const u8) error{OutOfMemory}!?[]u8 {
     return try P.composeWslenv(gpa, keys);
 }
 

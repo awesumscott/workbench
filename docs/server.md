@@ -684,7 +684,8 @@ push, history rewriting) is not refused per call; it has no tool.
   unreadable -- the process never exited, so its pid could not have been reused during the reads. A
   process that has already exited is refused as gone.
 - **Delivery is reported, never assumed.** A `pidfd_send_signal` that fails lists the pid under
-  `failed` with its errno (a `pid` kill refuses instead), never under `signalled`. The `grace_s` wait
+  `failed` with why, one word on both platforms (`gone`, `access_denied`, `invalid`, `other`; a `pid`
+  kill refuses instead), never under `signalled`. The `grace_s` wait
   ends early on cancellation, reporting `cancelled` with what it had observed; the signal itself stands.
 - **`argv_truncated`** marks a command line longer than the 1 MiB `process_list` reads; `argv` is then
   the prefix that fit. A process whose `/proc/<pid>/status` does not parse is left out, never listed with

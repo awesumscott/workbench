@@ -75,7 +75,7 @@ pub const CancelOutcome = union(enum) {
     refused: Refusal,
     /// `pidfd_send_signal` failed with this errno. The request stands, so the shim still sends
     /// SIGKILL once the grace ends.
-    send_failed: platform.E,
+    send_failed: platform.SignalError,
 };
 
 pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const u8, run_id: []const u8, opts: CancelOptions) !CancelOutcome {
@@ -120,7 +120,7 @@ pub fn cancel(allocator: Allocator, io: Io, root: []const u8, repo_key: []const 
 
     var delivered = true;
     if (platform.signalGroup(leader_fd, .term)) |e| switch (e) {
-        .SRCH => delivered = false,
+        .gone => delivered = false,
         else => return .{ .send_failed = e },
     };
 

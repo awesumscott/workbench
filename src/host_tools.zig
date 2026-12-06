@@ -194,8 +194,8 @@ pub const max_grace_s: f64 = 900;
 /// each invalid sequence (a `name` kill echoes the caller's own name).
 pub const KillSignalled = struct { pid: i32, name: []const u8, lossy: bool = false };
 
-/// A match whose signal delivery failed: `error` is the errno name (`SRCH`: it exited between the
-/// identity check and the send; `PERM`: the kernel refused it). Nothing was delivered to it.
+/// A match whose signal delivery failed: `error` is the `platform.SignalError` name (`gone`: it exited
+/// between the identity check and the send; `access_denied`: the OS refused it). Nothing was delivered to it.
 pub const KillFailed = struct { pid: i32, @"error": []const u8 };
 
 pub const ProcessKillResult = struct {
@@ -256,7 +256,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
             else => return e,
         };
         if (result.send_error) |errno| {
-            if (errno == .SRCH) return .{ .refused = refused(killRefusalText(error.RefusedNoSuchProcess)) };
+            if (errno == .gone) return .{ .refused = refused(killRefusalText(error.RefusedNoSuchProcess)) };
             return .{ .refused = .{ .detail = try arena.print("refused: signal delivery failed ({t}) -- nothing was signalled", .{errno}) } };
         }
 
@@ -294,7 +294,7 @@ pub fn processKill(gpa: Allocator, io: Io, arena: Allocator, args: ProcessKillAr
             var signalled = try arena.alloc(KillSignalled, s.signalled.len);
             for (s.signalled, 0..) |pid, i| signalled[i] = .{ .pid = pid, .name = try arena.dupe(u8, name) };
             var failed = try arena.alloc(KillFailed, s.failed.len);
-            for (s.failed, 0..) |f, i| failed[i] = .{ .pid = f.pid, .@"error" = @tagName(f.errno) };
+            for (s.failed, 0..) |f, i| failed[i] = .{ .pid = f.pid, .@"error" = @tagName(f.reason) };
             return .{ .ok = .{
                 .signalled = signalled,
                 .exited = try arena.dupe(i32, s.exited),
@@ -360,7 +360,7 @@ pub fn systemStatus(gpa: Allocator, io: Io, arena: Allocator, args: SystemStatus
         .load = load,
         .uptime_s = uptime_s,
         .mem = .{ .total = mi.mem_total, .available = mi.mem_available },
-        .swap = .{ .total = mi.swap_total, .used = mi.swap_total - mi.swap_free },
+        .swap = .{ .total = mi.swap_total, .used = mi.swap_used },
         .disks = disks.items,
     } };
 }

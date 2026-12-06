@@ -949,7 +949,7 @@ fn touchFile(io: Io, abs_path: []const u8) !void {
 
 /// A FIFO at `abs_path`, for review finding 18's "refuses a special file" tests.
 fn makeFifo(abs_path: []const u8) !void {
-    return platform.mkfifo(abs_path);
+    return ts.mkfifo(abs_path);
 }
 
 fn expectRefused(outcome: anytype, reason: Refusal) !void {
