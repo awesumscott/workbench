@@ -1266,8 +1266,9 @@ doc comment states it carries no CLI verbs of its own for git or processes, and 
 owns either. `zig build` installs it to `zig-out/bin/doclint` alongside the other two binaries -- the
 hook execs that path directly and fails loud (naming the missing binary and the fix) if it is not yet
 built, rather than silently passing. The hook, run in a linked worktree that has never been built, falls
-back to the main checkout's `zig-out/bin/doclint` (found through `git rev-parse --git-common-dir`) and
-refuses only when neither exists, naming both.
+back to the main checkout's `zig-out/bin/doclint` (found through `git rev-parse --git-common-dir`, and
+only when that directory is a work tree other than the worktree itself), saying on stderr which binary it
+used and that it may be stale; with no such binary it refuses and names the missing one.
 
 `doclint check` reads each commit's paths with `git diff-tree -z`, so a path is the exact bytes git
 stores: under git's default `core.quotePath` a non-ASCII path such as `src/café.zig` is otherwise printed
