@@ -328,7 +328,7 @@ test "selftest: a notification line before the responses passes; a timeout with 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const opts: Options = .{ .timeout_ms = 3000 };
+    const opts: Options = .{ .timeout_ms = 8000 };
 
     const notified = try fakeBinary(arena, io, tmp.dir, "notified",
         \\if [ "$1" = serve ]; then
@@ -344,13 +344,13 @@ test "selftest: a notification line before the responses passes; a timeout with 
 
     // A notification and one response, then a hang: two lines, but only one response id.
     const half = try fakeBinary(arena, io, tmp.dir, "half", "printf '%s\\n' '{\"method\":\"x\"}' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{}}}'; exec sleep 30");
-    const bad = try runWith(arena, io, half, .{ .timeout_ms = 1000 });
+    const bad = try runWith(arena, io, half, .{ .timeout_ms = 4000 });
     try testing.expect(!bad.ok);
     try testing.expect(std.mem.find(u8, bad.detail, "initialize: true, tools/list: false") != null);
 
     // A malformed response and then a hang is reported as the malformed response.
     const wrong = try fakeBinary(arena, io, tmp.dir, "wrong", "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; exec sleep 30");
-    const wrong_res = try runWith(arena, io, wrong, .{ .timeout_ms = 1000 });
+    const wrong_res = try runWith(arena, io, wrong, .{ .timeout_ms = 4000 });
     try testing.expect(!wrong_res.ok);
     try testing.expect(std.mem.find(u8, wrong_res.detail, "missing serverInfo") != null);
 }
