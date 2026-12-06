@@ -40,7 +40,7 @@ pub fn scopeOf(name: []const u8) ?Scope {
 
 /// `edt_*` broadly (docs/server.md: "a subagent's `edt_*`, `git_add`, `git_unstage` or
 /// `git_commit`") -- every edt tool, not only the write-annotated ones, matching the doc's literal
-/// wording rather than narrowing it to `is_write` tools on this file's own judgment.
+/// wording rather than narrowing it to the root-locking tools on this file's own judgment.
 fn isArgumentAware(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "edt_")) return true;
     const exact = [_][]const u8{ "git_add", "git_unstage", "git_commit" };

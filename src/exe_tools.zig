@@ -71,12 +71,12 @@ const proc = @import("proc");
 const config = @import("config");
 const platform = @import("platform");
 
-/// The caller's home directory, absolute -- the same seam `scratch_tools.zig`'s own `home_dir` is
-/// (`workbench_main.zig`'s `main` sets it once from `platform.homeDir`; every test here instead
-/// points it at a `testing.tmpDir` fixture, so no test run ever resolves against the real
+/// The home directory is `Ctx.home`, the same seam `scratch_tools.zig` reads (`workbench_main.zig`'s
+/// `main` resolves it once from `platform.homeDir`; every test here instead passes a `Ctx` naming a
+/// `testing.tmpDir` fixture, so no test run ever resolves against the real
 /// `~/.config/workbench/config.json`). Null when the environment names none: `exe_run` then refuses,
 /// since the allowlist's host half cannot be located.
-pub var home_dir: ?[]const u8 = null;
+const Ctx = @import("ctx").Ctx;
 
 /// `docs/server.md`: "every `timeout_s` is required, and is capped at 900 s, the measured
 /// survivable stdio call (01M2GTT47)".
@@ -328,7 +328,7 @@ fn elapsedMs(from: Io.Timestamp, io: Io) i64 {
     return from.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
 }
 
-fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRunArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRunArgs, cancel: *const mcp.Cancel) mcp.Outcome {
     const validated = validate(arena, args) catch return mcp.Outcome.err("oom");
     const pa = switch (validated) {
         .refused => |msg| return mcp.Outcome.err(msg),
@@ -339,7 +339,7 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     // restart needed after an edit" rule, the same one `config.scratchRootsFor` already follows) --
     // never a caller-facing parameter, exactly as `scratch.zig`'s scratch roots are config, not an
     // argument, so an unlisted `exe` cannot be walked around by simply asking for it differently.
-    const home = home_dir orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
+    const home = ctx.home orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
     const allowlist = config.exeAllowlistFor(io, gpa, pa.exe, home) catch return mcp.Outcome.err("exe_run: could not read config");
     defer config.freeExeAllowlist(gpa, allowlist);
 
@@ -382,13 +382,13 @@ fn exeRunHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: ExeRun
     return mcp.Outcome.ok(text);
 }
 
-pub const tool_table = [_]mcp.Tool(void){
+pub const tool_table = [_]mcp.Tool(Ctx){
     mcp.def(
-        void,
+        Ctx,
         ExeRunArgs,
         "exe_run",
         "Runs a Windows PE directly through WSL interop (never a shell) and returns its exit_code, stdout, stderr, and timing. `exe` and `cwd` are absolute Linux paths. Each `args` element, and each `env` entry's `value`, is a string passed verbatim or {\"path\": \"<absolute Linux path>\"} translated by wslpath -w; nothing else is ever translated. The program starts from the user's default Windows environment with `env` ([{key, value}]) layered on top; the server's own environment never crosses. `timeout_s` is required and capped at 900; `stdout_max_bytes` caps stdout and stderr each (default 1 MiB).",
-        .{ .read_only = false, .destructive = false, .is_write = false },
+        .{ .read_only = false, .destructive = false },
         exeRunHandler,
     ),
 };
@@ -539,8 +539,8 @@ fn realWindowsExe(io: Io) ?[]const u8 {
 /// A fixture `$HOME` whose `~/.config/workbench/config.json` allowlists exactly `entries` (absolute
 /// paths) for `exe_run` -- the same host-config shape `scratch.zig`'s own `setupTestEnv` uses for
 /// scratch roots (`config.zig`, "Config"). Every test that drives the handler needs SOME absolute
-/// `home_dir` even when it does not care about the allowlist result: with none (`null`) the handler
-/// refuses before reaching anything the test is about. Caller sets `home_dir` to the returned `home`, restores it,
+/// `Ctx.home` even when it does not care about the allowlist result: with none (`null`) the handler
+/// refuses before reaching anything the test is about. Caller passes the returned `home` in its `Ctx`,
 /// frees `home`, and `cleanup()`s the returned tmp dir.
 fn allowlistHome(gpa: Allocator, io: Io, entries: []const []const u8) !struct { tmp: std.testing.TmpDir, home: []const u8 } {
     var tmp = testing.tmpDir(.{});
@@ -566,9 +566,6 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     var fx = try allowlistHome(gpa, io, &.{exe});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -580,7 +577,7 @@ test "exe_run end-to-end: runs a real Windows PE through the handler and returns
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(!is_error);
 
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
@@ -626,9 +623,6 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     var fx = try allowlistHome(gpa, io, &.{});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -648,7 +642,7 @@ test "exe_run: refuses a caller-supplied non-PE exe with a plain error string, n
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
     try testing.expect(out.items.len > 0);
 }
@@ -659,9 +653,6 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     var fx = try allowlistHome(gpa, io, &.{});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -681,7 +672,7 @@ test "exe_run: refuses an exe that is not on the allowlist, whatever it is named
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(is_error);
     try testing.expect(std.mem.find(u8, out.items, "not on the configured allowlist") != null);
 }
@@ -715,9 +706,6 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     var fx = try allowlistHome(gpa, io, &.{exe});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     const json_text = try arena.print("{{\"exe\": {f}, \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 2}}", .{std.json.fmt(exe, .{})});
     const args_json = try parseObj(arena, json_text);
@@ -725,7 +713,7 @@ test "exe_run: bounded with timed_out, and the underlying Windows process is con
     var cancel: mcp.Cancel = .{};
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     try testing.expect(!is_error);
 
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });
@@ -752,9 +740,6 @@ test "exe_run natively: an unrelated process of the same image is never listed a
     var fx = try allowlistHome(gpa, io, &.{real});
     defer fx.tmp.cleanup();
     defer gpa.free(fx.home);
-    const saved_home = home_dir;
-    home_dir = fx.home;
-    defer home_dir = saved_home;
 
     // The stranger: the very same image, alive for the whole call, in no job of ours.
     var stranger = try std.process.spawn(io, .{ .argv = &.{ ping, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
@@ -766,7 +751,7 @@ test "exe_run natively: an unrelated process of the same image is never listed a
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     const start = Io.Timestamp.now(io, .awake);
-    const is_error = try tool_table[0].call({}, gpa, io, arena, args_json, &out, &cancel);
+    const is_error = try tool_table[0].call(.{ .home = fx.home }, gpa, io, arena, args_json, &out, &cancel);
     const wall_ms = elapsedMs(start, io);
     try testing.expect(!is_error);
     const parsed = try std.json.parseFromSlice(ExeRunResult, arena, out.items, .{ .ignore_unknown_fields = true });

@@ -93,6 +93,14 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .target = target,
         .optimize = optimize,
     });
+    // `ctx` -- `workbench.Ctx`, the per-process settings (home, install prefix) the server hands every
+    // tool handler. Its own module so the tool families that are modules of their own and the
+    // workbench executable name one type; imported by each (a file may belong to only one module).
+    const ctx = b.createModule(.{
+        .root_source_file = b.path("src/ctx.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     // Test-only helpers the modules' inline tests share so one test body runs on both platforms
     // (`src/test_support.zig`); imported by name into each module that has such a test, named at the
     // end of this graph once every module exists.
@@ -498,6 +506,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .{ .name = "git_tools", .module = git_tools },
         .{ .name = "exe_tools", .module = exe_tools },
         .{ .name = "platform", .module = platform },
+        .{ .name = "ctx", .module = ctx },
         .{ .name = "source_commit", .module = source_commit_mod },
     };
     const workbench_exe_mod = workbenchRoot(b, target, optimize, &workbench_imports, workbench_opts.createModule());
@@ -515,6 +524,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
     workbench_test_mod.addAnonymousImport("build_zon", .{ .root_source_file = b.path("build.zig.zon") });
     for ([_]*std.Build.Module{ proc, install, scratch, host_tools, wait_tools, git_tools, roots, config, exe_tools, main_test_mod, runs_test_mod, workbench_test_mod, doclint_main_mod, procfs_guard }) |m| m.addImport("test_support", test_support);
     test_support.addImport("platform", platform);
+    for ([_]*std.Build.Module{ host_tools, wait_tools, git_tools, exe_tools }) |m| m.addImport("ctx", ctx);
     const workbench_test = b.addTest(.{ .root_module = workbench_test_mod });
     _ = addTestRun(b, test_step, cross_step, workbench_test);
 }

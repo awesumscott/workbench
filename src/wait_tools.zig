@@ -70,7 +70,7 @@
 //! to the loop (which re-evaluates at once), so a huge backlog never outlasts the deadline or a
 //! cancellation. A line longer than `max_line_bytes` is matched against its first `max_line_bytes`.
 //!
-//! `tool_table` is registered by `registry.zig`. `void` context: no per-server state needed.
+//! `tool_table` is registered by `registry.zig`. Every verb ignores the `Ctx`: no per-server state needed.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -78,6 +78,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const platform = @import("platform");
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const proc = @import("proc");
 const edt = @import("edt");
 const rx = edt.rx;
@@ -421,7 +422,11 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
 
     // No response within the attempt's bound, or nothing read: null.
     var rbuf: [http_response_buf_bytes]u8 = undefined;
-    const n = platform.socketReadTimeout(io, &stream.socket, &rbuf, deadline) orelse return null;
+    const n = switch (platform.socketReadTimeout(io, &stream.socket, &rbuf, deadline)) {
+        .data => |n| n,
+        // No response within the attempt's bound, a peer that hung up unanswered, or a failed read.
+        .timed_out, .closed, .failed => return null,
+    };
 
     return parseStatusLine(rbuf[0..n]);
 }
@@ -727,7 +732,7 @@ fn observedHitCopy(gpa: Allocator, arena: Allocator, obs: Observed) !Observed {
     return obs;
 }
 
-fn waitHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: *const mcp.Cancel) mcp.Outcome {
+fn waitHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: *const mcp.Cancel) mcp.Outcome {
     const result = wait(gpa, io, arena, args, cancel) catch return mcp.Outcome.err("wait failed");
     return switch (result) {
         .ok => |v| jsonOk(arena, v),
@@ -735,8 +740,8 @@ fn waitHandler(_: void, gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs
     };
 }
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, WaitArgs, "wait", "Blocks until a typed condition (process_exits, file_exists, file_line, or any_of them) holds or timeout_s passes. A timeout is a result (timed_out: true), never an error.", .{ .read_only = true }, waitHandler),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, WaitArgs, "wait", "Blocks until a typed condition (process_exits, file_exists, file_line, or any_of them) holds or timeout_s passes. A timeout is a result (timed_out: true), never an error.", .{ .read_only = true }, waitHandler),
 };
 
 // ---- tests -------------------------------------------------------------------------------------
@@ -861,7 +866,7 @@ test "01M2JST7B: wait's observed file_line is a lossy JSON string for a Latin-1 
 
     const Observe = struct {
         fn line(a: Allocator, g: Allocator, i: Io, c: *mcp.Cancel, path: []const u8, contains: []const u8) !std.json.Value {
-            const out = waitHandler({}, g, i, a, .{ .condition = .{ .file_line = .{ .path = path, .contains = contains, .from = .start } }, .timeout_s = 2.0 }, c);
+            const out = waitHandler(.{}, g, i, a, .{ .condition = .{ .file_line = .{ .path = path, .contains = contains, .from = .start } }, .timeout_s = 2.0 }, c);
             try testing.expect(!out.is_error);
             const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.text, .{});
             return v.object.get("observed").?.object.get("file_line").?;

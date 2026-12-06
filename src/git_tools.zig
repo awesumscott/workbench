@@ -63,6 +63,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mcp = @import("mcp");
+const Ctx = @import("ctx").Ctx;
 const roots = @import("roots");
 const config = @import("config");
 const proc = @import("proc");
@@ -1817,7 +1818,7 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
 fn handler(comptime name: []const u8, comptime f: anytype) type {
     const Args = @typeInfo(@TypeOf(f)).@"fn".param_types[3].?;
     return struct {
-        fn call(_: void, gpa: Allocator, io: Io, arena: Allocator, args: Args, _: *const mcp.Cancel) mcp.Outcome {
+        fn call(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: Args, _: *const mcp.Cancel) mcp.Outcome {
             const result = f(gpa, io, arena, args) catch |e| return mcp.Outcome.err(
                 arena.print(name ++ " failed: {s}", .{@errorName(e)}) catch name ++ " failed",
             );
@@ -1831,19 +1832,19 @@ fn handler(comptime name: []const u8, comptime f: anytype) type {
 
 // ── tool table ─────────────────────────────────────────────────────────────────────────────────────
 
-pub const tool_table = [_]mcp.Tool(void){
-    mcp.def(void, StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", .{ .read_only = true }, handler("git_status", gitStatus).call),
-    mcp.def(void, LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", .{ .read_only = true }, handler("git_log", gitLog).call),
-    mcp.def(void, DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", .{ .read_only = true }, handler("git_diff", gitDiff).call),
-    mcp.def(void, ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", .{ .read_only = true }, handler("git_show", gitShow).call),
-    mcp.def(void, RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", .{ .read_only = true }, handler("git_rev_parse", gitRevParse).call),
-    mcp.def(void, BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", .{ .read_only = true }, handler("git_branch_list", gitBranchList).call),
-    mcp.def(void, WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", .{ .read_only = true }, handler("git_worktree_list", gitWorktreeList).call),
-    mcp.def(void, MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", .{ .read_only = true }, handler("git_merge_base", gitMergeBase).call),
-    mcp.def(void, AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", .{ .destructive = false, .is_write = true }, handler("git_add", gitAdd).call),
-    mcp.def(void, UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", .{ .destructive = false, .is_write = true }, handler("git_unstage", gitUnstage).call),
-    mcp.def(void, CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", .{ .destructive = false, .is_write = true }, handler("git_commit", gitCommit).call),
-    mcp.def(void, PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", .{ .destructive = true }, handler("git_push", gitPush).call),
+pub const tool_table = [_]mcp.Tool(Ctx){
+    mcp.def(Ctx, StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", .{ .read_only = true }, handler("git_status", gitStatus).call),
+    mcp.def(Ctx, LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", .{ .read_only = true }, handler("git_log", gitLog).call),
+    mcp.def(Ctx, DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", .{ .read_only = true }, handler("git_diff", gitDiff).call),
+    mcp.def(Ctx, ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", .{ .read_only = true }, handler("git_show", gitShow).call),
+    mcp.def(Ctx, RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", .{ .read_only = true }, handler("git_rev_parse", gitRevParse).call),
+    mcp.def(Ctx, BranchListArgs, "git_branch_list", "Local or remote-tracking branches with sha and upstream ahead/behind.", .{ .read_only = true }, handler("git_branch_list", gitBranchList).call),
+    mcp.def(Ctx, WorktreeListArgs, "git_worktree_list", "Every worktree registered to this repository, with head/branch/locked/prunable.", .{ .read_only = true }, handler("git_worktree_list", gitWorktreeList).call),
+    mcp.def(Ctx, MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", .{ .read_only = true }, handler("git_merge_base", gitMergeBase).call),
+    mcp.def(Ctx, AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root }, handler("git_add", gitAdd).call),
+    mcp.def(Ctx, UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root }, handler("git_unstage", gitUnstage).call),
+    mcp.def(Ctx, CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root }, handler("git_commit", gitCommit).call),
+    mcp.def(Ctx, PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", .{ .destructive = true, .cancel = .runs_to_completion }, handler("git_push", gitPush).call),
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────────
@@ -2952,42 +2953,42 @@ test "01M2JST7B: git_show mode:file carries exact bytes (utf8 or base64); a non-
     try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "fixtures" });
 
     // A PNG header: base64, decoding to the exact committed bytes.
-    const png = try resultJson(arena, handler("git_show", gitShow).call({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png" }, &cancel));
+    const png = try resultJson(arena, handler("git_show", gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png" }, &cancel));
     try testing.expectEqualStrings("base64", jsonGet(png, "encoding").string);
     try testing.expectEqualSlices(u8, png_header, try decodeBase64(arena, jsonGet(png, "file").string));
     try testing.expect(!jsonGet(png, "truncated").bool);
 
     // A Latin-1 file's content is retrieval too: exact, as base64.
-    const lat_file = try resultJson(arena, handler("git_show", gitShow).call({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "latin1.txt" }, &cancel));
+    const lat_file = try resultJson(arena, handler("git_show", gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "latin1.txt" }, &cancel));
     try testing.expectEqualStrings("base64", jsonGet(lat_file, "encoding").string);
     try testing.expectEqualSlices(u8, latin1_text, try decodeBase64(arena, jsonGet(lat_file, "file").string));
 
     // The paired positive: a UTF-8 file is `utf8`, the bytes themselves, and nothing is lossy.
-    const u8file = try resultJson(arena, handler("git_show", gitShow).call({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "caf\xc3\xa9.txt" }, &cancel));
+    const u8file = try resultJson(arena, handler("git_show", gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "caf\xc3\xa9.txt" }, &cancel));
     try testing.expectEqualStrings("utf8", jsonGet(u8file, "encoding").string);
     try testing.expectEqualStrings(utf8_text, jsonGet(u8file, "file").string);
     try testing.expect(!jsonGet(u8file, "lossy").bool);
 
     // max_bytes measures RAW bytes, cut before encoding: base64 on a 3-byte boundary.
-    const cut = try resultJson(arena, handler("git_show", gitShow).call({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png", .max_bytes = 10 }, &cancel));
+    const cut = try resultJson(arena, handler("git_show", gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .file, .path = "pic.png", .max_bytes = 10 }, &cancel));
     try testing.expectEqualStrings("base64", jsonGet(cut, "encoding").string);
     try testing.expectEqualSlices(u8, png_header[0..9], try decodeBase64(arena, jsonGet(cut, "file").string));
     try testing.expect(jsonGet(cut, "truncated").bool);
 
     // A Latin-1 patch: a JSON string with U+FFFD in place of each invalid byte, and `lossy: true`.
-    const lat_diff = try resultJson(arena, handler("git_diff", gitDiff).call({}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"latin1.txt"}, .mode = .patch }, &cancel));
+    const lat_diff = try resultJson(arena, handler("git_diff", gitDiff).call(.{}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"latin1.txt"}, .mode = .patch }, &cancel));
     const lat_patch = jsonGet(lat_diff, "patch");
     try testing.expect(lat_patch == .string);
     try testing.expect(std.mem.find(u8, lat_patch.string, "+caf\u{FFFD} cr\u{FFFD}me br\u{FFFD}l\u{FFFD}e") != null);
     try testing.expect(jsonGet(lat_diff, "lossy").bool);
 
-    const show_patch = try resultJson(arena, handler("git_show", gitShow).call({}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .patch }, &cancel));
+    const show_patch = try resultJson(arena, handler("git_show", gitShow).call(.{}, gpa, io, arena, .{ .root = repo.root, .rev = "HEAD", .mode = .patch }, &cancel));
     try testing.expect(jsonGet(show_patch, "patch") == .string);
     try testing.expect(jsonGet(show_patch, "lossy").bool);
 
     // The paired positive: a UTF-8 patch is the bytes themselves, `lossy: false`, and its path is the
     // name verbatim (`--numstat -z`), not git's C-quoted `"caf\303\251.txt"`.
-    const u8diff = try resultJson(arena, handler("git_diff", gitDiff).call({}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"caf\xc3\xa9.txt"}, .mode = .patch }, &cancel));
+    const u8diff = try resultJson(arena, handler("git_diff", gitDiff).call(.{}, gpa, io, arena, .{ .root = repo.root, .from = "HEAD~1", .to = "HEAD", .paths = &.{"caf\xc3\xa9.txt"}, .mode = .patch }, &cancel));
     try testing.expect(std.mem.find(u8, jsonGet(u8diff, "patch").string, "+" ++ utf8_text) != null);
     try testing.expect(!jsonGet(u8diff, "lossy").bool);
     try testing.expectEqualStrings("caf\xc3\xa9.txt", jsonGet(jsonGet(u8diff, "files").array.items[0], "path").string);
@@ -3013,7 +3014,7 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     try runGitTest(repo.tmp.dir, io, &.{ "git", "add", "n.txt" });
     try runGitTest(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "subj caf\xc3\xa9" });
     try runGitTest(repo.tmp.dir, io, &.{ "git", "config", "i18n.logOutputEncoding", "ISO-8859-1" });
-    const log = try resultJson(arena, handler("git_log", gitLog).call({}, gpa, io, arena, .{ .root = repo.root, .max_count = 2 }, &cancel));
+    const log = try resultJson(arena, handler("git_log", gitLog).call(.{}, gpa, io, arena, .{ .root = repo.root, .max_count = 2 }, &cancel));
     const newest = log.array.items[0];
     try testing.expectEqualStrings("subj caf\u{FFFD}", jsonGet(newest, "subject").string);
     try testing.expect(jsonGet(newest, "lossy").bool);
@@ -3021,16 +3022,16 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
 
     // git_status: an untracked Latin-1 file name (porcelain -z prints it raw).
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "lat\xe9.txt", .data = "x\n" });
-    const status = try resultJson(arena, handler("git_status", gitStatus).call({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    const status = try resultJson(arena, handler("git_status", gitStatus).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     try testing.expectEqualStrings("lat\u{FFFD}.txt", jsonGet(jsonGet(status, "entries").array.items[0], "path").string);
     try testing.expect(jsonGet(status, "lossy").bool);
     try repo.tmp.dir.deleteFile(io, "lat\xe9.txt");
-    const clean_status = try resultJson(arena, handler("git_status", gitStatus).call({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    const clean_status = try resultJson(arena, handler("git_status", gitStatus).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     try testing.expect(!jsonGet(clean_status, "lossy").bool);
 
     // git_branch_list: git's ref-name rules allow a non-UTF-8 byte.
     try runGitTest(repo.tmp.dir, io, &.{ "git", "branch", "caf\xe9" });
-    const branches = try resultJson(arena, handler("git_branch_list", gitBranchList).call({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    const branches = try resultJson(arena, handler("git_branch_list", gitBranchList).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     var saw_lossy = false;
     var saw_clean = false;
     for (branches.array.items) |b| {
@@ -3041,7 +3042,7 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
 
     // git_worktree_list: a linked worktree at a Latin-1 path; the main checkout is the paired positive.
     try runGitTest(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "wt-caf\xe9" });
-    const worktrees = try resultJson(arena, handler("git_worktree_list", gitWorktreeList).call({}, gpa, io, arena, .{ .root = repo.root }, &cancel));
+    const worktrees = try resultJson(arena, handler("git_worktree_list", gitWorktreeList).call(.{}, gpa, io, arena, .{ .root = repo.root }, &cancel));
     try testing.expect(!jsonGet(worktrees.array.items[0], "lossy").bool);
     try testing.expect(std.mem.endsWith(u8, jsonGet(worktrees.array.items[1], "path").string, "/wt-caf\u{FFFD}"));
     try testing.expect(jsonGet(worktrees.array.items[1], "lossy").bool);
@@ -3050,7 +3051,7 @@ test "01M2JST7B: a non-UTF-8 path, subject and ref name come back lossy with the
     // git_add: every staged entry is listed, including a Latin-1 path beside a UTF-8 one.
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "st-caf\xe9.txt", .data = "a\n" });
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "st-caf\xc3\xa9.txt", .data = "b\n" });
-    const staged = try resultJson(arena, handler("git_add", gitAdd).call({}, gpa, io, arena, .{ .root = repo.root, .paths = &.{ "st-caf\xe9.txt", "st-caf\xc3\xa9.txt" } }, &cancel));
+    const staged = try resultJson(arena, handler("git_add", gitAdd).call(.{}, gpa, io, arena, .{ .root = repo.root, .paths = &.{ "st-caf\xe9.txt", "st-caf\xc3\xa9.txt" } }, &cancel));
     var staged_lossy: usize = 0;
     for (staged.array.items) |e| {
         if (jsonGet(e, "lossy").bool) {
@@ -3087,7 +3088,7 @@ test "01M2JST7B: a failed push's per-remote reports, embedded in the refusal tex
     defer gpa.free(bare_path);
 
     try repo.writeHook(io, "pre-push", "#!/bin/sh\nprintf 'refus\\351 par la politique\\n' >&2\nexit 1\n");
-    const latin = handler("git_push", gitPush).call({}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
+    const latin = handler("git_push", gitPush).call(.{}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
     try testing.expect(latin.is_error);
     const detail = jsonGet(try resultJson(arena, latin), "detail").string;
     try testing.expect(std.mem.find(u8, detail, "refus\u{FFFD} par la politique") != null);
@@ -3095,7 +3096,7 @@ test "01M2JST7B: a failed push's per-remote reports, embedded in the refusal tex
 
     // The paired positive: the same refusal in UTF-8 is carried as itself and not flagged.
     try repo.writeHook(io, "pre-push", "#!/bin/sh\nprintf 'refus\\303\\251 par la politique\\n' >&2\nexit 1\n");
-    const utf8 = handler("git_push", gitPush).call({}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
+    const utf8 = handler("git_push", gitPush).call(.{}, gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} }, &cancel);
     const utf8_detail = jsonGet(try resultJson(arena, utf8), "detail").string;
     try testing.expect(std.mem.find(u8, utf8_detail, "refus\xc3\xa9 par la politique") != null);
     try testing.expect(std.mem.find(u8, utf8_detail, "\"lossy\":false") != null);
@@ -3326,7 +3327,7 @@ test "a handler's failure names the tool and the error" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var cancel: mcp.Cancel = .{};
-    const out = handler("git_status", failingGitTool).call({}, gpa, testing.io, arena_state.allocator(), .{ .root = "/x" }, &cancel);
+    const out = handler("git_status", failingGitTool).call(.{}, gpa, testing.io, arena_state.allocator(), .{ .root = "/x" }, &cancel);
     try testing.expect(out.is_error);
     try testing.expectEqualStrings("git_status failed: Boom", out.text);
 }
