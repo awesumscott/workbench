@@ -103,6 +103,11 @@ pub fn dirLink(io: Io, rel_target: []const u8, link_abs: []const u8) !void {
     if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
 }
 
+/// A FIFO at `abs_path`; skips where there are none (Windows).
+pub fn mkfifo(abs_path: []const u8) !void {
+    return platform.mkfifo(abs_path);
+}
+
 /// Skips on Windows when `dir` is a UNC path (`\\wsl.localhost\...`), which is where a checkout lives
 /// when the Windows tests are run from WSL. Git for Windows (`git init` succeeds, the next command
 /// says `fatal: not in a git directory`) and `cmd.exe` (it falls back to `C:\Windows` as its working
