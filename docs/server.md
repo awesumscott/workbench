@@ -206,8 +206,10 @@ in-flight calls are tracked in one group. What this server adds:
   reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled. Each line is
   parsed once, into the call's own arena, and every later stage reads that value. A refusal that echoes a
   received string or number cuts it at 64 bytes. Running out of memory on one line costs that line,
-  never the server: a line carrying an `"id"` is answered -32603 with a null id, and a line without one (a
-  notification) is not answered, and reading continues. It is never reported as a parse error.
+  never the server: a line with a top-level `"id"` is answered -32603 with a null id, and a notification is not
+  answered, and reading continues. This covers a line too large to buffer, which is skipped to its
+  newline: if the part buffered shows no decision (it is cut off before its top-level keys end), the line
+  is answered, since it may be a request. It is never reported as a parse error.
 - **The tool table is the schema.** Each workbench tool declares an argument struct; `tools/list` derives
   its JSON Schema from that type at comptime (a field without a default is required), and a call parses
   into it with unknown fields refused, so validation and schema cannot disagree. The schema also states
