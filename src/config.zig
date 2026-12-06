@@ -400,8 +400,9 @@ fn pathEntries(gpa: Allocator, file: []const u8, key: []const u8, v: Value, tree
 /// translating invalid JSON syntax into a document-level (null key) `ConfigProblem` rather than
 /// letting `error.SyntaxError` (etc.) escape as a bare, undetailed Zig error.
 fn parseDocument(gpa: Allocator, file: []const u8, text: []const u8) !union(enum) { ok: std.json.Parsed(Value), invalid: ConfigProblem } {
-    const parsed = std.json.parseFromSlice(Value, gpa, text, .{}) catch |e| {
-        return .{ .invalid = try problem(gpa, file, null, "invalid JSON: {s}", .{@errorName(e)}) };
+    const parsed = std.json.parseFromSlice(Value, gpa, text, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = try problem(gpa, file, null, "invalid JSON: {s}", .{@errorName(e)}) },
     };
     return .{ .ok = parsed };
 }
@@ -1417,7 +1418,7 @@ test "loadProjectConfig: a wrong-shaped value (remotes as a number) is refused, 
     try testing.expectEqualStrings("git.push.remotes", result.invalid.key.?);
 }
 
-test "loadProjectConfig: invalid JSON syntax is a document-level problem (empty key), naming the file" {
+test "loadProjectConfig: invalid JSON syntax is a document-level problem (null key), naming the file" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

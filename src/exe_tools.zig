@@ -342,7 +342,7 @@ fn exeRunHandler(ctx: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ExeRu
     const home = ctx.home orelse return mcp.Outcome.err("exe_run: " ++ platform.no_home_detail ++ "; the host allowlist ~/.config/workbench/config.json cannot be located");
     const allowlist = switch (config.exeAllowlistFor(io, gpa, pa.exe, home) catch |e| switch (e) {
         error.OutOfMemory => return mcp.Outcome.err("oom"),
-        else => return mcp.Outcome.err(arena.print("exe_run: could not read config: {s}", .{@errorName(e)}) catch "exe_run: could not read config"),
+        else => return mcp.Outcome.err(arena.print("exe_run: could not read config: {s}", .{@errorName(e)}) catch return mcp.Outcome.err("oom")),
     }) {
         .ok => |list| list,
         .invalid => |p| {
