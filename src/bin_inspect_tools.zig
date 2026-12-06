@@ -150,7 +150,34 @@ fn pathOf(tool: BinInspectTool) []const u8 {
     };
 }
 
-const ValidateOutcome = union(enum) { ok: void, refused: []const u8 };
+/// An `addr2line` address, parsed so a flag or an `@file` response-file reference cannot be
+/// represented: binutils expands `@file` and reads a leading `-` as an option, so a raw caller string
+/// in argv could change what runs. Only the `u64` survives, and argv gets it back as `0x<hex>`.
+pub const Address = struct {
+    value: u64,
+
+    /// Hex digits with an optional `0x`/`0X` prefix (addr2line's own reading of a bare number).
+    pub fn parse(text: []const u8) ?Address {
+        const digits = if (text.len >= 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X')) text[2..] else text;
+        if (digits.len == 0) return null;
+        for (digits) |c| if (!std.ascii.isHex(c)) return null;
+        const value = std.fmt.parseInt(u64, digits, 16) catch return null;
+        return .{ .value = value };
+    }
+
+    pub fn format(self: Address, arena: Allocator) Allocator.Error![]const u8 {
+        return arena.print("0x{x}", .{self.value});
+    }
+};
+
+/// A `section` or `symbol` that binutils would read as an option (`-`) or a response file (`@`).
+fn looksLikeOption(s: []const u8) bool {
+    return s.len > 0 and (s[0] == '-' or s[0] == '@');
+}
+
+/// `ok` carries the parsed `addr2line` addresses (empty for every other tool): argv is built from
+/// these, never from the caller's strings.
+const ValidateOutcome = union(enum) { ok: []const Address, refused: []const u8 };
 
 fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!ValidateOutcome {
     return .{ .refused = try arena.print(fmt, args) };
@@ -162,15 +189,27 @@ fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutc
     const path = pathOf(args.tool);
     if (!Io.Dir.path.isAbsolute(path)) return refuse(arena, "tool.{s}.path: must be an absolute path", .{@tagName(args.tool)});
 
+    var addresses: []const Address = &.{};
     switch (args.tool) {
         .objdump => |a| {
-            if (a.section) |s| if (s.len == 0) return refuse(arena, "tool.objdump.section: must not be empty", .{});
-            if (a.symbol) |s| if (s.len == 0) return refuse(arena, "tool.objdump.symbol: must not be empty", .{});
+            if (a.section) |s| {
+                if (s.len == 0) return refuse(arena, "tool.objdump.section: must not be empty", .{});
+                if (looksLikeOption(s)) return refuse(arena, "tool.objdump.section: must not start with '-' or '@'", .{});
+            }
+            if (a.symbol) |s| {
+                if (s.len == 0) return refuse(arena, "tool.objdump.symbol: must not be empty", .{});
+                if (looksLikeOption(s)) return refuse(arena, "tool.objdump.symbol: must not start with '-' or '@'", .{});
+            }
         },
         .addr2line => |a| {
             if (a.addresses.len == 0) return refuse(arena, "tool.addr2line.addresses: must contain at least one address", .{});
             if (a.addresses.len > max_addresses) return refuse(arena, "tool.addr2line.addresses: at most {d} addresses", .{max_addresses});
-            for (a.addresses, 0..) |addr, i| if (addr.len == 0) return refuse(arena, "tool.addr2line.addresses[{d}]: must not be empty", .{i});
+            const parsed = try arena.alloc(Address, a.addresses.len);
+            for (a.addresses, parsed, 0..) |addr, *out, i| {
+                if (addr.len == 0) return refuse(arena, "tool.addr2line.addresses[{d}]: must not be empty", .{i});
+                out.* = Address.parse(addr) orelse return refuse(arena, "tool.addr2line.addresses[{d}]: must be a hex address such as 0x401020", .{i});
+            }
+            addresses = parsed;
         },
         .nm, .readelf => {},
     }
@@ -179,12 +218,12 @@ fn validate(arena: Allocator, args: BinInspectArgs) Allocator.Error!ValidateOutc
     if (args.timeout_s > max_timeout_s) return refuse(arena, "timeout_s: exceeds the 900 s cap", .{});
     if (args.max_bytes == 0) return refuse(arena, "max_bytes: must be positive", .{});
     if (args.max_bytes > max_max_bytes) return refuse(arena, "max_bytes: exceeds the {d}-byte cap", .{max_max_bytes});
-    return .{ .ok = {} };
+    return .{ .ok = addresses };
 }
 
 /// The fixed argv for one call -- the union tag alone picks the program; every field below becomes
 /// its own argv element, never text interpolated into a joined command line.
-fn buildArgv(arena: Allocator, tool: BinInspectTool) ![]const []const u8 {
+fn buildArgv(arena: Allocator, tool: BinInspectTool, addresses: []const Address) Allocator.Error![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     switch (tool) {
         .objdump => |a| {
@@ -224,7 +263,7 @@ fn buildArgv(arena: Allocator, tool: BinInspectTool) ![]const []const u8 {
             if (a.functions) try argv.append(arena, "-f");
             if (a.demangle) try argv.append(arena, "-C");
             if (a.inlines) try argv.append(arena, "-i");
-            try argv.appendSlice(arena, a.addresses);
+            for (addresses) |addr| try argv.append(arena, try addr.format(arena));
         },
     }
     return argv.toOwnedSlice(arena);
@@ -275,11 +314,11 @@ fn resultText(arena: Allocator, run: RunOutcome, max_bytes: usize) Allocator.Err
 }
 
 fn binInspectHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: BinInspectArgs, cancel: *const mcp.Cancel) mcp.Outcome {
-    switch (validate(arena, args) catch return mcp.Outcome.err("oom")) {
+    const addresses = switch (validate(arena, args) catch return mcp.Outcome.err("oom")) {
         .refused => |msg| return mcp.Outcome.err(msg),
-        .ok => {},
-    }
-    const argv = buildArgv(arena, args.tool) catch return mcp.Outcome.err("oom");
+        .ok => |a| a,
+    };
+    const argv = buildArgv(arena, args.tool, addresses) catch return mcp.Outcome.err("oom");
     const run = runBinutils(gpa, io, argv, args.timeout_s, args.max_bytes, .of(cancel)) catch |e| switch (e) {
         error.FileNotFound => return mcp.Outcome.err("the requested binutils tool is not installed on this host (objdump/nm/readelf/addr2line, resolved via PATH)"),
         error.OutOfMemory => return mcp.Outcome.err("oom"),
@@ -426,6 +465,29 @@ test "bin_inspect args: timeout_s and max_bytes bounds" {
         try arena.print("{{\"tool\":{{\"nm\":{{\"path\":\"/x.elf\"}}}},\"timeout_s\":5,\"max_bytes\":{d}}}", .{max_max_bytes + 1}),
         try arena.print("max_bytes: exceeds the {d}-byte cap", .{max_max_bytes}),
     );
+}
+
+test "bin_inspect args: flag and response-file injection through section, symbol and addresses is refused" {
+    try expectRefused("{\"tool\":{\"objdump\":{\"path\":\"/x.elf\",\"section\":\"-x\"}},\"timeout_s\":5}", "tool.objdump.section: must not start with '-' or '@'");
+    try expectRefused("{\"tool\":{\"objdump\":{\"path\":\"/x.elf\",\"symbol\":\"@/x\"}},\"timeout_s\":5}", "tool.objdump.symbol: must not start with '-' or '@'");
+    try expectRefused("{\"tool\":{\"addr2line\":{\"path\":\"/x.elf\",\"addresses\":[\"-e/etc/passwd\"]}},\"timeout_s\":5}", "tool.addr2line.addresses[0]: must be a hex address such as 0x401020");
+    try expectRefused("{\"tool\":{\"addr2line\":{\"path\":\"/x.elf\",\"addresses\":[\"0x1\",\"@/x\"]}},\"timeout_s\":5}", "tool.addr2line.addresses[1]: must be a hex address such as 0x401020");
+    try expectRefused("{\"tool\":{\"addr2line\":{\"path\":\"/x.elf\",\"addresses\":[\"0x\"]}},\"timeout_s\":5}", "tool.addr2line.addresses[0]: must be a hex address such as 0x401020");
+}
+
+test "Address: parses hex with or without 0x and formats back canonically; argv carries only the formatted value" {
+    try testing.expectEqual(@as(u64, 0x401020), Address.parse("0x401020").?.value);
+    try testing.expectEqual(@as(u64, 0x401020), Address.parse("401020").?.value);
+    try testing.expect(Address.parse("0x1g") == null);
+    try testing.expect(Address.parse("0x10000000000000000") == null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool: BinInspectTool = .{ .addr2line = .{ .path = "/x.elf", .addresses = &.{ "0X00ff", "10" }, .functions = false, .demangle = false } };
+    const checked = try validate(arena, .{ .tool = tool, .timeout_s = 1 });
+    const argv = try buildArgv(arena, tool, checked.ok);
+    try testing.expectEqualStrings("0xff", argv[argv.len - 2]);
+    try testing.expectEqualStrings("0x10", argv[argv.len - 1]);
 }
 
 fn objdumpArgs(path: []const u8, timeout_s: f64) BinInspectArgs {

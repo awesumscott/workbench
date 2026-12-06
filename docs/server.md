@@ -495,7 +495,7 @@ wrong tree).
 Shapes at the level a builder needs. Every result is JSON; every failure of the verb itself is `isError`
 with the reason; every `timeout_s` is required, and is capped at 900 s, the measured survivable stdio call
 (01M2GTT47), raised only by measuring a longer one; `process_kill`'s `grace_s` carries the same cap.
-`disk_usage`'s `depth` is likewise capped, at 32 (`host_tools.max_disk_usage_depth`), and its walk at
+`disk_usage`'s `depth` is likewise capped, at 32 (`host_tools.max_disk_usage_list_depth`), and its walk at
 256 directory levels (`host_tools.max_disk_usage_walk_depth`) and 900 s; `wait`'s `any_of` takes at most
 16 members (`wait_tools.max_any_of_members`); `bin_inspect`'s `max_bytes` caps at 64 MiB
 (`bin_inspect_tools.max_max_bytes`) and `addr2line`'s `addresses` at 256
@@ -657,9 +657,9 @@ push, history rewriting) is not refused per call; it has no tool.
 | Tool | Inputs | Result |
 |---|---|---|
 | `process_list` | filters: `name` (exact; ASCII-case-insensitive on Windows, as `process_kill` matches), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
-| `process_kill` | `pid` (with optional `start_time`) **or** `name` with `count` (required); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
+| `process_kill` | `target`, exactly one of `{"pid": {pid, start_time?}}` or `{"name": {name, count}}` (a `count` with a pid, or a `start_time` with a name, is a schema refusal rather than silently ignored); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
 | `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
-| `disk_usage` | `path`, `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |
+| `disk_usage` | `path` (a directory, or a file for its size; a symlink is refused, since the walk never follows one), `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |
 
 - **A name is the executable's basename, matched exactly** (the resolved `/proc/<pid>/exe`, falling back
   to `argv[0]`'s basename where the link is unreadable), never `comm`, which the kernel truncates at 15
@@ -713,7 +713,10 @@ push, history rewriting) is not refused per call; it has no tool.
   goes through: an allocation failure is an error, never the `no such process` refusal, which must
   keep meaning that the process is not there.
 - **`disk_usage` refuses rather than reporting a partial total** when it is cancelled, meets a tree
-  deeper than its walk bound, or reaches 900 s.
+  deeper than its walk bound, or reaches 900 s. An entry whose kind the filesystem does not report
+  (`d_type` unknown) is resolved by statting it, never skipped. An entry that exists but cannot be statted
+  or opened (permission, I/O) refuses the call naming it, since the total would leave it out; only an
+  entry that vanished mid-walk is skipped.
 - **The system reads** cover the audit's `du`/`df`/`free`/`uptime` rows as typed values, so the harmless
   reads that would otherwise argue for a generic command tool have a home.
 
@@ -731,7 +734,9 @@ tagged union ("The tool table is the schema"): `{"file_line": {"path": ..., "con
 | `http_ok` | `url` (`http://`, host a literal IPv4 address); optional `expect_status` | an HTTP response arrives (`expect_status` given: with exactly that status code) |
 | `any_of` | a list of the above | any member is satisfied |
 
-Result: `{satisfied, which, timed_out, elapsed_s, observed}`, where `observed` carries each condition's last
+Result: `{satisfied, which, mode, timed_out, elapsed_s, observed}`, where `mode` is how the satisfying
+observation was made (`immediate`, `pidfd`, `inotify` or `poll`) and null when nothing was satisfied (a
+timeout or a cancel), and `observed` carries each condition's last
 state: for `file_line` `{line, offset, lossy}`, the matched line and the byte `offset` after it, so a
 following wait passes that offset and never re-reads what it has seen; for `http_ok`, `{http_status}`.
 
@@ -853,6 +858,9 @@ output read so far, as `git_*` and `exe_run` do. A cancelled call ends the tool 
   fork 3) that a shell with a command argument is the generic `run_command` the arc rejected.
   `bin_inspect` avoids both shapes structurally: the closed four-member union picks the program, and
   every field becomes its own argv element, never text handed to a shell.
+- **No argument injection.** binutils expands `@file` and reads a leading `-` as an option, so
+  `addr2line` `addresses` are parsed to a `u64` (hex, optional `0x`) and passed back as `0x<hex>`
+  (anything else is refused), and an `objdump` `section` or `symbol` starting with `-` or `@` is refused.
 - **`nm` is not a presence proof.** Inlining hides symbols from `nm`'s table entirely, so a missing
   symbol does not prove code was eliminated or never existed (`docs/debugging.md` rule 5 in the Enix
   corpus this row's evidence comes from) -- the tool's own description carries that caveat.
