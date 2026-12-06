@@ -111,7 +111,7 @@ fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) Allocator.Error!ExcludeLo
     }
 }
 
-pub var extra_excludes_loader: ExcludeLoader = configExcludes;
+pub const extra_excludes_loader: ExcludeLoader = configExcludes;
 
 // ---- shared plumbing ----------------------------------------------------------------------------
 
@@ -553,6 +553,24 @@ test "configExcludes: invalid JSON in .workbench.json renders without an empty-k
     const text = try arena.print("{f}", .{res.invalid});
     try testing.expect(std.mem.find(u8, text, "(key") == null);
     try testing.expect(std.mem.find(u8, text, "invalid JSON") != null);
+}
+
+test "configExcludes: a .workbench.json that cannot be read is unreadable (AccessDenied), never read as no project file" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root reads a 000 file
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = config.project_config_filename, .data = "{\"edt\": {\"exclude\": [\"build/\"]}}" });
+    try tmp.dir.setFilePermissions(io, config.project_config_filename, @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, config.project_config_filename, @fromBackingInt(@intCast(0o644)), .{}) catch {};
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const res = try configExcludes(io, arena_state.allocator(), tmp.dir);
+    try testing.expect(res == .unreadable);
+    try testing.expectEqualStrings("AccessDenied", res.unreadable);
 }
 
 test "edt_tools: every verb_table verb has a tool, every tool is a verb's, and each tool's params equal its verb's apart from the declared differences (review-2 A30)" {

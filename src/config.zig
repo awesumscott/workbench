@@ -51,6 +51,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const paths = @import("roots");
+const platform = @import("platform");
 const Value = std.json.Value;
 
 pub const project_config_filename = ".workbench.json";
@@ -817,10 +818,8 @@ pub fn loadProjectConfigForRoot(io: Io, gpa: Allocator, root_real: []const u8) !
 
     const cfg_path = try Io.Dir.path.join(gpa, &.{ tree_top, project_config_filename });
     defer gpa.free(cfg_path);
-    const present = blk: {
-        _ = Io.Dir.cwd().statFile(io, cfg_path, .{ .follow_symlinks = false }) catch break :blk false;
-        break :blk true;
-    };
+    // A file that cannot be examined counts as present: the load below then reports the real error.
+    const present = platform.fileExists(io, cfg_path);
     recordConfigFilesRead(io, root_real, if (present) &.{cfg_path} else &.{});
 
     return loadProjectConfig(io, gpa, tree_top);

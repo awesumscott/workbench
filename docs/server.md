@@ -984,7 +984,8 @@ hygiene.
 `server_info` returns the running binary's path and build id, the commit it was compiled from, the
 installed and previous binaries (each present or not, its build id, and its source when the sidecar names
 that binary, else `sidecar_mismatch`), whether the running binary is either, and the config files the
-last call on a given root read, with `lossy` covering every path. `installed` and `prev` are null, and
+last call on a given root read (a project file that exists but cannot be examined is listed, since the read
+attempted it and failed), with `lossy` covering every path. `installed` and `prev` are null, and
 `install_unavailable` (null on every reply otherwise, on Linux too) names the cause, when no absolute home directory
 lets the install prefix be located ("Platforms"); `running` and `source_commit` are answered regardless. `server_install(source)` is above; its
 result is the install's outcome, `installed`/`swapped` or the refusal that left the installed binaries

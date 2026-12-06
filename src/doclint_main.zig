@@ -191,6 +191,11 @@ pub fn check(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, out: *Io.Writer, er
     return outcome;
 }
 
+/// `GitFailed` already printed git's own stderr; any other error would otherwise be a silent exit 2.
+fn reportCheckFailure(err_out: *Io.Writer, e: anyerror) !void {
+    if (e != error.GitFailed) try err_out.print("doclint: check failed: {s}\n", .{@errorName(e)});
+}
+
 /// The head `check` uses when none is given: the `GITHEAD_<sha>` variable's sha (see the comment in
 /// `main`), else the literal ref `MERGE_HEAD`.
 fn defaultHead(environ_names: []const []const u8) []const u8 {
@@ -258,8 +263,7 @@ pub fn main(init: std.process.Init) !void {
     const head = if (argv.len > 3) argv[3] else defaultHead(init.environ_map.keys());
 
     var outcome = check(gpa, io, .inherit, out, err_out, base, head) catch |e| {
-        // `GitFailed` already printed git's own stderr; anything else would otherwise be a silent exit 2.
-        if (e != error.GitFailed) try err_out.print("doclint: check failed: {s}\n", .{@errorName(e)});
+        try reportCheckFailure(err_out, e);
         try out.flush();
         try err_out.flush();
         std.process.exit(2);
@@ -423,6 +427,8 @@ test "check: a non-ASCII src path is a VIOLATION (git's default core.quotePath w
     const io = testing.io;
     var repo = try TestRepo.init(io);
     defer repo.deinit();
+    // Pinned, not inherited from the host's git config: the quoting is what this test is about.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "core.quotePath", "true" });
 
     try repo.commitFiles(io, &.{.{ .path = "src/caf\xc3\xa9.zig", .data = "pub fn f() void {}\n" }}, "add a non-ASCII source file");
 
@@ -467,4 +473,14 @@ test "check, end to end over a merge: the head defaults to the GITHEAD_<sha> var
 
     try testing.expectEqual(@as(usize, 1), outcome.checked);
     try testing.expectEqual(@as(usize, 1), outcome.violations.items.len);
+}
+
+test "reportCheckFailure: a failure that is not GitFailed prints its error name; GitFailed prints nothing more" {
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try reportCheckFailure(&w, error.OutOfMemory);
+    try testing.expectEqualStrings("doclint: check failed: OutOfMemory\n", w.buffered());
+    var w2: Io.Writer = .fixed(&buf);
+    try reportCheckFailure(&w2, error.GitFailed);
+    try testing.expectEqual(@as(usize, 0), w2.buffered().len);
 }

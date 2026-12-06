@@ -149,6 +149,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .optimize = optimize,
         .imports = &.{
             .{ .name = "roots", .module = roots },
+            .{ .name = "platform", .module = platform },
         },
     });
     const config_test = b.addTest(.{ .root_module = config });
