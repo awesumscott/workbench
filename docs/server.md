@@ -59,7 +59,7 @@ Forces:
 decision the PreToolUse hook asks for), **`selftest`** (spawns a given binary's `serve` over pipes and
 drives `initialize`, `tools/list` and canned `scope-check` calls that must deny a subagent's
 orchestrator-only call, bare and in the hook's `mcp__workbench__` form, and allow a subagent-callable one,
-so a build that denies everything fails; the two responses are matched by id from everything `serve` printed, so a notification line before them does not count against it; every leg is bounded by a deadline, and whatever a broken build
+so a build that denies everything fails; the two responses are matched by id from everything `serve` printed, so a notification line before them does not count against it, and a serve that times out is reported by what it printed (a malformed response as that, no response as "did not answer"); every leg is bounded by a deadline, and whatever a broken build
 prints or however it exits is a failed selftest, never a crash of the installer), and **`install`** (the same code the
 `server_install` tool runs, for bootstrapping without a session). The tool table, the scope table and the
 config parser come from one build, so the hook and the server can disagree only across an install, and

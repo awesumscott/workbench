@@ -99,8 +99,18 @@ fn hasResultKey(gpa: Allocator, line: []const u8, key: []const u8) bool {
     return result.object.get(key) != null;
 }
 
-/// Checks the initialize (id 1) and tools/list (id 2) responses among newline-separated `output`.
-fn checkResponses(gpa: Allocator, output: []const u8) ?SelftestResult {
+/// What `scanResponses` found among the output lines.
+const Responses = union(enum) {
+    /// Both responses arrived and are well formed.
+    complete,
+    /// A response arrived with the wrong content; its failure.
+    bad: SelftestResult,
+    /// A response is missing; which ones were seen.
+    missing: struct { init: bool, list: bool },
+};
+
+/// Matches the initialize (id 1) and tools/list (id 2) responses, by id, among newline-separated `output`.
+fn scanResponses(gpa: Allocator, output: []const u8) Responses {
     var saw_init = false;
     var saw_list = false;
     var it = std.mem.splitScalar(u8, output, '\n');
@@ -108,16 +118,28 @@ fn checkResponses(gpa: Allocator, output: []const u8) ?SelftestResult {
         if (line.len == 0) continue;
         const id = responseId(gpa, line) orelse continue;
         if (id == 1) {
-            if (!hasResultKey(gpa, line, "serverInfo")) return failAlloc(gpa, "initialize response missing serverInfo: {s}", .{line});
+            if (!hasResultKey(gpa, line, "serverInfo")) return .{ .bad = failAlloc(gpa, "initialize response missing serverInfo: {s}", .{line}) };
             saw_init = true;
         } else if (id == 2) {
-            if (!hasResultKey(gpa, line, "tools")) return failAlloc(gpa, "tools/list response missing tools: {s}", .{line});
+            if (!hasResultKey(gpa, line, "tools")) return .{ .bad = failAlloc(gpa, "tools/list response missing tools: {s}", .{line}) };
             saw_list = true;
         }
     }
-    if (!saw_init or !saw_list)
-        return failAlloc(gpa, "did not see both initialize and tools/list responses (initialize: {}, tools/list: {})", .{ saw_init, saw_list });
-    return null;
+    if (!saw_init or !saw_list) return .{ .missing = .{ .init = saw_init, .list = saw_list } };
+    return .complete;
+}
+
+fn missingResponses(gpa: Allocator, init: bool, list: bool) SelftestResult {
+    return failAlloc(gpa, "did not see both initialize and tools/list responses (initialize: {}, tools/list: {})", .{ init, list });
+}
+
+/// The failure for `output`, or null when both responses are present and sane.
+fn checkResponses(gpa: Allocator, output: []const u8) ?SelftestResult {
+    return switch (scanResponses(gpa, output)) {
+        .complete => null,
+        .bad => |failure| failure,
+        .missing => |m| missingResponses(gpa, m.init, m.list),
+    };
 }
 
 /// The most output the serve leg reads: two response lines, the tool list included, fit far inside.
@@ -136,10 +158,17 @@ fn serveLeg(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !?Se
     }) catch |e| return failAlloc(gpa, "could not run '{s} serve': {s}", .{ binary_path, @errorName(e) });
     defer res.deinit(gpa);
     if (res.timed_out) {
-        // Answered but never exited, or never answered: whether both responses (by id, not by line
-        // count: a notification line is not a response) were among the output says which.
-        if (checkResponses(gpa, res.stdout) != null)
-            return failAlloc(gpa, "'{s} serve' did not answer within {d} ms", .{ binary_path, opts.timeout_ms });
+        // A response with the wrong content is that failure. Otherwise the output says whether the
+        // build never answered (neither id seen), answered in part, or answered and never exited.
+        switch (scanResponses(gpa, res.stdout)) {
+            .bad => |failure| return failure,
+            .missing => |m| {
+                if (!m.init and !m.list)
+                    return failAlloc(gpa, "'{s} serve' did not answer within {d} ms", .{ binary_path, opts.timeout_ms });
+                return missingResponses(gpa, m.init, m.list);
+            },
+            .complete => {},
+        }
         return failAlloc(gpa, "'{s} serve' did not exit at end of input within {d} ms", .{ binary_path, opts.timeout_ms });
     }
     if (res.stdout_dropped > 0) return failAlloc(gpa, "serve printed over {d} bytes without two response lines", .{max_serve_output});
@@ -182,7 +211,7 @@ fn runInProcess(gpa: Allocator, io: Io) !SelftestResult {
     defer writer.deinit();
     try srv.serve(&reader, &writer.writer);
 
-    if (checkResponses(gpa, writer.written())) |failure| return .{ .ok = false, .detail = failure.detail };
+    if (checkResponses(gpa, writer.written())) |failure| return failure;
     return .{ .ok = true, .detail = "in-process initialize, tools/list and the canned scope-checks all passed" };
 }
 
@@ -291,7 +320,7 @@ test "selftest: a staged binary that crashes, prints a non-object line, or hangs
     try testing.expect(res.ok);
 }
 
-test "selftest: a notification line before the responses still passes; two lines that are not both responses still fail" {
+test "selftest: a notification line before the responses passes; a timeout with one response and a notification is judged by the ids seen" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -313,11 +342,17 @@ test "selftest: a notification line before the responses still passes; two lines
     if (!ok.ok) std.debug.print("notification before the responses failed: {s}\n", .{ok.detail});
     try testing.expect(ok.ok);
 
-    // A notification and one response, then a hang: two lines, but not both responses.
+    // A notification and one response, then a hang: two lines, but only one response id.
     const half = try fakeBinary(arena, io, tmp.dir, "half", "printf '%s\\n' '{\"method\":\"x\"}' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{}}}'; exec sleep 30");
     const bad = try runWith(arena, io, half, .{ .timeout_ms = 1000 });
     try testing.expect(!bad.ok);
-    try testing.expect(std.mem.find(u8, bad.detail, "did not answer within") != null);
+    try testing.expect(std.mem.find(u8, bad.detail, "initialize: true, tools/list: false") != null);
+
+    // A malformed response and then a hang is reported as the malformed response.
+    const wrong = try fakeBinary(arena, io, tmp.dir, "wrong", "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; exec sleep 30");
+    const wrong_res = try runWith(arena, io, wrong, .{ .timeout_ms = 1000 });
+    try testing.expect(!wrong_res.ok);
+    try testing.expect(std.mem.find(u8, wrong_res.detail, "missing serverInfo") != null);
 }
 
 test "selftest: a staged build whose scope-check denies everything FAILS; one whose prefix stripping regressed FAILS; the correct one passes (review A22)" {
