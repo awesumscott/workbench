@@ -1021,9 +1021,9 @@ repository key are parameters on every call.
   `shim_exe shim_prefix_args... <dir>` DETACHED in its own process group (`.pgid = platform.own_group`), returning
   `{run_id, dir, pid, shim_start_time}` as soon as the shim process exists -- it does not wait for the
   shim to acquire its lock or for the run to finish. A failure before the spawn removes the run
-  directory it created, so no run is left for `list` to show as crashed; nothing after the spawn can
-  fail (the start time and `spawned.json` are best effort), because an error there would report a
-  failed start for a run that is running. Right after the spawn `start` writes `spawned.json` (the
+  directory it created, so no run is left for `list` to show as crashed; the start time is best
+  effort, but a `spawned.json` that cannot be written kills the shim and fails the start with that error
+  and the run directory removed, because a run nothing names would read as crashed while it ran. Right after the spawn `start` writes `spawned.json` (the
   shim's pid and start time), which is what lets a reader tell a shim that has not taken its lock yet
   from one that died first (`runs_read.zig`). `shim_start_time` is the shim's own `/proc` start
   time, read right after `spawn` returns, so a caller that watches the shim before its lock exists
@@ -1085,7 +1085,9 @@ repository key are parameters on every call.
   An append that fails part way (ENOSPC) is cut back to the offset it started at
   (`setLength`) and consumes no `seq`, so the next append overwrites the torn bytes and the file holds
   whole lines plus at most an unterminated tail; a cut-back that itself fails stops further appends and
-  sets `exit.json`'s `events_incomplete`. A garbled line in the middle of the file is never skipped:
+  sets `exit.json`'s `events_incomplete`. A `cancel.json` that is seen but cannot be read or parsed
+  makes the shim use the default grace instead of the caller's, and sets `exit.json`'s
+  `cancel_request_unreadable`. A garbled line in the middle of the file is never skipped:
   readers still fail on it.
 - **`runs_read.zig`** -- `list(allocator, io, root, repo_key)`, `status(...)`, `log(...,
   stream: .stdout|.stderr, from, max_bytes)`, `wait(..., after_seq, wait_s)`. State is derived, never

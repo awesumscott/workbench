@@ -106,6 +106,7 @@ pub fn runMain(allocator: Allocator, io: Io, run_dir: []const u8) !void {
         .unknown => |code| .{ .kind = .unknown, .exit_code = @truncate(code), .finished_ms = finished_ms },
     };
     if (waited.cancelled) exit_info.kind = .cancelled;
+    exit_info.cancel_request_unreadable = waited.cancel_request_unreadable;
     try finish(allocator, io, dir, &log, exit_info);
     return identity_result;
 }
@@ -141,7 +142,13 @@ fn writeProcessIdentity(allocator: Allocator, io: Io, dir: Io.Dir, leader: platf
     });
 }
 
-const Waited = struct { term: std.process.Child.Term, cancelled: bool };
+const Waited = struct {
+    term: std.process.Child.Term,
+    cancelled: bool,
+    /// `cancel.json` existed but could not be read or parsed, so the default grace was used instead
+    /// of the caller's; recorded in `exit.json`.
+    cancel_request_unreadable: bool = false,
+};
 
 fn cancelRequested(io: Io, dir: Io.Dir) bool {
     dir.access(io, "cancel.json", .{}) catch return false;
@@ -175,7 +182,11 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
         .cancelled => {},
     }
 
-    const grace_ms: u32 = if (record.readCancelRequest(allocator, io, dir) catch null) |req| req.grace_ms else default_grace_ms;
+    var request_unreadable = false;
+    const grace_ms: u32 = if (record.readCancelRequest(allocator, io, dir)) |req| (if (req) |r| r.grace_ms else default_grace_ms) else |_| blk: {
+        request_unreadable = true;
+        break :blk default_grace_ms;
+    };
     const deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, grace_ms) * std.time.ns_per_ms;
 
     const term = switch (first) {
@@ -201,7 +212,7 @@ fn waitWithCancel(allocator: Allocator, io: Io, dir: Io.Dir, child: *std.process
         }
         try Io.sleep(io, .fromMilliseconds(20), .awake);
     }
-    return .{ .term = term, .cancelled = true };
+    return .{ .term = term, .cancelled = true, .cancel_request_unreadable = request_unreadable };
 }
 
 const AppendArgs = struct {

@@ -668,6 +668,34 @@ test "cancel: a live run's whole process group gets SIGTERM, and the shim record
     try std.testing.expectEqual(runs.Kind.cancelled, (try alreadyTerminalOf(again)).kind);
 }
 
+test "cancel: a cancel.json that cannot be parsed uses the default grace and says so in exit.json" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try absPathOf(tmp.dir);
+    defer gpa.free(root);
+
+    const result = try startTest(root, if (ts.is_windows) &.{ "cmd", "/c", "ping -n 3 127.0.0.1 > nul" } else &.{ "sh", "-c", "sleep 2" });
+    defer gpa.free(result.run_id);
+    defer gpa.free(result.dir);
+    try waitForState(root, "t", result.run_id, .running, 5000);
+    _ = try waitForIdentity(result.dir, 5000);
+
+    var run_dir = try Io.Dir.openDirAbsolute(io, result.dir, .{});
+    defer run_dir.close(io);
+    try run_dir.writeFile(io, .{ .sub_path = "cancel.json", .data = "this is not json" });
+
+    var tries: u32 = 0;
+    while (tries < 400) : (tries += 1) {
+        if (try runs.record.readExitInfo(gpa, io, run_dir)) |exit_info| {
+            try std.testing.expectEqual(runs.Kind.cancelled, exit_info.kind);
+            try std.testing.expect(exit_info.cancel_request_unreadable);
+            return;
+        }
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "cancel: a group that ignores SIGTERM gets SIGKILL from the shim once the grace ends" {
     // POSIX-only: needs `trap '' TERM` in `sh` and SIGTERM-then-SIGKILL escalation; a Windows
     // termination is TerminateProcess either way.
