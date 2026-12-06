@@ -40,24 +40,20 @@ pub const Options = struct {
 };
 
 /// The canned scope-check cases, shared by the spawned and in-process legs so the two can never
-/// check different things. `hook_input` is exactly what a PreToolUse hook delivers on stdin.
-const ScopeCase = struct { hook_input: []const u8, tool_name: []const u8, want_exit: u8 };
+/// check different things. The hook input is built from `tool_name` by `hookInput`.
+const ScopeCase = struct {
+    tool_name: []const u8,
+    want_exit: u8,
+
+    /// Exactly what a PreToolUse hook delivers on stdin.
+    fn hookInput(comptime self: ScopeCase) []const u8 {
+        return "{\"tool_name\":\"" ++ self.tool_name ++ "\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n";
+    }
+};
 const scope_cases = [_]ScopeCase{
-    .{
-        .hook_input = "{\"tool_name\":\"server_install\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n",
-        .tool_name = "server_install",
-        .want_exit = 2,
-    },
-    .{
-        .hook_input = "{\"tool_name\":\"mcp__workbench__server_install\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n",
-        .tool_name = "mcp__workbench__server_install",
-        .want_exit = 2,
-    },
-    .{
-        .hook_input = "{\"tool_name\":\"mcp__workbench__server_info\",\"tool_input\":{},\"agent_id\":\"selftest-subagent\"}\n",
-        .tool_name = "mcp__workbench__server_info",
-        .want_exit = 0,
-    },
+    .{ .tool_name = "server_install", .want_exit = 2 },
+    .{ .tool_name = "mcp__workbench__server_install", .want_exit = 2 },
+    .{ .tool_name = "mcp__workbench__server_info", .want_exit = 0 },
 };
 
 /// A failure whose detail is allocated from `gpa`. (It used to be formatted into a stack buffer
@@ -140,10 +136,10 @@ fn serveLeg(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !?Se
     }) catch |e| return failAlloc(gpa, "could not run '{s} serve': {s}", .{ binary_path, @errorName(e) });
     defer res.deinit(gpa);
     if (res.timed_out) {
-        // Answered but never exited, or never answered: the output says which.
-        if (std.mem.count(u8, res.stdout, "\n") < 2)
+        // Answered but never exited, or never answered: whether both responses (by id, not by line
+        // count: a notification line is not a response) were among the output says which.
+        if (checkResponses(gpa, res.stdout) != null)
             return failAlloc(gpa, "'{s} serve' did not answer within {d} ms", .{ binary_path, opts.timeout_ms });
-        if (checkResponses(gpa, res.stdout)) |failure| return failure;
         return failAlloc(gpa, "'{s} serve' did not exit at end of input within {d} ms", .{ binary_path, opts.timeout_ms });
     }
     if (res.stdout_dropped > 0) return failAlloc(gpa, "serve printed over {d} bytes without two response lines", .{max_serve_output});
@@ -151,10 +147,10 @@ fn serveLeg(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !?Se
     return null;
 }
 
-/// Spawns `binary_path scope-check`, feeds it `case.hook_input`, and checks its exit code.
-fn scopeLeg(gpa: Allocator, io: Io, binary_path: []const u8, case: ScopeCase, opts: Options) !?SelftestResult {
+/// Spawns `binary_path scope-check`, feeds it `case.hookInput()`, and checks its exit code.
+fn scopeLeg(gpa: Allocator, io: Io, binary_path: []const u8, comptime case: ScopeCase, opts: Options) !?SelftestResult {
     const res = proc.runCaptured(gpa, io, &.{ binary_path, "scope-check" }, .{
-        .input = case.hook_input,
+        .input = case.hookInput(),
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(opts.timeout_ms), .clock = .awake } },
     }) catch |e| return failAlloc(gpa, "could not run '{s} scope-check': {s}", .{ binary_path, @errorName(e) });
     defer res.deinit(gpa);
@@ -170,7 +166,7 @@ fn scopeLeg(gpa: Allocator, io: Io, binary_path: []const u8, case: ScopeCase, op
 
 fn runAgainstBinary(gpa: Allocator, io: Io, binary_path: []const u8, opts: Options) !SelftestResult {
     if (try serveLeg(gpa, io, binary_path, opts)) |failure| return failure;
-    for (scope_cases) |c| if (try scopeLeg(gpa, io, binary_path, c, opts)) |failure| return failure;
+    inline for (scope_cases) |c| if (try scopeLeg(gpa, io, binary_path, c, opts)) |failure| return failure;
     return .{ .ok = true, .detail = "initialize, tools/list and the canned scope-checks (a denied and an allowed subagent call) all passed" };
 }
 
@@ -293,6 +289,35 @@ test "selftest: a staged binary that crashes, prints a non-object line, or hangs
     const res = try runWith(arena, io, good, opts);
     if (!res.ok) std.debug.print("well-behaved fake failed: {s}\n", .{res.detail});
     try testing.expect(res.ok);
+}
+
+test "selftest: a notification line before the responses still passes; two lines that are not both responses still fail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opts: Options = .{ .timeout_ms = 3000 };
+
+    const notified = try fakeBinary(arena, io, tmp.dir, "notified",
+        \\if [ "$1" = serve ]; then
+        \\  cat >/dev/null
+        \\  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/message","params":{}}' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}' '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fake"}}}'
+        \\  exit 0
+        \\fi
+        \\
+    ++ good_scope);
+    const ok = try runWith(arena, io, notified, opts);
+    if (!ok.ok) std.debug.print("notification before the responses failed: {s}\n", .{ok.detail});
+    try testing.expect(ok.ok);
+
+    // A notification and one response, then a hang: two lines, but not both responses.
+    const half = try fakeBinary(arena, io, tmp.dir, "half", "printf '%s\\n' '{\"method\":\"x\"}' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{}}}'; exec sleep 30");
+    const bad = try runWith(arena, io, half, .{ .timeout_ms = 1000 });
+    try testing.expect(!bad.ok);
+    try testing.expect(std.mem.find(u8, bad.detail, "did not answer within") != null);
 }
 
 test "selftest: a staged build whose scope-check denies everything FAILS; one whose prefix stripping regressed FAILS; the correct one passes (review A22)" {
