@@ -416,6 +416,9 @@ const WalkFrame = struct {
     it: Io.Dir.Iterator,
     /// Null below the listing depth: summed into the parent, never listed.
     path: ?[]const u8,
+    /// This directory's own name (arena-owned; `root`'s is empty), so any entry's full path can be
+    /// rebuilt from `root_path` and the frames above it, listed or not.
+    name: []const u8 = "",
     total: u64 = 0,
 };
 
@@ -472,7 +475,7 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
         // whole subtrees from a total reported as complete, so ask the file itself.
         const info = entryInfo(io, top.dir, entry) catch |e| switch (e) {
             error.FileNotFound => continue,
-            else => return .{ .unreadable = .{ .path = try unreadablePath(arena, top.path orelse root_path, entry.name), .err = e } },
+            else => return .{ .unreadable = .{ .path = try unreadablePath(arena, root_path, stack.items, entry.name), .err = e } },
         };
         switch (info.kind) {
             .directory => {
@@ -480,17 +483,21 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
                 if (stack.items.len > max_disk_usage_walk_depth) return .{ .stopped = .too_deep };
                 const sub = top.dir.openDir(io, entry.name, .{ .iterate = true }) catch |e| switch (e) {
                     error.FileNotFound => continue,
-                    else => return .{ .unreadable = .{ .path = try unreadablePath(arena, top.path orelse root_path, entry.name), .err = e } },
+                    else => return .{ .unreadable = .{ .path = try unreadablePath(arena, root_path, stack.items, entry.name), .err = e } },
                 };
                 const level = stack.items.len;
+                const sub_name = arena.dupe(u8, entry.name) catch |e| {
+                    sub.close(io);
+                    return e;
+                };
                 const path: ?[]const u8 = if (level <= list_depth and top.path != null)
-                    Io.Dir.path.join(arena, &.{ top.path.?, entry.name }) catch |e| {
+                    Io.Dir.path.join(arena, &.{ top.path.?, sub_name }) catch |e| {
                         sub.close(io);
                         return e;
                     }
                 else
                     null;
-                stack.append(arena, .{ .dir = sub, .it = sub.iterate(), .path = path }) catch |e| {
+                stack.append(arena, .{ .dir = sub, .it = sub.iterate(), .path = path, .name = sub_name }) catch |e| {
                     sub.close(io);
                     return e;
                 };
@@ -499,7 +506,7 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
             else => {
                 const st = info.stat orelse top.dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |e| switch (e) {
                     error.FileNotFound => continue,
-                    else => return .{ .unreadable = .{ .path = try unreadablePath(arena, top.path orelse root_path, entry.name), .err = e } },
+                    else => return .{ .unreadable = .{ .path = try unreadablePath(arena, root_path, stack.items, entry.name), .err = e } },
                 };
                 top.total += st.size;
             },
@@ -508,10 +515,14 @@ fn walkTotals(arena: Allocator, io: Io, root: Io.Dir, root_path: []const u8, lis
     unreachable;
 }
 
-/// The path of an unreadable entry: below the listing depth a frame has no path, so this is the nearest
-/// listed ancestor plus the entry's name -- enough to find it.
-fn unreadablePath(arena: Allocator, parent: []const u8, name: []const u8) Allocator.Error![]const u8 {
-    return Io.Dir.path.join(arena, &.{ parent, name });
+/// The full path of an entry in the walk's top frame: `root_path`, then every open frame's name below
+/// the root (listed or not), then the entry's own name.
+fn unreadablePath(arena: Allocator, root_path: []const u8, frames: []const WalkFrame, name: []const u8) Allocator.Error![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(arena, root_path);
+    for (frames[1..]) |f| try parts.append(arena, f.name);
+    try parts.append(arena, name);
+    return Io.Dir.path.join(arena, parts.items);
 }
 
 fn lessDesc(_: void, a: DiskUsageEntry, b: DiskUsageEntry) bool {
@@ -1151,6 +1162,30 @@ test "diskUsage: an unreadable subdirectory refuses, naming it, rather than repo
     try testing.expect(r == .refused);
     try testing.expect(std.mem.find(u8, r.refused.detail, "locked") != null);
     try testing.expect(std.mem.find(u8, r.refused.detail, "AccessDenied") != null);
+}
+
+test "diskUsage: an unreadable directory deeper than `depth` is named by its full path" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // POSIX mode bits
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root reads mode 000
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/b/locked");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    try tmp.dir.setFilePermissions(io, "a/b/locked", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "a/b/locked", .fromMode(0o755), .{}) catch {};
+    const want = try Io.Dir.path.join(arena, &.{ root, "a", "b", "locked" });
+    for ([_]u32{ 0, 1 }) |depth| {
+        const r = try diskUsage(gpa, io, arena, .{ .path = root, .depth = depth }, null);
+        try testing.expect(r == .refused);
+        try testing.expect(std.mem.find(u8, r.refused.detail, want) != null);
+    }
 }
 
 test "walkTotals: a zero time bound stops with timed_out, never a total" {
