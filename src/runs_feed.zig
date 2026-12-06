@@ -175,17 +175,16 @@ const poll_ms = 50;
 /// connection is over either way, since a client of this feed has nothing to send but a close.
 ///
 /// `platform.socketReadTimeout` is the bounded read that works on both platforms (std's timed
-/// `net_read` answers `ConcurrencyUnavailable` on Windows). It reports a timeout, a closed peer and
-/// a failed read alike as null, and tells them apart here by how long it took: a timeout waits the
-/// whole bound, a closed or reset peer is readable at once. A closed peer that is slow to be seen
-/// (a loaded host) reads as a timeout once and is seen on the next pass. Nothing here swallows an
-/// `Io` cancellation, which is one-shot: the next `Io` call of `serveEvents` reports it.
+/// `net_read` answers `ConcurrencyUnavailable` on Windows). Only a timeout means the client is
+/// still there; a failed wait or read ends the connection as well. Nothing here swallows an `Io`
+/// cancellation, which is one-shot: the next `Io` call of `serveEvents` reports it.
 fn clientDone(fs: *FeedServer, socket: *const net.Socket) bool {
     var sink: [64]u8 = undefined;
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(poll_ms), .clock = .awake } };
-    const t0 = Io.Timestamp.now(fs.io, .awake);
-    if (platform.socketReadTimeout(fs.io, socket, &sink, timeout) != null) return true;
-    return t0.durationTo(Io.Timestamp.now(fs.io, .awake)).toMilliseconds() < poll_ms / 2;
+    return switch (platform.socketReadTimeout(fs.io, socket, &sink, timeout)) {
+        .timed_out => false,
+        .data, .closed, .failed => true,
+    };
 }
 
 fn serveEvents(fs: *FeedServer, ws: *http.Server.WebSocket, socket: *const net.Socket, target: Target) !void {

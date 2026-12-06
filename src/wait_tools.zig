@@ -421,7 +421,11 @@ fn httpAttempt(io: Io, target: *const HttpTarget, budget_ms: i64) ?u16 {
 
     // No response within the attempt's bound, or nothing read: null.
     var rbuf: [http_response_buf_bytes]u8 = undefined;
-    const n = platform.socketReadTimeout(io, &stream.socket, &rbuf, deadline) orelse return null;
+    const n = switch (platform.socketReadTimeout(io, &stream.socket, &rbuf, deadline)) {
+        .data => |n| n,
+        // No response within the attempt's bound, a peer that hung up unanswered, or a failed read.
+        .timed_out, .closed, .failed => return null,
+    };
 
     return parseStatusLine(rbuf[0..n]);
 }

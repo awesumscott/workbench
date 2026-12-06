@@ -574,14 +574,17 @@ pub fn environBlock(gpa: Allocator, io: Io) error{OutOfMemory}!?BoundedRead {
 
 // ── sockets ──────────────────────────────────────────────────────────────────────────────────────
 
-pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) ?usize {
+pub fn socketReadTimeout(io: Io, socket: *const Io.net.Socket, buf: []u8, timeout: Io.Timeout) P.SocketRead {
     const handle = socket.handle;
     var pfd = [1]std.posix.pollfd{.{ .fd = handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = pollDeadline(io, &pfd, timeout) catch return null;
-    if (ready == 0) return null;
-    const n = std.posix.read(handle, buf) catch return null;
-    if (n == 0) return null;
-    return n;
+    const ready = pollDeadline(io, &pfd, timeout) catch |e| return .{ .failed = e };
+    if (ready == 0) return .timed_out;
+    const n = std.posix.read(handle, buf) catch |e| switch (e) {
+        error.ConnectionResetByPeer => return .closed,
+        else => return .{ .failed = e },
+    };
+    if (n == 0) return .closed;
+    return .{ .data = n };
 }
 
 // ── files ────────────────────────────────────────────────────────────────────────────────────────
