@@ -921,7 +921,7 @@ test "findWorkTreeTop: a .git that is a SYMLINK to a directory counts (Android r
     try tmp.dir.createDirPath(io, "store/gitdir");
     const link = try std.fmt.allocPrint(testing.allocator, "{s}{c}proj{c}.git", .{ root_real, Io.Dir.path.sep, Io.Dir.path.sep });
     defer testing.allocator.free(link);
-    try ts.symLink(io, "../store/gitdir", link, .{ .is_directory = true });
+    try ts.dirLink(io, "../store/gitdir", link);
 
     const start = try std.fmt.allocPrint(testing.allocator, "{s}{c}proj{c}sub", .{ root_real, Io.Dir.path.sep, Io.Dir.path.sep });
     defer testing.allocator.free(start);
@@ -1045,10 +1045,8 @@ test "the host-config readers refuse a non-absolute home as HomeNotAbsolute, nev
 }
 
 test "loadHostConfig: a non-absolute scratch or exe entry is a hard error naming the file and key, never a debug-assert crash (review finding 5)" {
-    // Before the fix, such an entry reached `roots.resolveRoot`'s `std.debug.assert(isAbsolute)`
-    // downstream -- an unrecoverable panic in ReleaseSafe. The check belongs at config-read time, so a
-    // malformed host config is an ordinary, catchable refusal instead of taking down the whole
-    // (user-scope, every-project) server on its first fs call.
+    // The check belongs at config-read time, so a malformed host config is an ordinary refusal naming
+    // the file and key, not a `RelativePath` surfacing from the first fs call that resolves it.
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

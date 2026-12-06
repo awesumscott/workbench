@@ -136,9 +136,18 @@ fn checkRelPath(arena: Allocator, io: Io, root_real: []const u8, value: []const 
     if (value.len == 0) return null;
     if (Io.Dir.path.isAbsolute(value))
         return try arena.print("{s}: an absolute path is refused; it must be relative to root", .{field});
-    var it = std.mem.splitAny(u8, value, roots.path_seps);
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+    // A `file` is opened through the OS, which splits on the platform's separators; a `glob` is
+    // matched by edt's own splitter, which treats `\` as a separator on every platform.
+    if (check_symlink_escape) {
+        var it = std.mem.splitAny(u8, value, roots.path_seps);
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+        }
+    } else {
+        var it: edt.edit.SegIter = .{ .rest = value };
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return try arena.print("{s}: a '..' segment is refused", .{field});
+        }
     }
     if (!check_symlink_escape) return null;
     const joined = try Io.Dir.path.join(arena, &.{ root_real, value });
@@ -899,6 +908,9 @@ test "edt_tools: a glob with a '..' segment (either separator on Windows) or an 
         .{ .glob = ".." ++ sep ++ "*.txt", .says = ".." },
         .{ .glob = "sub" ++ sep ++ ".." ++ sep ++ ".." ++ sep ++ "*.txt", .says = ".." },
         .{ .glob = abs_glob, .says = "absolute" },
+        // `\` separates a glob's segments on every platform, so these are `..` on Linux too.
+        .{ .glob = "..\\x\\*.md", .says = ".." },
+        .{ .glob = "sub\\..\\..\\*.md", .says = ".." },
     }) |c| {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();

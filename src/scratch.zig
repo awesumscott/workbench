@@ -383,8 +383,10 @@ fn copySymlinkEntry(io: Io, from_abs: []const u8, dest_abs: []const u8) !void {
     // flag is ignored on POSIX.
     const is_directory = if (Io.Dir.cwd().statFile(io, from_abs, .{ .follow_symlinks = true })) |st|
         st.kind == .directory
-    else |_|
-        false;
+    else |e| switch (e) {
+        error.FileNotFound, error.NotDir => false, // dangling: a file link
+        else => return e,
+    };
     try Io.Dir.cwd().symLink(io, buf[0..n], dest_abs, .{ .is_directory = is_directory });
 }
 
@@ -1295,8 +1297,7 @@ test "fs_rm: removes a symlink to a DIRECTORY (a directory link on Windows), lea
     }
 }
 
-test "fs_rm (Windows): removes a directory JUNCTION (no symlink privilege needed), leaving its target and the contents alone" {
-    if (!ts.is_windows) return error.SkipZigTest;
+test "fs_rm: removes a directory link that needs no privilege (a junction on Windows), leaving its target and the contents alone" {
     const gpa = testing.allocator;
     const io = testing.io;
     var env = try setupTestEnv(gpa, io);
@@ -1311,12 +1312,7 @@ test "fs_rm (Windows): removes a directory JUNCTION (no symlink privilege needed
 
     const junction = try Io.Dir.path.join(gpa, &.{ env.root_a, "junction" });
     defer gpa.free(junction);
-    try ts.skipIfUnc(io, env.tmp.dir); // cmd.exe cannot run from a `\\wsl.localhost` working directory
-    const made = try std.process.run(gpa, io, .{ .argv = &.{ ts.system32("cmd.exe"), "/c", "mklink", "/J", junction, real_dir } });
-    defer gpa.free(made.stdout);
-    defer gpa.free(made.stderr);
-    if (made.term != .exited or made.term.exited != 0) return error.SkipZigTest;
-
+    try ts.dirLink(io, "../outside/realdir", junction);
     for ([_]bool{ false, true }) |recursive| {
         const outcome = try rm(io, gpa, env.home, .{ .path = junction, .recursive = recursive });
         switch (outcome) {
@@ -1331,11 +1327,7 @@ test "fs_rm (Windows): removes a directory JUNCTION (no symlink privilege needed
         }
         try testing.expect(!try existsNoFollow(io, junction));
         try testing.expect(try existsNoFollow(io, inner));
-        if (!recursive) {
-            const again = try std.process.run(gpa, io, .{ .argv = &.{ ts.system32("cmd.exe"), "/c", "mklink", "/J", junction, real_dir } });
-            gpa.free(again.stdout);
-            gpa.free(again.stderr);
-        }
+        if (!recursive) try ts.dirLink(io, "../outside/realdir", junction);
     }
 }
 
@@ -1988,6 +1980,52 @@ test "fs_cp: a recursive copy keeps a directory symlink a directory symlink (a f
     var d = try Io.Dir.openDirAbsolute(io, copied_link, .{});
     defer d.close(io);
     _ = try d.statFile(io, "f.txt", .{});
+}
+
+test "fs_cp: a recursive overwrite onto a directory LINK replaces the link itself, leaving the link's old target alone (removeAny's link arm)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env = try setupTestEnv(gpa, io);
+    defer env.deinit(gpa);
+
+    const src = try Io.Dir.path.join(gpa, &.{ env.root_a, "srcdir" });
+    defer gpa.free(src);
+    try Io.Dir.createDirAbsolute(io, src, .default_dir);
+    const new_file = try Io.Dir.path.join(gpa, &.{ src, "new.txt" });
+    defer gpa.free(new_file);
+    try touchFile(io, new_file);
+
+    const real_dir = try Io.Dir.path.join(gpa, &.{ env.root_b, "real" });
+    defer gpa.free(real_dir);
+    try Io.Dir.createDirAbsolute(io, real_dir, .default_dir);
+    const keep = try Io.Dir.path.join(gpa, &.{ real_dir, "keep.txt" });
+    defer gpa.free(keep);
+    try touchFile(io, keep);
+    const to = try Io.Dir.path.join(gpa, &.{ env.root_b, "to" });
+    defer gpa.free(to);
+    try ts.dirLink(io, "real", to);
+
+    const outcome = try cp(io, gpa, env.home, .{ .from = src, .to = to, .recursive = true, .overwrite = true });
+    switch (outcome) {
+        .ok => |o| {
+            for (o.copied) |e| {
+                gpa.free(e.from);
+                gpa.free(e.to);
+            }
+            gpa.free(o.copied);
+        },
+        .refused => |r| {
+            std.debug.print("refused: {s}\n", .{r.detail});
+            r.deinit(gpa);
+            return error.TestUnexpectedResult;
+        },
+    }
+    const st = try Io.Dir.cwd().statFile(io, to, .{ .follow_symlinks = false });
+    try testing.expect(st.kind == .directory); // a real directory now, no longer the link
+    const copied = try Io.Dir.path.join(gpa, &.{ to, "new.txt" });
+    defer gpa.free(copied);
+    try testing.expect(try existsNoFollow(io, copied));
+    try testing.expect(try existsNoFollow(io, keep)); // the link's old target was never entered
 }
 
 test "fs_cp: a `from` symlink to a directory is overlap-checked on the directory it names, so a copy into that directory is refused (A7's sibling in cp)" {

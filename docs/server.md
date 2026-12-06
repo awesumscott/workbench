@@ -422,7 +422,7 @@ What a root must be, per family:
 
 | Family | `root` | Other path parameters | Refused |
 |---|---|---|---|
-| `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file` or `glob`; a `file` or `glob` containing a `..` segment (split on `/`, and on `\` too on Windows); a `file` whose real path (following symlinks) leaves root |
+| `edt_*` | any directory | `file` and `glob` relative to root | an absolute `file` or `glob`; a `file` containing a `..` segment (split on `/`, and on `\` too on Windows); a `glob` containing one (split on both `/` and `\` on every platform); a `file` whose real path (following symlinks) leaves root |
 | `git_*` | the top level of a git work tree: a main checkout (`.git` is a directory, or a symlink to one), a linked worktree (validated two ways, as trk does), or a submodule | `paths` relative to root | a subdirectory of a work tree (the refusal names the top level); a bare repository; a path inside `.git`; any `paths` entry that is absolute, contains a `..` segment (either separator on Windows) or starts with `:` (pathspec magic); on a write, a `paths` entry naming a directory |
 | `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only; `wait`'s `http_ok` takes a `url` instead of a path (below) | a relative path |
 | `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
@@ -431,6 +431,10 @@ What a root must be, per family:
 
 On Windows both `/` and `\` separate segments everywhere a path is split: the `..` check, the root and scratch
 confinement checks, and the glob and scratch entry rules, so a `\`-spelled `..` is refused like a `/`-spelled one.
+An `edt` `glob` is the exception that holds on every platform: edt matches it by its own splitter, where `\`
+always separates segments, so on Linux too `proj\docs\*.md` is `proj/docs/*.md` (a `\` in a glob used to be an
+ordinary character there and never matched a nested path; a file whose name contains a backslash can no longer
+be reached by a glob).
 
 The rule that falls out: **reads may name any absolute path; writes are confined**, to the call's root for
 `edt` and git, and to the configured scratch roots for fs. Confinement is checked on real paths: the

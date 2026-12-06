@@ -3141,7 +3141,7 @@ test "validateRoot: a main checkout whose .git is a symlink to a directory valid
     defer gpa.free(android);
     const link = try Io.Dir.path.join(gpa, &.{ android, ".git" });
     defer gpa.free(link);
-    try ts.symLink(io, "../store/gitdir", link, .{ .is_directory = true });
+    try ts.dirLink(io, "../store/gitdir", link);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

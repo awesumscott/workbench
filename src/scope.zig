@@ -590,7 +590,7 @@ test "scope: a main checkout whose .git is a SYMLINK to a directory is still a m
     defer gpa.free(outer);
     const link = try Io.Dir.path.join(gpa, &.{ outer, "android", ".git" });
     defer gpa.free(link);
-    try ts.symLink(io, "../store/gitdir", link, .{ .is_directory = true });
+    try ts.dirLink(io, "../store/gitdir", link);
     const android = try Io.Dir.path.join(gpa, &.{ outer, "android" });
     defer gpa.free(android);
 
@@ -612,6 +612,7 @@ test "scope: a `\\`-separated glob and a `*x/**` glob over a nested main are den
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    // Creating a `.git` file fails with DELETE_PENDING on a `\\wsl.localhost` share (passes on a drive letter).
     try ts.skipIfUnc(io, tmp.dir);
     try tmp.dir.createDirPath(io, "outer/proj/.git");
     try tmp.dir.createDirPath(io, "outer/proj/docs");

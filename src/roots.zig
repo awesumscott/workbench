@@ -35,6 +35,7 @@ pub const path_seps: []const u8 = if (builtin.os.tag == .windows) "/\\" else "/"
 /// (`/`, `C:\`) contains everything that starts with it, since its own boundary is already the last
 /// byte. Pure string comparison: both sides must already be in the same normalized form.
 pub fn isWithinOrEqual(parent: []const u8, child: []const u8) bool {
+    if (parent.len == 0) return false;
     if (!std.mem.startsWith(u8, child, parent)) return false;
     if (child.len == parent.len) return true;
     if (parent.len > 0 and std.mem.findScalar(u8, path_seps, parent[parent.len - 1]) != null) return true;
@@ -45,13 +46,14 @@ pub fn isWithinOrEqual(parent: []const u8, child: []const u8) bool {
 pub const DotGitKind = enum {
     /// A directory: a main checkout (an Android repo checkout's `.git` is a symlink to one).
     dir,
-    /// Anything else that exists: the `gitdir:` file of a linked worktree or a submodule.
+    /// A regular file: the `gitdir:` file of a linked worktree or a submodule.
     file,
 };
 
 /// The kind of `<dir_abs>/.git`, FOLLOWING a symlink, or null when there is none (or it is a dangling
-/// link). The one place the "is this a work tree top, and which kind" stat lives: scope's deny
-/// policy, the `Resolver`, `git_*`'s root validation and `config.findWorkTreeTop` all ask it.
+/// link); `error.UnsupportedDotGit` for anything but a directory or a regular file. The one place the
+/// "is this a work tree top, and which kind" stat lives: scope's deny policy, the `Resolver`,
+/// `git_*`'s root validation and `config.findWorkTreeTop` all ask it.
 pub fn dotGitKind(io: Io, dir_abs: []const u8) !?DotGitKind {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
@@ -60,7 +62,13 @@ pub fn dotGitKind(io: Io, dir_abs: []const u8) !?DotGitKind {
         error.FileNotFound, error.NotDir => return null,
         else => return e,
     };
-    return if (st.kind == .directory) .dir else .file;
+    return switch (st.kind) {
+        .directory => .dir,
+        .file => .file,
+        // A device, socket or a Windows cloud placeholder is neither: an error, so a caller deciding
+        // whether a write lands in a main checkout denies rather than guessing.
+        else => error.UnsupportedDotGit,
+    };
 }
 
 pub const tree_param_desc =
@@ -110,7 +118,7 @@ pub const Resolver = struct {
         while (true) {
             const dotgit = try Io.Dir.path.join(gpa, &.{ dir, ".git" });
             defer gpa.free(dotgit);
-            if (dotGitKind(io, dir) catch null) |kind| {
+            if (try dotGitKind(io, dir)) |kind| {
                 if (kind == .dir) {
                     self.common_dir = try realPath(gpa, io, dotgit);
                     self.main_root = try gpa.dupe(u8, dir);
@@ -172,7 +180,8 @@ pub const Resolver = struct {
 
         const not_worktree = "tree '{s}' refused: not \"main\" and not a linked worktree of this repository ({s})";
         const dotgit = try Io.Dir.path.join(arena, &.{ p, ".git" });
-        const kind = (dotGitKind(io, p) catch null) orelse
+        const kind = (dotGitKind(io, p) catch |e|
+            return refuse(arena, msg, not_worktree, .{ tree, try arena.print("its .git could not be read: {s}", .{@errorName(e)}) })) orelse
             return refuse(arena, msg, not_worktree, .{ tree, "it has no .git" });
         if (kind != .file)
             return refuse(arena, msg, not_worktree, .{ tree, "its .git is a directory -- a separate repository" });
@@ -861,7 +870,7 @@ test "dotGitKind: a directory, a gitdir file, a symlink to a directory and nothi
     defer gpa.free(root);
     const link = try Io.Dir.path.join(gpa, &.{ root, "android", ".git" });
     defer gpa.free(link);
-    try ts.symLink(io, "../store/gitdir", link, .{ .is_directory = true });
+    try ts.dirLink(io, "../store/gitdir", link);
 
     for ([_]struct { sub: []const u8, want: ?DotGitKind }{
         .{ .sub = "main", .want = .dir },
@@ -886,7 +895,7 @@ test "Resolver: a main checkout whose .git is a symlink to a directory is its ow
     defer gpa.free(root);
     const link = try Io.Dir.path.join(gpa, &.{ root, "android", ".git" });
     defer gpa.free(link);
-    try ts.symLink(io, "../store/gitdir", link, .{ .is_directory = true });
+    try ts.dirLink(io, "../store/gitdir", link);
     const android = try Io.Dir.path.join(gpa, &.{ root, "android" });
     defer gpa.free(android);
 
