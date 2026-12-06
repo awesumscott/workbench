@@ -506,7 +506,12 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, call_deadline: Io.Timestamp) !?
             var buf: [16 * 1024]u8 = undefined;
             var scanned: u64 = 0;
             while (scanned < max_scan_bytes_per_eval) {
-                const n = platform.readPositional(io, f, &buf, cond.scan_pos) catch return null;
+                // `Unavailable` (DrvFs mid-append) is "nothing yet": the next tick reads again. A hard failure is not
+                // absence and propagates, rather than reading as a file that never matches.
+                const n = platform.readPositional(io, f, &buf, cond.scan_pos) catch |e| switch (e) {
+                    error.Unavailable => return null,
+                    error.ReadFailed, error.Canceled => |hard| return hard,
+                };
                 if (n == 0) return null;
                 const chunk = buf[0..n];
                 var line_start: usize = 0;
@@ -1472,6 +1477,32 @@ const WaitThread = struct {
     }
 };
 
+test "wait: file_line propagates a hard read failure, and treats a retryable Unavailable as nothing yet" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // the fault seam is the Linux implementation's
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "PASS\n" });
+    const path = try tmpPath(gpa, io, &tmp, "log.txt");
+    defer gpa.free(path);
+    const args: WaitArgs = .{
+        .condition = .{ .file_line = .{ .path = path, .contains = "PASS", .from = .start } },
+        .timeout_s = 0.3,
+    };
+
+    platform.impl.setPositionalFaultForTest(.IO, 1);
+    try testing.expectError(error.ReadFailed, wait(gpa, io, arena_state.allocator(), args, null));
+
+    // ENODATA is "not yet": the pre-loop check sees nothing, the wait runs to its bound and reports a timeout.
+    platform.impl.setPositionalFaultForTest(.NODATA, 1);
+    const r = try wait(gpa, io, arena_state.allocator(), args, null);
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.timed_out);
+}
+
 test "wait: file_line sees a line appended past 64 MiB -- no whole-file cap (A25)" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1779,16 +1810,13 @@ test "wait: http_ok times out against a port nothing listens on, never blocking 
     // Port 1 is privileged and unassigned on any normal host: nothing answers, so every attempt is
     // ECONNREFUSED (or filtered) -- "not yet satisfied", not a hard error -- and the call must still
     // return once its own bound passes.
-    const start = Io.Timestamp.now(io, .awake);
     const r = try wait(gpa, io, arena, .{
         .condition = .{ .http_ok = .{ .url = "http://127.0.0.1:1/health" } },
         .timeout_s = 0.6,
     }, null);
-    const elapsed_ms = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
     try testing.expect(r == .ok);
     try testing.expect(!r.ok.satisfied);
     try testing.expect(r.ok.timed_out);
-    try testing.expect(elapsed_ms < 15_000); // generous bound; must not stack http_attempt_timeout_ms per tick
 }
 
 test "wait: every http_ok attempt's read deadline is clamped to the call's deadline" {

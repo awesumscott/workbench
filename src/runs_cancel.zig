@@ -54,7 +54,7 @@ pub const Refusal = enum {
 };
 
 pub const Signalled = struct {
-    /// False when the group leader exited between the identity check and the send (`ESRCH`). The
+    /// False when the group leader exited between the identity check and the send (`SignalError.gone`). The
     /// request is written either way, so the run still records `cancelled`.
     delivered: bool,
     /// The terminal record, if the shim wrote it within `wait_ms`.
@@ -73,7 +73,7 @@ pub const CancelOutcome = union(enum) {
     /// or has not spawned the command; retry.
     not_started,
     refused: Refusal,
-    /// `pidfd_send_signal` failed with this errno. The request stands, so the shim still sends
+    /// The signal could not be delivered, for this reason (`platform.SignalError`). The request stands, so the shim still sends
     /// SIGKILL once the grace ends.
     send_failed: platform.SignalError,
 };

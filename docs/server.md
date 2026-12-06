@@ -312,7 +312,7 @@ is a name in its set, never `error.Unexpected` (which `std.posix.unexpectedErrno
 build). `fsStats` answers a missing, unreadable or malformed path as `FileNotFound`, `AccessDenied`, `NotDir`,
 `NameTooLong`, `SymLinkLoop` or `InvalidUtf8`, so `system_status` with `mounts=["/nonexistent"]` is a refusal and
 prints nothing; `readPositional` answers a DrvFs read that races a Windows-side append (ENODATA) as the retryable
-`Unavailable`, which `wait`'s `file_line` retries on its next tick.
+`Unavailable`, which `wait`'s `file_line` retries on its next tick; any other read failure ends the `wait` as an error rather than reading as a file that never matches.
 
 A path longer than 32767 bytes, or one that is not valid UTF-8, has no Windows wide form: every path-taking call refuses it (`NameTooLong` or `Unexpected`; `pathExists` is false) and none panics. The Windows implementation is 64-bit only (a compile-time assertion): the job process-id list and the PEB reader assume the 64-bit layout.
 

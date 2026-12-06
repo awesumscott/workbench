@@ -237,6 +237,15 @@ pub const ProcessInfo = struct {
     /// live process and nothing finer). Null on the same failure as `start_time`.
     state: ?u8,
 
+    /// Frees what `listProcesses` allocated for this row (not the row itself).
+    pub fn deinit(self: ProcessInfo, gpa: Allocator) void {
+        gpa.free(self.comm);
+        if (self.exe) |e| gpa.free(e);
+        for (self.argv) |a| gpa.free(a);
+        gpa.free(self.argv);
+        if (self.cwd) |c| gpa.free(c);
+    }
+
     /// The executable's resolved basename, falling back to `argv[0]`'s basename, then `comm` -- the
     /// same name `killByName` matches on and `process_list` reports (docs/server.md "Process and
     /// host reads": "A name is the executable's basename, matched exactly ... never `comm`").
@@ -248,15 +257,6 @@ pub const ProcessInfo = struct {
     /// sysvinit `/sbin/init splash` is named "init", not "splash". `stripDeleted` handles the unrelated case of
     /// a binary replaced on disk while running, where Linux appends `" (deleted)"` to the link
     /// target.
-    /// Frees what `listProcesses` allocated for this row (not the row itself).
-    pub fn deinit(self: ProcessInfo, gpa: Allocator) void {
-        gpa.free(self.comm);
-        if (self.exe) |e| gpa.free(e);
-        for (self.argv) |a| gpa.free(a);
-        gpa.free(self.argv);
-        if (self.cwd) |c| gpa.free(c);
-    }
-
     pub fn name(self: ProcessInfo) []const u8 {
         if (self.exe) |e| {
             const real = stripDeleted(e);

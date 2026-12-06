@@ -630,7 +630,7 @@ fn probe(handles: []const Handle, ready: []bool) usize {
 
 /// Every signal terminates (`TerminateProcess`, exit code 1): Windows has no way to ask an arbitrary
 /// process to stop politely. `TerminateProcess` on an already-exited process fails with access
-/// denied, so exit is checked first and reported as `SRCH`.
+/// denied, so exit is checked first and reported as `.gone`.
 pub fn signal(h: Handle, s: Signal) ?P.SignalError {
     _ = s;
     if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) return .gone;
@@ -644,7 +644,7 @@ pub fn signal(h: Handle, s: Signal) ?P.SignalError {
 
 /// The whole job the handle's process leads when one exists (`TerminateJobObject`, found by the leader's
 /// pid in this process's registry or, from another process, by the job's name); otherwise the leader
-/// alone. A leader that has already exited is `SRCH`, as on Linux: the handle's pid no longer names a
+/// alone. A leader that has already exited is `.gone`, as on Linux: the handle's pid no longer names a
 /// group leader, and its descendants are reached through `killGroup` while the registry still knows the
 /// job.
 pub fn signalGroup(h: Handle, s: Signal) ?P.SignalError {

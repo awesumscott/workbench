@@ -895,12 +895,12 @@ const StreamState = struct {
 /// (a closed pipe is swallowed, anything else propagates) run without racing a real child. Null outside tests.
 var stdin_write_fault: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {};
 
-/// Test seam: the outcome `runCaptured`'s final `waitExit` reports instead of asking, for the arms (a leader
-/// reaped elsewhere) with no natural trigger. Null outside tests.
 /// Test seam: the group leader of the latest `runCaptured`, so a test can ask about its group after an error
 /// return that carries none. Null outside tests.
 var last_leader: if (builtin.is_test) ?platform.GroupLeader else void = if (builtin.is_test) null else {};
 
+/// Test seam: the outcome `runCaptured`'s final `waitExit` reports instead of asking, for the arms (a leader
+/// reaped elsewhere) with no natural trigger. Null outside tests.
 var wait_exit_fault: if (builtin.is_test) ?ExitOutcome else void = if (builtin.is_test) null else {};
 
 fn writeInput(io: Io, child: *std.process.Child, input: []const u8) !void {
@@ -929,13 +929,11 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     const leader = spawned.leader;
     if (comptime builtin.is_test) last_leader = leader;
     defer child.kill(io); // runs last: reaps the leader once the group is gone; a no-op if already reaped
-    // Declared before anything below can return, so a failed input write ends the group too and no
-    // grandchild outlives the call. Once the leader is reaped its pid may be reused, so the group is not
-    // signalled again.
-    var group_ended = false;
-    defer if (!group_ended) endGroup(leader, opts.end);
 
     if (opts.input) |input| {
+        // Only the write is covered here: the group-ending defer below needs the reads set up first (it must run
+        // before their cleanup), so a failed write ends the group itself, and no grandchild outlives the call.
+        errdefer endGroup(leader, opts.end);
         // Written before anything is read, so it must fit the pipe the child has not started draining: a
         // child that fills its own stdout first would otherwise deadlock against this write.
         writeInput(io, child, input) catch |e| switch (e) {
@@ -950,8 +948,10 @@ pub fn runCaptured(gpa: Allocator, io: Io, argv: []const []const u8, opts: Captu
     var mr: Io.File.MultiReader = undefined;
     mr.init(gpa, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer deinitReads(io, &mr);
-    // `group_ended`'s defer (above) runs after the reads' cleanup here, but `settleReads` and the exit
-    // arms below end the group before any pipe is released on the paths that leave reads pending.
+    // Declared after the reads' cleanup, so it runs BEFORE it on every exit: the group is ended first,
+    // and the cleanup then has nothing left holding a pipe (a leader's `child.kill` reaches no further).
+    var group_ended = false; // once the leader is reaped its pid may be reused, so the group is not signalled again
+    defer if (!group_ended) endGroup(leader, opts.end);
 
     var streams = [2]StreamState{ .{ .policy = opts.stdout }, .{ .policy = opts.stderr } };
     errdefer for (&streams) |*st| if (st.kept) |k| gpa.free(k);
