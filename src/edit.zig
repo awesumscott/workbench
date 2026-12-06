@@ -631,9 +631,10 @@ pub const ConflictError = error{ Unbalanced, Nested };
 
 pub const WriteError = Io.Dir.StatFileError || Io.File.OpenError || Io.File.SetPermissionsError ||
     Io.File.Writer.Error || Io.Dir.RenameError || Io.Dir.RealPathFileError || error{
-    /// The existing file has no write bit (Windows: the read-only attribute). Replacing it by rename
-    /// would succeed where an in-place write would not, so it is refused: a read-only file is a
-    /// statement the writer must honour, not route around.
+    /// The existing file cannot be opened for writing (no write bit; on Windows the read-only
+    /// attribute). Replacing it by rename would succeed where an in-place write would not -- std's
+    /// rename even ignores the Windows attribute -- so it is refused: a read-only file is a statement
+    /// the writer must honour, not route around.
     ReadOnlyFile,
     /// Every randomly chosen temp name was already taken.
     TempNameExhausted,
@@ -642,8 +643,10 @@ pub const WriteError = Io.Dir.StatFileError || Io.File.OpenError || Io.File.SetP
 const max_tmp_attempts = 8;
 
 /// `Permissions.readOnly`/`setReadOnly` do not compile on Windows in Zig 0.17.1 (they name
-/// `windows.FILE_ATTRIBUTE_READONLY`, which no longer exists; docs/upstream/zig-0.17.1-windows-std.md),
-/// so the attribute is read and written through `FILE.ATTRIBUTE` directly there.
+/// `windows.FILE_ATTRIBUTE_READONLY`, which no longer exists), so the attribute is read and written
+/// through `FILE.ATTRIBUTE` directly there. `Stat.permissions` is always `.default_file` on Windows in
+/// that release, so for a stat'ed file this is false there today (the probe open in `writeFileAtomic`
+/// is what catches the attribute); it is right once std fills it in.
 fn permsReadOnly(p: Io.File.Permissions) bool {
     if (builtin.os.tag == .windows) return p.toAttributes().READONLY;
     return p.readOnly();
@@ -677,7 +680,16 @@ fn writeFileAtomic(io: Io, dir: Io.Dir, sub_path: []const u8, data: []const u8) 
         target_path = real_buf[0..n];
     }
     const st = try target_dir.statFile(io, target_path, .{});
+    // Two checks, because neither alone is portable: the mode bits (which also bind root, who can
+    // open anything) and a probe open for write (the only reliable answer on Windows, where std's
+    // `stat` does not report the read-only attribute). The probe does not truncate.
     if (permsReadOnly(st.permissions)) return error.ReadOnlyFile;
+    if (target_dir.openFile(io, target_path, .{ .mode = .write_only })) |probe| {
+        probe.close(io);
+    } else |e| switch (e) {
+        error.AccessDenied => return error.ReadOnlyFile,
+        else => return e,
+    }
 
     var name_buf: [Io.Dir.max_path_bytes + 32]u8 = undefined;
     var attempt: u8 = 0;
@@ -2320,6 +2332,15 @@ fn setReadOnly(io: Io, dir: Io.Dir, sub_path: []const u8, read_only: bool) !void
         try f.setPermissions(io, perms);
     } else {
         try dir.setFilePermissions(io, sub_path, perms, .{});
+    }
+    // A filesystem that does not carry the bit (a \\wsl.localhost share reached from Windows) leaves
+    // the file writable; the refusal under test cannot be exercised there. `Stat.permissions` is not
+    // reliable on Windows (always the default), so ask the filesystem the way the writer will.
+    if (read_only) {
+        if (dir.openFile(io, sub_path, .{ .mode = .write_only })) |f| {
+            f.close(io);
+            return error.SkipZigTest;
+        } else |_| {}
     }
 }
 

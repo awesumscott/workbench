@@ -511,7 +511,7 @@ parameter cannot ship without its tool. Before calling the module, the server
 applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
 
 **Writes are atomic per file, never across files.** Each file is written to a temp file beside it and renamed
-over it, keeping its mode (a symlink is written through; a read-only file is refused as `ReadOnlyFile`), so a
+over it, keeping its mode (a symlink is written through; a file that cannot be opened for writing is refused as `ReadOnlyFile`, since a rename would replace it anyway), so a
 file is replaced whole or not at all and is never left truncated. A failure on file 2 of 3 leaves file 1
 replaced and files 2 and 3 untouched; `apply` then returns `ok: false` with `write_failed` naming the file and
 the error, and `files_written` listing what was replaced, instead of a bare error. The CLI exits 3 for this
