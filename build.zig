@@ -165,6 +165,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{
             .{ .name = "edt", .module = edt },
             .{ .name = "config", .module = config },
+            .{ .name = "platform", .module = platform },
         },
     });
     const exe = b.addExecutable(.{ .name = "edt", .root_module = exe_mod });
@@ -189,6 +190,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .imports = &.{
             .{ .name = "edt", .module = edt },
             .{ .name = "config", .module = config },
+            .{ .name = "platform", .module = platform },
         },
     });
     const main_test = b.addTest(.{ .root_module = main_test_mod });

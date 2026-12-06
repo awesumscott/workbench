@@ -171,11 +171,6 @@ pub const Paths = struct {
 
 // ── filesystem primitives ────────────────────────────────────────────────────────────────────────
 
-fn fileExists(io: Io, path: []const u8) bool {
-    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
-    return true;
-}
-
 fn deleteIfExists(io: Io, path: []const u8) void {
     Io.Dir.deleteFileAbsolute(io, path) catch {};
 }
@@ -237,7 +232,7 @@ fn renameOverRetiring(gpa: Allocator, io: Io, p: Paths, from: []const u8, to: []
             var n: u32 = 0;
             const retired = while (true) : (n += 1) {
                 const candidate = try gpa.print("{s}{s}{d}", .{ p.current, retired_marker, n });
-                if (!fileExists(io, candidate)) break candidate;
+                if (!platform.fileExists(io, candidate)) break candidate;
             };
             try platform.hardLink(to, retired);
             try fault.at(retire_fault_step);
@@ -275,7 +270,7 @@ pub fn hashOpenFile(io: Io, f: Io.File) ![64]u8 {
 
 /// `hashFile`, allocated; null when the file is absent or unreadable.
 pub fn hashOrNull(gpa: Allocator, io: Io, path: []const u8) ?[]const u8 {
-    if (!fileExists(io, path)) return null;
+    if (!platform.fileExists(io, path)) return null;
     const h = hashFile(io, path) catch return null;
     return gpa.dupe(u8, &h) catch null;
 }
@@ -321,7 +316,7 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
     // A leftover from a crash between the link and its rename below; `hardLink` refuses an existing
     // name.
     deleteIfExists(io, p.prev_new);
-    if (fileExists(io, p.current)) {
+    if (platform.fileExists(io, p.current)) {
         const cur_meta: ?[]u8 = Io.Dir.cwd().readFileAlloc(io, p.cur_meta, gpa, .limited(64 * 1024)) catch null;
         try platform.hardLink(p.current, p.prev_new);
         try fault.at(1);
@@ -346,9 +341,9 @@ fn promote(gpa: Allocator, io: Io, p: Paths, sidecar_json: []const u8, fault: Fa
 /// into place. The sidecars follow the binaries -- exchanged, never rewritten from each other's
 /// content, so each keeps the provenance of the binary it was written for.
 fn swapPrev(gpa: Allocator, io: Io, p: Paths, fault: Fault) !void {
-    const cur_meta_exists = fileExists(io, p.cur_meta);
-    const prev_meta_exists = fileExists(io, p.prev_meta);
-    if (fileExists(io, p.current)) {
+    const cur_meta_exists = platform.fileExists(io, p.cur_meta);
+    const prev_meta_exists = platform.fileExists(io, p.prev_meta);
+    if (platform.fileExists(io, p.current)) {
         try platform.renameExchange(gpa, p.current, p.prev);
         try fault.at(1);
         if (cur_meta_exists and prev_meta_exists) {
@@ -514,7 +509,7 @@ pub fn installOrSwap(gpa: Allocator, io: Io, target: Target, request: Request, s
 
     const build = switch (request) {
         .prev => {
-            if (!fileExists(io, p.prev)) return .no_prev;
+            if (!platform.fileExists(io, p.prev)) return .no_prev;
             const st = try selftest.run(selftest.context, gpa, io, p.prev);
             if (!st.ok) return .{ .selftest_failed = st.detail };
             swapPrev(gpa, io, p, .{}) catch |e| switch (e) {
@@ -590,7 +585,7 @@ pub const BinaryInfo = struct {
 
 pub fn binaryInfo(gpa: Allocator, io: Io, path: []const u8, meta_path: []const u8) BinaryInfo {
     const id = hashOrNull(gpa, io, path);
-    var info: BinaryInfo = .{ .path = path, .present = fileExists(io, path), .build_id = id, .source = null, .installed_ms = null, .sidecar_mismatch = false };
+    var info: BinaryInfo = .{ .path = path, .present = platform.fileExists(io, path), .build_id = id, .source = null, .installed_ms = null, .sidecar_mismatch = false };
     const bytes = Io.Dir.cwd().readFileAlloc(io, meta_path, gpa, .limited(64 * 1024)) catch return info;
     const meta = std.json.parseFromSliceLeaky(Sidecar, gpa, bytes, .{ .ignore_unknown_fields = true }) catch {
         info.sidecar_mismatch = true;
@@ -750,7 +745,7 @@ test "promote: a crash after ANY step leaves a binary, and re-running completes 
         // The invariant the whole shape exists for: some complete binary is always installed.
         const cur = try Io.Dir.cwd().readFileAlloc(io, p.current, gpa, .limited(64));
         try testing.expect(std.mem.eql(u8, cur, "OLD") or std.mem.eql(u8, cur, "NEW"));
-        try testing.expect(fileExists(io, p.prev));
+        try testing.expect(platform.fileExists(io, p.prev));
 
         if (step < 4) {
             try promote(gpa, io, p, new_meta, .{});
@@ -758,8 +753,8 @@ test "promote: a crash after ANY step leaves a binary, and re-running completes 
             try expectContent(gpa, io, p.prev, "OLD");
             try expectPair(gpa, io, p.current, p.cur_meta, "new");
             try expectPair(gpa, io, p.prev, p.prev_meta, "old");
-            try testing.expect(!fileExists(io, p.staging));
-            try testing.expect(!fileExists(io, p.prev_new));
+            try testing.expect(!platform.fileExists(io, p.staging));
+            try testing.expect(!platform.fileExists(io, p.prev_new));
         } else {
             // Crashed between the binary's rename and its sidecar's: the sidecar no longer describes
             // the binary, and binaryInfo says so rather than report OLD's source for NEW.
@@ -798,14 +793,14 @@ test "promote: an uninterrupted install makes staging current and the old curren
     try expectContent(gpa, io, p.prev, "OLD");
     try expectPair(gpa, io, p.current, p.cur_meta, "new");
     try expectPair(gpa, io, p.prev, p.prev_meta, "old");
-    for ([_][]const u8{ p.staging, p.prev_new, try gpa.print("{s}.tmp", .{p.cur_meta}) }) |gone| try testing.expect(!fileExists(io, gone));
+    for ([_][]const u8{ p.staging, p.prev_new, try gpa.print("{s}.tmp", .{p.cur_meta}) }) |gone| try testing.expect(!platform.fileExists(io, gone));
 
     const first = try fixturePaths(gpa, io, &tmp, "first");
     for ([_][]const u8{ first.current, first.cur_meta, first.prev, first.prev_meta }) |f| try Io.Dir.deleteFileAbsolute(io, f);
     try promote(gpa, io, first, try sidecarFor(gpa, io, first.staging, "new"), .{});
     try expectContent(gpa, io, first.current, "NEW");
-    try testing.expect(!fileExists(io, first.prev));
-    try testing.expect(!fileExists(io, first.prev_meta));
+    try testing.expect(!platform.fileExists(io, first.prev));
+    try testing.expect(!platform.fileExists(io, first.prev_meta));
 }
 
 test "renameOverRetiring: a replace refused twice removes the retired name, returns the refusal and leaves the target untouched; refused once it retires and replaces" {
@@ -822,7 +817,7 @@ test "renameOverRetiring: a replace refused twice removes the retired name, retu
     test_rename_denials = 2;
     defer test_rename_denials = 0;
     try testing.expectError(error.AccessDenied, renameOverRetiring(gpa, io, p, p.staging, p.current, .{}));
-    try testing.expect(!fileExists(io, retired));
+    try testing.expect(!platform.fileExists(io, retired));
     try expectContent(gpa, io, p.current, "OLD");
     try expectContent(gpa, io, p.staging, "NEW");
 
@@ -830,7 +825,7 @@ test "renameOverRetiring: a replace refused twice removes the retired name, retu
     test_rename_denials = 1;
     try renameOverRetiring(gpa, io, p, p.staging, p.current, .{});
     try expectContent(gpa, io, p.current, "NEW");
-    try testing.expect(fileExists(io, retired));
+    try testing.expect(platform.fileExists(io, retired));
 }
 
 test "installOrSwap: a parked exchange file that cannot be recovered reports recovery_failed naming it, changing nothing" {
@@ -866,11 +861,11 @@ test "promote: a current binary with no sidecar becomes prev, and a stale prev s
 
     const p = try fixturePaths(gpa, io, &tmp, "nometa");
     try Io.Dir.deleteFileAbsolute(io, p.cur_meta);
-    try testing.expect(fileExists(io, p.prev_meta)); // describes the old prev ("OLDER")
+    try testing.expect(platform.fileExists(io, p.prev_meta)); // describes the old prev ("OLDER")
     try promote(gpa, io, p, try sidecarFor(gpa, io, p.staging, "new"), .{});
     try expectContent(gpa, io, p.current, "NEW");
     try expectContent(gpa, io, p.prev, "OLD");
-    try testing.expect(!fileExists(io, p.prev_meta));
+    try testing.expect(!platform.fileExists(io, p.prev_meta));
     try expectPair(gpa, io, p.current, p.cur_meta, "new");
     try testing.expect(binaryInfo(gpa, io, p.prev, p.prev_meta).source == null);
 }
@@ -976,8 +971,8 @@ test "promote with the current AND the previous binary running: the install comp
     // prev is the build that was current -- the running image's own bytes -- with its sidecar.
     try testing.expectEqualStrings(&cur_id, &(try hashFile(io, p.prev)));
     try expectPair(gpa, io, p.prev, p.prev_meta, "old");
-    try testing.expect(!fileExists(io, p.staging));
-    try testing.expect(!fileExists(io, p.prev_new));
+    try testing.expect(!platform.fileExists(io, p.staging));
+    try testing.expect(!platform.fileExists(io, p.prev_new));
     // Windows cannot replace the previous running image: it was moved aside. Linux replaced it.
     try testing.expectEqual(@as(usize, if (ts.is_windows) 1 else 0), try retiredCount(io, p));
 
@@ -1044,7 +1039,7 @@ test "swapPrev with both binaries running exchanges them and their sidecars, and
     try testing.expectEqualStrings(&cur_id, &(try hashFile(io, p.prev)));
     try expectPair(gpa, io, p.current, p.cur_meta, "prv");
     try expectPair(gpa, io, p.prev, p.prev_meta, "cur");
-    try testing.expect(!fileExists(io, try gpa.print("{s}{s}", .{ p.prev, platform.exchange_parked_suffix })));
+    try testing.expect(!platform.fileExists(io, try gpa.print("{s}{s}", .{ p.prev, platform.exchange_parked_suffix })));
 
     try swapPrev(gpa, io, p, .{});
     try testing.expectEqualStrings(&cur_id, &(try hashFile(io, p.current)));
@@ -1077,7 +1072,7 @@ test "installOrSwap prev: an exchange a crash left between its renames (current 
     try testing.expect(swapped == .swapped);
     try expectContent(gpa, io, p.current, "GOOD-OLD");
     try expectContent(gpa, io, p.prev, "GOOD-OLDER");
-    try testing.expect(!fileExists(io, try gpa.print("{s}{s}", .{ p.prev, platform.exchange_parked_suffix })));
+    try testing.expect(!platform.fileExists(io, try gpa.print("{s}{s}", .{ p.prev, platform.exchange_parked_suffix })));
 }
 
 test "runBounded: a child writing far more than the tail to stderr is drained to completion, keeping only the tail" {
@@ -1359,8 +1354,8 @@ test "installOrSwap build: runs the build with the caller's environment and cwd,
     try expectContent(gpa, io, try Io.Dir.path.join(gpa, &.{ home, "build-env" }), "caller-env\n");
     try expectPair(gpa, io, p.current, p.cur_meta, first.installed.source.commit.?);
     // The stage is gone; nothing but the promoted names remain.
-    try testing.expect(!fileExists(io, p.stage_prefix));
-    try testing.expect(!fileExists(io, p.staging));
+    try testing.expect(!platform.fileExists(io, p.stage_prefix));
+    try testing.expect(!platform.fileExists(io, p.staging));
 
     const second = try installOrSwap(gpa, io, target, .{ .build = .{ .program = "sh", .args = try fakeBuilder(gpa, io, home, "GOOD-2", 0), .cwd = src, .environ_map = &env } }, probe.selftest());
     try testing.expect(second == .installed);
@@ -1406,8 +1401,8 @@ test "installOrSwap build: a failed build, an unstartable build, a build that st
     try testing.expect(refused == .selftest_failed);
     try testing.expect(std.mem.find(u8, refused.selftest_failed, "BAD") != null);
     try expectContent(gpa, io, p.current, "INSTALLED");
-    try testing.expect(!fileExists(io, p.staging));
-    try testing.expect(!fileExists(io, p.prev));
+    try testing.expect(!platform.fileExists(io, p.staging));
+    try testing.expect(!platform.fileExists(io, p.prev));
     // None of the four got as far as a self-test except the last.
     try testing.expectEqual(@as(usize, 1), probe.seen.items.len);
 }
@@ -1440,8 +1435,8 @@ test "installOrSwap build: a build that outlives its bound reports timed_out, le
     try testing.expect(timed.build_failed.timed_out);
     try testing.expect(timed.build_failed.exit_code == null);
     try expectContent(gpa, io, p.current, "INSTALLED");
-    try testing.expect(!fileExists(io, p.staging));
-    try testing.expect(!fileExists(io, p.prev));
+    try testing.expect(!platform.fileExists(io, p.staging));
+    try testing.expect(!platform.fileExists(io, p.prev));
     try testing.expectEqual(@as(usize, 0), probe.seen.items.len);
 
     // The build's whole group, its `sleep` included, was ended at the bound.

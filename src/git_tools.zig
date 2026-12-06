@@ -521,11 +521,6 @@ fn gitDir(gpa: Allocator, io: Io, root_abs: []const u8, cancel: ?proc.CancelChec
     return Io.Dir.path.join(gpa, &.{ root_abs, trimmed });
 }
 
-fn fileExists(io: Io, abs: []const u8) bool {
-    _ = Io.Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch return false;
-    return true;
-}
-
 fn detectInProgress(gpa: Allocator, io: Io, root_abs: []const u8, cancel: ?proc.CancelCheck) !InProgress {
     // Only "this is not a git dir" is `.none`; a timeout, a cancel or an OOM is not a clean repository.
     const gd = gitDir(gpa, io, root_abs, cancel) catch |e| switch (e) {
@@ -537,7 +532,7 @@ fn detectInProgress(gpa: Allocator, io: Io, root_abs: []const u8, cancel: ?proc.
         fn has(a: Allocator, iox: Io, dir: []const u8, name: []const u8) bool {
             const p = Io.Dir.path.join(a, &.{ dir, name }) catch return false;
             defer a.free(p);
-            return fileExists(iox, p);
+            return platform.fileExists(iox, p);
         }
     };
     if (check.has(gpa, io, gd, "MERGE_HEAD")) return .merge;
@@ -1119,7 +1114,7 @@ pub fn gitAdd(gpa: Allocator, io: Io, arena: Allocator, args: AddArgs) !Outcome(
     for (args.paths) |p| {
         const joined = try Io.Dir.path.join(gpa, &.{ args.root, p });
         defer gpa.free(joined);
-        const exists = fileExists(io, joined);
+        const exists = platform.fileExists(io, joined);
         if (!exists) {
             const tracked = try runGit(gpa, io, args.root, &.{ "ls-files", "--error-unmatch", "--", p }, .read, default_timeout_s, null);
             defer tracked.deinit(gpa);
@@ -1288,7 +1283,7 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
     for (args.paths) |p| {
         const joined = try Io.Dir.path.join(gpa, &.{ args.root, p });
         defer gpa.free(joined);
-        if (!fileExists(io, joined)) {
+        if (!platform.fileExists(io, joined)) {
             const tracked = try runGitOpts(gpa, io, args.root, &.{ "ls-files", "--error-unmatch", "--", p }, .{ .index_file = private_path });
             defer tracked.deinit(gpa);
             if (!tracked.ok()) continue;

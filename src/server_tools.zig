@@ -38,11 +38,7 @@ const git_tools = @import("git_tools");
 /// a relative root names "the enclosing work tree of the server's cwd"). Null when the cwd cannot be
 /// resolved or lies in no work tree -- the refusal then carries no suggestion.
 pub fn cwdWorkTreeTop(arena: Allocator, io: Io) ?[]const u8 {
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    // `realPathFile(".")`, not `cwd().realPath`: the latter reads /proc/self/fd/AT_FDCWD, which
-    // never exists (eceac4c).
-    const n = Io.Dir.cwd().realPathFile(io, ".", &buf) catch return null;
-    const cwd_real = arena.dupe(u8, buf[0..n]) catch return null;
+    const cwd_real = platform.realCwdAlloc(arena, io) catch return null;
     return config.findWorkTreeTop(io, cwd_real) catch null;
 }
 

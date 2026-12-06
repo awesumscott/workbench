@@ -33,6 +33,7 @@ const Io = std.Io;
 const mcp = @import("mcp");
 const edt = @import("edt");
 const roots = @import("roots");
+const platform = @import("platform");
 const config = @import("config");
 const Ctx = @import("ctx").Ctx;
 
@@ -73,11 +74,6 @@ pub const ExcludeLoadResult = union(enum) {
 
 pub const ExcludeLoader = *const fn (io: Io, gpa: Allocator, dir: Io.Dir) Allocator.Error!ExcludeLoadResult;
 
-fn fileExists(io: Io, path: []const u8) bool {
-    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
-    return true;
-}
-
 fn oneFile(gpa: Allocator, path: []const u8) Allocator.Error![]const []const u8 {
     const arr = try gpa.alloc([]const u8, 1);
     arr[0] = path;
@@ -96,7 +92,7 @@ fn configExcludes(io: Io, gpa: Allocator, dir: Io.Dir) Allocator.Error!ExcludeLo
 
     // No `.workbench.json` at the discovered tree top: no project facts at all (never a fallback to
     // a lone `.edt-exclude.json` -- the hard cutover above).
-    if (!fileExists(io, workbench_path)) return .{ .ok = .{ .excludes = &.{}, .files_read = &.{} } };
+    if (!platform.fileExists(io, workbench_path)) return .{ .ok = .{ .excludes = &.{}, .files_read = &.{} } };
 
     const result = config.loadProjectConfig(io, gpa, tree_top) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,

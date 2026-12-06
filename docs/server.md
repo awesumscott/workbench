@@ -493,7 +493,8 @@ wrong tree).
   fs call on `~/.cache/enix/…` has no enclosing work tree to discover it from. It is a cross-project
   artifact, so claude-harness versions it.
 - **Read on every call; strict on every read.** No restart is needed after an edit. An absent file means
-  no project facts; a present file that is not valid JSON, has an unknown key, or has a value of the wrong
+  no project facts, and only a path that names nothing (no such file, or a parent that is not a
+  directory) is absent: one that cannot be examined (a permission refusal) is an error naming it, never read as "no file". A present file that is not valid JSON, has an unknown key, or has a value of the wrong
   shape is a hard error naming the file and the key, because a typo'd `remote` for `remotes` silently
   ignored is the silent-wrong class `design.md`'s malformed-config ruling already refuses.
   The scratch roots every `fs_*` verb checks and the allowlist `exe_run` checks are read through this same
