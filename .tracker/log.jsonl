@@ -223,3 +223,37 @@
 {"op":"dep","from":"01M945SJDHZPB6TFRWH6TPNRTH","to":"01M945J2KJHKZA4Q8WEVSFX30C","ts":1796510370276}
 {"op":"dep","from":"01M945SJDHZPB6TFRWH6TPNRTH","to":"01M945J352ZCTAVMRGTM9ZHWZR","ts":1796510370281}
 {"op":"dep","from":"01M945JXH17E9E1WF53B4CNQT4","to":"01M945SJDHZPB6TFRWH6TPNRTH","ts":1796510373777}
+{"op":"setState","id":"01M945J1R24TMA1J4VB76J0F9G","state":"leased","holder":"lane-rx","ts":1796510442310}
+{"op":"setState","id":"01M945J22YCX6DX5PPQEVRCNAH","state":"leased","holder":"lane-runs","ts":1796510442404}
+{"op":"setState","id":"01M945J285XXYD8JBY7AJ1JWC4","state":"leased","holder":"lane-git","ts":1796510442485}
+{"op":"setState","id":"01M945J2CAEM4ZP47T2B3C186Q","state":"leased","holder":"lane-mcp","ts":1796510442558}
+{"op":"setState","id":"01M945J2ZRJ5BA6DME1PBNBS7D","state":"leased","holder":"lane-build","ts":1796510442652}
+{"op":"appendBody","id":"01M945SJDHZPB6TFRWH6TPNRTH","text":"Added 2026-12-05 from lane git: source_commit_main.zig carries its own copy of git_tools.scrubbed_git_env, because it is a standalone exe with no module graph; a drift test guards the copy for now. Give it one source of truth: build.zig imports a small module that holds the list into both, and the copy and its drift test are deleted.","ts":1796513276364}
+{"op":"setState","id":"01M945J1R24TMA1J4VB76J0F9G","state":"done","ts":1796514893758}
+{"op":"setState","id":"01M945J285XXYD8JBY7AJ1JWC4","state":"done","ts":1796514893758}
+{"op":"setState","id":"01M945J2ZRJ5BA6DME1PBNBS7D","state":"done","ts":1796514893758}
+{"op":"setState","id":"01M945J1YHTMMRDW6BFH062P5M","state":"leased","holder":"lane-edtw","ts":1796514900262}
+{"op":"appendBody","id":"01M945JXH17E9E1WF53B4CNQT4","text":"Added 2026-12-05 from the mcp lane: when the reader's line buffer itself runs out of memory, the WriteFailed still ends serve. A per-line OOM gets the static -32603 answer, but a line too large to buffer does not. Fix: drain to the next newline without buffering, then answer the static -32603 line (id null), and keep serving. Add a test with a line buffer on a failing allocator.","ts":1796515133578}
+{"op":"setState","id":"01M945J2CAEM4ZP47T2B3C186Q","state":"done","ts":1796515930719}
+{"op":"setState","id":"01M945J2G3NXR2HAY5K7SMG72G","state":"leased","holder":"lane-config","ts":1796515931202}
+{"op":"appendBody","id":"01M945J2PSZR3R7M52CNGJE7GA","text":"Added 2026-12-05 from the runs lane: platform.SocketRead is now union(enum){ data, timed_out, closed, failed: anyerror }. As part of item 1's explicit error sets, replace `anyerror` with a declared SocketReadError that both implementations map to.","ts":1796516481017}
+{"op":"setState","id":"01M945J22YCX6DX5PPQEVRCNAH","state":"done","ts":1796516571672}
+{"op":"setState","id":"01M945J2KJHKZA4Q8WEVSFX30C","state":"leased","holder":"lane-captured","ts":1796516572459}
+{"op":"appendBody","id":"01M945JXH17E9E1WF53B4CNQT4","text":"2026-12-05: the line-buffer OOM item above is done (lane-mcp 97763fe/75e411c, merged into review). Skip it.","ts":1796519699936}
+{"op":"appendBody","id":"01M945J2PSZR3R7M52CNGJE7GA","text":"Added 2026-12-05: `zig build test` prints an `unexpected errno: 61` stack trace from a test at wait_tools.zig ~1326 (seen by the config lane; the test still passes). Find which primitive reaches std.posix.unexpectedErrno there and map that errno into its named error set, as item 4 does for fsStats. The test run should print no stack traces.","ts":1796522278080}
+{"op":"setState","id":"01M945J2G3NXR2HAY5K7SMG72G","state":"done","ts":1796522942294}
+{"op":"setState","id":"01M945J1YHTMMRDW6BFH062P5M","state":"done","ts":1796523335228}
+{"op":"setState","id":"01M945J2TR08CW2QDADA6KKTV6","state":"leased","holder":"lane-paths","ts":1796523335939}
+{"op":"appendBody","id":"01M945J2PSZR3R7M52CNGJE7GA","text":"Added 2026-12-05 from the captured lane: one Windows cross-target run (\\\\wsl.localhost) showed one failure in a 24-test binary, probably the platform tests, and it did not reproduce (two re-runs, a clean-cache rebuild, and 6 repeats on C: all passed). While here, audit the platform group and wait tests for timing assumptions (fixed sleeps, tight bounds) and make each one wait on an event or a generous deadline instead.","ts":1796523647032}
+{"op":"setState","id":"01M945J2KJHKZA4Q8WEVSFX30C","state":"done","ts":1796523854322}
+{"op":"setState","id":"01M945J2PSZR3R7M52CNGJE7GA","state":"leased","holder":"lane-platform","ts":1796523854554}
+{"op":"setState","id":"01M945J352ZCTAVMRGTM9ZHWZR","state":"leased","holder":"lane-inspect","ts":1796523854609}
+{"op":"setState","id":"01M945J352ZCTAVMRGTM9ZHWZR","state":"done","ts":1796526826541}
+{"op":"setState","id":"01M945J2TR08CW2QDADA6KKTV6","state":"done","ts":1796526826541}
+{"op":"setState","id":"01M945SJDHZPB6TFRWH6TPNRTH","state":"leased","holder":"lane-derive","ts":1796526826772}
+{"op":"setState","id":"01M945J2PSZR3R7M52CNGJE7GA","state":"done","ts":1796530095200}
+{"op":"setState","id":"01M945SJDHZPB6TFRWH6TPNRTH","state":"done","ts":1796530444525}
+{"op":"setState","id":"01M945JXH17E9E1WF53B4CNQT4","state":"leased","holder":"lane-cleanup","ts":1796530444801}
+{"op":"setState","id":"01M945JXH17E9E1WF53B4CNQT4","state":"submitted","ts":1796533813783}
+{"op":"setState","id":"01M945JXH17E9E1WF53B4CNQT4","state":"done","ts":1796534582999}
+{"op":"setState","id":"01M945E8JWZZAG3N60D0S1P5FF","state":"done","ts":1796534582999}
