@@ -150,7 +150,7 @@ new ones.
   there stays at the HEAD of the last reconfigure. An unchanged commit regenerates identical bytes, so
   nothing importing it recompiles.
 - **The install build is bounded, and one install runs at a time.** `zig build` gets 600 s (leaving the
-  self-test inside the 900 s survivable call), runs in its own process group and is killed as a group at
+  self-test inside the survivable call, the `timeout_s` cap in Per-tool facts), runs in its own process group and is killed as a group at
   the bound, so the compiler processes it spawned die with it, and has its stderr drained continuously
   to a 64 KiB tail -- a build that prints more than a pipe holds must never block on it. A second
   concurrent install or swap is refused on an exclusive lock of `<prefix>/install.lock`, since both would
@@ -613,8 +613,7 @@ object store or discovery bound (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `
 is removed: a server launched from a hook or `git rebase --exec` would otherwise commit into that
 repository while the root check looked at another. Batch mode is appended to the SSH command git would
 run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
-substituted for it, and only when that program is `ssh`. Every git invocation is bounded at 60 s
-(`git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s at 900 s (below). A call
+substituted for it, and only when that program is `ssh`. Every git invocation is bounded (`bound_s` in Per-tool facts, `git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s own, longer bound (below). A call
 that outlives its bound, or whose read is cancelled (checked every 100 ms; every git read passes the call's cancellation, a write or `git_push` runs to completion), has its whole process group ended, so a hook git started ends with it. The group is ended before the output
 is taken, and the pipe reads still pending are drained first: on Windows the kernel owns a read's buffer until it completes, and
 freeing it earlier made the bytes the dying git or hook wrote next a write after free. Output is read from porcelain and `-z` formats
@@ -674,7 +673,7 @@ Writes:
 - **The message goes in a private file** beside the private index (`git commit -F <file>`; never stdin, which git does not read until after the pre-commit hook, so a message and a hook's output past a pipe buffer would block all three processes with no deadline running), with `--cleanup=whitespace` so a Markdown `#` line
   survives. There is no `-m`, no `--no-verify`, no `--amend`; hooks run. `refuse_trailers` keys match as
   git matches trailer keys: case-insensitively, with whitespace allowed before the colon.
-- **`git_commit` is bounded at 900 s**, not the 60 s of other git invocations, because hooks may
+- **`git_commit` has its own, longer `bound_s`** (Per-tool facts) than other git invocations, because hooks may
   legitimately run tests. It is a write, so it holds the root lock and is not cancelable; past the bound
   its process group, hooks included, is killed.
 - **`git_push` pushes the current branch to the same-named branch** (`refs/heads/<b>:refs/heads/<b>`) on
@@ -697,7 +696,7 @@ push, history rewriting) is not refused per call; it has no tool.
 | Tool | Inputs | Result |
 |---|---|---|
 | `process_list` | filters: `name` (exact; ASCII-case-insensitive on Windows, as `process_kill` matches), `argv_contains`, `ppid`, `descendants_of`, `uid` | `[{pid, ppid, uid, name, comm, argv, argv_truncated, cwd, start_time, rss_kb, state, lossy}]`; `lossy` covers name, comm, argv and cwd, which the kernel holds as bytes |
-| `process_kill` | `target`, exactly one of `{"pid": {pid, start_time?}}` or `{"name": {name, count}}` (a `count` with a pid, or a `start_time` with a name, is a schema refusal rather than silently ignored); `signal: term \| int \| kill`; `grace_s` (0 to 900) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
+| `process_kill` | `target`, exactly one of `{"pid": {pid, start_time?}}` or `{"name": {name, count}}` (a `count` with a pid, or a `start_time` with a name, is a schema refusal rather than silently ignored); `signal: term \| int \| kill`; `grace_s` (0 to its Per-tool facts cap) | `{signalled: [{pid, name, lossy}], exited: [pid], still_running: [pid], failed: [{pid, error}], cancelled}` |
 | `system_status` | `mounts` (absolute paths) | `{load, uptime_s, mem: {total, available}, swap, disks: [{mount, size, used, available}]}` |
 | `disk_usage` | `path` (a directory, or a file for its size; a symlink is refused, since the walk never follows one), `depth` (capped) | `[{path, bytes, lossy}]` sorted descending |
 
@@ -726,7 +725,7 @@ push, history rewriting) is not refused per call; it has no tool.
 - **Delivery is reported, never assumed.** A `pidfd_send_signal` that fails lists the pid under
   `failed` with its errno (a `pid` kill refuses instead), never under `signalled`. The `grace_s` wait
   ends early on cancellation, reporting `cancelled` with what it had observed; the signal itself stands.
-- **`argv_truncated`** marks a command line longer than the 1 MiB `process_list` reads; `argv` is then
+- **`argv_truncated`** marks a command line longer than the `argv_bytes` bound (Per-tool facts) `process_list` reads; `argv` is then
   the prefix that fit. A process whose `/proc/<pid>/status` does not parse is left out, never listed with
   an invented uid or ppid.
 - **`process_list` is a snapshot racing the kernel, and a pid that vanishes mid-walk is SKIPPED** -- not
@@ -753,7 +752,7 @@ push, history rewriting) is not refused per call; it has no tool.
   goes through: an allocation failure is an error, never the `no such process` refusal, which must
   keep meaning that the process is not there.
 - **`disk_usage` refuses rather than reporting a partial total** when it is cancelled, meets a tree
-  deeper than its walk bound, or reaches 900 s. An entry whose kind the filesystem does not report
+  deeper than its walk bound, or reaches its `walk_s` bound (Per-tool facts). An entry whose kind the filesystem does not report
   (`d_type` unknown) is resolved by statting it, never skipped. An entry that exists but cannot be statted
   or opened (permission, I/O) refuses the call naming it, since the total would leave it out; only an
   entry that vanished mid-walk is skipped.
@@ -793,14 +792,14 @@ following wait passes that offset and never re-reads what it has seen; for `http
 - Files are watched with inotify where the filesystem delivers events, and polled at a fixed short
   interval where it does not (DrvFs under `/mnt`). A wait holds ONE inotify instance for all of its
   file conditions, since instances are a per-uid limit (default 128) that a wide `any_of` or many
-  concurrent waits would otherwise exhaust for every program on the host; `any_of` takes at most 16
-  members.
+  concurrent waits would otherwise exhaust for every program on the host; `any_of` takes at most `any_of_members`
+  members (Per-tool facts).
 - **A `file_line` regex that exhausts the matcher's step budget on a line refuses the wait** (`file_line: pattern too complex`); it is never read as "no match".
 - **`file_line` reads only what it has not seen**, from its own offset onward, carrying an unterminated
   line forward until its newline arrives; there is no file-size cap. A file that shrank below that
   offset, or whose inode changed (truncated and rewritten, or replaced by rename), is rescanned from
   byte 0, so a `from: end` wait on the previous run's log still sees the new run's line. A line is
-  matched against at most its first 1 MiB.
+  matched against at most its first `line_bytes` bytes (Per-tool facts).
 - **`http_ok` retires the DELEGATE curl-poll-loop row** (`01M31E28Y`; every sampled call was
   `curl -s --max-time 2 <local url> >/dev/null && break` on a 1 s retry). It is one more union member,
   not a second wait mechanism: it shares `Cond`/`evalOnce`, composes into `any_of` like the other
@@ -882,12 +881,12 @@ program string -- there is no field anywhere that is "the rest of the command li
 | `objdump` | `path`; optional `section` (`-j`), `symbol` (`--disassemble=`); `demangle` (default true, `-C`) | disassembly (`-d`), optionally scoped to one section and/or symbol |
 | `nm` | `path`; `print_size` (default true, `-S`); `dynamic` (`-D`); `demangle` (default true, `-C`) | the symbol table |
 | `readelf` | `path`; `view: header \| sections \| symbols \| program_headers` (`-h`/`-S`/`-s`/`-l`, always `-W`); `demangle` | one fixed view -- never a free-form flag |
-| `addr2line` | `path`; `addresses` (at least one, at most 256); `functions` (default true, `-f`); `inlines` (`-i`); `demangle` | resolves each address to function/file:line |
+| `addr2line` | `path`; `addresses` (at least one, at most the Per-tool facts cap); `functions` (default true, `-f`); `inlines` (`-i`); `demangle` | resolves each address to function/file:line |
 
 Result: `{exit_code, stdout, stderr, truncated, timed_out, cancelled, lossy}`. `path` is absolute per variant, per
-the Paths table above. `timeout_s` is required, capped at 900 s; `max_bytes` (default 8 MiB, capped at
-64 MiB) bounds `stdout` and `stderr` independently and truncates rather than failing -- the default is
-larger than `exe_run`'s 1 MiB because the audited use (a whole-ELF `objdump -d` scan for a stack-frame
+the Paths table above. `timeout_s` is required and capped; `max_bytes` (default `max_bytes_default`, capped at
+`max_bytes`, Per-tool facts) bounds `stdout` and `stderr` independently and truncates rather than failing -- the default is
+larger than `exe_run`'s `stdout_max_bytes_default` because the audited use (a whole-ELF `objdump -d` scan for a stack-frame
 sweep, `01M2F8E60`/`01M2MBGSZ`) runs naturally bigger than a captured process stream. A timeout is
 data (`timed_out: true`), never an error, matching `wait`/`exe_run`, and a timed-out run keeps the
 output read so far, as `git_*` and `exe_run` do. A cancelled call ends the tool the same way
@@ -963,7 +962,7 @@ untouched; `installed`, `swapped` and `build_failed` carry `lossy`, and `stage_f
 
 **Every workbench verb is bounded, so workbench needs no supervisor.** `edt`, git reads, process and host
 reads, fs verbs and `server_info` finish in milliseconds to seconds. `git_push` is bounded by its capped
-attempts and per-attempt timeout, `git_commit` by its 900 s bound. `wait` and `exe_run` take a required, capped `timeout_s` and return at the bound
+attempts and per-attempt timeout, `git_commit` by its own `bound_s`. `wait` and `exe_run` take a required, capped `timeout_s` and return at the bound
 with what they observed. Nothing a workbench call starts outlives the call: `exe_run` terminates its child
 at the bound, and a supervisor's whole reason to exist (`enixdev.md`, "Runs") is a process that must
 outlive the server instance that started it. The Windows executables that are long-lived by nature (the
