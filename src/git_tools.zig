@@ -1240,13 +1240,19 @@ pub fn gitCommit(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs) !Ou
 }
 
 /// Seams `gitCommit` fixes and tests move.
+/// Test-only fault injection; an empty struct outside tests, so production carries no seam.
+const Inject = if (builtin.is_test) struct {
+    /// Raised right after `git commit` ran, standing in for a failing read after the commit landed.
+    post_commit_fault: ?anyerror = null,
+    /// Raised by the index publish on the post-landing error path.
+    publish_fault: ?anyerror = null,
+} else struct {};
+
 const CommitOpts = struct {
     /// The bound on the `git commit` invocation itself (tests exercise the timeout path with a short
     /// one, and bound a regression that would otherwise block forever).
     timeout_s: f64 = commit_timeout_s,
-    /// An error to raise right after `git commit` ran, standing in for a failing read after the
-    /// commit landed (a spawn failure, a timeout of the 60 s read bound).
-    post_commit_fault: ?anyerror = null,
+    inject: Inject = .{},
 };
 
 fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, opts: CommitOpts) !Outcome(CommitResult) {
@@ -1392,7 +1398,11 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
         // one plus the staging, plus exactly the new HEAD for `paths` when it did) is what the real
         // index must become: publish it, then report where HEAD is. A bare error here would leave the
         // index disagreeing with a landed commit and say nothing of its sha.
-        const publish_failure: ?anyerror = if (publishIndex(io, private_path, index_path)) |_| null else |pe| pe;
+        const publish_failure: ?anyerror = blk: {
+            if (builtin.is_test) if (opts.inject.publish_fault) |pe| break :blk pe;
+            publishIndex(io, private_path, index_path) catch |pe| break :blk pe;
+            break :blk null;
+        };
         const head_after = revSha(gpa, io, arena, args.root, "HEAD") catch null;
         const landed = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
         return .{ .refused = try refusedFmt(
@@ -1403,7 +1413,7 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
                 head_before orelse "(none)",
                 head_after orelse "(unknown)",
                 if (landed) "the commit LANDED" else "no commit landed",
-                if (publish_failure != null) "; publishing the index failed: " else "",
+                if (publish_failure != null) "; publishing the index failed, the real index is stale: " else "",
                 if (publish_failure) |pe| @errorName(pe) else "",
             },
         ) };
@@ -1438,7 +1448,7 @@ const Landing = struct {
             .timeout_s = timeout_s,
         });
         defer commit_r.deinit(gpa);
-        if (builtin.is_test) if (self.opts.post_commit_fault) |e| return e;
+        if (builtin.is_test) if (self.opts.inject.post_commit_fault) |e| return e;
         const head_after = try revSha(gpa, io, arena, args.root, "HEAD");
         const landed = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
 
@@ -3166,8 +3176,8 @@ test "git_commit: a 128 KiB message with a hook printing 128 KiB to stderr lands
     defer repo.deinit(gpa);
     // git runs pre-commit before it reads `-F -`: with the message on stdin, the unread message, the
     // hook blocked on a full stderr pipe and git waiting for the hook all stopped on each other.
-    // Both sides are 128 KiB, past the 64 KiB Linux pipe buffer. A regression to `-F -` would hang
-    // the write forever BEFORE the call's deadline exists, so the suite would hang rather than fail.
+    // Both sides are 128 KiB, past the 64 KiB Linux pipe buffer. The old stdin write preceded the
+    // deadline, so a regression would hang the suite rather than fail it.
     try repo.writeHook(io, "pre-commit", "#!/bin/sh\nhead -c 131072 /dev/zero | tr '\\000' x >&2\nexit 0\n");
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
     const message = try gpa.alloc(u8, 131072);
@@ -3175,7 +3185,6 @@ test "git_commit: a 128 KiB message with a hook printing 128 KiB to stderr lands
     @memset(message, 'm');
     message[message.len - 1] = '\n';
 
-    // The call's own bound keeps a regression from hanging the suite.
     const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = message, .paths = &.{"a.txt"} }, .{ .timeout_s = 30 });
     switch (result) {
         .ok => {},
@@ -3201,7 +3210,7 @@ test "git_commit: a failure after the commit landed is a refusal carrying the sh
     defer repo.deinit(gpa);
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
 
-    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .post_commit_fault = error.InjectedFault });
+    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .inject = .{ .post_commit_fault = error.InjectedFault } });
     try testing.expect(result == .refused);
     const head = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
     defer gpa.free(head);
@@ -3214,6 +3223,25 @@ test "git_commit: a failure after the commit landed is a refusal carrying the sh
     try testing.expectEqualStrings("", staged);
     try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.lock", .{}));
     try testing.expectError(error.FileNotFound, repo.tmp.dir.statFile(io, ".git/index.workbench-commit-msg", .{}));
+}
+
+test "git_commit: a failed index publish after the commit is reported, and the real index is said to be stale" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    const result = try gitCommitBounded(gpa, io, arena, .{ .root = repo.root, .message = "add a", .paths = &.{"a.txt"} }, .{ .inject = .{
+        .post_commit_fault = error.InjectedFault,
+        .publish_fault = error.InjectedPublishFault,
+    } });
+    try testing.expect(result == .refused);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "LANDED") != null);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "publishing the index failed, the real index is stale: InjectedPublishFault") != null);
 }
 
 const FlakyPushRunner = struct {
