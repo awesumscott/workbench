@@ -149,10 +149,10 @@ new ones.
   build, never by a configure-time `git` call: Zig 0.17 caches the configure phase, and a commit read
   there stays at the HEAD of the last reconfigure. An unchanged commit regenerates identical bytes, so
   nothing importing it recompiles.
-- **The install build is bounded, and one install runs at a time.** `zig build` gets 600 s (leaving the
-  self-test inside the survivable call, the `timeout_s` cap in Per-tool facts), runs in its own process group and is killed as a group at
+- **The install build is bounded, and one install runs at a time.** `zig build` gets `build_s` (`server_install` in Per-tool facts, asserted at compile time to be
+  under the `timeout_s` cap, so the self-test fits inside the survivable call), runs in its own process group and is killed as a group at
   the bound, so the compiler processes it spawned die with it, and has its stderr drained continuously
-  to a 64 KiB tail -- a build that prints more than a pipe holds must never block on it. A second
+  to a `stderr_tail` tail -- a build that prints more than a pipe holds must never block on it. A second
   concurrent install or swap is refused on an exclusive lock of `<prefix>/install.lock`, since both would
   stage to one name.
 - **The mechanism is a package module** (`install`, below), with the binary name, the build command and
@@ -205,7 +205,7 @@ in-flight calls are tracked in one group. What this server adds:
   tool, before any handler or resolver runs. An id names at most one in-flight call: a cancelable call
   reusing a live id is refused -32600, and a `null` id is answered but cannot be cancelled. Each line is
   parsed once, into the call's own arena, and every later stage reads that value. A refusal that echoes a
-  received string or number cuts it at 64 bytes. Running out of memory on one line costs that line,
+  received string or number cuts it at `echo_bytes` (Server facts). Running out of memory on one line costs that line,
   never the server: a line with a top-level `"id"` is answered -32603 with a null id, and a notification is not
   answered, and reading continues. This covers a line too large to buffer, which is skipped to its
   newline: if the part buffered shows no decision (it is cut off before its top-level keys end), the line
@@ -294,7 +294,7 @@ because one source file may belong to only one module.
 
 | Need | Interface | Linux | Windows |
 |---|---|---|---|
-| Name a process and wait for it | `openHandle(pid, use)`, `closeHandle`, `waitHandles` | pidfd, `poll` (the `use` needs no rights) | process `HANDLE`, `WaitForMultipleObjects` (a set over 64 is probed every 10 ms). `use` is `.wait` (`SYNCHRONIZE` and `PROCESS_QUERY_LIMITED_INFORMATION`: granted for an elevated process too, so `wait`'s `process_exits` works on one, as it does on Linux) or `.signal` (`.wait` plus `PROCESS_TERMINATE`, which a process this user may not terminate refuses: that is `process_kill`'s "another uid" refusal) |
+| Name a process and wait for it | `openHandle(pid, use)`, `closeHandle`, `waitHandles` | pidfd, `poll` (the `use` needs no rights) | process `HANDLE`, `WaitForMultipleObjects` (a set over the kernel's wait limit, `max_kernel_wait` in `platform_windows.zig`, is probed on a short fixed interval there). `use` is `.wait` (`SYNCHRONIZE` and `PROCESS_QUERY_LIMITED_INFORMATION`: granted for an elevated process too, so `wait`'s `process_exits` works on one, as it does on Linux) or `.signal` (`.wait` plus `PROCESS_TERMINATE`, which a process this user may not terminate refuses: that is `process_kill`'s "another uid" refusal) |
 | Signal it | `signal`, `signalGroup` | `pidfd_send_signal`; the group form carries `PIDFD_SIGNAL_PROCESS_GROUP` | `TerminateProcess` for every `Signal`; the group form is `TerminateJobObject` on the job the process leads (the leader alone when it leads none) |
 | Supervise a spawned child | `spawnGroupLeader`, `GroupLeader`, `childPid`, `openChildHandle`, `killGroup`, `terminateGroup`, `groupAlive`, `groupMembers`, `killGroupOfChild`, `ownGroupIs`, `own_group` | new process group at spawn, `kill(-pgid)`; `groupMembers` answers null (no group listing) | the child's own handle, and a Job Object formed in the same `spawnGroupLeader` call right after the spawn (`own_group` stays null: Windows has no group spawn option). `spawnGroupLeader` is the one way a group comes into being and returns the child with its `GroupLeader`, the argument every group primitive takes, so a bare pid can never name a group (Linux `kill(-0)` is the server's own group, `kill(-1)` every process it may signal; `GroupLeader.fromPid` refuses pid <= 1). `childPid` and `openChildHandle` form nothing: a child from a plain spawn leads no group. `killGroup`/`terminateGroup` are `TerminateJobObject` (there is no polite stop), `groupAlive` is the job's `ActiveProcesses > 0`, `ownGroupIs` is `IsProcessInJob` on this process. The job handle lives in a 64-slot registry keyed by the leader's pid AND creation time (Windows reuses a pid as soon as its last handle closes): a lookup that can see the process now holding the pid (the caller's handle, else one opened by pid) accepts only that process's own entry, confirmed by `IsProcessInJob`, so a reused pid never reaches an earlier group's job; a by-pid lookup whose current holder owns no entry (the leader is reaped, the pid free or reused by a stranger) reaches the newest entry for the pid, so the group is askable after the leader is reaped; `killGroup`/`terminateGroup` never kill a pid by itself (it may be a stranger), only `killGroupOfChild`, called before the reap, falls back to the leader alone. Entries whose job has emptied are dropped whenever a group is formed; the job is also named by the leader's pid and creation time, so another process (the server cancelling a run the shim started) reaches it from a handle to the leader. A name that already exists (`ERROR_ALREADY_EXISTS` from `CreateJobObjectW`) is someone else's job, never adopted: the child then leads no group. `groupMembers` is the job's `JobObjectBasicProcessIdList`: its live processes and no others. No kill-on-close: a group outlives the process that formed it, as a Linux group does |
 | File leases | none: `Io.File.lock`/`tryLock`/`unlock` | `flock` | `LockFileEx` |
@@ -342,7 +342,7 @@ had the stall. `proc.cancelReads` queues a no-op APC on the thread first (`platf
 pending read) so the sleep returns at once, and every `MultiReader` user tears down through `proc.deinitReads`. They are all one function,
 `proc.runCaptured` (`runWindowsExe`, `git_tools`, `install`'s bounded build, `bin_inspect`, `selftest`): spawn as a group
 leader, read each stream under a policy (`discard`, `head`, `stop`, `tail`, `fail`) to one fixed deadline, poll the cancel
-every 100 ms (`proc.Tick`), check the deadline after every read too (a child that never stops writing times out), bound the wait after EOF by the same deadline (EOF is not an exit), end the group while the exited leader is still unreaped (its pid is then still its own), take stdin input only up to a pipe's worth (`error.InputTooLarge`), and end the group on EVERY
+every `cancel_check_ms` (Server facts; `proc.Tick`), check the deadline after every read too (a child that never stops writing times out), bound the wait after EOF by the same deadline (EOF is not an exit), end the group while the exited leader is still unreaped (its pid is then still its own), take stdin input only up to a pipe's worth (`error.InputTooLarge`), and end the group on EVERY
 way out, an error included, so a build's compiler children and a child that closed its stdio and left a descendant never
 outlive the call. This holds with no group to kill (a full 64-slot
 registry leaves the child leading nothing, so `killGroup` by pid is a no-op). A timeout, a cancel or a byte limit also ends the
@@ -350,7 +350,7 @@ child's group first (`proc.settleReads`, the child spawned as a group leader on 
 stop must end the child anyway, and cancels the pending reads BEFORE the output slices are taken: the kernel owns a pending
 read's buffer and `toOwnedSlice` frees it, so a descendant that outlives its leader and holds the pipes would otherwise write
 into freed memory. A group id whose leader is already reaped is never signalled; a cancelled `exe_run` returns within the
-first 100 ms tick.
+first `cancel_check_ms` tick.
 
 **The home directory is resolved once, through the platform layer.** `platform.homeDir` takes the first of
 `home_env_vars` that is set to an absolute path: `HOME` on Linux; `HOME`, then `USERPROFILE`, on Windows, where a
@@ -523,7 +523,7 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `edt_conflict_list` | yes | cancelable | none | - |
 | `edt_conflict_resolve` | no | runs_to_completion | root | - |
 | `process_list` | yes | cancelable | none | `argv_bytes=1MiB` |
-| `process_kill` | no | cancelable | none | `grace_s=900` |
+| `process_kill` | no | cancelable | none | `grace_s=900`, `matches=256` |
 | `system_status` | yes | cancelable | none | - |
 | `disk_usage` | yes | cancelable | none | `depth=32`, `walk_depth=256`, `walk_s=900` |
 | `wait` | yes | cancelable | none | `timeout_s=900`, `any_of_members=16`, `line_bytes=1MiB` |
@@ -532,7 +532,7 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `fs_cp` | no | runs_to_completion | none | - |
 | `fs_mv` | no | runs_to_completion | none | - |
 | `server_info` | yes | cancelable | none | - |
-| `server_install` | no | runs_to_completion | none | - |
+| `server_install` | no | runs_to_completion | none | `build_s=600`, `stderr_tail=64KiB` |
 | `git_status` | yes | cancelable | none | `bound_s=60` |
 | `git_log` | yes | cancelable | none | `bound_s=60` |
 | `git_diff` | yes | cancelable | none | `bound_s=60` |
@@ -545,20 +545,22 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `git_unstage` | no | runs_to_completion | root | `bound_s=60` |
 | `git_commit` | no | runs_to_completion | root | `bound_s=900` |
 | `git_push` | no | runs_to_completion | none | `bound_s=60` |
-| `exe_run` | no | cancelable | none | `timeout_s=900`, `stdout_max_bytes_default=1MiB` |
+| `exe_run` | no | cancelable | none | `timeout_s=900`, `stdout_max_bytes_default=1MiB`, `settle_s=5` |
 | `bin_inspect` | yes | cancelable | none | `timeout_s=900`, `max_bytes_default=8MiB`, `max_bytes=64MiB`, `addresses=256` |
 
 - `timeout_s`: the cap on the caller's required `timeout_s`; `grace_s` and `walk_s` carry the same cap, the measured survivable stdio call (01M2GTT47), raised only by measuring a longer one. `bound_s`: the fixed bound on one git invocation (`git_commit` runs hooks, so it is the same cap; the others are one read or one push attempt). These are implementation choices, not measured bounds; raise one the same way, by measuring a real need for more.
-- `depth`: `disk_usage`'s `depth` cap; `walk_depth`: directory levels the walk descends before refusing. `any_of_members`: members of a `wait` `any_of`. `addresses`: `addr2line` addresses per call. `argv_bytes`: the command line `process_list` reads per process. `line_bytes`: the part of a `file_line` line that is matched.
+- `depth`: `disk_usage`'s `depth` cap; `walk_depth`: directory levels the walk descends before refusing. `any_of_members`: members of a `wait` `any_of`. `addresses`: `addr2line` addresses per call. `argv_bytes`: the command line `process_list` reads per process. `line_bytes`: the part of a `file_line` line that is matched. `matches`: the most processes one `process_kill` `name` call may match. `build_s`: `server_install`'s build bound, `stderr_tail`: the build stderr kept on failure. `settle_s`: how long `exe_run` waits for a timed-out call's Windows descendants to settle.
 - `max_bytes` (`bin_inspect`) is the caller's cap on the `stdout` and `stderr` each, `max_bytes_default` its default; `stdout_max_bytes_default` is `exe_run`'s likewise.
 
 #### Server facts
 
-Limits of the loop itself, not of one tool, in the same `key=value` form and likewise parity-tested: `request_bytes` caps one request line (`mcp.max_request_bytes`).
+Limits of the loop itself, not of one tool, likewise parity-tested: `request_bytes` caps one request line (`mcp.max_request_bytes`); `echo_bytes` is where a refusal that echoes a received string or number cuts it; `cancel_check_ms` is how often a blocking wait rechecks its cancellation (`proc.cancel_check_ms`).
 
 | Key | Value |
 |---|---|
 | `request_bytes` | 16MiB |
+| `echo_bytes` | 64 |
+| `cancel_check_ms` | 100ms |
 
 #### edt
 
@@ -632,7 +634,7 @@ is removed: a server launched from a hook or `git rebase --exec` would otherwise
 repository while the root check looked at another. Batch mode is appended to the SSH command git would
 run anyway (an inherited `GIT_SSH_COMMAND`, else `core.sshCommand`, else `GIT_SSH`, else `ssh`), never
 substituted for it, and only when that program is `ssh`. Every git invocation is bounded (`bound_s` in Per-tool facts, `git_tools.default_timeout_s`: one push attempt, one read), except `git_commit`'s own, longer bound (below). A call
-that outlives its bound, or whose read is cancelled (checked every 100 ms; every git read passes the call's cancellation, a write or `git_push` runs to completion), has its whole process group ended, so a hook git started ends with it. The group is ended before the output
+that outlives its bound, or whose read is cancelled (checked every `cancel_check_ms`, Server facts; every git read passes the call's cancellation, a write or `git_push` runs to completion), has its whole process group ended, so a hook git started ends with it. The group is ended before the output
 is taken, and the pipe reads still pending are drained first: on Windows the kernel owns a read's buffer until it completes, and
 freeing it earlier made the bytes the dying git or hook wrote next a write after free. Output is read from porcelain and `-z` formats
 only. A failure that is not a refusal answers `git_<tool> failed: <error name>`; a `git_add`/`git_unstage` whose final `git status` fails is a refusal, never an empty staged list.
@@ -729,7 +731,7 @@ push, history rewriting) is not refused per call; it has no tool.
   instead -- a sysvinit `/sbin/init splash` is still "init", never "splash" -- with a trailing `" (deleted)"` (an
   ordinary replaced-binary marker, unrelated to interop) stripped from whichever path wins either way.
 - **`count` is an assertion**, as in `edt`: a `name` kill that matches a different number of processes
-  signals none of them and returns the matches. A `count` above 256, the most exits one call can wait on, is
+  signals none of them and returns the matches. A `count` above `matches` (Per-tool facts), the most exits one call can wait on, is
   refused whole -- before any process is opened or signalled -- rather than signalling them all and then reporting
   a failure for kills that happened. Killing a sibling lane's build by a name that also matches
   your own is expressible only by asserting the larger count on purpose.
@@ -883,7 +885,7 @@ argument or `env` entry key outside the schema is refused, never ignored.
   can close its stdio and keep running. Terminating the WSL-side interop process ends the Windows
   process (measured 2026-09-15 against a long-lived `PING.EXE`). For the residue that measurement does
   not cover -- a Windows child of the PE's own -- a timed-out or cancelled call fills
-  `still_running_windows_pids`, within a 5 s settle window. **Native Windows lists the run's own job**:
+  `still_running_windows_pids`, within the `settle_s` window (Per-tool facts). **Native Windows lists the run's own job**:
   the child leads a Job Object, so `platform.groupMembers` (`JobObjectBasicProcessIdList`) returns exactly the
   processes still in it, and an unrelated process of the same image (a cmd.exe that was already running) is never
   listed and never delays the call. `groupMembers` answers an empty list only for a job it saw empty; if the query fails or the child led no job (none could be formed, or a later group's formation dropped the emptied job after its leader was reaped), it answers null and the call falls back to the image-name list below, never to a confident `[]`. **A WSL host cannot see a Windows job**, so the list there is `tasklist.exe`
@@ -1088,7 +1090,7 @@ repository key are parameters on every call.
   flight, or one that died of ENOSPC) is not an event yet and no longer fails `status`, `wait`, the
   feed and `cancel` for that run. `status` also reports `cancel_requested` (`cancel.json`
   exists), which is how a run inside its cancel grace shows. `wait` polls
-  `events.jsonl` on a short fixed interval (50 ms) up to `wait_s` and returns the events with
+  `events.jsonl` on a short fixed interval (`poll_ms` in `runs_feed.zig`) up to `wait_s` and returns the events with
   `seq > after_seq`, or `timed_out: true` with none.
 - **`runs_feed.zig`** -- `FeedServer.start(allocator, io, root, repo_key)` (which copies `root` and
   `repo_key`; one `deinit()` stops and frees) binds an ephemeral loopback

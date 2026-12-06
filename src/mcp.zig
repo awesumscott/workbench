@@ -686,7 +686,7 @@ fn objectSchema(comptime T: type) []const u8 {
 /// was actually received -- `"null"`, `"true"`, `3`, `"foo"`, `"an array"`, `"an object"`. Never
 /// the full contents of an array/object, and a string or number is cut at `describe_max_bytes`:
 /// a value large enough to misparse is also too large to usefully echo back whole.
-const describe_max_bytes: usize = 64;
+pub const describe_max_bytes: usize = 64;
 
 /// `s` cut at `describe_max_bytes` (never inside a UTF-8 sequence), with `...` marking a cut.
 fn capped(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {

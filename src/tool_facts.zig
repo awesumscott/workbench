@@ -10,6 +10,8 @@
 const std = @import("std");
 const mcp = @import("mcp");
 const proc = @import("proc");
+const platform = @import("platform");
+const install = @import("install");
 const host_tools = @import("host_tools");
 const wait_tools = @import("wait_tools");
 const git_tools = @import("git_tools");
@@ -38,6 +40,10 @@ const limits = blk: {
         .{ .tool = "disk_usage", .key = "depth", .value = host_tools.max_disk_usage_list_depth },
         .{ .tool = "disk_usage", .key = "walk_depth", .value = host_tools.max_disk_usage_walk_depth },
         .{ .tool = "disk_usage", .key = "walk_s", .value = @intCast(host_tools.max_disk_usage_s) },
+        .{ .tool = "process_kill", .key = "matches", .value = platform.max_wait_handles },
+        .{ .tool = "server_install", .key = "build_s", .value = @intCast(install.default_build_timeout_s) },
+        .{ .tool = "server_install", .key = "stderr_tail", .value = install.build_stderr_tail_bytes },
+        .{ .tool = "exe_run", .key = "settle_s", .value = @intCast(@divExact(exe_tools.settle_budget_ms, std.time.ms_per_s)) },
         .{ .tool = "wait", .key = "timeout_s", .value = secs(proc.max_timeout_s) },
         .{ .tool = "wait", .key = "any_of_members", .value = wait_tools.max_any_of_members },
         .{ .tool = "wait", .key = "line_bytes", .value = wait_tools.max_line_bytes },
@@ -60,6 +66,8 @@ const limits = blk: {
 /// The loop-wide limits the doc's "Server facts" table must state, exactly.
 const server_limits = [_]struct { key: []const u8, value: u64 }{
     .{ .key = "request_bytes", .value = mcp.max_request_bytes },
+    .{ .key = "echo_bytes", .value = mcp.describe_max_bytes },
+    .{ .key = "cancel_check_ms", .value = @intCast(proc.cancel_check_ms) },
 };
 
 const Mismatch = error{ FactsMismatch, FactsSectionMissing };
@@ -71,9 +79,9 @@ fn mismatch(comptime fmt: []const u8, args: anytype) Mismatch {
     return error.FactsMismatch;
 }
 
-/// `900`, `1MiB`, `64MiB`, `4KiB`.
+/// `900`, `1MiB`, `64MiB`, `4KiB`, `100ms` (milliseconds are the unit, so the suffix only documents it).
 fn parseValue(s: []const u8) ?u64 {
-    const units = [_]struct { suffix: []const u8, mul: u64 }{ .{ .suffix = "MiB", .mul = 1 << 20 }, .{ .suffix = "KiB", .mul = 1 << 10 } };
+    const units = [_]struct { suffix: []const u8, mul: u64 }{ .{ .suffix = "MiB", .mul = 1 << 20 }, .{ .suffix = "KiB", .mul = 1 << 10 }, .{ .suffix = "ms", .mul = 1 } };
     for (units) |u| {
         if (std.mem.endsWith(u8, s, u.suffix)) {
             const n = std.fmt.parseInt(u64, s[0 .. s.len - u.suffix.len], 10) catch return null;
@@ -224,6 +232,9 @@ test "per-tool facts parity fails a doc that drifts from the code (its own paire
     try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `request_bytes` | 16MiB |", "| `request_bytes` | 15MiB |")));
     try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `request_bytes` | 16MiB |\n", "")));
     try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `request_bytes` | 16MiB |", "| `request_bytes` | 16MiB |\n| `bogus` | 1 |")));
+    try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "| `cancel_check_ms` | 100ms |", "| `cancel_check_ms` | 101ms |")));
+    try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "`matches=256`", "`matches=255`")));
+    try testing.expectError(error.FactsMismatch, checkFactsParity(try mutated(a, "`build_s=600`", "`build_s=601`")));
     // No section at all.
     try testing.expectError(error.FactsSectionMissing, checkFactsParity("# nothing here\n"));
 }

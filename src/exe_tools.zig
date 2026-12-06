@@ -182,7 +182,7 @@ fn refuse(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.E
 
 /// Every refusal the `ExeRunArgs` type cannot express, each naming the JSON path it is about in the
 /// strict parser's own `<path>: <message>` form: an absolute `exe`, `cwd` and `path` value; an env
-/// key that is valid and not `WSLENV`; `timeout_s` within 0..900; a positive `stdout_max_bytes`.
+/// key that is valid and not `WSLENV`; `timeout_s` within 0..`proc.max_timeout_s`; a positive `stdout_max_bytes`.
 fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
     if (!Io.Dir.path.isAbsolute(a.exe)) return refuse(arena, "exe: must be {s}", .{abs_path_noun});
 
@@ -221,8 +221,8 @@ fn validate(arena: Allocator, a: ExeRunArgs) Allocator.Error!ValidateOutcome {
 
 /// The whole settle window's budget: every `tasklist.exe` run and every pause between them fits
 /// inside it, so a timed-out or cancelled call returns at most this long after its own bound
-/// (wave-2 review A28: five checks of up to 10 s each could add ~51 s past the 900 s cap).
-const settle_budget_ms: i64 = 5000;
+/// (wave-2 review A28: five checks of up to 10 s each could add ~51 s past the `proc.max_timeout_s` cap).
+pub const settle_budget_ms: i64 = 5000;
 const settle_attempts: usize = 5;
 const settle_pause_ms: i64 = 200;
 
