@@ -13,6 +13,17 @@ const platform = @import("platform");
 
 pub const is_windows = builtin.os.tag == .windows;
 
+/// Polls a group until nothing is left in it, for at most `ms` (a killed member is gone once its reaper
+/// has run). False when something is still alive after that.
+pub fn groupGoneWithin(io: Io, leader: platform.GroupLeader, ms: i64) !bool {
+    var waited: i64 = 0;
+    while (platform.groupAlive(leader)) : (waited += 20) {
+        if (waited >= ms) return false;
+        try Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
+    return true;
+}
+
 /// argv of a child that lives about `secs` seconds and prints nothing. Windows has no `sleep`:
 /// `ping -n N` waits N-1 seconds between its N echoes, and `timeout` refuses a redirected stdin.
 pub fn sleepArgv(comptime secs: u32) []const []const u8 {
