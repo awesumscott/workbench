@@ -822,6 +822,9 @@ following wait passes that offset and never re-reads what it has seen; for `http
   file conditions, since instances are a per-uid limit (default 128) that a wide `any_of` or many
   concurrent waits would otherwise exhaust for every program on the host; `any_of` takes at most `any_of_members`
   members (Per-tool facts).
+- **Only a path that names nothing is "nothing yet".** A missing file (or a parent that is not a directory) keeps `file_exists` and
+  `file_line` waiting; a path that cannot be examined or opened (a permission refusal, an I/O error) fails the
+  call with that error rather than waiting out the bound.
 - **A `file_line` regex that exhausts the matcher's step budget on a line refuses the wait** (`file_line: pattern too complex`); it is never read as "no match".
 - **`file_line` reads only what it has not seen**, from its own offset onward, carrying an unterminated
   line forward until its newline arrives; there is no file-size cap. A file that shrank below that

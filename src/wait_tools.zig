@@ -345,7 +345,12 @@ fn buildCond(gpa: Allocator, io: Io, watcher: *Watcher, member: AnyOfMember) !Bu
             }
             // The inode is recorded now, with `from: end`'s size, so a replacement of the file
             // before the first evaluation is still noticed.
-            const st: ?Io.File.Stat = Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = true }) catch null;
+            // A file that is not there yet is `null`; one that cannot be examined (a permission
+            // refusal) is an error, not absence.
+            const st: ?Io.File.Stat = Io.Dir.cwd().statFile(io, p, .{ .follow_symlinks = true }) catch |e| switch (e) {
+                error.FileNotFound, error.NotDir => null,
+                else => return e,
+            };
             const start_offset: u64 = switch (fl.from) {
                 .start => 0,
                 .offset => |off| off,
@@ -491,14 +496,22 @@ fn evalOnce(gpa: Allocator, io: Io, cond: *Cond, call_deadline: Io.Timestamp) !?
             return null;
         },
         .file_exists => {
-            _ = Io.Dir.cwd().statFile(io, cond.path, .{ .follow_symlinks = true }) catch return null;
+            // Only a path that names nothing (yet) is "nothing yet"; a failure to look (AccessDenied,
+            // an I/O error) is not absence and propagates, rather than waiting out the deadline.
+            _ = Io.Dir.cwd().statFile(io, cond.path, .{ .follow_symlinks = true }) catch |e| switch (e) {
+                error.FileNotFound, error.NotDir => return null,
+                else => return e,
+            };
             return .file_exists;
         },
         .file_line => {
             cond.backlog = false;
-            var f = Io.Dir.cwd().openFile(io, cond.path, .{}) catch return null;
+            var f = Io.Dir.cwd().openFile(io, cond.path, .{}) catch |e| switch (e) {
+                error.FileNotFound, error.NotDir => return null,
+                else => return e,
+            };
             defer f.close(io);
-            const st = f.stat(io) catch return null;
+            const st = try f.stat(io);
             // Truncated below what was scanned, or a different file under the same name: the
             // content that offset described is gone, so the whole new file is unseen (A25).
             if (st.size < cond.scan_pos or (cond.inode != null and cond.inode.? != platform.fileId(st))) {
@@ -766,10 +779,12 @@ pub fn wait(gpa: Allocator, io: Io, arena: Allocator, args: WaitArgs, cancel: ?*
 }
 
 /// Test-only: makes `pollHandles` fail, to prove the wait propagates a failing poll instead of spinning.
-var test_fail_poll: bool = false;
+var test_fail_poll: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 fn pollHandles(io: Io, handles: []const platform.Handle, ready: []bool, timeout: Io.Timeout) !usize {
-    if (builtin.is_test and test_fail_poll) return error.SystemResources;
+    if (comptime builtin.is_test) {
+        if (test_fail_poll) return error.SystemResources;
+    }
     return platform.waitHandles(io, handles, ready, timeout);
 }
 
@@ -822,6 +837,34 @@ test "wait: a failing poll propagates its error instead of spinning to the deadl
     const r = wait(gpa, io, arena, .{ .condition = .{ .process_exits = .{ .pid = pid } }, .timeout_s = 20 }, null);
     try testing.expectError(error.SystemResources, r);
     try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+}
+
+test "wait: file_exists and file_line on a path behind an unsearchable directory fail with the error, never wait it out as 'nothing yet'" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (platform.selfUid() == 0) return error.SkipZigTest; // root searches a 000 directory
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "locked", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "locked/f.log", .data = "hello\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try Io.Dir.path.join(arena, &.{ root, "locked", "f.log" });
+    try tmp.dir.setFilePermissions(io, "locked", @fromBackingInt(@intCast(0)), .{});
+    defer tmp.dir.setFilePermissions(io, "locked", @fromBackingInt(@intCast(0o755)), .{}) catch {};
+
+    const start = Io.Timestamp.now(io, .awake);
+    try testing.expectError(error.AccessDenied, wait(gpa, io, arena, .{ .condition = .{ .file_exists = .{ .path = path } }, .timeout_s = 20 }, null));
+    try testing.expectError(error.AccessDenied, wait(gpa, io, arena, .{ .condition = .{ .file_line = .{ .path = path, .contains = "hello", .from = .start } }, .timeout_s = 20 }, null));
+    try testing.expect(start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000);
+
+    // Absence stays "nothing yet": a missing file times out.
+    const missing = try Io.Dir.path.join(arena, &.{ root, "no-such.log" });
+    const r = try wait(gpa, io, arena, .{ .condition = .{ .file_exists = .{ .path = missing } }, .timeout_s = 0.2 }, null);
+    try testing.expect(r.ok.timed_out);
 }
 
 test "wait: a timed-out result reports no mode" {
