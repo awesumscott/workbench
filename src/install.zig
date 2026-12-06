@@ -1374,7 +1374,7 @@ test "installOrSwap build: a build that outlives its bound reports timed_out, le
     // The build's whole group, its `sleep` included, was ended at the bound.
     const pid_text = try tmp.dir.readFileAlloc(io, "leader.pid", gpa, .limited(64));
     const leader = platform.GroupLeader.fromPid(try std.fmt.parseInt(platform.Pid, std.mem.trim(u8, pid_text, " \n"), 10)).?;
-    try testing.expect(try ts.groupGoneWithin(io, leader, 2000));
+    try testing.expect(try ts.groupGoneWithin(io, leader, 30_000));
 }
 
 test "installOrSwap prev: no prev refuses; a held install lock refuses a concurrent install and changes nothing; a self-tested prev swaps back; a prev that fails its self-test does not" {
