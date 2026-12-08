@@ -5,40 +5,6 @@
 
 > Arc-less drift: 1 remaining task(s) belong to no arc (`trk list --no-arc`).
 
-## Upgrade workbench to Zig 0.17.1  (01M8X1S4V)
-
-<details><summary>Route: workbench -> prism -> Enix. Target exactly 0.17.1 (never 0.17.0:…</summary>
-
-Route: workbench -> prism -> Enix. Target exactly 0.17.1 (never 0.17.0: soft-float compiler-rt #37006, fixed 0.17.1). Toolchain ~/opt/zig-x86_64-linux-0.17.1/zig; the ~/.local/bin/zig wrapper selects it from build.zig.zon minimum_zig_version. Lane: /home/scott/dev/zig/workbench-wt/zig-0171 (branch zig-0171, base c66153e). Enix stays on 0.16 until its own upgrade (a 0.17.1 workbench breaks Enix configure); no re-pin from here.
-
-DISCOVERY (2026-12-02): no dependencies; targets host (x86_64-linux) + x86_64-windows-gnu (windows-check); no @cImport/translate-c, no @export/linkage, no build-runner override, no soft-float, no linker script, no freestanding. Configure on 0.17.1 fails first at build.zig:136 (b.args), as predicted.
-Pattern counts in src/ (non-comment): std.mem.indexOf* 165; std.fmt.allocPrint/bufPrint 188; std.fs.path.* 351 (join 265, isAbsolute 45, resolve 13, dirname 12, basename 11, joinZ 3, sep 1); std.fs.max_path_bytes 65; @typeInfo .fields 15 + std.meta.fields 4; dupeZ 4; zon fromSliceAlloc/free 2; DebugAllocator 1; builtin.os/cpu 8; @intFromEnum/@enumFromInt 7; array ** 6 sites in 5 lines-files; @hasDecl 1; @bitCast 2; std.Uri 2; Entry.basename / .basename 13.
-
-DEALBREAKER GATE (dealbreakers.md, all clear): 1 soft-float compiler-rt: no soft-float target; 0.17.1 regardless. 2 dependencies: none. 3 dropped targets: x86_64-linux and x86_64-windows-gnu both supported. 4 weak/strong @export #36986 (open): no @export. 5 configure-time paths/args: b.args, pathFromRoot, runAllowFail are redesigns (T1), no response files. 6 tooling: no build-runner override. 7 open after 0.17.1 (checked on Codeberg 2026-12-02, all open, Urgent): #31277 linker script (none here), #31421 Io bloat (no size gate), #36375 ReleaseFast vector perf (no perf gate), #36986 (no exports), #36269 SafeAllocator/SmpAllocator unbounded lock spin -> WATCH: std.testing.allocator is SafeAllocator and the suite spawns threads; a hung test on 0.17.1 is checked against this first.
-
-</details>
-
-
-*(no open members under this arc)*
-
-## Whole-tree review 2026-12-05: correctness, API hardening, dedup, coverage  (01M945E8J)
-
-<details><summary>Findings of a six-lane read-only review of all of src/, build.zig and…</summary>
-
-Findings of a six-lane read-only review of all of src/, build.zig and githooks/ (2026-12-05), grouped by fix, not by file. The orchestrator confirmed the high-severity findings against the code (rx class escapes, diff3, the shim drain, the unused strict config, the push double free, server_install being cancelable). Every other finding cites file:line from the review: re-read the code before changing it, because line numbers drift.
-
-Rules for every member:
-- Each bug fix lands with a test that fails before the fix.
-- A behavior change needs a docs/server.md hunk in the same commit (doclint pre-merge hook); purely mechanical commits take a `Doc-Exempt: <reason>` trailer.
-- Verify with `ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig-0.17.1-workbench flock $HOME/.cache/zig-0.17.1-workbench/.build.lock zig build test` and `... zig build check` (one build at a time on this host; never a /tmp cache).
-- Commits: `git commit -F <file>`, explicit paths, no Co-Authored-By or Claude-Session lines.
-- Do not touch Enix (/home/scott/dev/zig/eeepc).
-
-</details>
-
-
-*(no open members under this arc)*
-
 ## Arc-less
 
 - [ ] `01M93NNSE` Retire the Zig 0.17.1 std workarounds on Windows when upstream fixes land #windows #zig-upstream
@@ -54,6 +20,12 @@ Rules for every member:
   Not a workaround but tracked in the same doc: spawn handle inheritance (#30727, partial).
 
   When the owner files 1, 2 and 4, append the issue URLs here. At each Zig upgrade: check each issue's state and closing milestone (codeberg API), rebuild the repro on the new release, and retire what is fixed.
+
+  Added 2026-12-08: three more workarounds, for std bugs 6-8 in docs/upstream/zig-0.17.1-windows-std.md (found by the 2026-12-05 review arc, not yet filed upstream; Codeberg had none 2026-12-05, nearest PRs #31967 and #36631):
+  6. Permissions.readOnly/setReadOnly don't compile on Windows (they name the removed windows.FILE_ATTRIBUTE_READONLY). Workaround: edit.zig permsReadOnly/permsWithReadOnly read and write FILE.ATTRIBUTE directly on Windows. Retire: use p.readOnly()/setReadOnly on every OS.
+  7. Dir.setFilePermissions/setPermissions @panic("TODO") on Windows. Workaround: edit.zig's test helper setReadOnly (~2557) goes through File.setPermissions on an open handle. Retire: call Dir.setFilePermissions.
+  8. File.Stat.permissions is always .default_file on Windows, so a read-only attribute is invisible to stat. Workaround: writeFileAtomic's pre-check also does a non-truncating probe open for write, which catches it, and the mode/attribute carry-over keeps nothing on Windows (docs/server.md says so). Retire: once stat fills the attributes in, decide whether the probe open is still needed (it also catches ACL denials, so it may stay on its own merits), and carry the attributes over on Windows, updating docs/server.md's "what mode kept does not keep" text.
+  When the owner files 6-8, append the issue URLs here.
 
   </details>
 
