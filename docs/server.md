@@ -588,6 +588,7 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `server_install` | no | runs_to_completion | none | `build_s=600`, `stderr_tail=64KiB` |
 | `git_status` | yes | cancelable | none | `bound_s=60` |
 | `git_log` | yes | cancelable | none | `bound_s=60` |
+| `git_blame` | yes | cancelable | none | `blame_lines=1000`, `bound_s=60` |
 | `git_diff` | yes | cancelable | none | `bound_s=60` |
 | `git_show` | yes | cancelable | none | `bound_s=60` |
 | `git_rev_parse` | yes | cancelable | none | `bound_s=60` |
@@ -706,7 +707,8 @@ Reads:
 | Tool | Inputs | Result |
 |---|---|---|
 | `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path], lossy}`; `lossy` covers every path and branch name; an in-progress marker file that cannot be examined (a permission refusal) fails the call, never reads as the marker being present |
-| `git_log` | `root`, `rev` or `range` (both is refused), `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]`; read with `-z` and NUL field separators, so no commit body can forge a field or an entry |
+| `git_log` | `root`, `rev` or `range` (both is refused), `max_count` (required, capped), `paths`, `grep`, `pickaxe` (`{string}` or `{regex}`, exactly one, non-empty), `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]`; read with `-z` and NUL field separators, so no commit body can forge a field or an entry |
+| `git_blame` | `root`, `path` (a file, not a directory), `rev` (optional; default the work tree), `lines` `{start, end}` (required, 1-based, at most `blame_lines` lines) | `[{line, sha, author, author_date, summary, orig_path, orig_line, content, lossy}]`; read from `git blame --porcelain` only (`author` is `name <mail>`, `author_date` ISO 8601 as `git_log`'s); `orig_path` is the file's name in the commit that last changed the line; an `end` past the end of the file is git's own clamp, a `start` past it, an unknown `path` or `rev` refuses with git's stderr; `lossy` covers every string of that entry |
 | `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated, lossy}`; paths are verbatim (never git's C-quoting) and a rename is its `path` and `orig_path`; `lossy` covers the patch and every path |
 | `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | `{sha, author, author_date, subject, stat, patch, file, encoding, truncated, lossy}`: the stat (`[{path, orig_path, added, removed, binary}]`, as `git_diff`'s `files`, from `--numstat -z`), patch or file per `mode`; `file` is always a string and `encoding` (`utf8 \| base64`, null outside `mode: file`) says how it carries the bytes; `lossy` covers author, subject, stat and patch, never `file` |
 | `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call; an entry spelled as an option refuses the call |
@@ -735,6 +737,12 @@ Writes:
 | `git_fetch` | `root`, `remotes` (optional; default `git.push.remotes`, else the current branch's upstream remote) | per remote `{remote, ok, class, attempts, updated, stderr_tail, lossy}`, `updated` being `[{ref, from, to}]` for each `refs/remotes/<remote>/*` ref the fetch moved (`from` null when created, `to` null when deleted); also carried in the refusal when any remote failed | no remotes named, configured or upstream; a remote absent from the repository's git config or spelled as an option |
 | `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail, lossy}`, also carried in the refusal when any remote failed; a tail cut mid-character starts past the cut character | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
 
+- **`git_log`'s `pickaxe`** maps `{string}` to `-S<text>` (commits that change the number of occurrences of
+  the literal) and `{regex}` to `-G<text>` (commits whose patch has an added or removed line matching).
+  `-G` takes **git's own regex dialect, POSIX basic**, not `edt`'s; `-S` is a literal. The text is
+  attached to its flag, so it is never read as an option, and it combines with `rev`/`range`, `paths`,
+  `grep` and `max_count` (applied after the filter) as before. An empty text or one holding a NUL is refused.
+- **`git_blame` is the one git verb without `--end-of-options`**: `git blame` does not honour it (measured on git 2.47.3: it reads the marker as a revision). A `rev` starting with `-` is refused instead and the path follows `--`, so neither can be an option.
 - **`git_fetch` refreshes remote-tracking refs and nothing else.** The argv is fixed: `fetch
   --no-recurse-submodules --no-prune --end-of-options <remote>`, with auto gc and maintenance off. No
   refspec, no `--force`, no `pull`: a local branch and the work tree are never touched, so `git_status` and

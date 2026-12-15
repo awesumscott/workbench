@@ -653,8 +653,15 @@ pub const LogArgs = struct {
     max_count: u32,
     paths: []const []const u8 = &.{},
     grep: ?[]const u8 = null,
+    /// Commits that change the number of occurrences of a string (`-S`) or whose patch has a changed
+    /// line matching a regex (`-G`). Exactly one form, by the union.
+    pickaxe: ?Pickaxe = null,
     bodies: bool = false,
 };
+
+/// `string` is `-S<s>` (a literal); `regex` is `-G<re>` in GIT's regex dialect (POSIX basic, as for
+/// `git log -G` with no `-E`), not `edt`'s.
+pub const Pickaxe = union(enum) { string: []const u8, regex: []const u8 };
 
 pub const LogEntry = struct {
     sha: []const u8,
@@ -682,6 +689,14 @@ pub fn gitLog(gpa: Allocator, io: Io, arena: Allocator, args: LogArgs, cancel: ?
     if (args.range) |rg| if (try refuseRev(arena, "range", rg)) |r| return .{ .refused = r };
     if (args.rev) |rv| if (try refuseRev(arena, "rev", rv)) |r| return .{ .refused = r };
     const capped = @min(args.max_count, 10_000);
+    if (args.pickaxe) |px| {
+        const text = switch (px) {
+            .string => |t| t,
+            .regex => |t| t,
+        };
+        if (text.len == 0) return .{ .refused = refusedStatic("pickaxe must not be empty") };
+        if (std.mem.findScalar(u8, text, 0) != null) return .{ .refused = refusedStatic("pickaxe must not contain a NUL byte") };
+    }
 
     var git_args: std.ArrayList([]const u8) = .empty;
     defer git_args.deinit(gpa);
@@ -694,6 +709,12 @@ pub fn gitLog(gpa: Allocator, io: Io, arena: Allocator, args: LogArgs, cancel: ?
         try git_args.append(gpa, "-i");
         try git_args.append(gpa, try arena.print("--grep={s}", .{g}));
     }
+    // The text is attached to its flag (`-S<s>`), so it is never a separate argv element git could
+    // read as an option.
+    if (args.pickaxe) |px| try git_args.append(gpa, switch (px) {
+        .string => |t| try arena.print("-S{s}", .{t}),
+        .regex => |t| try arena.print("-G{s}", .{t}),
+    });
     try git_args.append(gpa, "--end-of-options");
     if (args.range) |rg| {
         try git_args.append(gpa, rg);
@@ -731,6 +752,132 @@ pub fn gitLog(gpa: Allocator, io: Io, arena: Allocator, args: LogArgs, cancel: ?
             .author_date = try arena.dupe(u8, f[3]),
             .subject = try arena.dupe(u8, f[4]),
             .body = if (args.bodies) try arena.dupe(u8, std.mem.trim(u8, f[5], "\n")) else null,
+        });
+    }
+    return .{ .ok = out.items };
+}
+
+pub const max_blame_lines: u32 = 1000;
+
+pub const BlameLines = struct { start: u32, end: u32 };
+pub const BlameArgs = struct { root: []const u8, path: []const u8, rev: ?[]const u8 = null, lines: BlameLines };
+
+pub const BlameEntry = struct {
+    line: u32,
+    sha: []const u8,
+    author: []const u8,
+    author_date: []const u8,
+    summary: []const u8,
+    /// The file's name in the commit that last changed the line (differs from `path` across a rename).
+    orig_path: []const u8,
+    orig_line: u32,
+    content: []const u8,
+    /// A string in this entry was not valid UTF-8 and has U+FFFD in place of each invalid sequence.
+    lossy: bool = false,
+};
+
+const BlameMeta = struct { author: []const u8, author_date: []const u8, summary: []const u8, filename: []const u8 };
+
+/// `author-time` (epoch seconds) and `author-tz` (`+hhmm`) as the ISO 8601 `%aI` shape `git_log` uses.
+fn blameDate(arena: Allocator, time: []const u8, tz: []const u8) ![]const u8 {
+    const secs = std.fmt.parseInt(i64, time, 10) catch return arena.dupe(u8, time);
+    var off_min: i64 = 0;
+    if (tz.len == 5 and (tz[0] == '+' or tz[0] == '-')) {
+        const hh = std.fmt.parseInt(i64, tz[1..3], 10) catch 0;
+        const mm = std.fmt.parseInt(i64, tz[3..5], 10) catch 0;
+        off_min = (hh * 60 + mm) * (if (tz[0] == '-') @as(i64, -1) else 1);
+    }
+    const local: u64 = @intCast(@max(0, secs + off_min * 60));
+    const es: std.time.epoch.EpochSeconds = .{ .secs = local };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    const sign: u8 = if (off_min < 0) '-' else '+';
+    const abs: u64 = @intCast(@abs(off_min));
+    return arena.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}{c}{d:0>2}:{d:0>2}", .{
+        yd.year,                   md.month.numeric(),        md.day_index + 1,
+        ds.getHoursIntoDay(),      ds.getMinutesIntoHour(),   ds.getSecondsIntoMinute(),
+        sign,                      abs / 60,                  abs % 60,
+    });
+}
+
+/// `git blame --porcelain` over `-L start,end`. The porcelain form is read line by line: a header
+/// `<sha> <orig_line> <final_line> [<group>]`, the commit's `author`/`summary`/`filename` lines (only
+/// the first time that commit appears), then the content as the one line that starts with a TAB. No
+/// metadata line starts with a TAB and none holds a newline, so file content cannot forge a header.
+pub fn gitBlame(gpa: Allocator, io: Io, arena: Allocator, args: BlameArgs, cancel: ?proc.CancelCheck) !Outcome([]BlameEntry) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (try checkPathEntries(gpa, io, args.root, &.{args.path}, true)) |bad|
+        return .{ .refused = try refusedFmt(arena, "path '{s}': {s}", .{ bad.path, bad.reason }) };
+    if (args.rev) |rv| if (try refuseRev(arena, "rev", rv)) |r| return .{ .refused = r };
+    const ln = args.lines;
+    if (ln.start == 0 or ln.end < ln.start) return .{ .refused = refusedStatic("lines must be 1-based with end >= start") };
+    if (ln.end - ln.start >= max_blame_lines)
+        return .{ .refused = try refusedFmt(arena, "lines spans {d} lines; the most one call blames is {d}", .{ @as(u64, ln.end) - ln.start + 1, max_blame_lines }) };
+
+    // No `--end-of-options`: measured on git 2.47, `git blame` reads it as a revision ("bad revision
+    // 'f'"). `rev` is refused when it starts with `-` above, and the path follows a `--`.
+    const range = try arena.print("{d},{d}", .{ ln.start, ln.end });
+    var git_args: std.ArrayList([]const u8) = .empty;
+    defer git_args.deinit(gpa);
+    try git_args.appendSlice(gpa, &.{ "blame", "--porcelain", "-L", range });
+    if (args.rev) |rv| try git_args.append(gpa, rv);
+    try git_args.appendSlice(gpa, &.{ "--", args.path });
+
+    const r = try runGit(gpa, io, args.root, git_args.items, .read, default_timeout_s, cancel);
+    defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git blame failed: {s}", .{r.stderr}) };
+
+    var metas: std.StringHashMapUnmanaged(BlameMeta) = .empty;
+    defer metas.deinit(gpa);
+    var out: std.ArrayList(BlameEntry) = .empty;
+    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    const malformed = Outcome([]BlameEntry){ .refused = refusedStatic("git blame output is malformed") };
+    while (lines.next()) |header| {
+        if (header.len == 0) continue;
+        var h = std.mem.tokenizeScalar(u8, header, ' ');
+        const sha = h.next() orelse return malformed;
+        const orig_line = std.fmt.parseInt(u32, h.next() orelse return malformed, 10) catch return malformed;
+        const final_line = std.fmt.parseInt(u32, h.next() orelse return malformed, 10) catch return malformed;
+        var author: ?[]const u8 = null;
+        var mail: []const u8 = "";
+        var time: []const u8 = "";
+        var tz: []const u8 = "";
+        var summary: ?[]const u8 = null;
+        var filename: ?[]const u8 = null;
+        var content: ?[]const u8 = null;
+        while (lines.next()) |l| {
+            if (l.len != 0 and l[0] == '\t') {
+                content = l[1..];
+                break;
+            }
+            if (std.mem.startsWith(u8, l, "author ")) author = l["author ".len..]
+            else if (std.mem.startsWith(u8, l, "author-mail ")) mail = l["author-mail ".len..]
+            else if (std.mem.startsWith(u8, l, "author-time ")) time = l["author-time ".len..]
+            else if (std.mem.startsWith(u8, l, "author-tz ")) tz = l["author-tz ".len..]
+            else if (std.mem.startsWith(u8, l, "summary ")) summary = l["summary ".len..]
+            else if (std.mem.startsWith(u8, l, "filename ")) filename = l["filename ".len..];
+        }
+        const text = content orelse return malformed;
+        if (author != null) {
+            const who = if (mail.len != 0) try arena.print("{s} {s}", .{ author.?, mail }) else try arena.dupe(u8, author.?);
+            try metas.put(gpa, try arena.dupe(u8, sha), .{
+                .author = who,
+                .author_date = try blameDate(arena, time, tz),
+                .summary = try arena.dupe(u8, summary orelse ""),
+                .filename = try arena.dupe(u8, filename orelse args.path),
+            });
+        }
+        const meta = metas.get(sha) orelse return malformed;
+        try out.append(arena, .{
+            .line = final_line,
+            .sha = try arena.dupe(u8, sha),
+            .author = meta.author,
+            .author_date = meta.author_date,
+            .summary = meta.summary,
+            .orig_path = meta.filename,
+            .orig_line = orig_line,
+            .content = try arena.dupe(u8, text),
         });
     }
     return .{ .ok = out.items };
@@ -2157,6 +2304,7 @@ fn gitDef(comptime Args: type, comptime name: []const u8, comptime description: 
 pub const tool_table = [_]mcp.Tool(Ctx){
     gitDef(StatusArgs, "git_status", "Branch, upstream, ahead/behind, in-progress operation (merge/rebase/cherry-pick/revert/bisect), and every changed/untracked/unmerged entry.", read_ann, gitStatus),
     gitDef(LogArgs, "git_log", "Commit history for a rev or range, with sha/parents/author/date/subject and optionally bodies.", read_ann, gitLog),
+    gitDef(BlameArgs, "git_blame", "Who last changed each line of `path` in `lines` (1-based start..end, at most 1000 lines), at `rev` (default the work tree): sha, author, date, summary, original path and line, content.", read_ann, gitBlame),
     gitDef(DiffArgs, "git_diff", "File-level stat, and optionally a full patch, between two revs, staged vs HEAD, or the working tree vs HEAD.", read_ann, gitDiff),
     gitDef(ShowArgs, "git_show", "One commit's metadata plus its stat, patch, or one file's content at that commit.", read_ann, gitShow),
     gitDef(RevParseArgs, "git_rev_parse", "Resolves each of `revs` to a sha, or null per-entry when unresolvable.", read_ann, gitRevParse),
@@ -2270,7 +2418,7 @@ test "inProgressIn: a marker that cannot be examined is an error, never a marker
 
 test "tool_table: one entry per docs/server.md git row" {
     const names = [_][]const u8{
-        "git_status",      "git_log",           "git_diff",       "git_show", "git_rev_parse",
+        "git_status",      "git_log",           "git_blame",      "git_diff",       "git_show", "git_rev_parse",
         "git_branch_list", "git_worktree_list", "git_merge_base", "git_add",  "git_unstage",
         "git_rm",          "git_mv",            "git_commit",     "git_fetch",
         "git_push",
@@ -2962,6 +3110,113 @@ test "git_fetch: an unreachable remote is classified network and retried per git
     const bad = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"bad"} });
     try testing.expect(bad == .refused);
     try testing.expect(std.mem.find(u8, bad.refused.detail, "\"attempts\":1") != null);
+}
+
+test "git_blame: attributes each line of a two-commit file; refuses past EOF, a bad range, the line cap, an option rev and a directory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\ntwo\nthree\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "f.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "first version" });
+    const first = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(first);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\nTWO\nthree\nfour\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "second version" });
+    const second = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(second);
+
+    const r = try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .lines = .{ .start = 1, .end = 4 } }, null);
+    try testing.expect(r == .ok);
+    const e = r.ok;
+    try testing.expectEqual(@as(usize, 4), e.len);
+    const want = [_]struct { sha: []const u8, text: []const u8, summary: []const u8, orig: u32 }{
+        .{ .sha = first, .text = "one", .summary = "first version", .orig = 1 },
+        .{ .sha = second, .text = "TWO", .summary = "second version", .orig = 2 },
+        .{ .sha = first, .text = "three", .summary = "first version", .orig = 3 },
+        .{ .sha = second, .text = "four", .summary = "second version", .orig = 4 },
+    };
+    for (e, want, 1..) |got, w, n| {
+        try testing.expectEqual(@as(u32, @intCast(n)), got.line);
+        try testing.expectEqualStrings(w.sha, got.sha);
+        try testing.expectEqualStrings(w.text, got.content);
+        try testing.expectEqualStrings(w.summary, got.summary);
+        try testing.expectEqual(w.orig, got.orig_line);
+        try testing.expectEqualStrings("f.txt", got.orig_path);
+        try testing.expectEqualStrings("workbench test <workbench-test@example.com>", got.author);
+        try testing.expect(got.author_date.len == 25 and got.author_date[10] == 'T');
+    }
+
+    // A narrower range, and the same file at the first commit.
+    const mid = try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .rev = first, .lines = .{ .start = 2, .end = 2 } }, null);
+    try testing.expectEqual(@as(usize, 1), mid.ok.len);
+    try testing.expectEqualStrings("two", mid.ok[0].content);
+
+    // An `end` past EOF is git's own clamp; a `start` past EOF is its refusal.
+    const clamped = try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .lines = .{ .start = 3, .end = 9 } }, null);
+    try testing.expectEqual(@as(usize, 2), clamped.ok.len);
+    const past = try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .lines = .{ .start = 5, .end = 9 } }, null);
+    try testing.expect(past == .refused);
+    try testing.expect(std.mem.find(u8, past.refused.detail, "has only 4 lines") != null);
+    try testing.expect((try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .lines = .{ .start = 0, .end = 1 } }, null)) == .refused);
+    try testing.expect((try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .lines = .{ .start = 3, .end = 2 } }, null)) == .refused);
+    try testing.expect((try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "nope.txt", .lines = .{ .start = 1, .end = 1 } }, null)) == .refused);
+    try testing.expect((try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .rev = "--output=x", .lines = .{ .start = 1, .end = 1 } }, null)) == .refused);
+    try testing.expect((try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "../f.txt", .lines = .{ .start = 1, .end = 1 } }, null)) == .refused);
+
+    // The cap: exactly max_blame_lines is allowed (clamped to the file's end), one more is ours.
+    const over = try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .lines = .{ .start = 1, .end = max_blame_lines + 1 } }, null);
+    try testing.expect(over == .refused);
+    try testing.expect(std.mem.find(u8, over.refused.detail, "the most one call blames") != null);
+    const at_cap = try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = "f.txt", .lines = .{ .start = 1, .end = max_blame_lines } }, null);
+    try testing.expectEqual(@as(usize, 4), at_cap.ok.len);
+}
+
+test "git_log pickaxe: -S finds the commit that added a string and not one touching other lines; -G matches a regex; combines with paths; empty refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "p.txt", .data = "alpha\nbeta\n" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "q.txt", .data = "q\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "p.txt", "q.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "add files" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "p.txt", .data = "alpha\nbeta\nneedle42\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "add needle" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "p.txt", .data = "alpha\nBETA\nneedle42\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "touch other line" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "q.txt", .data = "q\nneedle42\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "needle in q" });
+
+    const s = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .pickaxe = .{ .string = "needle42" } }, null);
+    try testing.expectEqual(@as(usize, 2), s.ok.len);
+    try testing.expectEqualStrings("needle in q", s.ok[0].subject);
+    try testing.expectEqualStrings("add needle", s.ok[1].subject);
+
+    const scoped = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .pickaxe = .{ .string = "needle42" }, .paths = &.{"p.txt"} }, null);
+    try testing.expectEqual(@as(usize, 1), scoped.ok.len);
+    try testing.expectEqualStrings("add needle", scoped.ok[0].subject);
+
+    const limited = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 1, .pickaxe = .{ .string = "needle42" } }, null);
+    try testing.expectEqual(@as(usize, 1), limited.ok.len);
+
+    const rx = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .pickaxe = .{ .regex = "^BETA$" } }, null);
+    try testing.expectEqual(@as(usize, 1), rx.ok.len);
+    try testing.expectEqualStrings("touch other line", rx.ok[0].subject);
+
+    // A text that looks like an option is a search string, not an option.
+    const opt = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .pickaxe = .{ .string = "--output=x" } }, null);
+    try testing.expectEqual(@as(usize, 0), opt.ok.len);
+    try testing.expect((try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .pickaxe = .{ .string = "" } }, null)) == .refused);
 }
 
 test "git_status: paths filter and gitAdd/gitCommit round-trip smoke test" {

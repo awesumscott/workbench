@@ -53,6 +53,7 @@ const limits = blk: {
         .{ .tool = "bin_inspect", .key = "max_bytes_default", .value = bin_inspect_tools.default_max_bytes },
         .{ .tool = "bin_inspect", .key = "max_bytes", .value = bin_inspect_tools.max_max_bytes },
         .{ .tool = "bin_inspect", .key = "addresses", .value = bin_inspect_tools.max_addresses },
+        .{ .tool = "git_blame", .key = "blame_lines", .value = git_tools.max_blame_lines },
     };
     // Every git tool is bounded per invocation; `git_commit` runs hooks, so it has its own bound.
     for (registry.tool_table) |t| {
