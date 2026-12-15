@@ -17,6 +17,7 @@ const wait_tools = @import("wait_tools");
 const git_tools = @import("git_tools");
 const exe_tools = @import("exe_tools");
 const bin_inspect_tools = @import("bin_inspect_tools.zig");
+const edt = @import("edt");
 const registry = @import("registry.zig");
 
 const server_md = @embedFile("server_md");
@@ -54,6 +55,10 @@ const limits = blk: {
         .{ .tool = "bin_inspect", .key = "max_bytes", .value = bin_inspect_tools.max_max_bytes },
         .{ .tool = "bin_inspect", .key = "addresses", .value = bin_inspect_tools.max_addresses },
     };
+    // Every edt write tool lists at most `edt.edit.max_sites` sites per outcome.
+    for ([_][]const u8{ "edt_apply", "edt_replace", "edt_regex", "edt_replace_between" }) |name| {
+        list = list ++ [_]Limit{.{ .tool = name, .key = "sites", .value = edt.edit.max_sites }};
+    }
     // Every git tool is bounded per invocation; `git_commit` runs hooks, so it has its own bound.
     for (registry.tool_table) |t| {
         if (!std.mem.startsWith(u8, t.name, "git_")) continue;

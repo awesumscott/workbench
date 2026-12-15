@@ -1081,6 +1081,32 @@ test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file nam
     try testing.expect(!utf8.object.get("lossy").?.bool);
 }
 
+test "edt_replace: a count-mismatch refusal carries the sites (line, col, previews)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo\n  foo\n" });
+    const out = runSimple(io, arena, root, "a.txt", null, "foo", null, "bar", 1, false, .replace);
+    try testing.expect(out.is_error);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.text, .{});
+    const o = v.object.get("outcomes").?.array.items[0].object;
+    try testing.expectEqual(@as(i64, 2), o.get("matches").?.integer);
+    const sites = o.get("sites").?.array.items;
+    try testing.expectEqual(@as(usize, 2), sites.len);
+    try testing.expectEqual(@as(i64, 2), sites[1].object.get("line").?.integer);
+    try testing.expectEqual(@as(i64, 3), sites[1].object.get("col").?.integer);
+    try testing.expectEqualStrings("foo", sites[1].object.get("before").?.string);
+    try testing.expectEqualStrings("bar", sites[1].object.get("after").?.string);
+    try testing.expectEqual(@as(i64, 0), o.get("sites_truncated").?.integer);
+}
+
 // ── the config-backed exclude seam (docs/server.md "Config": edt.exclude) ────────────────────────
 
 fn writeExcludeFixture(io: Io, tmp: *testing.TmpDir) !void {

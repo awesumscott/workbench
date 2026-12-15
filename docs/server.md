@@ -325,6 +325,8 @@ Tool and CLI contracts that changed (no module API, but a client sees them):
   - a flag a verb does not take is a usage error;
   - a plan is parsed strictly.
 
+**Migrating, `edt` match sites (trk `01M9B9CWV`, additive).** `edit.Outcome` gains `sites: []const Site` and `sites_truncated: usize` (both defaulted, so existing literals compile), and every `edt_*` result and the CLI report carry them; nothing else changes shape. `ApplyResult.deinit` now also frees each outcome's sites, and the sites' preview strings are `gpa`-owned like the outcomes. A consumer that built `Outcome` values by hand and passes them to `deinit` must leave `sites` at its default or allocate it from the same `gpa`.
+
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
 immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
@@ -568,10 +570,10 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 
 | Tool | Read-only | Cancel | Lock | Limits |
 |---|---|---|---|---|
-| `edt_apply` | no | runs_to_completion | root | - |
-| `edt_replace` | no | runs_to_completion | root | - |
-| `edt_regex` | no | runs_to_completion | root | - |
-| `edt_replace_between` | no | runs_to_completion | root | - |
+| `edt_apply` | no | runs_to_completion | root | `sites=20` |
+| `edt_replace` | no | runs_to_completion | root | `sites=20` |
+| `edt_regex` | no | runs_to_completion | root | `sites=20` |
+| `edt_replace_between` | no | runs_to_completion | root | `sites=20` |
 | `edt_append` | no | runs_to_completion | root | - |
 | `edt_conflict_list` | yes | cancelable | none | - |
 | `edt_conflict_resolve` | no | runs_to_completion | root | - |
@@ -603,6 +605,7 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 
 - `timeout_s`: the cap on the caller's required `timeout_s`; `grace_s` and `walk_s` carry the same cap, the measured survivable stdio call (01M2GTT47), raised only by measuring a longer one. `bound_s`: the fixed bound on one git invocation (`git_commit` runs hooks, so it is the same cap; the others are one read or one push attempt). These are implementation choices, not measured bounds; raise one the same way, by measuring a real need for more.
 - `depth`: `disk_usage`'s `depth` cap; `walk_depth`: directory levels the walk descends before refusing. `any_of_members`: members of a `wait` `any_of`. `addresses`: `addr2line` addresses per call. `argv_bytes`: the command line `process_list` reads per process. `line_bytes`: the part of a `file_line` line that is matched. `matches`: the most processes one `process_kill` `name` call may match. `build_s`: `server_install`'s build bound, `stderr_tail`: the build stderr kept on failure. `settle_s`: how long `exe_run` waits for a timed-out call's Windows descendants to settle.
+- `sites`: the most match sites one `edt_*` outcome lists (`edit.max_sites`); `sites_truncated` counts the rest.
 - `max_bytes` (`bin_inspect`) is the caller's cap on the `stdout` and `stderr` each, `max_bytes_default` its default; `stdout_max_bytes_default` is `exe_run`'s likewise.
 
 #### Server facts
@@ -619,7 +622,7 @@ Limits of the loop itself, not of one tool, likewise parity-tested: `request_byt
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `stage_failed`, `write_failed` (`{file, err, leftover_temp}` or null), `leftover_temps`, `lossy` (a glob-expanded file name) |
+| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes` (`{file, matches, required, ok, note, sites, sites_truncated}`; `sites` is one `{line, col, before, after, truncated}` per match, see below), `empty_globs`, `files_written` (relative to root), `stage_failed`, `write_failed` (`{file, err, leftover_temp}` or null), `leftover_temps`, `lossy` (a glob-expanded file name) |
 | `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
@@ -646,6 +649,8 @@ asserts that every verb has a tool and that each tool's parameters equal its ver
 requiredness, apart from `root` and those declared differences, which it holds as data, so a new verb or
 parameter cannot ship without its tool. Before calling the module, the server
 applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
+
+**Every outcome says where its matches are** (01M9B9CWV), on a refusal and a `dry_run` as well as an apply, so a count mismatch needs no grep and a dry run shows the resulting text. `sites` has one entry per match (per region for `edt_replace_between`, where `before` is the interior between the anchors and the position is the start anchor; none for an append), in file order: 1-based `line` (a line ends at LF, so CRLF counts like LF) and 1-based byte `col`, `before` the matched text and `after` its replacement (an insert shows the anchor plus the inserted text), each whitespace-collapsed and cut near 72 bytes with a trailing `...` (`truncated: true` when either was cut). Positions are in the text the edit ran on, so a second edit on a file an earlier edit of the same plan changed reports against that edit's output, not the file on disk. At most `sites` (Per-tool facts) are listed; `sites_truncated` counts the matches left out. A preview that is not valid UTF-8 is sanitized and sets the result's `lossy`. The CLI prints each as `file:line:col  "before" -> "after"` under its outcome line.
 
 **Writes are two-phase and atomic per file.** Phase 1 stages a temp file beside every target (a fixed
 `.edt-<hex>.tmp` name in the target's directory; created, written, mode copied). Any failure there -- a

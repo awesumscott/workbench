@@ -113,13 +113,141 @@ pub fn planOf(arena: Allocator, pj: PlanJson) (EditTargetError || Allocator.Erro
 
 pub const Plan = struct { edits: []const Edit };
 
+/// The most sites one `Outcome` lists. The one home of the cap (docs/server.md "Per-tool facts",
+/// `sites` on the `edt_*` rows, asserted by `tool_facts.zig`): a glob of thousands of matches stays
+/// bounded, and `Outcome.sites_truncated` counts what was left out.
+pub const max_sites = 20;
+
+/// One match of an edit, located in the text the edit ACTUALLY RAN ON: for a second edit on a file an
+/// earlier edit of the same plan already changed, that is the earlier edit's output, not the file on
+/// disk. `before` and `after` are `previewAlloc` previews (whitespace collapsed, cut near 72 bytes with
+/// a trailing `...`; `(empty)` for nothing), `truncated` says either was cut.
+pub const Site = struct {
+    /// 1-based line (a line ends at LF, so a CRLF file counts the same as an LF one).
+    line: usize,
+    /// 1-based byte column within that line.
+    col: usize,
+    /// The matched span; for `replace_between`, the interior between the anchors (the part replaced),
+    /// located at the start anchor.
+    before: []const u8,
+    /// What the span becomes (for the insert ops, the anchor plus the inserted text).
+    after: []const u8,
+    truncated: bool = false,
+};
+
 pub const Outcome = struct {
     file: []const u8,
     matches: usize,
     required: usize,
     ok: bool,
     note: []const u8 = "",
+    /// One per match (per REGION for `replace_between`; none for `append`), in file order, at most
+    /// `max_sites`. Present on a refusal too, so a count mismatch shows where the matches are.
+    sites: []const Site = &.{},
+    /// Matches beyond `max_sites` that `sites` leaves out.
+    sites_truncated: usize = 0,
 };
+
+fn freeSiteList(gpa: Allocator, sites: []const Site) void {
+    for (sites) |s| {
+        gpa.free(s.before);
+        gpa.free(s.after);
+    }
+    gpa.free(sites);
+}
+
+fn freeOutcomes(gpa: Allocator, outcomes: []const Outcome) void {
+    for (outcomes) |o| freeSiteList(gpa, o.sites);
+    gpa.free(outcomes);
+}
+
+const SiteList = struct { items: []const Site, truncated: usize };
+
+/// Maps ascending byte offsets of `src` to line/column in one pass over the text.
+const Locator = struct {
+    src: []const u8,
+    pos: usize = 0,
+    line: usize = 1,
+    line_start: usize = 0,
+
+    fn at(l: *Locator, off: usize) struct { line: usize, col: usize } {
+        for (l.src[l.pos..off], l.pos..) |c, i| {
+            if (c == '\n') {
+                l.line += 1;
+                l.line_start = i + 1;
+            }
+        }
+        l.pos = off;
+        return .{ .line = l.line, .col = off - l.line_start + 1 };
+    }
+};
+
+/// Append one site at offset `start`, matched text `before`, replaced by `after_a ++ after_b`.
+fn pushSite(gpa: Allocator, list: *std.ArrayList(Site), loc: *Locator, start: usize, before_text: []const u8, after_a: []const u8, after_b: []const u8) Allocator.Error!void {
+    const pos = loc.at(start);
+    var cut_before = false;
+    var cut_after = false;
+    const before = try previewCapped(gpa, before_text, &cut_before);
+    errdefer gpa.free(before);
+    const joined = try std.mem.concat(gpa, u8, &.{ after_a, after_b });
+    defer gpa.free(joined);
+    const after = try previewCapped(gpa, joined, &cut_after);
+    errdefer gpa.free(after);
+    try list.append(gpa, .{ .line = pos.line, .col = pos.col, .before = before, .after = after, .truncated = cut_before or cut_after });
+}
+
+/// The first `max_sites` sites of `e` in `src`, given its `total` match count (already computed).
+/// Mirrors `applyToBuf`'s traversal so a site is a span that edit really rewrites.
+fn collectSites(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex, total: usize) (rx.Error || Allocator.Error)!SiteList {
+    if (e.op == .append or total == 0) return .{ .items = &.{}, .truncated = 0 };
+    var list: std.ArrayList(Site) = .empty;
+    errdefer {
+        for (list.items) |s| {
+            gpa.free(s.before);
+            gpa.free(s.after);
+        }
+        list.deinit(gpa);
+    }
+    var loc: Locator = .{ .src = src };
+    switch (e.op) {
+        .append => unreachable,
+        .replace_between => {
+            var regions = try regionsOf(gpa, src, e.find, e.until);
+            defer regions.deinit(gpa);
+            for (regions.items) |r| {
+                if (list.items.len == max_sites) break;
+                try pushSite(gpa, &list, &loc, r.start, src[r.s_end..r.e_start], e.replace, "");
+            }
+        },
+        .regex => {
+            var budget: rx.Budget = .{};
+            var i: usize = 0;
+            while (i <= src.len and list.items.len < max_sites) {
+                const m = (try rx.findWithin(re.?, src, i, &budget)) orelse break;
+                try pushSite(gpa, &list, &loc, m.start, src[m.start..m.end], e.replace, "");
+                i = if (m.end > m.start) m.end else m.start + 1;
+            }
+        },
+        .replace, .delete, .insert_after, .insert_before => {
+            var i: usize = 0;
+            while (list.items.len < max_sites) {
+                const at = std.mem.findPos(u8, src, i, e.find) orelse break;
+                const end = at + e.find.len;
+                const m = src[at..end];
+                switch (e.op) {
+                    .replace => try pushSite(gpa, &list, &loc, at, m, e.replace, ""),
+                    .delete => try pushSite(gpa, &list, &loc, at, m, "", ""),
+                    .insert_after => try pushSite(gpa, &list, &loc, at, m, e.find, e.replace),
+                    .insert_before => try pushSite(gpa, &list, &loc, at, m, e.replace, e.find),
+                    else => unreachable,
+                }
+                i = end;
+            }
+        },
+    }
+    const items = try list.toOwnedSlice(gpa);
+    return .{ .items = items, .truncated = total -| items.len };
+}
 
 /// Count non-overlapping occurrences. An empty needle matches nothing: the alternative (matching at
 /// every position) would make a typo'd plan silently rewrite the file at every byte boundary, which
@@ -352,7 +480,16 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
             },
         };
         const ok = (n == e.count);
-        out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = ok };
+        // Sites are located in `cur`, the text this edit runs on (an earlier same-file edit's output).
+        const sites = collectSites(gpa, cur, e, re, n) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |pe| {
+                out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = false, .note = patternNote(pe) };
+                all_ok = false;
+                continue;
+            },
+        };
+        out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = ok, .sites = sites.items, .sites_truncated = sites.truncated };
         if (!ok) {
             all_ok = false;
             continue; // a non-matching edit never folds in; this file's buffer is left as-is
@@ -362,7 +499,8 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
         const next = applyToBuf(gpa, cur, e, re) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |pe| {
-                out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = false, .note = patternNote(pe) };
+                out[idx].ok = false;
+                out[idx].note = patternNote(pe);
                 all_ok = false;
                 continue;
             },
@@ -478,13 +616,13 @@ pub const ApplyResult = struct {
     /// A file name a glob expanded to, or a note, was not valid UTF-8 and has U+FFFD in place of each
     /// invalid sequence -- set by the MCP front end's `mcp.jsonText`, never by this module.
     lossy: bool = false,
-    /// Free what `apply` allocated from `gpa` for this result: the outcomes, the empty-glob list and
+    /// Free what `apply` allocated from `gpa` for this result: the outcomes (with their sites), the empty-glob list and
     /// the two path lists, each exactly sized. NOT the strings they point at (glob-matched file names,
     /// temp paths): those are `gpa`'s too, and an arena -- the CLI's and the MCP server's way -- frees
     /// everything at once. A caller on a real allocator that needs them freed one by one frees each
     /// `leftover_temps` entry and the glob-matched `files_written` entries itself.
     pub fn deinit(r: ApplyResult, gpa: Allocator) void {
-        gpa.free(r.outcomes);
+        freeOutcomes(gpa, r.outcomes);
         gpa.free(r.empty_globs);
         gpa.free(r.files_written);
         gpa.free(r.leftover_temps);
@@ -530,10 +668,12 @@ pub fn apply(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, opts: ApplyOptions
     for (expansion.empty.items) |pat| try empty_globs.append(gpa, .{ .pattern = pat });
 
     var outcomes: []Outcome = &.{};
-    errdefer gpa.free(outcomes);
+    errdefer freeOutcomes(gpa, outcomes);
     var vres: ValidateResult = .{ .ok = true, .files = .empty };
     if (expanded.edits.len != 0) {
         outcomes = try gpa.alloc(Outcome, expanded.edits.len);
+        // `validate` fills every entry, but an error part way must find the rest freeable.
+        @memset(outcomes, .{ .file = "", .matches = 0, .required = 0, .ok = false });
         vres = try validate(io, gpa, dir, expanded, outcomes);
     }
     // The validated per-file buffers are only ever needed up to the last write; whatever the path out
@@ -1092,6 +1232,12 @@ fn resolveHunk(gpa: Allocator, src: []const u8, h: Hunk, keep: Keep) Allocator.E
 /// in-flight request) cannot hold mutable state in a global, which the original CLI-only version did
 /// (`prevbuf`, safe only because a single-threaded CLI never has two calls alive at once).
 fn previewAlloc(gpa: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var cut = false;
+    return previewCapped(gpa, s, &cut);
+}
+
+/// `previewAlloc`, setting `cut.*` when the length bound shortened the preview (it then ends in `...`).
+fn previewCapped(gpa: Allocator, s: []const u8, cut: *bool) Allocator.Error![]const u8 {
     var buf: [72]u8 = undefined;
     var n: usize = 0;
     var sp = false;
@@ -1102,6 +1248,7 @@ fn previewAlloc(gpa: Allocator, s: []const u8) Allocator.Error![]const u8 {
             buf[n + 1] = '.';
             buf[n + 2] = '.';
             n += 3;
+            cut.* = true;
             break;
         }
         if (c == '\n' or c == '\r' or c == '\t' or c == ' ') {
@@ -1552,6 +1699,13 @@ pub const verb_table = [_]VerbSpec{
         \\report names them and the file that failed; exit 3 -- exit 1 if the first rename failed). A
         \\symlink is written through. There is no cross-file transaction beyond that.
         \\
+        \\Every outcome lists WHERE each match is (`sites`: 1-based line and byte column, a whitespace-
+        \\collapsed preview of the matched text and of what replaces it), on a refusal and a dry run as
+        \\well as an apply, so a count mismatch needs no grep. Positions are in the text the edit ran on:
+        \\a second edit on the same file reports against the FIRST edit's output. One site per match (per
+        \\region for replace_between, none for append), at most 20 per outcome; the rest are counted in
+        \\`sites_truncated`.
+        \\
         \\"Mode kept" means the permission bits. It does NOT keep, on POSIX, the owner and group (the file
         \\becomes the writer's) or hard links (the result is a separate file; other names for the old one
         \\keep the old content); on Windows it keeps nothing -- attributes and the ACL are a new file's.
@@ -1753,6 +1907,7 @@ test "previewAlloc collapses CR, LF, tab and space runs to one space, so a CRLF 
 /// same-file-chaining tests, which call `validate` directly instead).
 fn validOk(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) !bool {
     var r = try validate(io, gpa, dir, plan, out);
+    defer for (out[0..plan.edits.len]) |o| freeSiteList(gpa, o.sites);
     for (r.files.items) |f| gpa.free(f.data);
     r.files.deinit(gpa);
     return r.ok;
@@ -1808,6 +1963,131 @@ test "regex op replaces every match and counts them" {
     const got = try applyToBuf(gpa, "f1 and f22 and g3", e, re);
     defer gpa.free(got);
     try testing.expectEqualStrings("N and N and g3", got);
+}
+
+test "sites: line and column are 1-based bytes, the same on LF and CRLF input" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lf.txt", .data = "aa\nb foo\nfoo c\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "aa\r\nb foo\r\nfoo c\r\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "lf.txt" }, .find = "foo", .replace = "BAR", .count = 2 },
+        .{ .target = .{ .file = "crlf.txt" }, .find = "foo", .replace = "BAR", .count = 2 },
+    } }, .{ .dry_run = true });
+    defer res.deinit(gpa);
+    for (res.outcomes) |o| {
+        try testing.expectEqual(@as(usize, 2), o.sites.len);
+        try testing.expectEqual(@as(usize, 0), o.sites_truncated);
+        try testing.expectEqual(@as(usize, 2), o.sites[0].line);
+        try testing.expectEqual(@as(usize, 3), o.sites[0].col);
+        try testing.expectEqual(@as(usize, 3), o.sites[1].line);
+        try testing.expectEqual(@as(usize, 1), o.sites[1].col);
+        try testing.expectEqualStrings("foo", o.sites[0].before);
+        try testing.expectEqualStrings("BAR", o.sites[0].after);
+        try testing.expect(!o.sites[0].truncated);
+    }
+}
+
+test "sites: a regex match, the insert and delete ops, and an append" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x\nid 42 and id 7\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "id \\d+", .replace = "ID", .count = 2 },
+        .{ .target = .{ .file = "a.txt" }, .op = .insert_after, .find = "x", .replace = "!", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .op = .delete, .find = "!", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .op = .append, .replace = "tail" },
+    } }, .{ .dry_run = true });
+    defer res.deinit(gpa);
+    try testing.expect(res.ok);
+    const rx_sites = res.outcomes[0].sites;
+    try testing.expectEqual(@as(usize, 2), rx_sites.len);
+    try testing.expectEqual(@as(usize, 2), rx_sites[0].line);
+    try testing.expectEqual(@as(usize, 1), rx_sites[0].col);
+    try testing.expectEqualStrings("id 42", rx_sites[0].before);
+    try testing.expectEqualStrings("ID", rx_sites[0].after);
+    try testing.expectEqual(@as(usize, 11), rx_sites[1].col);
+    try testing.expectEqualStrings("x!", res.outcomes[1].sites[0].after);
+    try testing.expectEqualStrings("!", res.outcomes[2].sites[0].before);
+    try testing.expectEqualStrings("(empty)", res.outcomes[2].sites[0].after);
+    try testing.expectEqual(@as(usize, 0), res.outcomes[3].sites.len);
+}
+
+test "sites: replace_between reports one site per region, at the start anchor, over the interior" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "top\nSTART one END\nmid\nSTART\ntwo\nEND\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .op = .replace_between, .find = "START", .until = "END", .replace = " new ", .count = 2 },
+    } }, .{ .dry_run = true });
+    defer res.deinit(gpa);
+    const sites = res.outcomes[0].sites;
+    try testing.expectEqual(@as(usize, 2), sites.len);
+    try testing.expectEqual(@as(usize, 2), sites[0].line);
+    try testing.expectEqual(@as(usize, 1), sites[0].col);
+    try testing.expectEqualStrings("one ", sites[0].before);
+    try testing.expectEqualStrings("new ", sites[0].after);
+    try testing.expectEqual(@as(usize, 4), sites[1].line);
+    try testing.expectEqualStrings("two ", sites[1].before);
+}
+
+test "sites: a chained second edit on the same file reports positions in the first edit's output" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntarget\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "one\n", .replace = "one\nadded\nlines\n", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .find = "target", .replace = "T", .count = 1 },
+    } }, .{ .dry_run = true });
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), res.outcomes[0].sites[0].line);
+    try testing.expectEqual(@as(usize, 4), res.outcomes[1].sites[0].line); // line 2 on disk
+}
+
+test "sites: capped at max_sites with the rest counted; a long match is previewed with a cut flag" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const total = max_sites + 5;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (0..total) |_| try body.appendSlice(gpa, "hit\n");
+    try body.appendNTimes(gpa, 'L', 200);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = body.items });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "hit", .replace = "x", .count = total },
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "L+", .replace = "y", .count = 1 },
+    } }, .{ .dry_run = true });
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(usize, max_sites), res.outcomes[0].sites.len);
+    try testing.expectEqual(@as(usize, 5), res.outcomes[0].sites_truncated);
+    try testing.expectEqual(@as(usize, max_sites), res.outcomes[0].sites[max_sites - 1].line);
+    try testing.expect(res.outcomes[1].sites[0].truncated);
+    try testing.expect(std.mem.endsWith(u8, res.outcomes[1].sites[0].before, "..."));
+}
+
+test "sites: a count-mismatch refusal still carries the sites" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x\n  x\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "x", .replace = "y", .count = 1 },
+    } }, .{});
+    defer res.deinit(gpa);
+    try testing.expect(!res.ok);
+    try testing.expectEqual(@as(usize, 2), res.outcomes[0].sites.len);
+    try testing.expectEqual(@as(usize, 3), res.outcomes[0].sites[1].col);
 }
 
 test "validate: wrong match count is refused in BOTH directions; count:0 asserts absence" {
@@ -1879,6 +2159,7 @@ test "validate: 01M125V5V's concrete half-apply plan is now a clean REFUSAL, and
         .{ .target = .{ .file = "a.txt" }, .find = "bar", .replace = "baz", .count = 1 },
     } }, &out);
     defer {
+        for (out) |o| freeSiteList(gpa, o.sites);
         for (res.files.items) |f| gpa.free(f.data);
         res.files.deinit(gpa);
     }
@@ -1909,6 +2190,7 @@ test "validate: two edits on the SAME FILE chain correctly and succeed when coun
         .{ .target = .{ .file = "a.txt" }, .find = "bar", .replace = "baz", .count = 2 },
     } }, &out);
     defer {
+        for (out) |o| freeSiteList(gpa, o.sites);
         for (res.files.items) |f| gpa.free(f.data);
         res.files.deinit(gpa);
     }
@@ -2521,6 +2803,7 @@ test "validate: a regex that cannot be trusted is a refusal, one that is fine is
         .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "[^\\n]+", .replace = "L", .count = 2 },
     } }, &out);
     defer {
+        for (out) |o| freeSiteList(gpa, o.sites);
         for (res.files.items) |f| gpa.free(f.data);
         res.files.deinit(gpa);
     }
@@ -2545,6 +2828,7 @@ test "validate: a pattern that exhausts the step budget is refused, not hung on"
         .{ .target = .{ .file = "big.txt" }, .op = .regex, .find = "[^;]*NOPE", .replace = "x", .count = 0 },
     } }, &out);
     defer {
+        for (out) |o| freeSiteList(gpa, o.sites);
         for (res.files.items) |f| gpa.free(f.data);
         res.files.deinit(gpa);
     }

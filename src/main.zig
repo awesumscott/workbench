@@ -91,6 +91,11 @@ fn renderApply(out: *Io.Writer, err_out: *Io.Writer, res: edit.ApplyResult) Io.W
             try w.print("{s} {s}  matches={d} required={d}  ({s})\n", .{ mark, o.file, o.matches, o.required, o.note })
         else
             try w.print("{s} {s}  matches={d} required={d}\n", .{ mark, o.file, o.matches, o.required });
+        // Where each match is, and what it becomes: on a refusal, a dry run and an apply alike.
+        for (o.sites) |site| {
+            try w.print("       {s}:{d}:{d}  \"{s}\" -> \"{s}\"{s}\n", .{ o.file, site.line, site.col, site.before, site.after, if (site.truncated) "  (preview cut)" else "" });
+        }
+        if (o.sites_truncated != 0) try w.print("       ... and {d} more match(es) not listed\n", .{o.sites_truncated});
     }
     switch (verdict) {
         .refused => if (res.stage_failed) |sf| {
@@ -785,6 +790,22 @@ test "renderApply: verdicts pick the stream and the exit code (refused 1, failed
     const dry = try renderApply(&out.writer, &err_out.writer, .{ .ok = true, .dry_run = true, .outcomes = &good, .empty_globs = &.{}, .files_written = &.{} });
     try testing.expectEqual(ApplyVerdict.dry_run, dry);
     try testing.expectEqual(@as(u8, 0), dry.exitCode());
+}
+
+test "renderApply: every site prints file:line:col with both previews, and the omitted count" {
+    const gpa = testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err_out: Io.Writer.Allocating = .init(gpa);
+    defer err_out.deinit();
+    const sites = [_]edit.Site{.{ .line = 3, .col = 5, .before = "old", .after = "new" }};
+    const o = [_]edit.Outcome{.{ .file = "a.txt", .matches = 22, .required = 1, .ok = false, .sites = &sites, .sites_truncated = 21 }};
+    _ = try renderApply(&out.writer, &err_out.writer, .{ .ok = false, .dry_run = false, .outcomes = &o, .empty_globs = &.{}, .files_written = &.{} });
+    try testing.expect(std.mem.find(u8, err_out.written(), "a.txt:3:5  \"old\" -> \"new\"") != null);
+    try testing.expect(std.mem.find(u8, err_out.written(), "21 more") != null);
+    const dry = try renderApply(&out.writer, &err_out.writer, .{ .ok = true, .dry_run = true, .outcomes = &o, .empty_globs = &.{}, .files_written = &.{} });
+    try testing.expectEqual(ApplyVerdict.dry_run, dry);
+    try testing.expect(std.mem.find(u8, out.written(), "a.txt:3:5") != null);
 }
 
 // ---- `.workbench.json` `edt.exclude` discovery (the hard cutover, 01M2JMMNH/01M2HQBYF) ----------

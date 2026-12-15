@@ -99,6 +99,8 @@ terminator-collision problem a heredoc already has.
 3. **No shell in the data path.** No verb ever takes multi-line text as an argument.
 4. **Report what changed, per hunk.** A silent success is indistinguishable from a no-op, which is the
    defect class this whole area keeps producing.
+   Every outcome lists each match's line, column and before/after preview (capped), refusals and
+   dry runs included.
 
 ## Code shape: a library module, and a thin CLI shell over it
 
