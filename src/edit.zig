@@ -166,6 +166,27 @@ fn translateTo(gpa: Allocator, file: Ending, to: []const u8) Allocator.Error!Tra
     }
 }
 
+/// Number of `\r` not followed by `\n`.
+fn strayCrs(text: []const u8) usize {
+    var n: usize = 0;
+    for (text, 0..) |b, i| {
+        if (b == '\r' and !(i + 1 < text.len and text[i + 1] == '\n')) n += 1;
+    }
+    return n;
+}
+
+/// Did an edit turn an LF or CRLF file (`before`) into a mixed one, or cut a CR off its LF? A file
+/// with no newline left (all deleted) is fine; a file that was already mixed or newline-free is not
+/// judged.
+fn endingMangled(before: Ending, cur: []const u8, next: []const u8) bool {
+    if (before != .lf and before != .crlf) return false;
+    return switch (endingOf(next)) {
+        .mixed => true,
+        .none => false,
+        .lf, .crlf => strayCrs(next) > strayCrs(cur),
+    };
+}
+
 /// A regex replacement's `$` syntax, the only interpreted text of any op: `$&` is the matched bytes,
 /// `$$` a literal `$`, anything else after a `$` (or a trailing `$`) is a refusal -- never a literal,
 /// so a habitual `$1` is an error rather than a silent "$1". Returns the refusal note, or null.
@@ -186,8 +207,10 @@ fn appendExpanded(gpa: Allocator, out: *std.ArrayList(u8), to: []const u8, match
     var i: usize = 0;
     while (std.mem.findScalarPos(u8, to, i, '$')) |d| {
         try out.appendSlice(gpa, to[i..d]);
-        if (to[d + 1] == '&') try out.appendSlice(gpa, matched) else try out.append(gpa, '$');
-        i = d + 2;
+        // `templateError` refuses anything else first; an invalid template reaching here (the
+        // outcome's sites on a refused edit) shows the `$` as written rather than reading past `to`.
+        if (d + 1 < to.len and to[d + 1] == '&') try out.appendSlice(gpa, matched) else try out.append(gpa, '$');
+        i = @min(d + 2, to.len);
     }
     try out.appendSlice(gpa, to[i..]);
 }
@@ -200,7 +223,7 @@ pub const max_sites = 20;
 /// One match of an edit, located in the text the edit ACTUALLY RAN ON: for a second edit on a file an
 /// earlier edit of the same plan already changed, that is the earlier edit's output, not the file on
 /// disk. `before` and `after` are `previewAlloc` previews (whitespace collapsed, cut near 72 bytes with
-/// a trailing `...`; `(empty)` for nothing), `truncated` says either was cut.
+/// a trailing `...`; `(empty)` for nothing, `(whitespace: N bytes)` for whitespace only), `truncated` says either was cut.
 pub const Site = struct {
     /// 1-based line (a line ends at LF, so a CRLF file counts the same as an LF one).
     line: usize,
@@ -541,7 +564,6 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
         defer if (re) |*r| r.deinit(gpa);
         const refusal: ?[]const u8 = refuse: {
             if (e.op == .regex) {
-                if (templateError(e.replace)) |note| break :refuse note;
                 re = rx.compile(gpa, e.find) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => |pe| break :refuse patternNote(pe),
@@ -581,6 +603,11 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
             },
         };
         defer if (owned_to) |b| gpa.free(b);
+        // An invalid `$` template is the headline, but the edit is still counted and sited below.
+        if (e.op == .regex) if (templateError(e.replace)) |m| {
+            note = m;
+            refused_eol = true;
+        };
         const ok = (n == e.count) and !refused_eol;
         // Sites are located in `cur`, the text this edit runs on (an earlier same-file edit's output).
         const sites = collectSites(gpa, cur, eff, re, n) catch |err| switch (err) {
@@ -607,6 +634,15 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
                 continue;
             },
         };
+        // Whatever a match span ate, an LF or CRLF file never comes out mixed or with a CR cut from its
+        // LF (a `\s*$` or `[^\n]*$` that swallowed a line ending's half).
+        if (endingMangled(endingOf(cur), cur, next)) {
+            gpa.free(next);
+            out[idx].ok = false;
+            out[idx].note = "edit would split or break a line ending (a match consumed part of a CRLF, or left the file with mixed line endings) -- refused";
+            all_ok = false;
+            continue;
+        }
         gpa.free(cur);
         try bufs.put(gpa, file, next);
     }
@@ -1378,7 +1414,11 @@ fn previewCapped(gpa: Allocator, s: []const u8, cut: *bool) Allocator.Error![]co
         buf[n] = c;
         n += 1;
     }
-    if (n == 0) return gpa.dupe(u8, "(empty)");
+    if (n == 0) {
+        // Nothing visible: say so, and for whitespace say how much, so it is not read as no text.
+        if (s.len == 0) return gpa.dupe(u8, "(empty)");
+        return std.fmt.allocPrint(gpa, "(whitespace: {d} bytes)", .{s.len});
+    }
     return gpa.dupe(u8, buf[0..n]);
 }
 
@@ -2320,6 +2360,70 @@ test "regex anchors are per line: a formerly-single ^ match now counts every lin
     const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
     defer gpa.free(got);
     try testing.expectEqualStrings("# <one>\r\n# <two>\r\n<no>\r\n# <three>", got);
+}
+
+test "regex on CRLF and LF: $ matches once per line, the CR is never consumed, nothing mixes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { data: []const u8, find: []const u8, to: []const u8, count: usize, want: []const u8 };
+    const cases = [_]Case{
+        .{ .data = "ab\r\n", .find = "$", .to = ";", .count = 1, .want = "ab;\r\n" },
+        .{ .data = "a\nb\n", .find = "$", .to = ";", .count = 2, .want = "a;\nb;\n" },
+        .{ .data = "a\r\nb\r\n", .find = "x*$", .to = ";", .count = 2, .want = "a;\r\nb;\r\n" },
+        .{ .data = "a  \r\nb \r\n", .find = "\\s+$", .to = "", .count = 2, .want = "a\r\nb\r\n" },
+        .{ .data = "a \nb \n", .find = "\\s+$", .to = "", .count = 2, .want = "a\nb\n" },
+        .{ .data = "a\r\nb\r\n", .find = "[^\\n]+$", .to = "<$&>", .count = 2, .want = "<a>\r\n<b>\r\n" },
+        .{ .data = "a\nb\n", .find = "[^\\n]+$", .to = "<$&>", .count = 2, .want = "<a>\n<b>\n" },
+        .{ .data = "a\nb", .find = "$", .to = ";", .count = 2, .want = "a;\nb;" },
+    };
+    for (cases) |c| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = c.data });
+        const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .regex, .find = c.find, .replace = c.to, .count = c.count }} }, .{});
+        defer res.deinit(gpa);
+        if (!res.ok) std.debug.print("case {s} {s}: {s}\n", .{ c.data, c.find, res.outcomes[0].note });
+        try testing.expect(res.ok);
+        const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
+        defer gpa.free(got);
+        try testing.expectEqualStrings(c.want, got);
+    }
+}
+
+test "line-ending guard: an edit whose span eats half a CRLF is refused, not written mixed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\r\nb\r\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .find = "a\r", .replace = "a", .count = 1 }} }, .{});
+    defer res.deinit(gpa);
+    try testing.expect(!res.ok);
+    try testing.expect(std.mem.find(u8, res.outcomes[0].note, "line ending") != null);
+    const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("a\r\nb\r\n", got);
+}
+
+test "a bad `$` template still reports the count and sites; a whitespace-only match previews visibly" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "ab ab\n   \n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "ab", .replace = "$1", .count = 2 },
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "ab", .replace = "x$", .count = 2 },
+    } }, .{ .dry_run = true });
+    defer res.deinit(gpa);
+    try testing.expect(!res.ok);
+    try testing.expectEqual(@as(usize, 2), res.outcomes[0].matches);
+    try testing.expectEqual(@as(usize, 2), res.outcomes[0].sites.len);
+    try testing.expect(std.mem.find(u8, res.outcomes[0].note, "`$&`") != null);
+    try testing.expectEqual(@as(usize, 2), res.outcomes[1].sites.len);
+    const ws = try previewAlloc(gpa, "  \n ");
+    defer gpa.free(ws);
+    try testing.expectEqualStrings("(whitespace: 4 bytes)", ws);
 }
 
 test "sites: line and column are 1-based bytes, the same on LF and CRLF input" {

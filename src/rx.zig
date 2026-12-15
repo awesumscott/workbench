@@ -234,9 +234,12 @@ fn atLineStart(hay: []const u8, i: usize) bool {
     return i == 0 or (hay[i - 1] == '\n' and i < hay.len);
 }
 
-/// `$`: the end of the input, or right before a `\n` or a `\r\n` (the `\r` is not consumed).
+/// `$`: the end of the input (unless it ends in a newline: that is not a line, as for `^`), or right
+/// before a `\n` that is not the second half of a `\r\n`, or before the `\r` of a `\r\n`. So a CRLF
+/// line has exactly one `$`, before its `\r`, which is not consumed.
 fn atLineEnd(hay: []const u8, i: usize) bool {
-    if (i == hay.len or hay[i] == '\n') return true;
+    if (i == hay.len) return hay.len == 0 or hay[hay.len - 1] != '\n';
+    if (hay[i] == '\n') return !(i > 0 and hay[i - 1] == '\r');
     return hay[i] == '\r' and i + 1 < hay.len and hay[i + 1] == '\n';
 }
 
@@ -394,6 +397,10 @@ test "^ anchors at every line start: line 1, a middle line, the last line withou
 
 test "$ anchors before \\n, before \\r\\n (not consuming the \\r) and at EOF" {
     try testing.expectEqual(@as(usize, 3), try countOf("x$", "x\nx\nx"));
+    // One `$` per line: none between a CR and its LF, none after a file's trailing newline.
+    try testing.expectEqual(@as(usize, 1), try countOf("$", "ab\r\n"));
+    try testing.expectEqual(@as(usize, 2), try countOf("$", "a\nb\n"));
+    try testing.expectEqual(@as(usize, 1), try countOf("$", ""));
     try testing.expectEqual(@as(usize, 2), try countOf("x$", "x\r\nx\r\ny"));
     try testing.expectEqual(@as(usize, 0), try countOf("x$", "xy\nxz"));
     var re = try compile(testing.allocator, "x$");
@@ -409,7 +416,7 @@ test "^$ matches each empty line, and ^.*$ is one line on LF and CRLF alike" {
     try testing.expectEqual(@as(usize, 2), try countOf("^$", "a\n\nb\n\n"));
     try testing.expectEqual(@as(usize, 1), try countOf("^$", ""));
     // The end of a file ending in a newline is not a line: no phantom empty match there.
-    try testing.expectEqual(@as(usize, 0), try countOf("^", "a\n") - 1);
+    try testing.expectEqual(@as(usize, 1), try countOf("^", "a\n"));
     try testing.expectEqual(@as(usize, 3), try countOf("^.*$", "a\nbb\nccc"));
     var re = try compile(testing.allocator, "^.*$");
     defer re.deinit(testing.allocator);
