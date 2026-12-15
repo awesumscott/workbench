@@ -314,6 +314,14 @@ fn zigBuildHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, args: ZigBu
 }
 
 fn zigBuild(gpa: Allocator, io: Io, arena: Allocator, args: ZigBuildArgs, cancel: *const mcp.Cancel) !mcp.Outcome {
+    const block = try platform.environBlock(gpa, io);
+    defer if (block) |b| gpa.free(b.bytes);
+    return zigBuildWithEnv(gpa, io, arena, args, cancel, if (block) |b| wholeEntries(b) else null);
+}
+
+/// `zigBuild` over an explicit inherited environment (a NUL-separated `KEY=VALUE` block), so a test can
+/// give it a `HOME` of its own and an inherited `ZIG_GLOBAL_CACHE_DIR` without touching this process's.
+fn zigBuildWithEnv(gpa: Allocator, io: Io, arena: Allocator, args: ZigBuildArgs, cancel: *const mcp.Cancel, inherited: ?[]const u8) !mcp.Outcome {
     if (try validate(arena, args)) |msg| return refused(msg);
     const start = Io.Timestamp.now(io, .awake);
 
@@ -336,9 +344,7 @@ fn zigBuild(gpa: Allocator, io: Io, arena: Allocator, args: ZigBuildArgs, cancel
         },
     };
 
-    const block = try platform.environBlock(gpa, io);
-    defer if (block) |b| gpa.free(b.bytes);
-    var env = try buildEnvFrom(gpa, if (block) |b| wholeEntries(b) else null, null);
+    var env = try buildEnvFrom(gpa, inherited, null);
     defer env.deinit();
 
     // `~/` forms are expanded from the home directory, then judged like any absolute path.
@@ -1056,4 +1062,94 @@ test "zig_build lock interoperates with flock(1): a shell's flock blocks a tool 
     const after = try proc.runCaptured(gpa, io, &.{ "flock", "-n", "-x", lock, "true" }, .{ .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } } });
     defer after.deinit(gpa);
     try testing.expectEqual(@as(u8, 0), after.term.?.exited);
+}
+
+fn callWithEnv(arena: Allocator, gpa: Allocator, io: Io, args: ZigBuildArgs, inherited: []const u8) !struct { is_error: bool, text: []const u8, json: std.json.Value } {
+    var cancel: mcp.Cancel = .{};
+    const o = try zigBuildWithEnv(gpa, io, arena, args, &cancel, inherited);
+    const json = if (o.is_error) std.json.Value{ .null = {} } else try std.json.parseFromSliceLeaky(std.json.Value, arena, o.text, .{});
+    return .{ .is_error = o.is_error, .text = o.text, .json = json };
+}
+
+test "zig_build: ~/ config paths expand from the inherited HOME before the temp check, and the child sees the expanded cache dir" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const home = try fx.path(arena, "home");
+    const exe = try fx.path(arena, "fakezig");
+    try fx.writeConfig(io, arena, try arena.print("{{\"exe\":\"{s}\",\"global_cache_dir\":\"~/gcache\",\"lock\":\"~/locks/build.lock\"}}", .{exe}));
+    try fx.writeFakeZig(io, "#!/bin/sh\nprintf '%s\\n' \"$ZIG_GLOBAL_CACHE_DIR\" > env.txt\nexit 0\n");
+    const block = try arena.print("HOME={s}\x00ZIG_GLOBAL_CACHE_DIR=/ignored/by/config\x00", .{home});
+
+    const r = try callWithEnv(arena, gpa, io, .{ .root = fx.root, .steps = ok_steps, .timeout_s = 30 }, block);
+    if (r.is_error) std.debug.print("{s}\n", .{r.text});
+    try testing.expect(!r.is_error);
+    try testing.expect(getBool(r.json, "ok"));
+    const want = try fx.path(arena, "home/gcache");
+    try testing.expectEqualStrings(want, getStr(r.json.object.get("cache").?, "global"));
+    try testing.expectEqualStrings("config", getStr(r.json.object.get("cache").?, "global_source"));
+    try testing.expectEqualStrings(try fx.path(arena, "home/locks/build.lock"), getStr(r.json, "lock"));
+    try testing.expectEqualStrings(try arena.print("{s}\n", .{want}), try readAll(io, arena, try fx.path(arena, "env.txt")));
+    // The lock file and its directory were made under the fixture's HOME, nowhere else.
+    try fx.tmp.dir.access(io, "home/locks/build.lock", .{});
+}
+
+test "zig_build: a ~/ path with HOME unset (or relative) is refused naming the key" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const exe = try fx.path(arena, "fakezig");
+    try fx.writeConfig(io, arena, try arena.print("{{\"exe\":\"{s}\",\"global_cache_dir\":\"~/gcache\"}}", .{exe}));
+    try fx.writeFakeZig(io, "#!/bin/sh\ntouch ran.txt\nexit 0\n");
+    for ([_][]const u8{ "PATH=/usr/bin\x00", "HOME=relative\x00", "HOME=\x00" }) |block| {
+        const r = try callWithEnv(arena, gpa, io, .{ .root = fx.root, .steps = ok_steps, .timeout_s = 30 }, block);
+        try testing.expect(r.is_error);
+        try testing.expect(std.mem.find(u8, r.text, "key 'zig.global_cache_dir'") != null);
+        try testing.expect(std.mem.find(u8, r.text, "HOME") != null);
+    }
+    try testing.expectError(error.FileNotFound, fx.tmp.dir.access(io, "ran.txt", .{}));
+}
+
+test "zig_build: an inherited ZIG_GLOBAL_CACHE_DIR under /tmp is refused when no config key overrides it, and an override fixes it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const exe = try fx.path(arena, "fakezig");
+    try fx.writeConfig(io, arena, try arena.print("{{\"exe\":\"{s}\"}}", .{exe}));
+    try fx.writeFakeZig(io, "#!/bin/sh\ntouch ran.txt\nexit 0\n");
+    const block = "ZIG_GLOBAL_CACHE_DIR=/tmp/x\x00";
+
+    const refused_run = try callWithEnv(arena, gpa, io, .{ .root = fx.root, .steps = ok_steps, .timeout_s = 30 }, block);
+    try testing.expect(refused_run.is_error);
+    try testing.expect(std.mem.find(u8, refused_run.text, "inherited ZIG_GLOBAL_CACHE_DIR '/tmp/x'") != null);
+    try testing.expectError(error.FileNotFound, fx.tmp.dir.access(io, "ran.txt", .{}));
+
+    // Paired: the config key overrides the inherited value, so the same environment runs.
+    const cache = try fx.path(arena, "gcache");
+    try fx.writeConfig(io, arena, try arena.print("{{\"exe\":\"{s}\",\"global_cache_dir\":\"{s}\"}}", .{ exe, cache }));
+    const ok_run = try callWithEnv(arena, gpa, io, .{ .root = fx.root, .steps = ok_steps, .timeout_s = 30 }, block);
+    try testing.expect(!ok_run.is_error);
+    try testing.expect(getBool(ok_run.json, "ok"));
+
+    // An inherited cache dir that is not under a temp dir is reported as `environment`.
+    try fx.writeConfig(io, arena, try arena.print("{{\"exe\":\"{s}\"}}", .{exe}));
+    const env_block = try arena.print("ZIG_GLOBAL_CACHE_DIR={s}\x00", .{cache});
+    const env_run = try callWithEnv(arena, gpa, io, .{ .root = fx.root, .steps = ok_steps, .timeout_s = 30 }, env_block);
+    try testing.expect(getBool(env_run.json, "ok"));
+    try testing.expectEqualStrings("environment", getStr(env_run.json.object.get("cache").?, "global_source"));
 }
