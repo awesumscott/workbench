@@ -489,6 +489,7 @@ What a root must be, per family:
 | `wait`, `process_*`, `system_status`, `disk_usage` | none | absolute paths only; `wait`'s `http_ok` takes a `url` instead of a path (below) | a relative path |
 | `exe_run` | none | `exe` and `cwd` absolute Linux paths; a path-valued `args` element or `env` value written `{path: ...}` | a relative `exe`, `cwd` or `path` value |
 | `bin_inspect` | none | each `tool` variant's own `path`, an absolute Linux path to the ELF to inspect | a relative `path` |
+| `zig_build` | the directory holding `build.zig`, absolute (it need not be a git work tree; `.workbench.json` is found from it like any root) | none | a relative `root` |
 | `fs_*` | none; confinement comes from the allowlist, not the caller | absolute paths | any written, removed or moved path outside an allowlisted scratch root (below) |
 
 On Windows both `/` and `\` separate segments everywhere a path is split: the `..` check, the root and scratch
@@ -531,6 +532,10 @@ wrong tree).
     unioned with the host config's absolute `exe` entries below, each resolved through symlinks before
     it is compared against the launched program's own real path.
   - `scope.subagent_main_checkout_writes`: `allow` (the default) or `deny` (below, "Scope").
+  - `zig.exe`, `zig.global_cache_dir`, `zig.lock`: what `zig_build` runs and under (below, "zig_build"). Each is
+    an absolute path with no `..` segment. `exe` replaces `zig` from PATH; `global_cache_dir` is exported as
+    `ZIG_GLOBAL_CACHE_DIR` and may not lie under `/tmp` or the host's temp directory; `lock` is the file one
+    build at a time is serialized on. A project that sets neither of the last two gets no lock and no cache override.
 - **Discovery walks up from the call's explicit path, never from cwd, and stops at the first work tree
   top level.** From `root` (or from an fs target's deepest existing ancestor), the server walks up to the
   first directory containing `.git` (a file, a directory, or a symlink to a directory), and reads `.workbench.json` there only. Outside
@@ -600,9 +605,11 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `git_push` | no | runs_to_completion | none | `bound_s=60` |
 | `exe_run` | no | cancelable | none | `timeout_s=900`, `stdout_max_bytes_default=1MiB`, `settle_s=5` |
 | `bin_inspect` | yes | cancelable | none | `timeout_s=900`, `max_bytes_default=8MiB`, `max_bytes=64MiB`, `addresses=256` |
+| `zig_build` | no | cancelable | none | `timeout_s=900`, `log_tail=64KiB`, `errors=100`, `capture=4MiB` |
 
 - `timeout_s`: the cap on the caller's required `timeout_s`; `grace_s` and `walk_s` carry the same cap, the measured survivable stdio call (01M2GTT47), raised only by measuring a longer one. `bound_s`: the fixed bound on one git invocation (`git_commit` runs hooks, so it is the same cap; the others are one read or one push attempt). These are implementation choices, not measured bounds; raise one the same way, by measuring a real need for more.
 - `depth`: `disk_usage`'s `depth` cap; `walk_depth`: directory levels the walk descends before refusing. `any_of_members`: members of a `wait` `any_of`. `addresses`: `addr2line` addresses per call. `argv_bytes`: the command line `process_list` reads per process. `line_bytes`: the part of a `file_line` line that is matched. `matches`: the most processes one `process_kill` `name` call may match. `build_s`: `server_install`'s build bound, `stderr_tail`: the build stderr kept on failure. `settle_s`: how long `exe_run` waits for a timed-out call's Windows descendants to settle.
+- `log_tail` (`zig_build`) is the end of the build's output a result carries, `errors` the most parsed error entries, `capture` what is kept of each of stdout and stderr (the last bytes) to parse and tail from.
 - `max_bytes` (`bin_inspect`) is the caller's cap on the `stdout` and `stderr` each, `max_bytes_default` its default; `stdout_max_bytes_default` is `exe_run`'s likewise.
 
 #### Server facts
@@ -988,6 +995,43 @@ output read so far, as `git_*` and `exe_run` do. A cancelled call ends the tool 
 - **The four binaries are looked up by bare name** (`"objdump"`, `"nm"`, `"readelf"`, `"addr2line"`),
   the same PATH-resolution convention `git_tools.zig` already uses for `"git"`.
 
+#### zig_build
+
+`zig_build(root, steps, options, timeout_s)` runs `zig build <steps...> -D<name>=<value>...` with `root` as the
+working directory (`01M9BAFFT`, ruled by `01M9BAEHG`): a build without Bash, with "one build at a time, never
+`/tmp`" enforced by the tool instead of by a prompt. `steps` is non-empty; `options` is a list of `{name, value}`.
+There is no other flag and no argv field.
+
+- **Refused before anything runs.** A step that is empty or starts with `-` (a step token that reached zig as a
+  flag could override the cache directory, Enix `01M33S7R5`); an option `name` that is empty, starts with `-` or holds
+  `=` (the value is its own field; an empty value is allowed); a NUL byte in either; a relative `root`; a `timeout_s`
+  outside 0 to the cap.
+- **The program** is `zig` from PATH (a wrapper such as `~/.local/bin/zig` resolving `minimum_zig_version` works), or
+  `.workbench.json` `zig.exe`. The result's `zig` records which: `{exe, source: path | config}`.
+- **The lock.** With `zig.lock` set the call takes an exclusive `Io.File` lock on that file (created, with its
+  directory, if absent) before starting zig and holds it until zig's whole process group has ended. Waiting for it is a
+  `tryLock` poll (50 ms), so it counts against `timeout_s` and a cancel ends it: a call that never got the lock reports
+  `started: false` with `timed_out` or `cancelled`. The lock is `flock(2)` on Linux and `LockFileEx` on Windows inside
+  `std`, the same primitive `flock(1)` takes, so a Bash `flock <lock> zig build ...` and a `zig_build` call exclude each
+  other in both directions (tested, Linux). It is per open file description, so two calls in one server exclude each
+  other too. The loop-level lock annotation is `none`: this file lock is the serializer, and it spans every server and
+  shell, which the per-root loop lock cannot.
+- **The cache.** `zig.global_cache_dir` is exported as `ZIG_GLOBAL_CACHE_DIR`; a path under `/tmp` or one of the host's
+  temp directories (`TMPDIR`, `TEMP`, `TMP`) is refused, naming the key. No `zig` key: no lock and no cache override, and
+  the result says so (`lock: null`, `cache.global_source` `environment` or `default`).
+- **Result:** `{ok, exit_code, timed_out, cancelled, started, duration_ms, lock_wait_ms, lock, zig, cache: {global, local,
+  global_source}, errors: [{file, line, col, message}], log_tail, truncated, lossy}`. `ok` is exit 0 with no timeout or
+  cancel. `lock_wait_ms` is 0 with no lock. `cache.local` is an inherited `ZIG_LOCAL_CACHE_DIR`, else zig's default
+  `<root>/.zig-cache`. `log_tail` is the last `log_tail` bytes of stdout then stderr (separate pipes, interleaving not
+  kept), cut on a whole character. `errors` is best effort, parsed from `<file>:<line>:<col>: error: <message>` lines
+  (at most `errors`): `ok` and `exit_code` decide, and an error with no location is only in `log_tail`. `truncated` is
+  true when the tail, the error list or the capture cut something.
+- **Timeout and cancel** end the whole process group (`proc.runCaptured`) and are results, never errors.
+- **Scope:** subagent-callable. It writes only zig's own outputs, `zig-out` and the local cache under `root` and the
+  configured global cache; it publishes nothing and touches no ref. A subagent in its own worktree builds in its own tree.
+- **Not `run_command`.** See "Rejected alternatives": steps and `-D` options only, the program fixed, the cache and lock
+  taken from the project's file and not from the call.
+
 #### Scratch fs
 
 | Tool | Inputs | Refuses |
@@ -1230,6 +1274,7 @@ names.
 | wait | `wait` | |
 | Windows | `exe_run` | |
 | ELF inspection | `bin_inspect` | |
+| build | `zig_build` | |
 | fs | every tool | |
 | server | `server_info` | `server_install` |
 
@@ -1352,6 +1397,10 @@ length is scanned in full.
   a push with no retry, `pkill -f` matching a sibling lane's build, `rm -rf` outside scratch and a
   `sleep` that stands in for a condition all remain expressible through argv exec, and scope becomes a
   filter over argument strings, which is the command-string guard the hooks already are.
+  `zig_build` is not this: it takes step names and `-D` options and nothing else (a step starting with `-` is
+  refused), the program is fixed to `zig`, and the cache dir and the build lock come from the project's
+  `.workbench.json`, so no flag, no argv and no program is expressible and no semantic hazard is left for scope to
+  filter (ruled `01M9BAEHG`).
 - **A git library instead of argv exec of `git`.** No maintained pure-Zig implementation covers commit
   hooks, credential helpers and push transports. libgit2, reachable through Zig's C interop, does not run
   hooks at all, so a `git_commit` through it would silently skip every project's pre-commit and

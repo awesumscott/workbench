@@ -9,7 +9,8 @@
 //! system_status/disk_usage), `wait_tools` (wait), `scratch_tools` (fs_*), `server_tools`
 //! (server_info/server_install), `git_tools` (git_*, Enix 01M2G69M9's "config-git" lane),
 //! `exe_tools` (exe_run, Enix 01M2G69M9's "launcher" lane) and `bin_inspect_tools` (bin_inspect,
-//! `01M31E24F`) -- typed ELF inspection through objdump/nm/readelf/addr2line, never a generic runner.
+//! `01M31E24F`) -- typed ELF inspection through objdump/nm/readelf/addr2line, never a generic runner --
+//! and `zig_tools` (zig_build, `01M9BAFFT`): `zig build` by step names and -D options only.
 
 const std = @import("std");
 const mcp = @import("mcp");
@@ -22,9 +23,10 @@ const server_tools = @import("server_tools.zig");
 const git_tools = @import("git_tools");
 const exe_tools = @import("exe_tools");
 const bin_inspect_tools = @import("bin_inspect_tools.zig");
+const zig_tools = @import("zig_tools.zig");
 
 pub const tool_table: []const mcp.Tool(Ctx) =
-    &(edt_tools.tool_table ++ host_tools.tool_table ++ wait_tools.tool_table ++ scratch_tools.tool_table ++ server_tools.tool_table ++ git_tools.tool_table ++ exe_tools.tool_table ++ bin_inspect_tools.tool_table);
+    &(edt_tools.tool_table ++ host_tools.tool_table ++ wait_tools.tool_table ++ scratch_tools.tool_table ++ server_tools.tool_table ++ git_tools.tool_table ++ exe_tools.tool_table ++ bin_inspect_tools.tool_table ++ zig_tools.tool_table);
 
 // ---- the scope table (docs/server.md "Scope and destructive refusals") -------------------------
 
@@ -66,6 +68,7 @@ pub const scope_table = [_]ScopeEntry{
     .{ .name = "git_push", .scope = .orchestrator_only },
     .{ .name = "exe_run", .scope = .subagent },
     .{ .name = "bin_inspect", .scope = .subagent },
+    .{ .name = "zig_build", .scope = .subagent },
 };
 
 // ── tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -73,7 +76,7 @@ pub const scope_table = [_]ScopeEntry{
 const testing = std.testing;
 
 test "registry: tool_table is the concatenation of every registered family, with no duplicate names" {
-    try testing.expectEqual(edt_tools.tool_table.len + host_tools.tool_table.len + wait_tools.tool_table.len + scratch_tools.tool_table.len + server_tools.tool_table.len + git_tools.tool_table.len + exe_tools.tool_table.len + bin_inspect_tools.tool_table.len, tool_table.len);
+    try testing.expectEqual(edt_tools.tool_table.len + host_tools.tool_table.len + wait_tools.tool_table.len + scratch_tools.tool_table.len + server_tools.tool_table.len + git_tools.tool_table.len + exe_tools.tool_table.len + bin_inspect_tools.tool_table.len + zig_tools.tool_table.len, tool_table.len);
     for (tool_table, 0..) |t, i| {
         for (tool_table[i + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, t.name, other.name));
     }
@@ -166,6 +169,14 @@ test "registry: exe_run is registered" {
 
 test "registry: bin_inspect is registered" {
     try testing.expect(hasToolNamed("bin_inspect"));
+}
+
+test "registry: zig_build is registered, subagent-callable, and serialized by its own file lock, not the loop's" {
+    try testing.expect(hasToolNamed("zig_build"));
+    for (tool_table) |t| if (std.mem.eql(u8, t.name, "zig_build")) {
+        try testing.expectEqual(mcp.Annotations.Locking.none, t.annotations.lock);
+        try testing.expect(!t.annotations.read_only);
+    };
 }
 
 test "registry: git_push is orchestrator-only while every other git_* tool (including git_commit) is subagent-callable" {

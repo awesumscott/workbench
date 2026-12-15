@@ -7,7 +7,7 @@
 //!
 //! **One schema, one strict parser.** `findWorkTreeTop` locates the work tree; `loadProjectConfig`/
 //! `loadHostConfig` (`ProjectConfig`/`HostConfig`, `ConfigProblem`) read every key `docs/server.md`'s
-//! "Config" section names -- `edt.exclude`, `git.push.remotes`, `git.push.retry` (per remote
+//! "Config" section names -- `zig.exe`/`zig.global_cache_dir`/`zig.lock` (`zig_build`), `edt.exclude`, `git.push.remotes`, `git.push.retry` (per remote
 //! `attempts`/`retry_on`/`delay_s`), `git.commit.refuse_trailers`, `scratch`, `exe` (`exe_run`'s
 //! allowlist, RULED 01M2VMXA1N), `scope.subagent_main_checkout_writes` -- and `scratchRootsFor`/
 //! `exeAllowlistFor`, the two production allowlists, are built on those same loaders, so a typo'd
@@ -213,6 +213,24 @@ pub const ScopeConfig = struct {
     subagent_main_checkout_writes: ScopeWrites = .allow,
 };
 
+/// `.workbench.json`'s `zig` object (`zig_build`, docs/server.md "zig_build"): every key is absent (null)
+/// or an absolute path with no `..` segment. Whether `global_cache_dir` names a temp directory is judged
+/// by `zig_tools.zig`, which knows the host's temp directories; this parser knows only the shape.
+pub const ZigConfig = struct {
+    /// The `zig` executable `zig_build` runs instead of `zig` from PATH.
+    exe: ?[]const u8 = null,
+    /// Exported to the build as `ZIG_GLOBAL_CACHE_DIR`.
+    global_cache_dir: ?[]const u8 = null,
+    /// The file `zig_build` takes an exclusive file lock on for the whole of a build.
+    lock: ?[]const u8 = null,
+
+    pub fn deinit(self: ZigConfig, gpa: Allocator) void {
+        if (self.exe) |s| gpa.free(s);
+        if (self.global_cache_dir) |s| gpa.free(s);
+        if (self.lock) |s| gpa.free(s);
+    }
+};
+
 /// The full `.workbench.json` shape. `scratch` and `exe` are resolved to absolute paths (joined onto
 /// the work tree top); `edt_exclude` is deliberately the config file's raw, un-rebased entries (see
 /// the module doc comment).
@@ -223,8 +241,10 @@ pub const ProjectConfig = struct {
     /// `exe_run`'s allowlist entries (RULED 01M2VMXA1N), absolute like `scratch`.
     exe: []const []const u8 = &.{},
     scope: ScopeConfig = .{},
+    zig: ZigConfig = .{},
 
     pub fn deinit(self: ProjectConfig, gpa: Allocator) void {
+        self.zig.deinit(gpa);
         freeStrings(gpa, self.edt_exclude);
         freeStrings(gpa, self.git.push.remotes);
         for (self.git.push.retry) |e| {
@@ -426,7 +446,7 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
         .invalid => |p| return .{ .invalid = p },
         .ok => |o| o,
     };
-    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{ "edt", "git", "scratch", "exe", "scope" })) |p| return .{ .invalid = p };
+    if (try checkKnownKeys(gpa, cfg_path, "", top, &.{ "edt", "git", "scratch", "exe", "scope", "zig" })) |p| return .{ .invalid = p };
 
     // Every field is built straight into `cfg`, and ONE cleanup frees it on every exit but the `.ok`
     // return. A refusal is `return .{ .invalid = ... }` -- a SUCCESSFUL return of the union -- so an
@@ -595,8 +615,34 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
         };
     }
 
+    if (top.get("zig")) |zig_v| {
+        const zig_obj = switch (try getObject(gpa, cfg_path, "zig", zig_v)) {
+            .invalid => |p| return .{ .invalid = p },
+            .ok => |o| o,
+        };
+        if (try checkKnownKeys(gpa, cfg_path, "zig", zig_obj, &.{ "exe", "global_cache_dir", "lock" })) |p| return .{ .invalid = p };
+        inline for (.{ "exe", "global_cache_dir", "lock" }) |leaf| {
+            if (zig_obj.get(leaf)) |v| {
+                const key = "zig." ++ leaf;
+                const s = switch (v) {
+                    .string => |s| s,
+                    else => return .{ .invalid = try problem(gpa, cfg_path, key, "must be a string (an absolute path)", .{}) },
+                };
+                if (!Io.Dir.path.isAbsolute(s) or hasDotDotSegment(s))
+                    return .{ .invalid = try problem(gpa, cfg_path, key, "must be an absolute path with no '..' segment", .{}) };
+                @field(cfg.zig, leaf) = try gpa.dupe(u8, s);
+            }
+        }
+    }
+
     ok = true;
     return .{ .ok = cfg };
+}
+
+fn hasDotDotSegment(path: []const u8) bool {
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) return true;
+    return false;
 }
 
 /// Read `<home_abs>/.config/workbench/config.json` as the full host schema, strictly: `scratch` and
@@ -1555,10 +1601,15 @@ const refusal_cases = [_]struct { json: []const u8, key: ?[]const u8 }{
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scratch\":[\"zig-out\"],\"exe\":[\"/etc\"]}", .key = "exe" },
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scratch\":[\"zig-out\"],\"exe\":5}", .key = "exe" },
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scratch\":[\"zig-out\"],\"exe\":[\"a.exe\",3]}", .key = "exe" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":5}", .key = "zig" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"x\":1}}", .key = "zig.x" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":\"/usr/bin/zig\",\"lock\":\"rel/lock\"}}", .key = "zig.lock" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":\"/usr/bin/zig\",\"global_cache_dir\":\"/a/../b\"}}", .key = "zig.global_cache_dir" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":7}}", .key = "zig.exe" },
 };
 
 /// The paired positive: every fragment the refusal cases lean on, parsed to `.ok`.
-const refusal_positive = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"subagent_main_checkout_writes\":\"deny\"},\"scratch\":[\"zig-out\",\"zig-out/bin\"],\"exe\":[\"zig-out/a.exe\"]}";
+const refusal_positive = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"subagent_main_checkout_writes\":\"deny\"},\"scratch\":[\"zig-out\",\"zig-out/bin\"],\"exe\":[\"zig-out/a.exe\"],\"zig\":{\"exe\":\"/opt/zig/zig\",\"global_cache_dir\":\"/home/u/.cache/z\",\"lock\":\"/home/u/.cache/z/.build.lock\"}}";
 
 test "loadProjectConfig: EVERY refusal frees what was parsed before it -- each kind, leak-checked on its own allocator (01M2JST1S)" {
     const io = testing.io;
@@ -1605,6 +1656,9 @@ test "loadProjectConfig: EVERY refusal frees what was parsed before it -- each k
     try testing.expectEqual(@as(usize, 2), result.ok.scratch.len);
     try testing.expectEqual(@as(usize, 1), result.ok.exe.len);
     try testing.expectEqual(ScopeWrites.deny, result.ok.scope.subagent_main_checkout_writes);
+    try testing.expectEqualStrings("/opt/zig/zig", result.ok.zig.exe.?);
+    try testing.expectEqualStrings("/home/u/.cache/z", result.ok.zig.global_cache_dir.?);
+    try testing.expectEqualStrings("/home/u/.cache/z/.build.lock", result.ok.zig.lock.?);
 }
 
 fn loadProjectConfigAndFree(gpa: Allocator, io: Io, root: []const u8) !void {
