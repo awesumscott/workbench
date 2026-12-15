@@ -42,13 +42,15 @@ pub fn build(b: *std.Build) void {
     // source_commit_main.zig`), so a package unpacked inside another repository reports "unknown".
     // `git_env`: the variables a git child must not inherit, one list shared with `git_tools`.
     const git_env_host = b.createModule(.{ .root_source_file = b.path("src/git_env.zig"), .target = b.graph.host });
+    // `source-commit` spawns `git` through `platform.run` like everything else (docs/server.md "Platforms").
+    const platform_host = b.createModule(.{ .root_source_file = b.path("src/platform.zig"), .target = b.graph.host });
     const source_commit_exe = b.addExecutable(.{
         .name = "source-commit",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/source_commit_main.zig"),
             .target = b.graph.host,
             .optimize = .debug,
-            .imports = &.{.{ .name = "git_env", .module = git_env_host }},
+            .imports = &.{ .{ .name = "git_env", .module = git_env_host }, .{ .name = "platform", .module = platform_host } },
         }),
     });
     const source_commit_run = b.addRunArtifact(source_commit_exe);
@@ -442,7 +444,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         .root_source_file = b.path("src/doclint_main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "doclint", .module = doclint }},
+        .imports = &.{ .{ .name = "doclint", .module = doclint }, .{ .name = "platform", .module = platform } },
     });
     const doclint_exe = b.addExecutable(.{ .name = "doclint", .root_module = doclint_main_mod });
     // Installed alongside `edt`/`workbench` (`zig-out/bin/doclint`): `githooks/pre-merge-commit`
@@ -466,7 +468,7 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
                 .root_source_file = b.path("src/doclint_main.zig"),
                 .target = b.graph.host,
                 .optimize = .debug,
-                .imports = &.{.{ .name = "doclint", .module = lint_core }},
+                .imports = &.{ .{ .name = "doclint", .module = lint_core }, .{ .name = "platform", .module = b.createModule(.{ .root_source_file = b.path("src/platform.zig"), .target = b.graph.host, .optimize = .debug }) } },
             });
             break :exe b.addExecutable(.{ .name = "doclint-linux-reach", .root_module = lint_mod });
         };
@@ -475,6 +477,13 @@ fn addGraph(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         lint_run.setCwd(b.path("."));
         lint_run.has_side_effects = true;
         check_step.dependOn(&lint_run.step);
+        // `doclint spawn-reach`: no `std.process.spawn`/`run` outside `platform.zig` (a raw one can open
+        // std's non-CLOEXEC /dev/null in this process, which every later child then inherits).
+        const spawn_run = b.addRunArtifact(lint_exe);
+        spawn_run.addArgs(&.{"spawn-reach"});
+        spawn_run.setCwd(b.path("."));
+        spawn_run.has_side_effects = true;
+        check_step.dependOn(&spawn_run.step);
     }
 
     // `workbench` -- the cross-project MCP server executable (docs/server.md; Enix 01M2G69M9 +

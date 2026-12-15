@@ -13,6 +13,7 @@
 
 const std = @import("std");
 
+const platform = @import("platform");
 const scrubbed_git_env = @import("git_env").scrubbed_git_env;
 
 pub fn main(init: std.process.Init) !void {
@@ -28,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
 fn headCommit(init: std.process.Init) ?[]const u8 {
     std.Io.Dir.cwd().access(init.io, ".git", .{}) catch return null;
     for (scrubbed_git_env) |key| _ = init.environ_map.swapRemove(key);
-    const result = std.process.run(init.arena.allocator(), init.io, .{
+    const result = platform.run(init.arena.allocator(), init.io, .{
         .argv = &.{ "git", "rev-parse", "HEAD" },
         .environ_map = init.environ_map,
     }) catch return null;

@@ -1478,9 +1478,9 @@ pub const Watcher = struct {
 test "job registry: a stale entry carrying another process's job is not used for a live handle that is not in it" {
     const io = std.testing.io;
     const argv: []const []const u8 = &.{ "ping", "-n", "30", "127.0.0.1" };
-    var a = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var a = try P.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer a.kill(io);
-    var b = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var b = try P.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer b.kill(io);
     _ = formGroup(a.id.?);
     const b_pid = formGroup(b.id.?);
@@ -1513,9 +1513,9 @@ test "job registry: a stale entry carrying another process's job is not used for
 test "job registry: a by-pid lookup after the leader's pid was reused reaches the group, never the stranger" {
     const io = std.testing.io;
     const argv: []const []const u8 = &.{ "ping", "-n", "30", "127.0.0.1" };
-    var a = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var a = try P.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer a.kill(io);
-    var c = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var c = try P.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer c.kill(io);
     _ = formGroup(a.id.?);
     const c_pid: Pid = @intCast(GetProcessId(c.id.?)); // C leads no job: the stranger now holding the pid

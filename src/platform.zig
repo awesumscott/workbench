@@ -149,6 +149,109 @@ pub const GroupLeader = enum(Pid) {
     }
 };
 
+// ── spawning without leaking /dev/null ────────────────────────────────────────────────────────
+
+/// The one process-wide `/dev/null` (POSIX), opened `O_RDWR|O_CLOEXEC` on first use and never closed: it
+/// lives exactly as long as the process, which is why nothing owns or closes it. -1 until opened.
+///
+/// Why this exists: Zig 0.17.1's `Io.Threaded` serves `.ignore` by opening `/dev/null` WITHOUT `O_CLOEXEC`,
+/// caching the fd in the `Io` for its whole life, and `dup2`ing it onto 0-2 in the child. The cached fd is
+/// never closed in the parent, so after the first `.ignore` spawn every later child of that process
+/// inherits one stray `/dev/null` fd (docs/upstream/zig-0.17.1-devnull-leak.md). Passing this CLOEXEC fd as
+/// `.file` instead leaks nothing: the child's `dup2` onto 0-2 clears the flag on the copy only.
+var dev_null_fd: std.atomic.Value(i32) = .init(-1);
+
+/// This process's `/dev/null` as a `.file` stdio, or null where `.ignore` is already right (Windows opens
+/// the NUL device inside std; see the upstream note) or when `/dev/null` cannot be opened (the caller then
+/// keeps `.ignore` and std reports its own failure). Thread-safe: racing first callers each open one, one
+/// wins the `cmpxchg`, and the losers close theirs.
+fn devNullStdio(io: Io) ?std.process.SpawnOptions.StdIo {
+    if (builtin.target.os.tag == .windows) return null;
+    var fd = dev_null_fd.load(.acquire);
+    if (fd == -1) {
+        // `openFile` sets O_CLOEXEC on every POSIX target; that is the whole point of using it.
+        const f = Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .read_write }) catch return null;
+        if (dev_null_fd.cmpxchgStrong(-1, f.handle, .acq_rel, .acquire)) |winner| {
+            f.close(io);
+            fd = winner;
+        } else fd = f.handle;
+    }
+    return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
+}
+
+/// `std.process.spawn` with every `.ignore` stream replaced by this process's CLOEXEC `/dev/null`, so
+/// the child sees exactly fds 0-2 plus what the caller deliberately passes. Every spawn in this tree
+/// goes through here, `spawnGroupLeader` or `run`: `doclint spawn-reach` (part of `zig build check`)
+/// refuses a `std.process.spawn` or `std.process.run` anywhere else in `src/`, because one `.ignore` in
+/// the process opens std's non-CLOEXEC `/dev/null`, which no later `platform.spawn` can take back.
+pub fn spawn(io: Io, opts: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+    var o = opts;
+    inline for (.{ "stdin", "stdout", "stderr" }) |name| {
+        if (@field(o, name) == .ignore) {
+            if (devNullStdio(io)) |f| @field(o, name) = f;
+        }
+    }
+    return std.process.spawn(io, o);
+}
+
+/// `std.process.run` (same options, result and errors) with its stdin `.ignore` served by this
+/// process's CLOEXEC `/dev/null` instead of std's cached non-CLOEXEC one. The body is std's, line for
+/// line, except for the `spawn`; keep it in step with `lib/std/process.zig` `run` when the pin moves.
+pub fn run(gpa: Allocator, io: Io, options: std.process.RunOptions) std.process.RunError!std.process.RunResult {
+    var child = try spawn(io, .{
+        .exe = options.exe,
+        .argv = options.argv,
+        .cwd = options.cwd,
+        .environ_map = options.environ_map,
+        .expand_arg0 = options.expand_arg0,
+        .progress_node = options.progress_node,
+        .create_no_window = options.create_no_window,
+
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: Io.File.MultiReader = undefined;
+    multi_reader.init(gpa, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+
+    while (multi_reader.fill(options.reserve_amount, options.timeout)) |_| {
+        if (options.stdout_limit.toInt()) |limit| {
+            if (stdout_reader.buffered().len > limit)
+                return error.StreamTooLong;
+        }
+        if (options.stderr_limit.toInt()) |limit| {
+            if (stderr_reader.buffered().len > limit)
+                return error.StreamTooLong;
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+
+    try multi_reader.checkAnyError();
+
+    const term = try child.wait(io);
+
+    const stdout_slice = try multi_reader.toOwnedSlice(0);
+    errdefer gpa.free(stdout_slice);
+
+    const stderr_slice = try multi_reader.toOwnedSlice(1);
+    errdefer gpa.free(stderr_slice);
+
+    return .{
+        .stdout = stdout_slice,
+        .stderr = stderr_slice,
+        .term = term,
+    };
+}
+
 /// A child started as the leader of its own group, and the group's name.
 pub const GroupSpawn = struct {
     child: std.process.Child,
@@ -162,7 +265,7 @@ pub const GroupSpawn = struct {
 pub fn spawnGroupLeader(io: Io, opts: std.process.SpawnOptions) std.process.SpawnError!GroupSpawn {
     var o = opts;
     o.pgid = own_group;
-    const child = try std.process.spawn(io, o);
+    const child = try spawn(io, o);
     return .{ .child = child, .leader = @fromBackingInt(@intCast(impl.formGroup(child.id.?))) };
 }
 
@@ -651,6 +754,75 @@ fn expired(io: Io, deadline: Io.Timeout) bool {
     return timeoutMs(io, deadline) == 0;
 }
 
+/// The fd numbers a `sh` child spawned with `opts` (stdout replaced by a file in `tmp`) finds open in
+/// `/proc/self/fd`, ascending. The glob holds a directory fd of its own while it expands, but has closed it by
+/// the time the loop body runs, so `[ -e ]` (false for a dangling /proc link) drops it from the listing.
+fn childFds(gpa: Allocator, io: Io, tmp: *testing.TmpDir, opts: std.process.SpawnOptions) ![]u8 {
+    var out = try tmp.dir.createFile(io, "fds", .{});
+    defer out.close(io);
+    var o = opts;
+    o.argv = &.{ "sh", "-c", "for f in /proc/self/fd/*; do [ -e \"$f\" ] && echo ${f##*/}; done; true" };
+    o.stdout = .{ .file = out };
+    var child = try spawn(io, o);
+    const term = try child.wait(io);
+    try testing.expect(term == .exited and term.exited == 0);
+    return tmp.dir.readFileAlloc(io, "fds", gpa, .limited(4096));
+}
+
+fn hasFd(listing: []const u8, fd: std.posix.fd_t) bool {
+    var it = std.mem.tokenizeScalar(u8, listing, '\n');
+    while (it.next()) |line| if ((std.fmt.parseInt(std.posix.fd_t, line, 10) catch continue) == fd) return true;
+    return false;
+}
+
+test "spawn: an .ignore child sees exactly fds 0-2 (std's cached /dev/null is not inherited), and a deliberately passed fd" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Warm up first: the leak only exists from the first `.ignore` spawn (and `run`'s stdin is one) on.
+    var warm = try spawn(io, .{ .argv = &.{"true"}, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    _ = try warm.wait(io);
+    const ran = try run(gpa, io, .{ .argv = &.{"true"} });
+    gpa.free(ran.stdout);
+    gpa.free(ran.stderr);
+
+    const bare = try childFds(gpa, io, &tmp, .{ .argv = &.{}, .stdin = .ignore, .stderr = .ignore });
+    defer gpa.free(bare);
+    try testing.expectEqualStrings("0\n1\n2\n", bare);
+
+    // A deliberately passed fd arrives (so "exactly 0-2" is not just an empty listing).
+    const extra = try tmp.dir.createFile(io, "extra", .{});
+    defer extra.close(io);
+    const passed = try childFds(gpa, io, &tmp, .{ .argv = &.{}, .stdin = .ignore, .stderr = .ignore, .inherit_files = &.{extra} });
+    defer gpa.free(passed);
+    try testing.expect(hasFd(passed, extra.handle));
+    try testing.expect(hasFd(passed, 0) and hasFd(passed, 1) and hasFd(passed, 2));
+    // ... and nothing else: 0-2 plus that one.
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, passed, '\n');
+    while (it.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, 4), n);
+}
+
+test "spawn: control -- a parent fd whose CLOEXEC is cleared IS visible in the child, so the listing can see a leak" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const leaked = try tmp.dir.createFile(io, "leaked", .{});
+    defer leaked.close(io);
+    try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.fcntl(leaked.handle, std.posix.F.SETFD, @as(usize, 0))));
+
+    const listing = try childFds(gpa, io, &tmp, .{ .argv = &.{}, .stdin = .ignore, .stderr = .ignore });
+    defer gpa.free(listing);
+    try testing.expect(hasFd(listing, leaked.handle));
+}
+
 test {
     // The Windows implementation's own tests (its job registry is private to it).
     if (builtin.target.os.tag == .windows) _ = @import("platform_windows.zig");
@@ -868,7 +1040,7 @@ test "pinning by file id: the pinned handle names the running image's file after
     defer gpa.free(aside);
     try Io.Dir.copyFileAbsolute("C:\\Windows\\System32\\PING.EXE", image, io, .{});
     const original = (try tmp.dir.statFile(io, "image.exe", .{})).size;
-    var child = try std.process.spawn(io, .{ .argv = &.{ image, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try spawn(io, .{ .argv = &.{ image, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
 
     const wide = try std.unicode.utf8ToUtf16LeAlloc(gpa, image);
@@ -1144,7 +1316,7 @@ test "process table: this process is listed with its stable start time; a pid th
 
 test "waitHandles: 65 handles on one child are all ready after a kill, which Windows waits on by probing past its 64-object call" {
     const io = testing.io;
-    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
     const h = try openHandle(childPid(child.id.?), .signal);
     defer closeHandle(h);
@@ -1161,7 +1333,7 @@ test "waitHandles: 65 handles on one child are all ready after a kill, which Win
 
 test "waitHandles: more than max_wait_handles is SystemResources on both platforms, without waiting" {
     const io = testing.io;
-    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
     const h = try openHandle(childPid(child.id.?), .wait);
     defer closeHandle(h);
@@ -1174,7 +1346,7 @@ test "waitHandles: more than max_wait_handles is SystemResources on both platfor
 
 test "process handle: a live child is not ready, a signal makes it ready, and a signal after it is reaped reports SRCH" {
     const io = testing.io;
-    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io); // a no-op once `wait` has reaped it
     const h = try openHandle(childPid(child.id.?), .signal);
     defer closeHandle(h);
@@ -1269,7 +1441,7 @@ test "process group: killing the leader's group reaches its grandchild and not a
 
 test "a child started with plain spawn leads no group: asking for its pid or a handle forms nothing" {
     const io = testing.io;
-    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
     const pid = childPid(child.id.?);
     const h = try openChildHandle(child.id.?);
@@ -1292,7 +1464,7 @@ test "groupMembers: a group lists its own processes and not a same-image strange
         return;
     }
     // Two children of the same image: only the one spawned as a group leader is formed into a job.
-    var stranger = try std.process.spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var stranger = try spawn(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer stranger.kill(io);
     var spawned = try spawnGroupLeader(io, .{ .argv = sleepArgv(), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer spawned.child.kill(io);
@@ -1323,7 +1495,7 @@ test "process table: a child's argv and cwd are read from its own memory; a proc
     const io = testing.io;
     var wdir = try WatchDir.init(gpa, io);
     defer wdir.deinit(gpa, io);
-    var child = try std.process.spawn(io, .{ .argv = sleepArgv(), .cwd = .{ .path = wdir.root }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try spawn(io, .{ .argv = sleepArgv(), .cwd = .{ .path = wdir.root }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
     const pid = childPid(child.id.?);
 

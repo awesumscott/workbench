@@ -293,7 +293,7 @@ const tasklist_exe = if (builtin.os.tag == .windows) "C:\\Windows\\System32\\tas
 fn tasklistQuery(_: ?*anyopaque, gpa: Allocator, io: Io, image_name: []const u8, timeout_ms: i64) ?[]i64 {
     const filter = gpa.print("IMAGENAME eq {s}", .{image_name}) catch return null;
     defer gpa.free(filter);
-    const run = std.process.run(gpa, io, .{
+    const run = platform.run(gpa, io, .{
         .argv = &.{ tasklist_exe, "/FI", filter, "/FO", "CSV", "/NH" },
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
     }) catch return null;
@@ -788,7 +788,7 @@ test "exe_run natively: an unrelated process of the same image is never listed a
     defer gpa.free(fx.home);
 
     // The stranger: the very same image, alive for the whole call, in no job of ours.
-    var stranger = try std.process.spawn(io, .{ .argv = &.{ ping, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var stranger = try platform.spawn(io, .{ .argv = &.{ ping, "-n", "30", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer stranger.kill(io);
 
     const json_text = try arena.print("{{\"exe\": {f}, \"args\": [\"-n\", \"30\", \"127.0.0.1\"], \"timeout_s\": 1}}", .{std.json.fmt(ping, .{})});
@@ -814,7 +814,7 @@ test "groupOrImageQuery natively answers from the run's job: exactly its own pro
     const ping = ts.system32("PING.EXE");
     Io.Dir.accessAbsolute(io, ping, .{}) catch return error.SkipZigTest;
     const argv = [_][]const u8{ ping, "-n", "30", "127.0.0.1" };
-    var stranger = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var stranger = try platform.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer stranger.kill(io);
     var spawned = try platform.spawnGroupLeader(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer spawned.child.kill(io);

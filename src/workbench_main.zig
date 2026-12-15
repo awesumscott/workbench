@@ -227,7 +227,7 @@ test "serve: initialize's serverInfo.version is build.zig.zon's .version, in-pro
     // The shipped executable's own options module, not the test build's.
     const bin = build_options.workbench_test_bin_path;
     if (bin.len == 0) return error.SkipZigTest;
-    var child = try std.process.spawn(io, .{ .argv = &.{ bin, "serve" }, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore });
+    var child = try platform.spawn(io, .{ .argv = &.{ bin, "serve" }, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore });
     defer child.kill(io);
     {
         var in_buf: [256]u8 = undefined;

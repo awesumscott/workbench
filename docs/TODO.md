@@ -5,6 +5,207 @@
 
 > Arc-less drift: 1 remaining task(s) belong to no arc (`trk list --no-arc`).
 
+## edt: close the four tool-surface gaps (2026-12-08 review)  (01M9B9C0E)
+
+<details><summary>Gaps found in edt's surface on 2026-12-08, each a case where an agent…</summary>
+
+Gaps found in edt's surface on 2026-12-08, each a case where an agent must fall back to grep, a second non-atomic edit, or a script. Members are independent except where a `needs` edge says otherwise; all touch src/edit.zig, so lanes serialize on that file.
+
+Common rules for every member:
+- Build/test only under the lock: `ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig-0.17.1-workbench flock $HOME/.cache/zig-0.17.1-workbench/.build.lock zig build test` (and `zig build check` for the Windows artifacts). Never /tmp for caches; one build at a time.
+- The merge hook needs a same-commit docs/ hunk for any src/** change: update docs/server.md "#### edt" (and docs/design.md where a design rule changes), and the verb help in `verb_table` (src/edit.zig ~1530). The verb_table parity test and src/tool_facts.zig keep MCP schema and docs in step; a new param goes in verb_table, never only in edt_tools.zig.
+- Strictness is the product (design.md Invariants): any new input that is ambiguous is a refusal, never a guess.
+- Commits: `git commit -F <file>`, explicit paths, no Co-Authored-By / Claude-Session lines. Run `doclint check review HEAD` before reporting.
+- A changed result shape is an API change: record it under docs/server.md "Migrating" and the CHANGELOG.
+
+</details>
+
+
+- [ ] `01M9B9CWV` (seq 1) edt: report where each match is (line:col + before/after preview), not just how many #edt
+
+  <details><summary>Goal: `Outcome` (src/edit.zig:116, `{file, matches, required, ok,…</summary>
+
+  Goal: `Outcome` (src/edit.zig:116, `{file, matches, required, ok, note}`) says how many matches an edit found but not where. On a count mismatch the agent must grep to learn which sites matched, and a dry run never shows the resulting text. design.md Invariant 4 ("Report what changed, per hunk") is only half met.
+
+  Build: each Outcome carries a `sites` list, one per match (per REGION for replace_between; none for append): 1-based `line`, 1-based byte `col`, a `before` preview of the matched span and an `after` preview of its replacement, each through the existing `previewAlloc` (whitespace-collapsed) and length-capped with a `lossy`-style truncation flag. Sites are reported against the text the edit actually ran on, so a chained second edit on the same file reports positions in the first edit's output (state this in the docs). Cap the number of sites per outcome at a fixed constant with a `sites_truncated` count, so a glob of thousands of matches stays bounded; the constant gets one home and a row in the docs/server.md facts tables (tool_facts parity).
+
+  Surfaces: the MCP result of edt_apply/replace/regex/replace_between (docs/server.md "#### edt" result column), and the CLI report (print each site's file:line:col with the two previews, both on dry run and on refusal).
+
+  Files: src/edit.zig (Outcome, validate/countFor, the CLI report), src/edt_tools.zig (result serialization), docs/server.md, docs/design.md Invariant 4 note, CHANGELOG + "Migrating" (result shape grows).
+
+  Verify: unit tests for line/col on LF and CRLF input, a regex match, a replace_between region, a chained same-file pair, and the cap; an edt_tools test that a count-mismatch refusal carries the sites. `zig build test` and `zig build check` green under the lock.
+
+  </details>
+
+- [ ] `01M9B9CWW` (seq 2) edt conflict resolve: keep: text, resolving one hunk to caller-written merged content in one atomic step #edt
+
+  <details><summary>Goal: `conflict resolve` keeps only head | incoming | both…</summary>
+
+  Goal: `conflict resolve` keeps only head | incoming | both (src/edit.zig:1024 `KeepSide`, 1028 `Keep`). A real merge often needs a combination (the 2026-12-06 configExcludes conflict was resolved by hand). Today that is `keep: both` then a second edit: two non-atomic steps, and once the markers are gone nothing ties the second edit to the hunk.
+
+  Build: a fourth keep, `text`, with a required `to` holding the hunk's replacement content (markers and the diff3 base section all removed, `to` written in their place). Same guards as the other keeps: `hunk` index, optional `count` assertion, `dry_run`, the same atomic single-file write. `flip` with `keep: text` is a refusal like any non-`both` keep; `to` with any keep other than `text` is a refusal (`ArgNotApplicable`), and `keep: text` without `to` is usage. `to` is single-line on the CLI per the transport ruling (design.md "The transport ruling": no multi-line args), so a multi-line resolution goes through MCP or a plan-shaped file: decide by adding a `--to-file <path>` CLI flag read by edt itself (content never touches the shell), and document it in the verb help.
+
+  Files: src/edit.zig (KeepSide/Keep, conflictResolve ~1214, verb_table `conflict` entry and its params, CLI parsing), src/edt_tools.zig (ParamKind keep_enum mapping ~485, schema), docs/server.md edt table row for edt_conflict_resolve, docs/design.md "Scope amendment: per-hunk conflict resolution".
+
+  Verify: tests for text resolution of hunk N leaving the others byte-identical, diff3 base excluded, CRLF file, each refusal above, dry_run writes nothing; verb_table parity test still green. `zig build test` and `zig build check` under the lock.
+
+  </details>
+
+- [ ] `01M9B9CWX` (seq 3) edt: never write mixed line endings (inserted text follows the file's CRLF/LF, or the edit is refused) #edt #windows
+
+  <details><summary>Goal: replacement/inserted/appended text is written byte for byte, so a…</summary>
+
+  Goal: replacement/inserted/appended text is written byte for byte, so a `\n` in `to` lands LF lines inside a CRLF file without any warning. (The match side is already safe: a `\n` in `find` does not match `\r\n`, so the count check refuses.) Windows is a shipped target, so CRLF files are real.
+
+  Decide the rule from design.md Invariant 1 (ambiguity fails): classify each target file as LF, CRLF, mixed, or none (no newline). For an LF or CRLF file, translate bare `\n` in the edit's `to` to that file's ending (and leave `to` alone if it already uses that ending; a `to` mixing both endings is a refusal). For a mixed file, an edit whose `to` contains a newline is refused with a note naming the mix, since there is no ending to follow. A file with no newline takes `to` verbatim. Applies to replace, insert_*, regex, replace_between and append, and to conflict resolve's `keep: text` if that lands first (check the arc). State the rule in the docs; record the translation in the outcome `note` so it is never silent.
+
+  Out of scope: making `find` match across endings. That stays a refusal; document it as such.
+
+  Files: src/edit.zig (applyToBuf ~242 and its callers, a small endingOf classifier with one home), docs/server.md "#### edt", docs/design.md (new short section), CHANGELOG.
+
+  Verify: unit tests per class (LF, CRLF, mixed, none) for each op, the mixed-`to` refusal, and that an LF file is byte-identical to today's output. `zig build test`, `zig build check`, and the Windows cross-test under the lock.
+
+  </details>
+
+- [ ] `01M9B9CWY` (seq 4) edt regex: whole-match reference in the replacement (no groups) #edt
+
+  <details><summary>Goal: a regex replacement cannot refer to the text it matched, so…</summary>
+
+  Goal: a regex replacement cannot refer to the text it matched, so "prefix, suffix or wrap every match of a pattern" is impossible: insert_before/insert_after take literal anchors only, and regex only replaces. The capture-group refusal (design.md "The regex subset, and why groups are absent") is evidence-based and STAYS; a whole-match reference needs no engine change, since the match span is already known.
+
+  Build: in `op: regex` only, the replacement token `$&` expands to the matched bytes; `$$` is a literal `$`; any other `$` followed by a character is a refusal at validation time (so a `$1` from habit is an error, not a literal "$1"), and a lone trailing `$` is a refusal too. A `to` with no `$` is unchanged, so existing plans behave identically unless they contain `$` in a regex `to`: call that out under docs/server.md "Migrating" and the CHANGELOG as a contract change. Literal ops (replace, replace_between, insert_*, append) never interpret `$`.
+
+  Files: src/edit.zig (the regex replacement path near the `.regex` arms ~146/698, rx.zig only if the span API needs it), verb_table `regex` help and the `find`/`to` summaries, docs/server.md regex dialect paragraph, docs/design.md regex section (one paragraph: whole-match ref added, groups still refused, why).
+
+  Verify: tests for `$&` at start/middle/end, multiple matches, `$$`, `$1` refused, trailing `$` refused, a literal-op `to` containing `$&` written verbatim. `zig build test` and `zig build check` under the lock.
+
+  </details>
+
+- [ ] `01M9B9FP3` (seq 5) edt regex: ^ and $ anchor at line boundaries, matching sed and edt's own line-bounded `.` #edt
+
+  <details><summary>Goal: in src/rx.zig, `^` and `$` anchor to the start and end of the…</summary>
+
+  Goal: in src/rx.zig, `^` and `$` anchor to the start and end of the WHOLE INPUT (findWithin ~259: `anchored_start and s != 0` returns null; matchHere end check ~228), while `.` already stops at `\n` (rx.zig ~217). So "every line starting with X" is unexpressible: `^X` matches only at byte 0, and the `\nX` workaround misses line 1 and consumes the newline. The subset was sized against a corpus of 67 `sed -i` calls, and sed's anchors are per line, so a migrated sed pattern means the opposite of what edt does. Today that fails safe (count refusal) but leaves the need unserved. docs/server.md just says "the anchors" and never says which meaning.
+
+  Build: `^` matches at offset 0 or right after a `\n`; `$` matches at end of input or right before a `\n` (also before a `\r\n`, so CRLF files behave like LF ones; the `\r` is not consumed). A `^` or `$` may appear only where it does today (pattern start/end); keep that restriction rather than widening the grammar. Keep the step budget charging per tried offset.
+
+  Contract change: a pattern with `^`/`$` that matched once at file start/end may now match on more lines. The count assertion turns that into a refusal, never a silent over-edit; record it under docs/server.md "Migrating" and the CHANGELOG, and state the line semantics in the server.md regex dialect paragraph, the rx.zig header, the verb_table `regex` help, and docs/design.md's regex section.
+
+  Interaction: file_line (docs/server.md wait conditions table, `regex` uses edt's regex subset) applies the pattern per line already; check that its behavior is unchanged and say so in the commit.
+
+  Files: src/rx.zig, src/edit.zig verb_table help, any wait_tools.zig use of rx, docs/server.md, docs/design.md, CHANGELOG.
+
+  Verify: rx tests for `^` on line 1 / middle line / last line without trailing newline, `$` before `\n`, before `\r\n` and at EOF, `^$` matching an empty line, and an edt test where a formerly-single `^` match now counts N lines. `zig build test` and `zig build check` under the lock. Common rules: see the arc body.
+
+  </details>
+
+
+## workbench: close the tool-surface gaps found 2026-12-08 (in-tree rm/mv, fetch, history reads)  (01M9B9ZRD)
+
+<details><summary>Gaps where an agent working through workbench alone still needs Bash.…</summary>
+
+Gaps where an agent working through workbench alone still needs Bash. Members are independent and all touch src/git_tools.zig, so lanes serialize on it.
+
+Common rules for every member:
+- Build/test only under the lock: `ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig-0.17.1-workbench flock $HOME/.cache/zig-0.17.1-workbench/.build.lock zig build test`, plus `zig build check` (Windows artifacts). Never /tmp for caches; one build at a time.
+- A new tool needs: its registry entry and `mcp.Annotations` (cancel, lock), a row in docs/server.md "Per-tool facts" (src/tool_facts.zig parity fails otherwise), its row in the git Reads/Writes table, and its row in "Scope and destructive refusals" (state subagent vs orchestrator-only and why). Any new limit constant gets one home and a facts-table key.
+- Git invariants from docs/server.md "#### git" apply unchanged: argv exec, process group, `bound_s`, relocating GIT_* vars removed, `--end-of-options` before revs/paths, a rev or remote starting with `-` refused, porcelain/-z output only, `lossy` on every path.
+- The merge hook needs a same-commit docs/ hunk for src/**. Commits via `git commit -F <file>`, explicit paths, no Co-Authored-By / Claude-Session lines; run `doclint check review HEAD` before reporting.
+- New tools are additive (minor version bump); note them in the CHANGELOG.
+
+</details>
+
+
+- [ ] `01M9BA0E4` (seq 1) git_rm and git_mv: delete or rename tracked files inside a root #git
+
+  <details><summary>Goal: no workbench tool can delete or rename a file inside a…</summary>
+
+  Goal: no workbench tool can delete or rename a file inside a repository. fs_rm/fs_mv refuse anything outside a scratch root, edt has no file ops, and git_add stages a deletion only after the file is already gone (src/git_tools.zig ~1119, the "neither present nor tracked" check). "Delete this dead file" or "rename foo.zig" still needs the shell.
+
+  Build two writes, root-locked and runs_to_completion like git_add:
+  - `git_rm(root, paths)`: `git rm -- <paths>` (removes from work tree and index). Refuses, per path and before running anything: a directory or pathspec or `.` (as git_add); an untracked path; a path whose work-tree content differs from the index or the index from HEAD (git's own refusal; there is no `--force`, `--cached` or `-r`). Result: the staged entries after, as git_add.
+  - `git_mv(root, from, to)`: `git mv -- <from> <to>`. Refuses: an untracked `from`; an existing `to` (no `-f`); a `to` whose parent directory does not exist (say so; do not create it, or decide to create it and document why); `from`/`to` that are directories? Decide: allow a tracked directory `from` (git mv handles it) and document it.
+  Both apply the root rule (docs/server.md "Paths") to every path, including the real-path check, so a symlink cannot move or delete outside the root, and both fall under `scope.subagent_main_checkout_writes` like git_add (docs/server.md "Scope"). Commit stays separate: the caller commits with git_commit naming the deleted/renamed paths; check that git_commit's staged-set assertion accepts a staged rename's both sides when named (rename detection is off there) and document how to name them.
+
+  Files: src/git_tools.zig, src/registry.zig, docs/server.md (Writes table, Per-tool facts, Scope table), CHANGELOG.
+
+  Verify: tests in a temp repo for rm of a clean tracked file, refusal of an untracked or modified one, mv of a file and a directory, refusal of an existing `to`, a symlink escaping the root refused, then a git_commit naming the paths succeeding. `zig build test` and `zig build check` under the lock.
+
+  </details>
+
+- [ ] `01M9BA0E7` (seq 2) git_fetch: refresh remote-tracking refs so ahead/behind are true #git
+
+  <details><summary>Goal: git_status and git_branch_list report `ahead`/`behind` against…</summary>
+
+  Goal: git_status and git_branch_list report `ahead`/`behind` against remote-tracking refs that nothing in workbench can refresh, so the numbers are only as fresh as the last fetch someone ran in Bash.
+
+  Build `git_fetch(root, remotes?)`: `git fetch --no-recurse-submodules --prune? <remote>` per remote, defaulting to `git.push.remotes` from config (docs/server.md "Config") or the branch's upstream remote; decide `--prune` explicitly and document it (it deletes remote-tracking refs only). Never updates local branches or the work tree: no `pull`, no refspec argument, no `--force`. Same transport behavior as git_push: SSH batch mode, GIT_TERMINAL_PROMPT=0, classified failures (`network`/`auth`/`unknown`) from git's own stderr lines, retried per remote's `retry_on`/`attempts` exactly as git_push (share that code, do not copy it). Result per remote `{remote, ok, class, attempts, updated: [{ref, from, to}], stderr_tail, lossy}` (parse `--porcelain` if the installed git supports it; check the minimum git the docs state). Annotations: not read-only (it writes refs), lock: root? Decide: fetch writes `.git/refs/remotes` and FETCH_HEAD, so take the root lock; cancelable: no (a partial ref update must finish). Scope: subagent-callable (it touches nothing a lane owns) — state the reason in the Scope table.
+
+  Files: src/git_tools.zig (factor the push retry/classify loop), src/registry.zig, docs/server.md, CHANGELOG.
+
+  Verify: tests against a local bare remote: fetch picks up a new remote commit and git_status's `behind` changes from 0 to 1; a missing remote is refused; a remote spelled as an option is refused; an unreachable remote is classified `network` and retried per config. `zig build test` and `zig build check` under the lock.
+
+  </details>
+
+- [ ] `01M9BA0EA` (seq 3) git_blame and git_log pickaxe: answer "when did this line change, and why" without Bash #git
+
+  <details><summary>Goal: git_log's `grep` searches commit messages only, and there is no…</summary>
+
+  Goal: git_log's `grep` searches commit messages only, and there is no blame, so tracing a line's history still needs Bash.
+
+  Build:
+  - `git_blame(root, path, rev?, lines: {start, end})`: `git blame --porcelain -L <start>,<end> [<rev>] -- <path>`. `lines` required and capped (a new limit constant, `blame_lines`, with a facts-table key) so the result stays bounded. Result `[{line, sha, author, author_date, summary, orig_path, orig_line, content, lossy}]`, read from porcelain only. Read-only, cancelable, no lock, `bound_s`.
+  - git_log gains `pickaxe: {string} | {regex}` mapping to `-S<s>` / `-G<re>` (decide whether `-G` takes git's regex dialect and say so plainly in the docs, since it is not edt's), refused together with nothing else; combines with `paths`, `rev`/`range` and `max_count` as today.
+  Both apply the "a rev is never an option" rule and the root rule on `path`.
+
+  Files: src/git_tools.zig, src/registry.zig, docs/server.md (Reads table, Per-tool facts), CHANGELOG.
+
+  Verify: temp-repo tests: blame of a two-commit file attributes each line correctly, a range past EOF is a refusal with git's stderr, the line cap is enforced; pickaxe finds the commit that added a string and not one that only touched other lines. `zig build test` and `zig build check` under the lock.
+
+  </details>
+
+- [ ] `01M9BAFFN` (seq 5) git lane primitives: git_merge, git_merge_abort, git_worktree_add/remove, git_branch_create/delete #git #scope
+
+  <details><summary>Goal (ruling 01M9BAEHG): the generic lane-lifecycle git operations, so…</summary>
+
+  Goal (ruling 01M9BAEHG): the generic lane-lifecycle git operations, so a project with no server of its own can merge, abort, branch and manage worktrees without Bash. Plain git with workbench's safety rules; no Enix policy (leases, budget, quarantine, drain stay in Enix).
+
+  Build, all writes, root-locked, runs_to_completion:
+  - `git_merge(root, branch, message)`: `git merge --no-ff --no-edit? -F <private file> --end-of-options <branch>` into the root's current branch (message in a private file as git_commit does, `--cleanup=whitespace`). Hooks run (the pre-merge-commit hook included; workbench's own doclint hook is the test case), no `--no-verify`, no `--squash`, no strategy options. Refuses: a dirty index or work tree (state what counts), a merge already in progress, a detached HEAD, a branch spelled as an option. Result `{merged: bool, sha | null, conflicts: [path], hook_refused: {stderr_tail} | null, lossy}`: conflicts are not an error, they are the handoff to edt_conflict_* and git_commit (check git_commit's staged-set assertion commits a merge as docs/server.md says, and test it end to end). Bound: git_commit's longer bound_s (hooks may run tests).
+  - `git_merge_abort(root)`: `git merge --abort`; refuses when no merge is in progress (git_status's in_progress).
+  - `git_worktree_add(root, path, branch, new_branch?: bool, base?)`: `git worktree add [-b <branch>] <path> [<base>]`. `path` absolute; refuse an existing path, a path inside another worktree, and (decide and document) a path under a scratch root vs anywhere. Result `{path, branch, head}`.
+  - `git_worktree_remove(root, path)`: refuses a path that is not a linked worktree of root's repo, the main worktree, a dirty tree (tracked or untracked, excluding ignored files: decide and document), and a branch with commits not reachable from the root's current branch. No `--force`. Result `{removed, path}`.
+  - `git_branch_create(root, name, base?)` / `git_branch_delete(root, name)`: delete is `git branch -d` only (merged into its upstream or HEAD); refuses the current branch and a branch checked out in any worktree. No -D, no rename, no force.
+
+  Scope (docs/server.md "Scope and destructive refusals"): git_merge and git_merge_abort are subagent-callable under `scope.subagent_main_checkout_writes` like git_commit (a lane merges main into itself; a merge into main is denied to subagents where the project denies main writes). git_worktree_remove and git_branch_delete are orchestrator-only (they delete shared state); git_worktree_add and git_branch_create are subagent-callable? Decide on the doc's own rule (effect leaves the caller's tree → orchestrator-only) and write the reason in the table.
+
+  Docs: replace the docs/server.md "#### git" paragraph that routes merge and worktree add/remove to Enix's server with a pointer to ruling 01M9BAEHG and the new rows; Per-tool facts rows; Scope rows; CHANGELOG. Common rules: see the arc body.
+
+  Verify: temp-repo tests for a clean merge, a conflicting merge returning its conflict list then resolved via edt_conflict_resolve and committed with git_commit, a hook refusal, abort, every refusal above; worktree add/remove round trip including the dirty and unmerged refusals; branch create/delete including the unmerged and checked-out refusals. Windows: `zig build check` compiles; run the git tests in the faithful Windows run if the lane can (docs/server.md "Platforms"). `zig build test` under the lock.
+
+  </details>
+
+- [ ] `01M9BAFFT` (seq 6) zig_build: bounded, typed zig build with the project's build lock and cache dir #build #scope
+
+  <details><summary>Goal (ruling 01M9BAEHG): run `zig build` without Bash, with the "one…</summary>
+
+  Goal (ruling 01M9BAEHG): run `zig build` without Bash, with the "one build at a time, never /tmp" rule enforced by the tool instead of by prompts.
+
+  Build `zig_build(root, steps, options, timeout_s)`:
+  - argv only: `zig build <steps...> -D<name>=<value>...` with cwd at root. `steps` non-empty; a step starting with `-` refused before anything runs (the Enix 01M33S7R5 hole: a step token reaching zig as a flag can override the cache dir). `options` a list of `{name, value}`; a name that is empty, starts with `-`, or holds `=` is refused. No other flags, no arbitrary argv.
+  - The `zig` executable: `zig` from PATH (the `~/.local/bin/zig` wrapper resolves `minimum_zig_version`), or `.workbench.json` `zig.exe` if set (absolute). Record which ran in the result.
+  - New `.workbench.json` keys under `zig`: `global_cache_dir` (absolute; exported as ZIG_GLOBAL_CACHE_DIR; refuse a path under /tmp or the system temp dir) and `lock` (absolute file path). With `lock` set, the call takes an exclusive file lock on it before starting zig and holds it until zig's process group has ended; waiting for the lock counts against `timeout_s` and a cancel ends the wait. Use std's file lock through the platform layer so Windows works; document whether it interoperates with `flock(1)` on Linux (it must, so a Bash build and a tool build exclude each other: test it). No key set: no lock, no cache override; say so in the result.
+  - `timeout_s` required and capped at the shared 900 s cap; cancelable; the whole process group is ended on timeout or cancel (proc.runCaptured). Not read-only (it writes zig-out and caches); lock annotation `none` at the loop level (the file lock is the build serializer, and it spans every server and shell).
+  - Result `{ok, exit_code, timed_out, cancelled, duration_ms, lock_wait_ms, zig, cache: {global, local}, errors: [{file, line, col, message}], log_tail, truncated, lossy}`; errors parsed from zig's `file:line:col: error:` lines (Enix tools/enixdev/zigbuild.zig `parseZigErrors` is prior art: read it, do not depend on it); a new `log_tail` limit constant with a facts key.
+  - Scope: subagent-callable (it writes only build outputs under root and the configured cache); state the reason in the Scope table. Add the row to "Rejected alternatives"' run_command entry explaining why this is not that.
+
+  Docs: docs/server.md new "#### zig_build" section, Config keys, Per-tool facts row, Scope row; this repo's own `.workbench.json` gains `zig.global_cache_dir` = ~/.cache/zig-0.17.1-workbench (expanded) and `zig.lock` = its `.build.lock`; CHANGELOG. Common rules: see the arc body.
+
+  Verify: tests with a tiny fixture build.zig: a passing step, a compile error parsed into `errors`, a `-` step refused, a bad option name refused, timeout ends the group, two concurrent calls serialize on the lock (and against a held `flock` on Linux). Then run this repo's own `zig build test` through the tool and compare the result with the Bash run. `zig build test` and `zig build check` under the lock.
+
+  </details>
+
+
 ## Arc-less
 
 - [ ] `01M93NNSE` Retire the Zig 0.17.1 std workarounds on Windows when upstream fixes land #windows #zig-upstream

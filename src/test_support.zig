@@ -109,7 +109,7 @@ pub fn dirLink(io: Io, rel_target: []const u8, link_abs: []const u8) !void {
     const parent = Io.Dir.path.dirname(link_abs) orelse return error.SkipZigTest;
     const target = try Io.Dir.path.resolveAlloc(gpa, &.{ parent, rel_target });
     defer gpa.free(target);
-    const r = try std.process.run(gpa, io, .{ .argv = &.{ system32("cmd.exe"), "/c", "mklink", "/J", link_abs, target } });
+    const r = try platform.run(gpa, io, .{ .argv = &.{ system32("cmd.exe"), "/c", "mklink", "/J", link_abs, target } });
     defer gpa.free(r.stdout);
     defer gpa.free(r.stderr);
     if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
@@ -193,7 +193,7 @@ pub const ScratchDir = struct {
 /// non-zero exit. Skips under a UNC checkout, where Git for Windows cannot run.
 pub fn runGit(dir: Io.Dir, io: Io, argv: []const []const u8) !void {
     try skipIfUnc(io, dir);
-    const r = try std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    const r = try platform.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);
     const ok = switch (r.term) {

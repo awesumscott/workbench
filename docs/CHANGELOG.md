@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-15
+
+- **No inheritable `/dev/null` in any spawned child** (trk `01M9WC7YP`). Zig 0.17.1's `Io.Threaded` serves `.ignore` by opening `/dev/null` without `O_CLOEXEC` and caching it for the life of the `Io`, so after one `.ignore` spawn every later child of that process (the supervised command of a `runs` shim included) inherited a stray `/dev/null` fd.
+  - `platform.spawn`, `platform.spawnGroupLeader` and the new `platform.run` (std's `process.run`, whose stdin is an `.ignore`) pass one process-wide `O_RDWR|O_CLOEXEC` `/dev/null` as `.file` for every `.ignore` stream; the child's `dup2` onto 0-2 clears the flag on the copy, so it sees fds 0-2 and what was passed deliberately.
+  - Every spawn in `src/` goes through them, tests and the `doclint` and `source-commit` helpers included. `doclint spawn-reach`, part of `zig build check`, refuses a `std.process.spawn` or `std.process.run` anywhere but `src/platform.zig`, with no allowlist, because one raw `.ignore` anywhere in the process re-opens the leak for every later child.
+  - Windows is unchanged: std's NUL handle there is inherited by the handle-inheriting `CreateProcess` this tree already documents (docs/upstream/zig-0.17.1-windows-std.md, entry 4), a separate fix.
+  - Upstream report text: docs/upstream/zig-0.17.1-devnull-leak.md.
+
 ## 2026-12-06
 
 - **workbench 2.0.0: the whole-tree review** (trk arc `01M945E8J`, 12 tasks; docs/server.md "Migrating to 2.0.0").

@@ -34,6 +34,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Child = std.process.Child;
 const doclint = @import("doclint");
+const platform = @import("platform");
 
 const Allocator = std.mem.Allocator;
 
@@ -41,6 +42,8 @@ const usage =
     \\doclint linux-reach [<repo>]  -- refuse any `std.os.linux` (or a `linux.` alias of it) in <repo>/src
     \\                                  outside src/platform_linux.zig and the justified allowlist
     \\                                  (doclint.zig), printing file:line (default repo: the cwd)
+    \\doclint spawn-reach [<repo>]  -- refuse any `std.process.spawn`/`run` in <repo>/src outside
+    \\                                  src/platform.zig (no allowlist), printing file:line
     \\doclint check [<base> <head>]  -- refuse src/** commits with no same-commit docs/ hunk
     \\                                  and no `Doc-Exempt: <reason>` line (default base HEAD;
     \\                                  default head a GITHEAD_<sha> env var if the caller set
@@ -76,7 +79,7 @@ fn gitCapture(gpa: std.mem.Allocator, io: Io, cwd: Child.Cwd, args: []const []co
     try argv.append(gpa, "git");
     try argv.appendSlice(gpa, args);
 
-    const r = try std.process.run(gpa, io, .{ .argv = argv.items, .cwd = cwd });
+    const r = try platform.run(gpa, io, .{ .argv = argv.items, .cwd = cwd });
     defer gpa.free(r.stderr);
     const ok = switch (r.term) {
         .exited => |c| c == 0,
@@ -135,6 +138,33 @@ pub fn linuxReach(gpa: Allocator, io: Io, repo: Io.Dir, out: *Io.Writer) !usize 
         defer gpa.free(hits);
         for (hits) |h| {
             if (doclint.linuxReachAllowed(rel, source, h.line)) continue;
+            try out.print("{s}:{d}: {s}\n", .{ rel, h.line, h.text });
+            found += 1;
+        }
+    }
+    return found;
+}
+
+/// The whole `spawn-reach` verb: every `src/**.zig` under `repo` other than `src/platform.zig` that names
+/// `std.process.spawn` or `std.process.run` is reported to `out` as `<path>:<line>: <text>`; returns how
+/// many were. There is no allowlist (`doclint.spawn_layer_file`).
+pub fn spawnReach(gpa: Allocator, io: Io, repo: Io.Dir, out: *Io.Writer) !usize {
+    var src = try repo.openDir(io, "src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(gpa);
+    defer walker.deinit();
+    var found: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const rel = try gpa.print("src/{s}", .{entry.path});
+        defer gpa.free(rel);
+        std.mem.replaceScalar(u8, rel, '\\', '/');
+        if (std.mem.eql(u8, rel, doclint.spawn_layer_file)) continue;
+        const source = try src.readFileAlloc(io, entry.path, gpa, .limited(16 << 20));
+        defer gpa.free(source);
+        const hits = try doclint.findSpawnReach(gpa, source);
+        defer gpa.free(hits);
+        for (hits) |h| {
             try out.print("{s}:{d}: {s}\n", .{ rel, h.line, h.text });
             found += 1;
         }
@@ -246,6 +276,30 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "spawn-reach")) {
+        var repo = Io.Dir.cwd().openDir(io, if (argv.len > 2) argv[2] else ".", .{}) catch |e| {
+            try err_out.print("doclint: cannot open the repository: {s}\n", .{@errorName(e)});
+            std.process.exit(2);
+        };
+        defer repo.close(io);
+        const n = spawnReach(gpa, io, repo, out) catch |e| {
+            try err_out.print("doclint: spawn-reach failed: {s}\n", .{@errorName(e)});
+            std.process.exit(2);
+        };
+        if (n != 0) {
+            try out.print(
+                \\doclint: REFUSING -- {d} raw `std.process.spawn`/`run` outside src/platform.zig: use `platform.spawn`,
+                \\doclint: `platform.spawnGroupLeader` or `platform.run` (a raw `.ignore` opens std's non-CLOEXEC /dev/null,
+                \\doclint: which every later child of this process then inherits; docs/upstream/zig-0.17.1-devnull-leak.md).
+                \\
+            , .{n});
+            try out.flush();
+            std.process.exit(1);
+        }
+        try out.flush();
+        return;
+    }
+
     if (argv.len < 2 or !std.mem.eql(u8, argv[1], "check")) {
         try err_out.writeAll(usage);
         try err_out.flush();
@@ -320,6 +374,25 @@ test "linux-reach: a raw std.os.linux outside the layer is reported with file:li
     var w3: Io.Writer = .fixed(&buf);
     try testing.expectEqual(@as(usize, 1), try linuxReach(testing.allocator, io, tmp.dir, &w3));
     try testing.expectEqualStrings("src/proc.zig:1: const linux = std.os.linux;\n", w3.buffered());
+}
+
+test "spawn-reach: a raw std.process spawn/run outside the layer is reported with file:line; the layer and a clean tree are not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "src", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/platform.zig", .data = "const c = std.process.spawn(io, o);\nconst r = std.process.run(g, io, o);\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tool.zig", .data = "const c = platform.spawn(io, o);\n// std.process.spawn in prose\n" });
+
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try testing.expectEqual(@as(usize, 0), try spawnReach(testing.allocator, io, tmp.dir, &w));
+
+    // The paired sabotage: a raw run in a tool module, and in a test file (no allowlist).
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tool.zig", .data = "const ok = 1;\nconst r = try std.process.run(gpa, io, .{});\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tool_test.zig", .data = "test \"t\" { _ = std.process.spawn(io, .{}); }\n" });
+    var w2: Io.Writer = .fixed(&buf);
+    try testing.expectEqual(@as(usize, 2), try spawnReach(testing.allocator, io, tmp.dir, &w2));
 }
 
 test "check: a src-only commit with no docs/ hunk is a VIOLATION (the RED case)" {
@@ -452,7 +525,7 @@ test "check, end to end over a merge: the head defaults to the GITHEAD_<sha> var
 
     try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "-b", "lane" });
     try repo.commitFiles(io, &.{.{ .path = "src/lane.zig", .data = "pub fn f() void {}\n" }}, "lane work, no docs");
-    const rev = try std.process.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "HEAD" }, .cwd = .{ .dir = repo.tmp.dir } });
+    const rev = try platform.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "HEAD" }, .cwd = .{ .dir = repo.tmp.dir } });
     defer gpa.free(rev.stdout);
     defer gpa.free(rev.stderr);
     const sha = std.mem.trim(u8, rev.stdout, " \n");

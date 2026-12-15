@@ -415,7 +415,7 @@ pub fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, cwd: []const
 /// One line of `git <args>` output in `cwd`, trimmed; null when git fails or cannot run.
 pub fn gitOutput(gpa: Allocator, io: Io, cwd: []const u8, args: []const []const u8) ?[]const u8 {
     const argv = std.mem.concat(gpa, []const u8, &.{ &.{"git"}, args }) catch return null;
-    const r = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = cwd } }) catch return null;
+    const r = platform.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = cwd } }) catch return null;
     switch (r.term) {
         .exited => |c| if (c != 0) return null,
         else => return null,
@@ -981,7 +981,7 @@ fn runImage(io: Io, path: []const u8, tag: []const u8) !std.process.Child {
         try f.writePositionalAll(io, tag, (try f.stat(io)).size);
     }
     var argv: [4][]const u8 = undefined;
-    return std.process.spawn(io, .{ .argv = ts.sleepArgvExe(&argv, path, 30), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    return platform.spawn(io, .{ .argv = ts.sleepArgvExe(&argv, path, 30), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
 }
 
 fn retiredCount(io: Io, p: Paths) !usize {
@@ -1267,7 +1267,7 @@ fn windowsGrandchildDiesWithGroup() !void {
     defer tmp.cleanup();
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
 
-    var control = try std.process.spawn(io, .{ .argv = &.{ "ping", "-n", "31", "-l", "1014", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var control = try platform.spawn(io, .{ .argv = &.{ "ping", "-n", "31", "-l", "1014", "127.0.0.1" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer control.kill(io);
     var seen_control = false;
     var tries: u32 = 0;

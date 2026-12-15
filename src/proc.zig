@@ -119,7 +119,7 @@ pub fn spawn(io: Io, gpa: Allocator, opts: SpawnOptions) !std.process.Child {
             try env_map.?.put(kv[0..eq], kv[eq + 1 ..]);
         }
     }
-    return std.process.spawn(io, .{
+    return platform.spawn(io, .{
         .argv = opts.argv,
         .cwd = if (opts.cwd) |c| .{ .path = c } else .inherit,
         .environ_map = if (env_map) |*m| m else null,
@@ -1281,7 +1281,7 @@ test "killByName: more matches than one call can wait on is refused before anyth
         children.deinit(gpa);
     }
     var argv_buf: [4][]const u8 = undefined;
-    for (0..n) |_| try children.append(gpa, try std.process.spawn(io, .{
+    for (0..n) |_| try children.append(gpa, try platform.spawn(io, .{
         .argv = ts.sleepArgvExe(&argv_buf, unique_path, 30),
         .stdin = .ignore,
         .stdout = .ignore,
@@ -2713,7 +2713,7 @@ test "runWindowsExe: a timeout is a REAL total bound, and output already read is
 test "deinitReads: a live child holding quiet pipes never holds the teardown (std's Batch.cancel waits for an APC on Windows)" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var child = try std.process.spawn(io, .{
+    var child = try platform.spawn(io, .{
         .argv = ts.sleepArgv(30),
         .stdin = .ignore,
         .stdout = .pipe,

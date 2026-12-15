@@ -2061,7 +2061,7 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "main change\n" });
     try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
     const merge_argv = [_][]const u8{ "git", "merge", "-q", "--no-edit", "feature" };
-    const merge_r = try std.process.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
+    const merge_r = try platform.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(merge_r.stdout);
     gpa.free(merge_r.stderr);
 
@@ -2077,7 +2077,7 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
     // on a conflict (measured against this host's git), so detecting the in-progress state needs a
     // plain cherry-pick that stops for `--continue`/`--abort`.
     const cp_argv = [_][]const u8{ "git", "cherry-pick", "feature" };
-    const cp_r = try std.process.run(gpa, io, .{ .argv = &cp_argv, .cwd = .{ .dir = repo.tmp.dir } });
+    const cp_r = try platform.run(gpa, io, .{ .argv = &cp_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(cp_r.stdout);
     gpa.free(cp_r.stderr);
     const status2 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
@@ -2087,7 +2087,7 @@ test "gitStatus: in-progress detection for merge, rebase, and cherry-pick" {
 
     // REBASE: rebase main onto feature, which conflicts.
     const rb_argv = [_][]const u8{ "git", "rebase", "feature" };
-    const rb_r = try std.process.run(gpa, io, .{ .argv = &rb_argv, .cwd = .{ .dir = repo.tmp.dir } });
+    const rb_r = try platform.run(gpa, io, .{ .argv = &rb_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(rb_r.stdout);
     gpa.free(rb_r.stderr);
     const status3 = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
@@ -2191,7 +2191,7 @@ test "git_commit: a merge commit's staged set (the resolution) is exactly its ow
     try repo.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "main change\n" });
     try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-am", "main change" });
     const merge_argv = [_][]const u8{ "git", "merge", "-q", "--no-edit", "feature" };
-    const merge_r = try std.process.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
+    const merge_r = try platform.run(gpa, io, .{ .argv = &merge_argv, .cwd = .{ .dir = repo.tmp.dir } });
     gpa.free(merge_r.stdout);
     gpa.free(merge_r.stderr);
 
@@ -2690,7 +2690,7 @@ test "processGone: a live process is not gone; its unreaped zombie is" {
     // POSIX-only: reads /proc/<pid>/stat for a zombie, which Windows has none of.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
-    var child = try std.process.spawn(io, .{ .argv = ts.sleepArgv(30), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var child = try platform.spawn(io, .{ .argv = ts.sleepArgv(30), .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
     const pid = platform.childPid(child.id.?);
     var buf: [16]u8 = undefined;

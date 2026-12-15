@@ -842,7 +842,7 @@ pub fn memInfo(gpa: Allocator, io: Io) P.HostReadError!P.Meminfo {
 /// business guessing at.
 pub fn translateWindowsPath(gpa: Allocator, io: Io, linux_abs_path: []const u8) P.TranslateError![]u8 {
     // A `wslpath` that cannot be started or read is a failed translation, whatever std names the cause.
-    const run = std.process.run(gpa, io, .{ .argv = &.{ "wslpath", "-w", linux_abs_path } }) catch |e| switch (e) {
+    const run = P.run(gpa, io, .{ .argv = &.{ "wslpath", "-w", linux_abs_path } }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.PathTranslationFailed,

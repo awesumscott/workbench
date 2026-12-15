@@ -556,7 +556,7 @@ pub fn start(allocator: Allocator, io: Io, opts: StartOptions) !StartResult {
         for (opts.env) |e| try env_map.?.put(e.name, e.value);
     }
 
-    var child = try std.process.spawn(io, .{
+    var child = try platform.spawn(io, .{
         .argv = shim_argv.items,
         .cwd = .inherit,
         .environ_map = if (env_map) |*m| m else null,

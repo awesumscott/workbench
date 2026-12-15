@@ -793,7 +793,7 @@ test "cancel: a recorded identity that no longer matches is refused, and nothing
     try std.testing.expect(!try fileExists(result.dir, "cancel.json"));
 
     // A pid that has exited and been reaped: a stale record.
-    var dead = try std.process.spawn(io, .{ .argv = ts.true_argv });
+    var dead = try platform.spawn(io, .{ .argv = ts.true_argv });
     const dead_pid = platform.childPid(dead.id.?);
     _ = try dead.wait(io);
     var stale = real;

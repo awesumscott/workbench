@@ -302,6 +302,71 @@ fn namesLinux(code: []const u8) bool {
     return false;
 }
 
+/// The one file that may call `std.process.spawn` / `std.process.run`: it wraps them as `platform.spawn`
+/// and `platform.run`. Every other file goes through those, so no `.ignore` ever reaches std's non-CLOEXEC
+/// cached `/dev/null` (docs/upstream/zig-0.17.1-devnull-leak.md). There is no other entry, and none is
+/// to be added: a new caller uses `platform.spawn`, `platform.spawnGroupLeader` or `platform.run`.
+pub const spawn_layer_file = "src/platform.zig";
+
+/// One raw std spawn: the 1-based line it is on.
+pub const SpawnReach = struct { line: usize, text: []const u8 };
+
+/// Whether masked code line `code` names `process.spawn` or `process.run` (so `std.process.spawn`, and an
+/// alias such as `const process = std.process;`), with identifier boundaries on both sides.
+fn namesRawSpawn(code: []const u8) bool {
+    inline for (.{ "process.spawn", "process.run" }) |needle| {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, code, from, needle)) |at| : (from = at + 1) {
+            const before_ok = at == 0 or !isIdent(code[at - 1]);
+            const end = at + needle.len;
+            const after_ok = end >= code.len or !isIdent(code[end]);
+            if (before_ok and after_ok) return true;
+        }
+    }
+    return false;
+}
+
+/// Every line of Zig `source` that names `process.spawn` or `process.run`, outside comments and string
+/// literals. Caller frees the result.
+pub fn findSpawnReach(gpa: std.mem.Allocator, source: []const u8) ![]SpawnReach {
+    var out: std.ArrayList(SpawnReach) = .empty;
+    errdefer out.deinit(gpa);
+    const masked = try maskZigSource(gpa, source, "");
+    defer masked.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var code_lines = std.mem.splitScalar(u8, masked.code, '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        const code = code_lines.next().?;
+        n += 1;
+        if (namesRawSpawn(code)) try out.append(gpa, .{ .line = n, .text = std.mem.trim(u8, line, " \t\r") });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "findSpawnReach: raw spawn/run calls and a process alias are found; prose, strings, platform.* and look-alikes are not" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\var c = try std.process.spawn(io, .{});
+        \\const r = try std.process.run(gpa, io, .{});
+        \\const process = std.process;
+        \\_ = process.spawn(io, o);
+        \\var d = try platform.spawn(io, .{});
+        \\const e = try platform.run(gpa, io, .{});
+        \\// std.process.spawn in a comment
+        \\const s = "std.process.run in a string";
+        \\const t = std.process.SpawnOptions;
+        \\const u = std.process.spawnPath(io, x);
+        \\const w = myprocess.spawn(x) + process.running;
+        \\
+    ;
+    const got = try findSpawnReach(gpa, src);
+    defer gpa.free(got);
+    const want = [_]usize{ 1, 2, 4 };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqual(w, g.line);
+}
+
 /// Every line of Zig `source` that reaches `std.os.linux`, in order. Syscall wrappers there compile for
 /// any x86_64 target, so `zig build windows-check` cannot see them; this is the check that does. Caller
 /// frees the result.
