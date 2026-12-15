@@ -175,16 +175,13 @@ fn strayCrs(text: []const u8) usize {
     return n;
 }
 
-/// Did an edit turn an LF or CRLF file (`before`) into a mixed one, or cut a CR off its LF? A file
-/// with no newline left (all deleted) is fine; a file that was already mixed or newline-free is not
-/// judged.
+/// Did an edit turn an LF or CRLF file (`before`) into a mixed one, or cut a CR off its LF (a lone CR
+/// left behind, whatever the result's class: a file whose every LF was eaten still has the CRs)? A
+/// file that was already mixed or newline-free is not judged.
 fn endingMangled(before: Ending, cur: []const u8, next: []const u8) bool {
     if (before != .lf and before != .crlf) return false;
-    return switch (endingOf(next)) {
-        .mixed => true,
-        .none => false,
-        .lf, .crlf => strayCrs(next) > strayCrs(cur),
-    };
+    if (endingOf(next) == .mixed) return true;
+    return strayCrs(next) > strayCrs(cur);
 }
 
 /// A regex replacement's `$` syntax, the only interpreted text of any op: `$&` is the matched bytes,
@@ -209,8 +206,17 @@ fn appendExpanded(gpa: Allocator, out: *std.ArrayList(u8), to: []const u8, match
         try out.appendSlice(gpa, to[i..d]);
         // `templateError` refuses anything else first; an invalid template reaching here (the
         // outcome's sites on a refused edit) shows the `$` as written rather than reading past `to`.
-        if (d + 1 < to.len and to[d + 1] == '&') try out.appendSlice(gpa, matched) else try out.append(gpa, '$');
-        i = @min(d + 2, to.len);
+        if (d + 1 < to.len and to[d + 1] == '&') {
+            try out.appendSlice(gpa, matched);
+        } else if (d + 1 < to.len and to[d + 1] == '$') {
+            try out.append(gpa, '$');
+        } else {
+            // Invalid: show the `$` as written and go on from the next byte, which is kept.
+            try out.append(gpa, '$');
+            i = d + 1;
+            continue;
+        }
+        i = d + 2;
     }
     try out.appendSlice(gpa, to[i..]);
 }
@@ -323,14 +329,13 @@ fn collectSites(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex, total: 
         },
         .regex => {
             var budget: rx.Budget = .{};
-            var i: usize = 0;
-            while (i <= src.len and list.items.len < max_sites) {
-                const m = (try rx.findWithin(re.?, src, i, &budget)) orelse break;
+            var walk: rx.Walker = .{ .re = re.?, .hay = src, .budget = &budget };
+            while (list.items.len < max_sites) {
+                const m = (try walk.next()) orelse break;
                 var expanded: std.ArrayList(u8) = .empty;
                 defer expanded.deinit(gpa);
                 try appendExpanded(gpa, &expanded, e.replace, src[m.start..m.end]);
                 try pushSite(gpa, &list, &loc, m.start, src[m.start..m.end], expanded.items, "");
-                i = if (m.end > m.start) m.end else m.start + 1;
             }
         },
         .replace, .delete, .insert_after, .insert_before => {
@@ -451,19 +456,14 @@ fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) (rx.Error
     }
     if (e.op == .regex) {
         var budget: rx.Budget = .{};
-        var i: usize = 0;
-        while (i <= src.len) {
-            const m = (try rx.findWithin(re.?, src, i, &budget)) orelse break;
-            try out.appendSlice(gpa, src[i..m.start]);
+        var walk: rx.Walker = .{ .re = re.?, .hay = src, .budget = &budget };
+        var copied: usize = 0;
+        while (try walk.next()) |m| {
+            try out.appendSlice(gpa, src[copied..m.start]);
             try appendExpanded(gpa, &out, e.replace, src[m.start..m.end]);
-            if (m.end > m.start) {
-                i = m.end;
-            } else {
-                if (m.start < src.len) try out.append(gpa, src[m.start]);
-                i = m.start + 1;
-            }
+            copied = m.end;
         }
-        if (i <= src.len) try out.appendSlice(gpa, src[i..]);
+        try out.appendSlice(gpa, src[copied..]);
         return out.toOwnedSlice(gpa);
     }
 
@@ -2424,6 +2424,66 @@ test "a bad `$` template still reports the count and sites; a whitespace-only ma
     const ws = try previewAlloc(gpa, "  \n ");
     defer gpa.free(ws);
     try testing.expectEqualStrings("(whitespace: 4 bytes)", ws);
+}
+
+test "a line-ending guard also covers a result with no newline left: no lone CR survives" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { data: []const u8, count: usize }{ .{ .data = "a\r\nb", .count = 1 }, .{ .data = "a\r\nb\r\n", .count = 2 } };
+    for (cases) |c| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = c.data });
+        const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "\\n", .replace = "", .count = c.count }} }, .{});
+        defer res.deinit(gpa);
+        try testing.expect(!res.ok);
+        try testing.expect(std.mem.find(u8, res.outcomes[0].note, "line ending") != null);
+        const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
+        defer gpa.free(got);
+        try testing.expectEqualStrings(c.data, got);
+    }
+}
+
+test "regex trailing-blank idioms are one match per line, with the same sites and rewrite" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a  \r\nb \r\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "[ \\t]*$", .replace = "", .count = 2 }} }, .{});
+    defer res.deinit(gpa);
+    try testing.expect(res.ok);
+    try testing.expectEqual(@as(usize, 2), res.outcomes[0].sites.len);
+    const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("a\r\nb\r\n", got);
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "ab\r\ncd\r\n" });
+    const x = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "b.txt" }, .op = .regex, .find = "[^\\n]*$", .replace = "X", .count = 2 }} }, .{});
+    defer x.deinit(gpa);
+    try testing.expect(x.ok);
+    const gx = try tmp.dir.readFileAlloc(io, "b.txt", gpa, .limited(100));
+    defer gpa.free(gx);
+    try testing.expectEqualStrings("X\r\nX\r\n", gx);
+    // Unanchored: sed's `s/x*/-/g` on `axb` is `-a-b-`.
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "axb" });
+    const u = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "c.txt" }, .op = .regex, .find = "x*", .replace = "-", .count = 3 }} }, .{});
+    defer u.deinit(gpa);
+    try testing.expect(u.ok);
+    const gu = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(100));
+    defer gpa.free(gu);
+    try testing.expectEqualStrings("-a-b-", gu);
+}
+
+test "a refused template previews the character after the `$`" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "ab" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "a", .replace = "[$1]", .count = 1 }} }, .{ .dry_run = true });
+    defer res.deinit(gpa);
+    try testing.expect(!res.ok);
+    try testing.expectEqualStrings("[$1]", res.outcomes[0].sites[0].after);
 }
 
 test "sites: line and column are 1-based bytes, the same on LF and CRLF input" {
