@@ -1904,7 +1904,7 @@ pub const verb_table = [_]VerbSpec{
         .params = &.{
             .{ .name = "file", .kind = .string, .required = false, .summary = "Target file. Exactly one of file/glob is required." },
             .{ .name = "glob", .kind = .string, .required = false, .summary = "Discovers the file set instead of naming it. Exactly one of file/glob is required." },
-            .{ .name = "find", .kind = .string, .required = true, .summary = "Regex pattern: literals, ., [...] classes, * + ?, ^ $, \\d \\D \\w \\W \\s \\S. Groups/alternation/{m,n} are REFUSED." },
+            .{ .name = "find", .kind = .string, .required = true, .summary = "Regex pattern: literals, ., [...] classes, * + ?, ^ $ (per LINE), \\d \\D \\w \\W \\s \\S. Groups/alternation/{m,n} are REFUSED." },
             .{ .name = "to", .kind = .string, .required = false, .summary = "Replacement text (default empty). `$&` is the matched text, `$$` a literal $; any other `$` is REFUSED." },
             .{ .name = "count", .kind = .usize, .required = false, .summary = "Required number of matches (default 1); enforced per file under glob." },
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing." },
@@ -1914,6 +1914,13 @@ pub const verb_table = [_]VerbSpec{
         \\
         \\Regex replace over a whole file. SUPPORTED: literals, . [...] (ranges, ^ negation), * + ?,
         \\anchors ^ $, escapes \d \D \w \W \s \S.
+        \\
+        \\ANCHORS ARE PER LINE, like sed: `^` matches at the start of the file or right after a newline,
+        \\`$` at the end of the file or right before a newline (also before CRLF, whose CR it does not
+        \\consume), and `.` stops at a line end (a newline, or the CR of a CRLF). So `^X` matches every line
+        \\starting with X; a count that was 1 for the file's first line is now one per line, and fails the
+        \\run unless --count says so. Each of `^`/`$` is allowed only at the pattern's start/end. These are
+        \\PATTERN anchors, unrelated to the `$&`/`$$` tokens of the REPLACEMENT below.
         \\
         \\NOT SUPPORTED, and REFUSED rather than mis-parsed: capture groups, alternation |, {m,n}.
         \\Measured over 104 real regex edits in this repo's history, only 5 used a group and 2 a
@@ -2289,6 +2296,30 @@ test "regex replacement: $& sites preview the expansion, and the template's newl
     const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
     defer gpa.free(got);
     try testing.expectEqualStrings("k\r\n// id 7\r\nid 7\r\n", got);
+}
+
+test "regex anchors are per line: a formerly-single ^ match now counts every line and refuses a count of 1" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x one\r\nx two\r\nno\r\nx three" });
+    const refused = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "^x", .replace = "#", .count = 1 },
+    } }, .{});
+    defer refused.deinit(gpa);
+    try testing.expect(!refused.ok);
+    try testing.expectEqual(@as(usize, 3), refused.outcomes[0].matches);
+    try testing.expectEqual(@as(usize, 2), refused.outcomes[0].sites[1].line);
+    const done = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "^x", .replace = "#", .count = 3 },
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "[a-z]+$", .replace = "<$&>", .count = 4 },
+    } }, .{});
+    defer done.deinit(gpa);
+    try testing.expect(done.ok);
+    const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("# <one>\r\n# <two>\r\n<no>\r\n# <three>", got);
 }
 
 test "sites: line and column are 1-based bytes, the same on LF and CRLF input" {

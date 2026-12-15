@@ -331,6 +331,8 @@ Tool and CLI contracts that changed (no module API, but a client sees them):
 
 **Migrating, `$` in a regex replacement (trk `01M9B9CWY`, a contract change).** A regex `to`/`replace` containing `$` used to be written literally; now `$&` expands to the match, `$$` is `$`, and any other `$` is refused. A plan with a literal `$` in a regex replacement must write `$$`. A `to` without `$`, and every other op, are unchanged.
 
+**Migrating, `^` and `$` are per line in `edt` regexes (trk `01M9B9FP3`, a contract change).** They anchored the whole input; they now anchor each line (`^` after a `\n`, `$` before a `\n` or `\r\n`), as in sed. A pattern with `^`/`$` that matched once, at the file's start or end, may match on more lines: its `count` assertion then refuses the run, never a silent over-edit. `.` also no longer matches the `\r` of a `\r\n`. `wait`'s `file_line` regex is unaffected: it is applied to one line at a time.
+
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
 immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
@@ -637,7 +639,7 @@ Limits of the loop itself, not of one tool, likewise parity-tested: `request_byt
 a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
 CLI, and the tool calls `edt.apply`, `edt.simpleEdit`, `edt.conflictList` and `edt.conflictResolve`
 directly. `edt_regex`'s dialect is the `rx` subset: literals, `.`, classes (ranges, `^`), `* + ?`, the
-anchors, and `\d \D \w \W \s \S \n \t` (also inside a class, where `[^\n]` means "not a newline"); a
+line anchors (01M9B9FP3: `^` matches at the start of the file or right after a `\n` that has a line after it (a file's trailing newline does not start an empty line), `$` at the end of the file or right before a `\n` or `\r\n`, the `\r` not consumed, so a CRLF file behaves like an LF one; each only at the pattern's start/end; `.` stops at a `\n` and at the `\r` of a `\r\n`, a class like `[^\n]` does not; these are pattern anchors and unrelated to the `$&`/`$$` tokens of the replacement), and `\d \D \w \W \s \S \n \t` (also inside a class, where `[^\n]` means "not a newline"); a
 punctuation escape is that literal byte, and any other alphanumeric escape (`\b`, `\1`) is refused, as are
 groups, alternation, `{m,n}` and a reversed range (`[z-a]`). **The replacement of `edt_regex` (and `op: regex` in `edt_apply`) is the one text edt interprets** (01M9B9CWY): `$&` is the matched text, `$$` a literal `$`, and any other `$` (a `$1` from habit, a trailing `$`) is a per-edit refusal, never a literal; `replace`, `insert_*`, `replace_between` and `append` write `$` verbatim. The template's own newlines follow the file's line ending (above); the bytes `$&` expands to are the file's own and are inserted as they are. The `sites` previews show the expansion. A search has a fixed step budget, so a
 pathological pattern on a large file is a per-edit refusal ("too complex") rather than a hang. Conflict

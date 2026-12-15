@@ -219,6 +219,14 @@ prevent. `count` then defuses the remaining regex footgun, since an over-broad p
 things when three were asserted fails the whole run and writes nothing. That is strictly safer than
 `sed -i`, which rewrites all nine silently.
 
+**Anchors are per line** (01M9B9FP3). `^` and `$` anchored the whole input while `.` already stopped at a
+newline, so "every line starting with X" was unexpressible and a migrated `sed` pattern (whose anchors are
+per line) meant the opposite of what edt did. `^` now matches at offset 0 or after a `\n` that has a line after it (no phantom empty line after a trailing newline, so `^$` counts real empty lines); `$` at the end
+or before a `\n` or `\r\n` without consuming the `\r`, and `.` stops before a CRLF's `\r`, so CRLF files
+behave like LF ones. The grammar is not widened: each is still only at the pattern's start/end. It was a
+safe failure (a count refusal) and is now a served need; a pattern whose count changes is refused by
+`count`, never over-edited.
+
 **A whole-match reference, still no groups** (01M9B9CWY). Without one, "wrap, prefix or suffix every match"
 was impossible (`insert_*` take literal anchors only). The replacement token `$&` expands to the matched
 bytes, which needs no engine change since the span is already known; `$$` is a literal `$`, and any other
