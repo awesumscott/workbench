@@ -40,7 +40,7 @@ pub fn scopeOf(name: []const u8) ?Scope {
 /// wording rather than narrowing it to the root-locking tools on this file's own judgment.
 fn isArgumentAware(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "edt_")) return true;
-    const exact = [_][]const u8{ "git_add", "git_unstage", "git_rm", "git_mv", "git_commit", "git_merge", "git_merge_abort" };
+    const exact = [_][]const u8{ "git_add", "git_unstage", "git_rm", "git_mv", "git_commit", "git_merge", "git_merge_abort", "zig_build" };
     for (exact) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
@@ -375,6 +375,31 @@ test "scope: the argument-aware main-checkout rule denies a subagent's edt_* wri
     defer gpa.free(wt);
     const input2 = try rootInputValue(arena, wt);
     try testing.expect(decide(arena, io, "edt_apply", input2, test_agent, deny_opts) == .allow);
+}
+
+test "scope: zig_build is argument-aware: a subagent's root in a main checkout (or a subdirectory of it) is denied by policy, a linked worktree is not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    try tmp.dir.createDir(io, "wt", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.git", .data = "gitdir: /nonexistent/.git/worktrees/wt\n" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deny_opts: Options = .{ .policy = denyAllPolicy };
+
+    try expectDeniedMain(decide(arena, io, "zig_build", try rootInputValue(arena, root), test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "zig_build", try rootInputValue(arena, try Io.Dir.path.join(arena, &.{ root, "sub" })), test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "mcp__workbench__zig_build", try rootInputValue(arena, root), test_agent, deny_opts));
+    // Paired: the default policy allows, and a linked worktree is never main.
+    try testing.expect(decide(arena, io, "zig_build", try rootInputValue(arena, root), test_agent, .{}) == .allow);
+    try testing.expect(decide(arena, io, "zig_build", try rootInputValue(arena, try Io.Dir.path.join(arena, &.{ root, "wt" })), test_agent, deny_opts) == .allow);
 }
 
 fn denyAllPolicy(a: Allocator, i: Io, r: []const u8) MainCheckoutPolicy {
