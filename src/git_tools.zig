@@ -1160,6 +1160,108 @@ pub fn gitUnstage(gpa: Allocator, io: Io, arena: Allocator, args: UnstageArgs) !
     return stagedEntries(gpa, arena, io, args.root);
 }
 
+/// `entry` under `root_abs`, resolved through its parent chain (the entry's own final component is
+/// never followed: `git rm` and `git mv` act on the directory entry, which lives inside root even
+/// when it is a symlink), as a refusal reason when that real path is not inside the root's real path.
+/// Docs/server.md "Paths": confinement is checked on real paths.
+fn entryEscapesRoot(gpa: Allocator, io: Io, root_abs: []const u8, entry: []const u8) !?[]const u8 {
+    const joined = try Io.Dir.path.join(gpa, &.{ root_abs, entry });
+    defer gpa.free(joined);
+    const resolved = roots.resolveForContainment(io, gpa, joined) catch |e| switch (e) {
+        error.DotDotSegment => return "a paths entry must not contain a '..' segment",
+        else => return e,
+    };
+    defer gpa.free(resolved);
+    const real_root = try roots.resolveRoot(io, gpa, root_abs);
+    defer gpa.free(real_root);
+    if (!roots.isWithinOrEqual(real_root, resolved)) return "its real path is outside the root";
+    return null;
+}
+
+/// Whether `path` is tracked (a literal pathspec; a directory prefix of tracked files counts).
+fn isTracked(gpa: Allocator, io: Io, root_abs: []const u8, path: []const u8) !bool {
+    const r = try runGit(gpa, io, root_abs, &.{ "ls-files", "--error-unmatch", "--", path }, .read, default_timeout_s, null);
+    defer r.deinit(gpa);
+    return r.ok();
+}
+
+pub const RmArgs = struct { root: []const u8, paths: []const []const u8 };
+
+pub fn gitRm(gpa: Allocator, io: Io, arena: Allocator, args: RmArgs) !Outcome([]StagedEntry) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (args.paths.len == 0) return .{ .refused = refusedStatic("paths must be non-empty") };
+    for (args.paths) |p| if (std.mem.eql(u8, p, ".")) return .{ .refused = refusedStatic("refusing to remove '.'") };
+    if (try checkPathEntries(gpa, io, args.root, args.paths, true)) |bad|
+        return .{ .refused = try refusedFmt(arena, "paths entry '{s}': {s}", .{ bad.path, bad.reason }) };
+    for (args.paths) |p| {
+        if (try entryEscapesRoot(gpa, io, args.root, p)) |reason|
+            return .{ .refused = try refusedFmt(arena, "paths entry '{s}': {s}", .{ p, reason }) };
+        if (!try isTracked(gpa, io, args.root, p))
+            return .{ .refused = try refusedFmt(arena, "'{s}' is not tracked", .{p}) };
+    }
+
+    // No `-f`, `-r` or `--cached`: git's own refusal of a modified work tree file or a staged change
+    // stands, and it checks every path before removing any.
+    var git_args: std.ArrayList([]const u8) = .empty;
+    defer git_args.deinit(gpa);
+    try git_args.appendSlice(gpa, &.{ "rm", "-q", "--" });
+    try git_args.appendSlice(gpa, args.paths);
+    const r = try runGit(gpa, io, args.root, git_args.items, .write, default_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git rm failed: {s}", .{r.stderr}) };
+
+    return stagedEntries(gpa, arena, io, args.root);
+}
+
+pub const MvArgs = struct { root: []const u8, from: []const u8, to: []const u8 };
+
+pub fn gitMv(gpa: Allocator, io: Io, arena: Allocator, args: MvArgs) !Outcome([]StagedEntry) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    const names = [_]struct { label: []const u8, path: []const u8 }{
+        .{ .label = "from", .path = args.from },
+        .{ .label = "to", .path = args.to },
+    };
+    for (names) |n| {
+        if (std.mem.eql(u8, n.path, ".")) return .{ .refused = try refusedFmt(arena, "{s}: refusing '.'", .{n.label}) };
+        // A directory `from` is allowed (git moves the tracked directory); `to` never names one, as
+        // an existing `to` is refused below.
+        if (try checkPathEntry(gpa, io, args.root, n.path, false)) |reason|
+            return .{ .refused = try refusedFmt(arena, "{s} '{s}': {s}", .{ n.label, n.path, reason }) };
+        if (try entryEscapesRoot(gpa, io, args.root, n.path)) |reason|
+            return .{ .refused = try refusedFmt(arena, "{s} '{s}': {s}", .{ n.label, n.path, reason }) };
+    }
+    if (std.mem.eql(u8, args.from, args.to)) return .{ .refused = refusedStatic("from and to are the same path") };
+    if (args.to[args.to.len - 1] == '/' or args.to[args.to.len - 1] == '\\')
+        return .{ .refused = refusedStatic("to must not end in a separator (name the new file or directory itself)") };
+    if (!try isTracked(gpa, io, args.root, args.from))
+        return .{ .refused = try refusedFmt(arena, "'{s}' is not tracked", .{args.from}) };
+
+    const to_abs = try Io.Dir.path.join(gpa, &.{ args.root, args.to });
+    defer gpa.free(to_abs);
+    // Any existing entry, a dangling symlink included (git would move `from` INTO an existing
+    // directory, which is not what a caller naming a new path means).
+    if (Io.Dir.cwd().statFile(io, to_abs, .{ .follow_symlinks = false })) |_| {
+        return .{ .refused = try refusedFmt(arena, "to '{s}' already exists", .{args.to}) };
+    } else |e| switch (e) {
+        error.FileNotFound, error.NotDir => {},
+        else => return e,
+    }
+    // The parent directory is never created: a typo'd directory would otherwise silently become one.
+    if (Io.Dir.path.dirname(to_abs)) |parent| {
+        const pst = Io.Dir.cwd().statFile(io, parent, .{}) catch |e| switch (e) {
+            error.FileNotFound, error.NotDir => return .{ .refused = try refusedFmt(arena, "the parent directory of to '{s}' does not exist (it is not created)", .{args.to}) },
+            else => return e,
+        };
+        if (pst.kind != .directory) return .{ .refused = try refusedFmt(arena, "the parent of to '{s}' is not a directory", .{args.to}) };
+    }
+
+    const r = try runGit(gpa, io, args.root, &.{ "mv", "--", args.from, args.to }, .write, default_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git mv failed: {s}", .{r.stderr}) };
+
+    return stagedEntries(gpa, arena, io, args.root);
+}
+
 pub const CommitArgs = struct { root: []const u8, message: []const u8, paths: []const []const u8 };
 /// `lossy`: the branch name was not valid UTF-8 and has U+FFFD in place of each invalid sequence
 /// (`paths` are the caller's own, and JSON strings are always UTF-8).
@@ -1887,6 +1989,8 @@ pub const tool_table = [_]mcp.Tool(Ctx){
     gitDef(MergeBaseArgs, "git_merge_base", "The merge base of two revs, and whether either is an ancestor of the other.", read_ann, gitMergeBase),
     gitDef(AddArgs, "git_add", "Stages files by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked, nonexistent path.", write_ann, gitAdd),
     gitDef(UnstageArgs, "git_unstage", "Unstages files by explicit path; the working tree is never touched.", write_ann, gitUnstage),
+    gitDef(RmArgs, "git_rm", "Removes tracked files from the work tree and the index, by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked path or one with local or staged changes; no force.", write_ann, gitRm),
+    gitDef(MvArgs, "git_mv", "Renames a tracked file or directory (`from`) to a new path (`to`) in the work tree and the index. Refuses an untracked `from`, an existing `to`, or a `to` whose parent directory does not exist.", write_ann, gitMv),
     gitDef(CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", write_ann, gitCommit),
     gitDef(PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", push_ann, gitPush),
 };
@@ -1991,7 +2095,7 @@ test "tool_table: one entry per docs/server.md git row" {
     const names = [_][]const u8{
         "git_status",      "git_log",           "git_diff",       "git_show", "git_rev_parse",
         "git_branch_list", "git_worktree_list", "git_merge_base", "git_add",  "git_unstage",
-        "git_commit",      "git_push",
+        "git_rm",          "git_mv",            "git_commit",     "git_push",
     };
     try testing.expectEqual(names.len, tool_table.len);
     for (tool_table, names) |t, n| try testing.expectEqualStrings(n, t.name);
@@ -2148,6 +2252,133 @@ test "git_add: refuses a directory, '.', a pathspec (leading ':'), and an unknow
     const good_result = try gitAdd(gpa, io, arena, .{ .root = repo.root, .paths = &.{"new.txt"} });
     try testing.expect(good_result == .ok);
     try testing.expectEqual(@as(usize, 1), good_result.ok.len);
+}
+
+test "git_rm: removes clean tracked files; refuses untracked, modified, staged, directory, '.', pathspec, escaping paths; git_commit names the deletions" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.createDirPath(io, "d");
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "d/a.txt", .data = "a\n" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "b\n" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "c\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "d/a.txt", "b.txt", "c.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "files" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "untracked.txt", .data = "u\n" });
+
+    for ([_][]const u8{ "d", ".", ":!b.txt", "untracked.txt", "nope.txt", "../x" }) |bad| {
+        const r = try gitRm(gpa, io, arena, .{ .root = repo.root, .paths = &.{bad} });
+        try testing.expect(r == .refused);
+    }
+    try testing.expect((try gitRm(gpa, io, arena, .{ .root = repo.root, .paths = &.{} })) == .refused);
+    try testing.expect(platform.fileExists(io, try Io.Dir.path.join(arena, &.{ repo.root, "untracked.txt" })));
+
+    // A modified work tree file is git's own refusal, and nothing else in the call is removed.
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "changed\n" });
+    const mod = try gitRm(gpa, io, arena, .{ .root = repo.root, .paths = &.{ "c.txt", "b.txt" } });
+    try testing.expect(mod == .refused);
+    try testing.expect(platform.fileExists(io, try Io.Dir.path.join(arena, &.{ repo.root, "c.txt" })));
+    // A staged change (index differs from HEAD) is refused too.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "b.txt" });
+    try testing.expect((try gitRm(gpa, io, arena, .{ .root = repo.root, .paths = &.{"b.txt"} })) == .refused);
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "restore", "--staged", "--worktree", "b.txt" });
+
+    const ok = try gitRm(gpa, io, arena, .{ .root = repo.root, .paths = &.{ "d/a.txt", "c.txt" } });
+    try testing.expect(ok == .ok);
+    try testing.expectEqual(@as(usize, 2), ok.ok.len);
+    for (ok.ok) |e| try testing.expectEqual(@as(u8, 'D'), e.index);
+    try testing.expect(!platform.fileExists(io, try Io.Dir.path.join(arena, &.{ repo.root, "c.txt" })));
+
+    const commit = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "rm", .paths = &.{ "d/a.txt", "c.txt" } });
+    try testing.expect(commit == .ok);
+    try testing.expectEqual(@as(usize, 2), commit.ok.paths.len);
+}
+
+test "git_rm: a path through a symlinked directory that leaves the root is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(io, .{ .sub_path = "victim.txt", .data = "v\n" });
+    var obuf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const on = try outside.dir.realPath(io, &obuf);
+    const link = try Io.Dir.path.join(arena, &.{ repo.root, "esc" });
+    try ts.symLinkAbsolute(io, obuf[0..on], link, .{ .is_directory = true });
+
+    const r = try gitRm(gpa, io, arena, .{ .root = repo.root, .paths = &.{"esc/victim.txt"} });
+    try testing.expect(r == .refused);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "outside the root") != null);
+    try testing.expect(platform.fileExists(io, try Io.Dir.path.join(arena, &.{ obuf[0..on], "victim.txt" })));
+    const m = try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "README", .to = "esc/victim2.txt" });
+    try testing.expect(m == .refused);
+    try testing.expect(std.mem.find(u8, m.refused.detail, "outside the root") != null);
+    const m2 = try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "esc/victim.txt", .to = "x.txt" });
+    try testing.expect(m2 == .refused);
+}
+
+test "git_mv: renames a file and a directory; refuses untracked from, existing to, missing parent; git_commit names both sides" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.createDirPath(io, "dir");
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "dir/one.txt", .data = "one one one one\n" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "dir/two.txt", .data = "two two two two\n" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "file file file\n" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "other.txt", .data = "other\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "dir/one.txt", "dir/two.txt", "f.txt", "other.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "files" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "untracked.txt", .data = "u\n" });
+
+    try testing.expect((try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "untracked.txt", .to = "n.txt" })) == .refused);
+    try testing.expect((try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "f.txt", .to = "other.txt" })) == .refused);
+    try testing.expect((try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "f.txt", .to = "dir" })) == .refused);
+    try testing.expect((try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "f.txt", .to = "f.txt" })) == .refused);
+    const noparent = try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "f.txt", .to = "nodir/f.txt" });
+    try testing.expect(noparent == .refused);
+    try testing.expect(std.mem.find(u8, noparent.refused.detail, "does not exist") != null);
+    try testing.expect(!platform.fileExists(io, try Io.Dir.path.join(arena, &.{ repo.root, "nodir" })));
+    for ([_][]const u8{ "/abs", ":!x", "a/../b", "." }) |bad| {
+        try testing.expect((try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "f.txt", .to = bad })) == .refused);
+        try testing.expect((try gitMv(gpa, io, arena, .{ .root = repo.root, .from = bad, .to = "zz.txt" })) == .refused);
+    }
+
+    const file_mv = try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "f.txt", .to = "g.txt" });
+    try testing.expect(file_mv == .ok);
+    try testing.expectEqual(@as(usize, 2), file_mv.ok.len); // rename detection is off: D old, A new
+    try testing.expect(platform.fileExists(io, try Io.Dir.path.join(arena, &.{ repo.root, "g.txt" })));
+    try testing.expect(!platform.fileExists(io, try Io.Dir.path.join(arena, &.{ repo.root, "f.txt" })));
+
+    const dir_mv = try gitMv(gpa, io, arena, .{ .root = repo.root, .from = "dir", .to = "renamed" });
+    try testing.expect(dir_mv == .ok);
+    try testing.expectEqual(@as(usize, 6), dir_mv.ok.len);
+
+    const commit = try gitCommit(gpa, io, arena, .{
+        .root = repo.root,
+        .message = "mv",
+        .paths = &.{ "f.txt", "g.txt", "dir/one.txt", "dir/two.txt", "renamed/one.txt", "renamed/two.txt" },
+    });
+    try testing.expect(commit == .ok);
+    // Naming only the new side leaves the old side's deletion staged: the assertion refuses.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "mv", "other.txt", "moved.txt" });
+    const half = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "mv", .paths = &.{"moved.txt"} });
+    try testing.expect(half == .refused);
+    try testing.expect(std.mem.find(u8, half.refused.detail, "other.txt") != null);
 }
 
 test "git_commit: a stray staged file refuses and lists the difference" {

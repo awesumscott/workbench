@@ -1,7 +1,7 @@
 .{
     // The default name a dependent's `zig fetch --save <url>` records this package under.
     .name = .workbench,
-    .version = "2.0.0",
+    .version = "2.1.0",
     // Globally unique package identifier. Generated once and never changed thereafter (see
     // build.zig.zon's own template comment on this field).
     .fingerprint = 0xc23e2206df37a1e4, // Changing this has security and trust implications.

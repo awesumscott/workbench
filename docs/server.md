@@ -596,6 +596,8 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `git_merge_base` | yes | cancelable | none | `bound_s=60` |
 | `git_add` | no | runs_to_completion | root | `bound_s=60` |
 | `git_unstage` | no | runs_to_completion | root | `bound_s=60` |
+| `git_rm` | no | runs_to_completion | root | `bound_s=60` |
+| `git_mv` | no | runs_to_completion | root | `bound_s=60` |
 | `git_commit` | no | runs_to_completion | root | `bound_s=900` |
 | `git_push` | no | runs_to_completion | none | `bound_s=60` |
 | `exe_run` | no | cancelable | none | `timeout_s=900`, `stdout_max_bytes_default=1MiB`, `settle_s=5` |
@@ -726,9 +728,19 @@ Writes:
 |---|---|---|---|
 | `git_add` | `root`, `paths` (required, non-empty) | the staged entries after, `[{path, index, lossy}]` | a directory, a pathspec, `.`, a path neither present nor tracked |
 | `git_unstage` | `root`, `paths` | the staged entries after; the working tree is never touched | as `git_add` |
+| `git_rm` | `root`, `paths` (required, non-empty) | the staged entries after (each removed file a `D`) | a directory, a pathspec, `.`; an untracked path; a path whose real path leaves root; a path with work tree changes or staged changes (git's own refusal, which removes none of the call's paths); there is no `-f`, `--cached` or `-r` |
+| `git_mv` | `root`, `from`, `to` | the staged entries after (rename detection off: the old path a `D`, the new an `A`) | an untracked `from`; an existing `to` of any kind (git would move `from` into an existing directory); a `to` whose parent directory does not exist (never created) or ends in a separator; `from` equal to `to`; `.`, an absolute or `..` or `:` path; either path's real path outside root; there is no `-f` |
 | `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths, lossy, leftover_lock, leftover_lock_error}` (the last two null unless the call's own `index.lock` could not be removed: the path to delete and why) | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after); a refusal or error after which the `index.lock` could not be removed names it |
 | `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail, lossy}`, also carried in the refusal when any remote failed; a tail cut mid-character starts past the cut character | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
 
+- **`git_rm` and `git_mv` stage, they do not commit.** Commit with `git_commit` naming every path the
+  change touches: a deletion by its path, a rename by both the old and the new path (the staged set is read
+  with rename detection off, so naming only one side leaves the other staged and the commit is refused). A
+  `git_mv` of a tracked directory (`from` may be one; `to` must not exist) moves the whole directory,
+  untracked files inside it included, and `git_commit` then names each file under both prefixes. Both apply
+  the `Paths` real-path rule to every path: the entry's own final component is not followed (a tracked
+  symlink is removed or moved as itself), but a path reached through a symlinked directory that leaves root
+  is refused.
 - **`git_commit`'s `paths` is an assertion, not a filter** — `edt`'s `count` applied to staging. The verb
   stages `paths`, then requires the index's staged set to equal `paths` exactly, then commits the index.
   A stray staged file from another agent in a shared checkout fails the commit rather than riding along,
@@ -1225,7 +1237,7 @@ names.
 | Family | Subagent | Orchestrator-only |
 |---|---|---|
 | edt | every tool | |
-| git | every read; `git_add`, `git_unstage`, `git_commit` | `git_push` |
+| git | every read; `git_add`, `git_unstage`, `git_rm`, `git_mv`, `git_commit` | `git_push` |
 | process and host | `process_list`, `system_status`, `disk_usage` | `process_kill` |
 | wait | `wait` | |
 | Windows | `exe_run` | |
@@ -1236,7 +1248,7 @@ names.
 The subagent column is ruled as written (01M2HQBJW question 2).
 
 - **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
-  `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage` or
+  `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage`, `git_rm`, `git_mv` or
   `git_commit` that can write a main checkout (its `.git` a directory, or a symlink to one) is denied: in a fan-out project a
   lane writing main is the false-green `enixdev.md`'s own argument-aware rule exists for. The default is
   `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project

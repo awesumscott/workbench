@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.0
+
+- **`git_rm` and `git_mv`** (trk `01M9BA0E4`): delete or rename tracked files inside a root. Root-locked, `runs_to_completion`, subagent-callable and covered by `scope.subagent_main_checkout_writes` like `git_add`. Neither forces, recurses or creates directories; commit with `git_commit` naming a deletion's path or both sides of a rename (docs/server.md "git"). Additive.
+
 ## 2026-12-15
 
 - **No inheritable `/dev/null` in any spawned child** (trk `01M9WC7YP`). Zig 0.17.1's `Io.Threaded` serves `.ignore` by opening `/dev/null` without `O_CLOEXEC` and caching it for the life of the `Io`, so after one `.ignore` spawn every later child of that process (the supervised command of a `runs` shim included) inherited a stray `/dev/null` fd.

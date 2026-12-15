@@ -35,12 +35,12 @@ pub fn scopeOf(name: []const u8) ?Scope {
     return null;
 }
 
-/// `edt_*` broadly (docs/server.md: "a subagent's `edt_*`, `git_add`, `git_unstage` or
+/// `edt_*` broadly (docs/server.md: "a subagent's `edt_*`, `git_add`, `git_unstage`, `git_rm`, `git_mv` or
 /// `git_commit`") -- every edt tool, not only the write-annotated ones, matching the doc's literal
 /// wording rather than narrowing it to the root-locking tools on this file's own judgment.
 fn isArgumentAware(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "edt_")) return true;
-    const exact = [_][]const u8{ "git_add", "git_unstage", "git_commit" };
+    const exact = [_][]const u8{ "git_add", "git_unstage", "git_rm", "git_mv", "git_commit" };
     for (exact) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
@@ -410,6 +410,8 @@ test "scope: a SUBDIRECTORY of a main checkout is denied as root, for edt_* and 
     const docs = try rootInputValue(arena, try arena.print("{s}/docs/deep", .{root}));
     try expectDeniedMain(decide(arena, io, "edt_apply", docs, test_agent, deny_opts));
     try expectDeniedMain(decide(arena, io, "git_add", docs, test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "git_rm", docs, test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "git_mv", docs, test_agent, deny_opts));
     // A root that does not exist yet under main still lands in main.
     const missing = try rootInputValue(arena, try arena.print("{s}/not/yet", .{root}));
     try expectDeniedMain(decide(arena, io, "edt_replace", missing, test_agent, deny_opts));
@@ -417,6 +419,8 @@ test "scope: a SUBDIRECTORY of a main checkout is denied as root, for edt_* and 
     const wt_src = try rootInputValue(arena, try arena.print("{s}/wt/src", .{root}));
     try testing.expect(decide(arena, io, "edt_apply", wt_src, test_agent, deny_opts) == .allow);
     try testing.expect(decide(arena, io, "git_add", wt_src, test_agent, deny_opts) == .allow);
+    try testing.expect(decide(arena, io, "git_rm", wt_src, test_agent, deny_opts) == .allow);
+    try testing.expect(decide(arena, io, "git_mv", wt_src, test_agent, deny_opts) == .allow);
 }
 
 test "scope: an edt_* file or glob target that lands in a main checkout is denied even when root lies above it (root \"/\" included); targets that stay out are allowed (review A4)" {
