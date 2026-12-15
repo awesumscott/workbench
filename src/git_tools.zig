@@ -659,8 +659,9 @@ pub const LogArgs = struct {
     bodies: bool = false,
 };
 
-/// `string` is `-S<s>` (a literal); `regex` is `-G<re>` in GIT's regex dialect (POSIX basic, as for
-/// `git log -G` with no `-E`), not `edt`'s.
+/// `string` is `-S<s>` (a literal); `regex` is `-G<re>` in GIT's regex dialect (POSIX extended, ERE:
+/// `el+o` and `(a|b)c` work, `el\+o` does not), not `edt`'s. Refused together with `grep`: git applies
+/// `grep`'s `-i` to the pickaxe too, which would make `string` case-insensitive.
 pub const Pickaxe = union(enum) { string: []const u8, regex: []const u8 };
 
 pub const LogEntry = struct {
@@ -690,6 +691,7 @@ pub fn gitLog(gpa: Allocator, io: Io, arena: Allocator, args: LogArgs, cancel: ?
     if (args.rev) |rv| if (try refuseRev(arena, "rev", rv)) |r| return .{ .refused = r };
     const capped = @min(args.max_count, 10_000);
     if (args.pickaxe) |px| {
+        if (args.grep != null) return .{ .refused = refusedStatic("pickaxe cannot be combined with grep (git applies grep's -i to the pickaxe too)") };
         const text = switch (px) {
             .string => |t| t,
             .regex => |t| t,
@@ -801,6 +803,44 @@ fn blameDate(arena: Allocator, time: []const u8, tz: []const u8) ![]const u8 {
     });
 }
 
+/// git's C-quoting undone: a value that starts with `"` is `"..."` with `\"`, `\\`, `\a \b \t \n \v \f \r`
+/// and 3-digit octal escapes (how `blame --porcelain` writes a `filename` with a non-ASCII or special
+/// byte); anything else is verbatim. A malformed quoted value is returned as given.
+fn cUnquote(arena: Allocator, v: []const u8) ![]const u8 {
+    if (v.len < 2 or v[0] != '"' or v[v.len - 1] != '"') return arena.dupe(u8, v);
+    const body = v[1 .. v.len - 1];
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const c = body[i];
+        if (c != '\\') {
+            try out.append(arena, c);
+            continue;
+        }
+        i += 1;
+        if (i >= body.len) return arena.dupe(u8, v);
+        const e = body[i];
+        switch (e) {
+            'a' => try out.append(arena, 7),
+            'b' => try out.append(arena, 8),
+            't' => try out.append(arena, 9),
+            'n' => try out.append(arena, 10),
+            'v' => try out.append(arena, 11),
+            'f' => try out.append(arena, 12),
+            'r' => try out.append(arena, 13),
+            '"', '\\' => try out.append(arena, e),
+            '0'...'3' => {
+                if (i + 2 >= body.len) return arena.dupe(u8, v);
+                const oct = std.fmt.parseInt(u8, body[i .. i + 3], 8) catch return arena.dupe(u8, v);
+                try out.append(arena, oct);
+                i += 2;
+            },
+            else => return arena.dupe(u8, v),
+        }
+    }
+    return out.items;
+}
+
 /// `git blame --porcelain` over `-L start,end`. The porcelain form is read line by line: a header
 /// `<sha> <orig_line> <final_line> [<group>]`, the commit's `author`/`summary`/`filename` lines (only
 /// the first time that commit appears), then the content as the one line that starts with a TAB. No
@@ -865,7 +905,7 @@ pub fn gitBlame(gpa: Allocator, io: Io, arena: Allocator, args: BlameArgs, cance
                 .author = who,
                 .author_date = try blameDate(arena, time, tz),
                 .summary = try arena.dupe(u8, summary orelse ""),
-                .filename = try arena.dupe(u8, filename orelse args.path),
+                .filename = if (filename) |f| try cUnquote(arena, f) else try arena.dupe(u8, args.path),
             });
         }
         const meta = metas.get(sha) orelse return malformed;
@@ -1360,6 +1400,11 @@ pub fn gitRm(gpa: Allocator, io: Io, arena: Allocator, args: RmArgs) !Outcome([]
     return stagedEntries(gpa, arena, io, args.root);
 }
 
+/// `from` and `to` name one existing file (`same_file`, by identity) and differ only in letter case.
+fn isCaseOnlyRename(from: []const u8, to: []const u8, same_file: bool) bool {
+    return same_file and !std.mem.eql(u8, from, to) and std.ascii.eqlIgnoreCase(from, to);
+}
+
 pub const MvArgs = struct { root: []const u8, from: []const u8, to: []const u8 };
 
 pub fn gitMv(gpa: Allocator, io: Io, arena: Allocator, args: MvArgs) !Outcome([]StagedEntry) {
@@ -1387,8 +1432,15 @@ pub fn gitMv(gpa: Allocator, io: Io, arena: Allocator, args: MvArgs) !Outcome([]
     defer gpa.free(to_abs);
     // Any existing entry, a dangling symlink included (git would move `from` INTO an existing
     // directory, which is not what a caller naming a new path means).
-    if (Io.Dir.cwd().statFile(io, to_abs, .{ .follow_symlinks = false })) |_| {
-        return .{ .refused = try refusedFmt(arena, "to '{s}' already exists", .{args.to}) };
+    if (Io.Dir.cwd().statFile(io, to_abs, .{ .follow_symlinks = false })) |to_st| {
+        // On a case-insensitive filesystem a case-only rename finds `from` itself at `to`: the same
+        // file, so not an existing destination.
+        const from_abs = try Io.Dir.path.join(gpa, &.{ args.root, args.from });
+        defer gpa.free(from_abs);
+        const from_st = Io.Dir.cwd().statFile(io, from_abs, .{ .follow_symlinks = false }) catch null;
+        const same = from_st != null and from_st.?.inode == to_st.inode and from_st.?.kind == to_st.kind;
+        if (!isCaseOnlyRename(args.from, args.to, same))
+            return .{ .refused = try refusedFmt(arena, "to '{s}' already exists", .{args.to}) };
     } else |e| switch (e) {
         error.FileNotFound, error.NotDir => {},
         else => return e,
@@ -2117,7 +2169,8 @@ const GitFetchRunner = struct {
             "-c",                       "gc.auto=0",
             "-c",                       "maintenance.auto=false",
             "fetch",                    "--no-recurse-submodules",
-            "--no-prune",               "--end-of-options",
+            "--no-prune",               "--no-tags",
+            "--end-of-options",
             self.remote,
         }, .{
             .kind = .write,
@@ -2173,6 +2226,34 @@ fn diffSnaps(arena: Allocator, before: RefSnap, after: RefSnap) ![]FetchUpdate {
     return out.items;
 }
 
+/// A refusal when `remote`'s configuration would make `git fetch <remote>` write anything but its
+/// remote-tracking refs: `remote.<r>.mirror`, or a `remote.<r>.fetch` refspec whose destination is not
+/// under `refs/remotes/<r>/` (a local branch or a tag). Tags are not fetched at all (`--no-tags`).
+fn fetchConfigRefusal(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, remote: []const u8) !?Refused {
+    const mkey = try arena.print("remote.{s}.mirror", .{remote});
+    const m = try runGit(gpa, io, root, &.{ "config", "--type=bool", "--get", mkey }, .read, default_timeout_s, null);
+    defer m.deinit(gpa);
+    if (m.ok() and std.mem.eql(u8, std.mem.trim(u8, m.stdout, " \t\r\n"), "true"))
+        return try refusedFmt(arena, "remote '{s}' is configured as a mirror, so a fetch would overwrite local refs", .{remote});
+    const fkey = try arena.print("remote.{s}.fetch", .{remote});
+    const f = try runGit(gpa, io, root, &.{ "config", "--get-all", fkey }, .read, default_timeout_s, null);
+    defer f.deinit(gpa);
+    if (!f.ok()) return null;
+    const allowed = try arena.print("refs/remotes/{s}/", .{remote});
+    var it = std.mem.splitScalar(u8, f.stdout, '\n');
+    while (it.next()) |raw| {
+        var spec = std.mem.trim(u8, raw, " \t\r");
+        if (spec.len == 0) continue;
+        if (spec[0] == '+' or spec[0] == '^') spec = spec[1..];
+        const colon = std.mem.findScalar(u8, spec, ':') orelse continue; // no destination: FETCH_HEAD only
+        const dst = spec[colon + 1 ..];
+        if (dst.len == 0) continue;
+        if (!std.mem.startsWith(u8, dst, allowed))
+            return try refusedFmt(arena, "remote.{s}.fetch '{s}' writes outside {s}*; git_fetch only updates remote-tracking refs", .{ remote, raw, allowed });
+    }
+    return null;
+}
+
 pub const FetchArgs = struct { root: []const u8, remotes: []const []const u8 = &.{} };
 
 pub fn gitFetch(gpa: Allocator, io: Io, arena: Allocator, args: FetchArgs) !Outcome([]FetchRemoteReport) {
@@ -2206,6 +2287,7 @@ pub fn gitFetch(gpa: Allocator, io: Io, arena: Allocator, args: FetchArgs) !Outc
         }
     }
     if (try checkRemotes(gpa, io, arena, args.root, remotes)) |r| return .{ .refused = r };
+    for (remotes) |rm| if (try fetchConfigRefusal(gpa, io, arena, args.root, rm)) |r| return .{ .refused = r };
     const core_ssh_command = try coreSshCommand(gpa, io, arena, args.root);
 
     var reports = try arena.alloc(FetchRemoteReport, remotes.len);
@@ -2453,10 +2535,14 @@ pub const WorktreeAddArgs = struct { root: []const u8, path: []const u8, branch:
 pub const WorktreeAddResult = struct { path: []const u8, branch: []const u8, head: ?[]const u8 };
 
 /// The real path of `path`, resolved through its parent chain (the final component may not exist).
-fn realTarget(gpa: Allocator, io: Io, arena: Allocator, path: []const u8) !?[]const u8 {
-    const p = roots.resolveForContainment(io, gpa, path) catch return null;
+fn realTarget(gpa: Allocator, io: Io, arena: Allocator, path: []const u8) !Outcome([]const u8) {
+    const p = roots.resolveForContainment(io, gpa, path) catch |e| return .{ .refused = switch (e) {
+        error.DotDotSegment => refusedStatic("path must not contain a '..' segment"),
+        error.RelativePath => refusedStatic("path must be absolute"),
+        else => try refusedFmt(arena, "cannot resolve path '{s}': {s}", .{ path, @errorName(e) }),
+    } };
     defer gpa.free(p);
-    return try arena.dupe(u8, p);
+    return .{ .ok = try arena.dupe(u8, p) };
 }
 
 pub fn gitWorktreeAdd(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeAddArgs) !Outcome(WorktreeAddResult) {
@@ -2465,9 +2551,20 @@ pub fn gitWorktreeAdd(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeAd
     if (try refuseBranchName(gpa, io, arena, args.root, "branch", args.branch)) |r| return .{ .refused = r };
     if (args.base != null and !args.new_branch) return .{ .refused = refusedStatic("base is only meaningful with new_branch") };
     if (args.base) |b| if (try refuseRev(arena, "base", b)) |r| return .{ .refused = r };
+    if (!args.new_branch) {
+        // An existing LOCAL branch only: `git worktree add <path> <name>` would otherwise guess a
+        // remote-tracking branch into a new local one, or detach at a tag or sha, while the result
+        // still said `branch`.
+        const ref = try arena.print("refs/heads/{s}", .{args.branch});
+        const have = try runGit(gpa, io, args.root, &.{ "rev-parse", "-q", "--verify", ref }, .read, default_timeout_s, null);
+        defer have.deinit(gpa);
+        if (!have.ok()) return .{ .refused = try refusedFmt(arena, "branch '{s}' does not exist (pass new_branch to create it)", .{args.branch}) };
+    }
 
-    const target = (try realTarget(gpa, io, arena, args.path)) orelse
-        return .{ .refused = refusedStatic("path must not contain a '..' segment") };
+    const target = switch (try realTarget(gpa, io, arena, args.path)) {
+        .refused => |r| return .{ .refused = r },
+        .ok => |t| t,
+    };
     if (try platform.pathExists(io, target)) return .{ .refused = try refusedFmt(arena, "path '{s}' already exists", .{args.path}) };
     if (Io.Dir.path.dirname(target)) |parent| {
         const st = Io.Dir.cwd().statFile(io, parent, .{}) catch return .{ .refused = try refusedFmt(arena, "the parent directory of '{s}' does not exist (it is not created)", .{args.path}) };
@@ -2488,8 +2585,9 @@ pub fn gitWorktreeAdd(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeAd
 
     var git_args: std.ArrayList([]const u8) = .empty;
     defer git_args.deinit(gpa);
-    try git_args.appendSlice(gpa, &.{ "worktree", "add" });
-    if (args.new_branch) try git_args.appendSlice(gpa, &.{ "-b", args.branch });
+    try git_args.appendSlice(gpa, &.{ "worktree", "add", "--no-guess-remote" });
+    // `--no-track`: a new branch never gets an upstream from `branch.autoSetupMerge`, as `git_branch_create`.
+    if (args.new_branch) try git_args.appendSlice(gpa, &.{ "-b", args.branch, "--no-track" });
     try git_args.appendSlice(gpa, &.{ "--end-of-options", target });
     if (args.new_branch) {
         if (args.base) |b| try git_args.append(gpa, b);
@@ -2508,8 +2606,10 @@ pub const WorktreeRemoveResult = struct { removed: bool, path: []const u8 };
 pub fn gitWorktreeRemove(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeRemoveArgs) !Outcome(WorktreeRemoveResult) {
     if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (!Io.Dir.path.isAbsolute(args.path)) return .{ .refused = refusedStatic("path must be absolute") };
-    const target = (try realTarget(gpa, io, arena, args.path)) orelse
-        return .{ .refused = refusedStatic("path must not contain a '..' segment") };
+    const target = switch (try realTarget(gpa, io, arena, args.path)) {
+        .refused => |r| return .{ .refused = r },
+        .ok => |t| t,
+    };
     const root_real = try roots.resolveRoot(io, gpa, args.root);
     defer gpa.free(root_real);
     if (std.mem.eql(u8, target, root_real)) return .{ .refused = refusedStatic("refusing to remove the worktree this call's root names") };
@@ -3786,6 +3886,132 @@ test "git_worktree_add and git_worktree_remove: round trip; refuses existing and
     try testing.expect(removed == .ok);
     try testing.expect(removed.ok.removed);
     try testing.expect(!(try platform.pathExists(io, wt)));
+}
+
+test "git_worktree_add: without new_branch only an existing local branch is accepted (no remote guess, no tag or sha); new_branch never tracks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    var side = testing.tmpDir(.{});
+    defer side.cleanup();
+    var sbuf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const side_root = try arena.dupe(u8, sbuf[0..try side.dir.realPath(io, &sbuf)]);
+
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "update-ref", "refs/remotes/origin/feat", "HEAD" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "tag", "v1" });
+    for ([_][]const u8{ "feat", "v1" }) |name| {
+        const wt = try Io.Dir.path.join(arena, &.{ side_root, name });
+        const r = try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = wt, .branch = name });
+        try testing.expect(r == .refused);
+        try testing.expect(std.mem.find(u8, r.refused.detail, "does not exist") != null);
+        try testing.expect(!(try platform.pathExists(io, wt)));
+    }
+    const out = try repo.gitOut(gpa, io, &.{ "branch", "--list", "feat" });
+    defer gpa.free(out);
+    try testing.expectEqual(@as(usize, 0), out.len); // no local `feat` was guessed into being
+
+    const wt = try Io.Dir.path.join(arena, &.{ side_root, "lane" });
+    const ok = try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = wt, .branch = "lane", .new_branch = true, .base = "origin/feat" });
+    try testing.expect(ok == .ok);
+    const cfg = try runGit(gpa, io, repo.root, &.{ "config", "--get", "branch.lane.remote" }, .read, default_timeout_s, null);
+    defer cfg.deinit(gpa);
+    try testing.expect(!cfg.ok()); // no upstream was set from the remote-tracking base
+
+    const dd = try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = "/x/../y", .branch = "q", .new_branch = true });
+    try testing.expect(dd == .refused);
+    try testing.expect(std.mem.find(u8, dd.refused.detail, "'..'") != null);
+}
+
+test "git_log: pickaxe with grep is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const r = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .grep = "base", .pickaxe = .{ .string = "hello" } }, null);
+    try testing.expect(r == .refused);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "grep") != null);
+    // -G is an extended regex.
+    const rx = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 5, .pickaxe = .{ .regex = "(hel|zzz)lo+" } }, null);
+    try testing.expectEqual(@as(usize, 1), rx.ok.len);
+}
+
+test "cUnquote: git's C-quoting undone; a plain value is verbatim" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualStrings("caf\xc3\xa9.txt", try cUnquote(a, "\"caf\\303\\251.txt\""));
+    try testing.expectEqualStrings("q\"x\\y\t.txt", try cUnquote(a, "\"q\\\"x\\\\y\\t.txt\""));
+    try testing.expectEqualStrings("plain.txt", try cUnquote(a, "plain.txt"));
+    try testing.expectEqualStrings("\"bad\\q\"", try cUnquote(a, "\"bad\\q\""));
+}
+
+test "git_blame: orig_path is verbatim for a non-ASCII and a quote-bearing file name" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const names = [_][]const u8{ "caf\xc3\xa9.txt", "q\"uote.txt" };
+    for (names) |n| {
+        if (ts.is_windows and std.mem.findScalar(u8, n, '"') != null) continue; // not a legal Windows name
+        try repo.tmp.dir.writeFile(io, .{ .sub_path = n, .data = "line\n" });
+        try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", n });
+        try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "add" });
+        const r = try gitBlame(gpa, io, arena, .{ .root = repo.root, .path = n, .lines = .{ .start = 1, .end = 1 } }, null);
+        try testing.expect(r == .ok);
+        try testing.expectEqualStrings(n, r.ok[0].orig_path);
+    }
+}
+
+test "git_fetch: a remote whose refspec writes a local branch, or that is a mirror, is refused before anything is fetched" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    var bare = testing.tmpDir(.{});
+    defer bare.cleanup();
+    try ts.runGit(bare.dir, io, &.{ "git", "init", "-q", "--bare", "-b", "main" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const bare_path = try arena.dupe(u8, buf[0..try bare.dir.realPath(io, &buf)]);
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", bare_path });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "push", "-q", "origin", "main:feat" });
+
+    // The default refspec is fine.
+    try testing.expect((try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} })) == .ok);
+
+    for ([_][]const u8{ "+refs/heads/feat:refs/heads/other", "+refs/tags/*:refs/tags/*" }) |spec| {
+        try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "--add", "remote.origin.fetch", spec });
+        const r = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
+        try testing.expect(r == .refused);
+        try testing.expect(std.mem.find(u8, r.refused.detail, "outside refs/remotes/origin/") != null);
+        const other = try runGit(gpa, io, repo.root, &.{ "rev-parse", "-q", "--verify", "refs/heads/other" }, .read, default_timeout_s, null);
+        defer other.deinit(gpa);
+        try testing.expect(!other.ok());
+        try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*" });
+    }
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "config", "remote.origin.mirror", "true" });
+    const m = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
+    try testing.expect(m == .refused);
+    try testing.expect(std.mem.find(u8, m.refused.detail, "mirror") != null);
+}
+
+test "isCaseOnlyRename: only the same file under a name differing in case alone" {
+    try testing.expect(isCaseOnlyRename("Readme.md", "README.md", true));
+    try testing.expect(!isCaseOnlyRename("Readme.md", "README.md", false));
+    try testing.expect(!isCaseOnlyRename("a.md", "a.md", true));
+    try testing.expect(!isCaseOnlyRename("a.md", "b.md", true));
 }
 
 test "git_status: paths filter and gitAdd/gitCommit round-trip smoke test" {

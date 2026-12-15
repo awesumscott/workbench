@@ -206,6 +206,59 @@ test "registry: git_push and the repository-shaping git verbs are orchestrator-o
     }
 }
 
+fn callRegistered(gpa: std.mem.Allocator, arena: std.mem.Allocator, name: []const u8, json: []const u8) !struct { text: []const u8, is_error: bool } {
+    for (tool_table) |t| {
+        if (!std.mem.eql(u8, t.name, name)) continue;
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var cancel: mcp.Cancel = .{};
+        const is_err = try t.call(.{}, gpa, testing.io, arena, v, &out, &cancel);
+        return .{ .text = try arena.dupe(u8, out.items), .is_error = is_err };
+    }
+    return error.NoSuchTool;
+}
+
+test "registry: a conflicting git_merge is resolved with edt_conflict_resolve and landed by git_commit as a two-parent merge (through the real tool table)" {
+    const ts = @import("test_support");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try ts.GitTestRepo.init(io);
+    defer repo.deinit();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try arena.dupe(u8, buf[0..try repo.tmp.dir.realPath(io, &buf)]);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "base\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "c.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "c base" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "-c", "feat" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "feat\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "feat c" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "main" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "main\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "main c" });
+
+    const merge_args = try arena.print("{{\"root\":{f},\"branch\":\"feat\",\"message\":\"merge feat\"}}", .{std.json.fmt(root, .{})});
+    const merged = try callRegistered(gpa, arena, "git_merge", merge_args);
+    try testing.expect(!merged.is_error);
+    try testing.expect(std.mem.find(u8, merged.text, "\"conflicts\":[\"c.txt\"]") != null);
+
+    const resolve_args = try arena.print("{{\"root\":{f},\"file\":\"c.txt\",\"hunk\":0,\"keep\":\"incoming\"}}", .{std.json.fmt(root, .{})});
+    const resolved = try callRegistered(gpa, arena, "edt_conflict_resolve", resolve_args);
+    try testing.expect(!resolved.is_error);
+    const commit_args = try arena.print("{{\"root\":{f},\"message\":\"merge feat\",\"paths\":[\"c.txt\"]}}", .{std.json.fmt(root, .{})});
+    const committed = try callRegistered(gpa, arena, "git_commit", commit_args);
+    try testing.expect(!committed.is_error);
+
+    const content = try repo.tmp.dir.readFileAlloc(io, "c.txt", arena, .limited(100));
+    try testing.expectEqualStrings("feat\n", content);
+    // Two parents: HEAD^2 resolves.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "rev-parse", "--verify", "-q", "HEAD^2" });
+}
+
 test {
     _ = @import("tool_facts.zig");
 }
