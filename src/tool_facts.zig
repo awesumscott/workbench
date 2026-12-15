@@ -53,11 +53,12 @@ const limits = blk: {
         .{ .tool = "bin_inspect", .key = "max_bytes_default", .value = bin_inspect_tools.default_max_bytes },
         .{ .tool = "bin_inspect", .key = "max_bytes", .value = bin_inspect_tools.max_max_bytes },
         .{ .tool = "bin_inspect", .key = "addresses", .value = bin_inspect_tools.max_addresses },
+        .{ .tool = "git_blame", .key = "blame_lines", .value = git_tools.max_blame_lines },
     };
     // Every git tool is bounded per invocation; `git_commit` runs hooks, so it has its own bound.
     for (registry.tool_table) |t| {
         if (!std.mem.startsWith(u8, t.name, "git_")) continue;
-        const bound = if (std.mem.eql(u8, t.name, "git_commit")) git_tools.commit_timeout_s else git_tools.default_timeout_s;
+        const bound = if (std.mem.eql(u8, t.name, "git_commit") or std.mem.eql(u8, t.name, "git_merge") or std.mem.eql(u8, t.name, "git_worktree_add") or std.mem.eql(u8, t.name, "git_worktree_remove")) git_tools.commit_timeout_s else git_tools.default_timeout_s;
         list = list ++ [_]Limit{.{ .tool = t.name, .key = "bound_s", .value = secs(bound) }};
     }
     break :blk list;

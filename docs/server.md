@@ -588,6 +588,7 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `server_install` | no | runs_to_completion | none | `build_s=600`, `stderr_tail=64KiB` |
 | `git_status` | yes | cancelable | none | `bound_s=60` |
 | `git_log` | yes | cancelable | none | `bound_s=60` |
+| `git_blame` | yes | cancelable | none | `blame_lines=1000`, `bound_s=60` |
 | `git_diff` | yes | cancelable | none | `bound_s=60` |
 | `git_show` | yes | cancelable | none | `bound_s=60` |
 | `git_rev_parse` | yes | cancelable | none | `bound_s=60` |
@@ -596,7 +597,16 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `git_merge_base` | yes | cancelable | none | `bound_s=60` |
 | `git_add` | no | runs_to_completion | root | `bound_s=60` |
 | `git_unstage` | no | runs_to_completion | root | `bound_s=60` |
+| `git_rm` | no | runs_to_completion | root | `bound_s=60` |
+| `git_mv` | no | runs_to_completion | root | `bound_s=60` |
 | `git_commit` | no | runs_to_completion | root | `bound_s=900` |
+| `git_merge` | no | runs_to_completion | root | `bound_s=900` |
+| `git_merge_abort` | no | runs_to_completion | root | `bound_s=60` |
+| `git_worktree_add` | no | runs_to_completion | root | `bound_s=900` |
+| `git_worktree_remove` | no | runs_to_completion | root | `bound_s=900` |
+| `git_branch_create` | no | runs_to_completion | root | `bound_s=60` |
+| `git_branch_delete` | no | runs_to_completion | root | `bound_s=60` |
+| `git_fetch` | no | runs_to_completion | root | `bound_s=60` |
 | `git_push` | no | runs_to_completion | none | `bound_s=60` |
 | `exe_run` | no | cancelable | none | `timeout_s=900`, `stdout_max_bytes_default=1MiB`, `settle_s=5` |
 | `bin_inspect` | yes | cancelable | none | `timeout_s=900`, `max_bytes_default=8MiB`, `max_bytes=64MiB`, `addresses=256` |
@@ -703,7 +713,8 @@ Reads:
 | Tool | Inputs | Result |
 |---|---|---|
 | `git_status` | `root`, `paths` (optional filter) | `{branch, head, upstream, ahead, behind, in_progress: none \| merge \| rebase \| cherry_pick \| revert \| bisect, entries: [{path, orig_path, index, worktree}], unmerged: [path], lossy}`; `lossy` covers every path and branch name; an in-progress marker file that cannot be examined (a permission refusal) fails the call, never reads as the marker being present |
-| `git_log` | `root`, `rev` or `range` (both is refused), `max_count` (required, capped), `paths`, `grep`, `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]`; read with `-z` and NUL field separators, so no commit body can forge a field or an entry |
+| `git_log` | `root`, `rev` or `range` (both is refused), `max_count` (required, capped), `paths`, `grep`, `pickaxe` (`{string}` or `{regex}`, exactly one, non-empty), `bodies` | `[{sha, parents, author, author_date, subject, body, lossy}]`; read with `-z` and NUL field separators, so no commit body can forge a field or an entry |
+| `git_blame` | `root`, `path` (a file, not a directory), `rev` (optional; default the work tree), `lines` `{start, end}` (required, 1-based, at most `blame_lines` lines) | `[{line, sha, author, author_date, summary, orig_path, orig_line, content, lossy}]`; read from `git blame --porcelain` only (`author` is `name <mail>`, `author_date` ISO 8601 as `git_log`'s); `orig_path` is the file's name in the commit that last changed the line; an `end` past the end of the file is git's own clamp, a `start` past it, an unknown `path` or `rev` refuses with git's stderr; `lossy` covers every string of that entry |
 | `git_diff` | `root`; `from`/`to` or `staged`; `paths`; `mode: stat \| patch`; `max_bytes` | `{files: [{path, orig_path, added, removed, binary}], patch, truncated, lossy}`; paths are verbatim (never git's C-quoting) and a rename is its `path` and `orig_path`; `lossy` covers the patch and every path |
 | `git_show` | `root`, `rev`, `mode: stat \| patch \| file`, `path` (for `file`), `max_bytes` | `{sha, author, author_date, subject, stat, patch, file, encoding, truncated, lossy}`: the stat (`[{path, orig_path, added, removed, binary}]`, as `git_diff`'s `files`, from `--numstat -z`), patch or file per `mode`; `file` is always a string and `encoding` (`utf8 \| base64`, null outside `mode: file`) says how it carries the bytes; `lossy` covers author, subject, stat and patch, never `file` |
 | `git_rev_parse` | `root`, `revs` | `[{rev, sha}]`; an unresolvable rev is a per-entry `null`, not a failure of the call; an entry spelled as an option refuses the call |
@@ -726,9 +737,59 @@ Writes:
 |---|---|---|---|
 | `git_add` | `root`, `paths` (required, non-empty) | the staged entries after, `[{path, index, lossy}]` | a directory, a pathspec, `.`, a path neither present nor tracked |
 | `git_unstage` | `root`, `paths` | the staged entries after; the working tree is never touched | as `git_add` |
+| `git_rm` | `root`, `paths` (required, non-empty) | the staged entries after (each removed file a `D`) | a directory, a pathspec, `.`; an untracked path; a path whose real path leaves root; a path with work tree changes or staged changes (git's own refusal, which removes none of the call's paths); there is no `-f`, `--cached` or `-r` |
+| `git_mv` | `root`, `from`, `to` | the staged entries after (rename detection off: the old path a `D`, the new an `A`) | an untracked `from`; an existing `to` of any kind (git would move `from` into an existing directory); a `to` whose parent directory does not exist (never created) or ends in a separator; `from` equal to `to`; `.`, an absolute or `..` or `:` path; either path's real path outside root; there is no `-f` |
 | `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths, lossy, leftover_lock, leftover_lock_error}` (the last two null unless the call's own `index.lock` could not be removed: the path to delete and why) | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after); a refusal or error after which the `index.lock` could not be removed names it |
+| `git_merge` | `root`, `branch`, `message` | `{merged, up_to_date, sha, conflicts: [path], hook_refused: {stderr_tail} \| null, lossy}`. `merged` is a landed `--no-ff` merge commit (`sha`); `up_to_date` is a `branch` already contained in HEAD (nothing happens); neither with `conflicts` is a merge in progress awaiting resolution; neither with `hook_refused` is a merge applied and staged whose commit a hook (`pre-merge-commit`, `commit-msg`) declined, still in progress | a `branch` spelled as an option or not resolving to a commit; an empty message or one carrying a `git.commit.refuse_trailers` trailer; a detached HEAD; an operation already in progress (any); a dirty tree (any staged, unstaged or unmerged tracked change; untracked files do not count, git refuses by itself a merge that would overwrite one); a merge that fails without conflicts or a hook (git's stderr, e.g. unrelated histories) |
+| `git_merge_abort` | `root` | `{aborted, head}` | no merge in progress (a rebase, cherry-pick, revert or bisect is not aborted here) |
+| `git_worktree_add` | `root`, `path` (absolute), `branch`, `new_branch` (default false), `base` (only with `new_branch`) | `{path, branch, head}`, `path` the real path | a relative or `..` path; an existing path; a path inside any worktree of the repository, the main one included; a missing parent directory (not created); a `branch` or `base` spelled as an option; an invalid branch name; without `new_branch` a branch that does not exist or is checked out elsewhere, with it one that exists |
+| `git_worktree_remove` | `root`, `path` (absolute) | `{removed, path}` | a path that is not a worktree of this repository, the main worktree, the worktree `root` names, a locked worktree, a dirty one (a tracked change, or an untracked file that is not ignored; ignored files do not count and go with the tree), a worktree whose HEAD has commits not reachable from `root`'s HEAD; there is no `--force` |
+| `git_branch_create` | `root`, `name`, `base` (optional; default HEAD) | `{name, sha}`; the branch never tracks an upstream | an existing name (never moved), an invalid name, a `name` or `base` spelled as an option, a `base` that does not resolve |
+| `git_branch_delete` | `root`, `name` | `{deleted, name, was}` | a missing branch; the current branch; a branch checked out in any worktree; one git's `-d` refuses as not fully merged into its upstream (or HEAD when it has none); there is no `-D`, rename or force |
+| `git_fetch` | `root`, `remotes` (optional; default `git.push.remotes`, else the current branch's upstream remote) | per remote `{remote, ok, class, attempts, updated, stderr_tail, lossy}`, `updated` being `[{ref, from, to}]` for each `refs/remotes/<remote>/*` ref the fetch moved (`from` null when created, `to` null when deleted); also carried in the refusal when any remote failed | no remotes named, configured or upstream; a remote absent from the repository's git config or spelled as an option |
 | `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail, lossy}`, also carried in the refusal when any remote failed; a tail cut mid-character starts past the cut character | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
 
+- **`git_log`'s `pickaxe`** maps `{string}` to `-S<text>` (commits that change the number of occurrences of
+  the literal) and `{regex}` to `-G<text>` (commits whose patch has an added or removed line matching).
+  `-G` takes **git's own regex dialect, POSIX basic**, not `edt`'s; `-S` is a literal. The text is
+  attached to its flag, so it is never read as an option, and it combines with `rev`/`range`, `paths`,
+  `grep` and `max_count` (applied after the filter) as before. An empty text or one holding a NUL is refused.
+- **Lane primitives (ruling 01M9BAEHG)**: `git_merge`, `git_merge_abort`, `git_worktree_add`,
+  `git_worktree_remove`, `git_branch_create` and `git_branch_delete` are plain git under workbench's safety
+  rules, for a project with no server of its own; lease, budget, quarantine and drain stay in Enix's lane
+  verbs, which may call these.
+  - **`git_merge`** runs `merge --no-ff --no-edit -F <private file in the git dir> --cleanup=whitespace
+    --end-of-options <branch>`: hooks run, and there is no `--no-verify`, `--squash`, strategy option or
+    `--allow-unrelated-histories`. Conflicts are the handoff, not an error: resolve each (`edt_conflict_*`),
+    then `git_commit` naming **every** path the merge staged against HEAD (its staged set is the whole merge
+    result, which `git_commit`'s assertion commits as a merge commit with both parents), or
+    `git_merge_abort`. A `hook_refused` merge is the same state without conflicts.
+  - **`git_worktree_add`'s `path`** may be anywhere outside every worktree of the repository; no scratch
+    root is special, since a scratch root lives inside a work tree and is covered by that rule.
+  - **`git_branch_delete`** is `git branch -d` only; an unmerged branch is the caller's to merge or leave.
+  - Windows: the verbs use only argv git and file paths; `zig build check` compiles them and the git tests
+    run in the faithful Windows run (a test needing a POSIX hook skips there).
+- **`git_blame` is the one git verb without `--end-of-options`**: `git blame` does not honour it (measured on git 2.47.3: it reads the marker as a revision). A `rev` starting with `-` is refused instead and the path follows `--`, so neither can be an option.
+- **`git_fetch` refreshes remote-tracking refs and nothing else.** The argv is fixed: `fetch
+  --no-recurse-submodules --no-prune --end-of-options <remote>`, with auto gc and maintenance off. No
+  refspec, no `--force`, no `pull`: a local branch and the work tree are never touched, so `git_status` and
+  `git_branch_list` `ahead`/`behind` become true. **`--prune` is off** by decision: a fetch only adds and
+  advances remote-tracking refs, and never deletes one; a ref for a branch deleted on the remote stays until
+  the caller prunes. It does write `FETCH_HEAD`, the remote-tracking refs and (git's default tag following)
+  tags, hence the root lock. Transport matches `git_push`: SSH batch mode appended to the command git would
+  run, `GIT_TERMINAL_PROMPT=0`, failures classified `network`/`auth`/`rejected`/`unknown` from git's own
+  stderr by the same classifier, and retried by the same loop under the remote's `git.push.retry`
+  (`attempts`, `retry_on`, `delay_s`); a timeout classifies `network`. `updated` is the before/after diff of
+  `refs/remotes/<remote>/` (so it needs no git newer than the one the tool already runs on, not
+  `fetch --porcelain`), and is reported for a failed remote too, since a partly landed fetch moved refs.
+- **`git_rm` and `git_mv` stage, they do not commit.** Commit with `git_commit` naming every path the
+  change touches: a deletion by its path, a rename by both the old and the new path (the staged set is read
+  with rename detection off, so naming only one side leaves the other staged and the commit is refused). A
+  `git_mv` of a tracked directory (`from` may be one; `to` must not exist) moves the whole directory,
+  untracked files inside it included, and `git_commit` then names each file under both prefixes. Both apply
+  the `Paths` real-path rule to every path: the entry's own final component is not followed (a tracked
+  symlink is removed or moved as itself), but a path reached through a symlinked directory that leaves root
+  is refused.
 - **`git_commit`'s `paths` is an assertion, not a filter** — `edt`'s `count` applied to staging. The verb
   stages `paths`, then requires the index's staged set to equal `paths` exactly, then commits the index.
   A stray staged file from another agent in a shared checkout fails the commit rather than riding along,
@@ -761,8 +822,9 @@ Writes:
   loop in the server over a real exit status, so the dead `| tail || push` retry cannot be expressed.
 - **Why argv exec of `git`, not a library:** below, "Rejected alternatives".
 
-The lane half of git (merge, worktree add/remove/prune/unlock) is lane lifecycle, which is Enix's server
-(01M2GTVC5). What workbench does not serve at all (`reset`, `checkout`, `clean`, `stash`, `rebase`, force
+The lane half of git is served as plain primitives (ruling 01M9BAEHG; see the lane primitives bullet above and the
+Writes table): merge, merge abort, worktree add/remove and branch create/delete. Worktree prune and unlock, and every
+Enix policy over them (lease, budget, quarantine, drain), stay Enix's (01M2GTVC5). What workbench does not serve at all (`reset`, `checkout`, `clean`, `stash`, `rebase`, force
 push, history rewriting) is not refused per call; it has no tool.
 
 #### Process and host reads
@@ -1225,7 +1287,7 @@ names.
 | Family | Subagent | Orchestrator-only |
 |---|---|---|
 | edt | every tool | |
-| git | every read; `git_add`, `git_unstage`, `git_commit` | `git_push` |
+| git | every read; `git_add`, `git_unstage`, `git_rm`, `git_mv`, `git_commit`, `git_fetch` (it moves only remote-tracking refs and `FETCH_HEAD`, nothing a lane owns, and publishes nothing), `git_merge`, `git_merge_abort` (a merge changes only the root's own tree and index, like `git_commit`, and is undone by the abort) | `git_push`, `git_worktree_add`, `git_worktree_remove`, `git_branch_create`, `git_branch_delete` (each creates or deletes state shared by every checkout of the repository, outside the caller's own tree: a worktree is a new tree at a path of its own, a branch a ref every lane sees, and a subagent could not undo a delete from its tree) |
 | process and host | `process_list`, `system_status`, `disk_usage` | `process_kill` |
 | wait | `wait` | |
 | Windows | `exe_run` | |
@@ -1236,8 +1298,8 @@ names.
 The subagent column is ruled as written (01M2HQBJW question 2).
 
 - **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
-  `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage` or
-  `git_commit` that can write a main checkout (its `.git` a directory, or a symlink to one) is denied: in a fan-out project a
+  `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage`, `git_rm`, `git_mv`, `git_merge`,
+  `git_merge_abort` or `git_commit` that can write a main checkout (its `.git` a directory, or a symlink to one) is denied: in a fan-out project a
   lane writing main is the false-green `enixdev.md`'s own argument-aware rule exists for. The default is
   `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project
   without it a subagent editing the only checkout is the normal case. "Can write" is decided on where a

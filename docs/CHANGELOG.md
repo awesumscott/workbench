@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0
+
+- **Lane primitives** (trk `01M9BAFFN`, ruling `01M9BAEHG`): `git_merge`, `git_merge_abort` (subagent-callable, main-checkout policy applies), `git_worktree_add`, `git_worktree_remove`, `git_branch_create`, `git_branch_delete` (orchestrator-only). No force, `--no-verify`, squash, strategy options or `-D`. Additive.
+- **`git_blame` and `git_log` `pickaxe`** (trk `01M9BA0EA`): a bounded (`blame_lines`) porcelain blame of a line range, and `-S`/`-G` history search in `git_log`. Read-only, cancelable. Additive.
+- **`git_fetch`** (trk `01M9BA0E7`): refreshes remote-tracking refs so `ahead`/`behind` are true; no prune, force, refspec or local-branch update; the `git_push` classifier and retry loop, now shared. Subagent-callable. Additive.
+- **`git_rm` and `git_mv`** (trk `01M9BA0E4`): delete or rename tracked files inside a root. Root-locked, `runs_to_completion`, subagent-callable and covered by `scope.subagent_main_checkout_writes` like `git_add`. Neither forces, recurses or creates directories; commit with `git_commit` naming a deletion's path or both sides of a rename (docs/server.md "git"). Additive.
+
 ## 2026-12-15
 
 - **No inheritable `/dev/null` in any spawned child** (trk `01M9WC7YP`). Zig 0.17.1's `Io.Threaded` serves `.ignore` by opening `/dev/null` without `O_CLOEXEC` and caching it for the life of the `Io`, so after one `.ignore` spawn every later child of that process (the supervised command of a `runs` shim included) inherited a stray `/dev/null` fd.
