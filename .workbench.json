@@ -1,0 +1,6 @@
+{
+  "zig": {
+    "global_cache_dir": "/home/scott/.cache/zig-0.17.1-workbench",
+    "lock": "/home/scott/.cache/zig-0.17.1-workbench/.build.lock"
+  }
+}

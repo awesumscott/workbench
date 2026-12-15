@@ -17,6 +17,7 @@ const wait_tools = @import("wait_tools");
 const git_tools = @import("git_tools");
 const exe_tools = @import("exe_tools");
 const bin_inspect_tools = @import("bin_inspect_tools.zig");
+const zig_tools = @import("zig_tools.zig");
 const registry = @import("registry.zig");
 
 const server_md = @embedFile("server_md");
@@ -54,6 +55,10 @@ const limits = blk: {
         .{ .tool = "bin_inspect", .key = "max_bytes", .value = bin_inspect_tools.max_max_bytes },
         .{ .tool = "bin_inspect", .key = "addresses", .value = bin_inspect_tools.max_addresses },
         .{ .tool = "git_blame", .key = "blame_lines", .value = git_tools.max_blame_lines },
+        .{ .tool = "zig_build", .key = "timeout_s", .value = secs(proc.max_timeout_s) },
+        .{ .tool = "zig_build", .key = "log_tail", .value = zig_tools.log_tail_bytes },
+        .{ .tool = "zig_build", .key = "errors", .value = zig_tools.max_errors },
+        .{ .tool = "zig_build", .key = "capture", .value = zig_tools.capture_bytes },
     };
     // Every git tool is bounded per invocation; `git_commit` runs hooks, so it has its own bound.
     for (registry.tool_table) |t| {

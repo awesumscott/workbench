@@ -448,6 +448,7 @@ test "no home in the environment: exe_run, fs_* and server_install refuse naming
 test {
     std.testing.refAllDecls(@import("edt_tools.zig"));
     std.testing.refAllDecls(@import("bin_inspect_tools.zig"));
+    std.testing.refAllDecls(@import("zig_tools.zig"));
     std.testing.refAllDecls(@import("scratch_tools.zig"));
     std.testing.refAllDecls(@import("server_tools.zig"));
     std.testing.refAllDecls(@import("scope.zig"));
