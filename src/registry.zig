@@ -123,11 +123,11 @@ fn hasToolNamed(name: []const u8) bool {
 
 test "registry: every git_* tool from docs/server.md's git tables is registered" {
     for ([_][]const u8{
-        "git_status",    "git_log",         "git_blame",         "git_diff",          "git_show",
-        "git_rev_parse", "git_branch_list", "git_worktree_list", "git_merge_base",
-        "git_add",       "git_unstage",     "git_rm",            "git_mv",
-        "git_commit",    "git_merge",         "git_merge_abort",   "git_worktree_add",
-        "git_worktree_remove", "git_branch_create", "git_branch_delete", "git_fetch",         "git_push",
+        "git_status",      "git_log",          "git_blame",           "git_diff",          "git_show",
+        "git_rev_parse",   "git_branch_list",  "git_worktree_list",   "git_merge_base",    "git_add",
+        "git_unstage",     "git_rm",           "git_mv",              "git_commit",        "git_merge",
+        "git_merge_abort", "git_worktree_add", "git_worktree_remove", "git_branch_create", "git_branch_delete",
+        "git_fetch",       "git_push",
     }) |name| try testing.expect(hasToolNamed(name));
 }
 

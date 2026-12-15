@@ -797,9 +797,9 @@ fn blameDate(arena: Allocator, time: []const u8, tz: []const u8) ![]const u8 {
     const sign: u8 = if (off_min < 0) '-' else '+';
     const abs: u64 = @intCast(@abs(off_min));
     return arena.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}{c}{d:0>2}:{d:0>2}", .{
-        yd.year,                   md.month.numeric(),        md.day_index + 1,
-        ds.getHoursIntoDay(),      ds.getMinutesIntoHour(),   ds.getSecondsIntoMinute(),
-        sign,                      abs / 60,                  abs % 60,
+        yd.year,              md.month.numeric(),      md.day_index + 1,
+        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+        sign,                 abs / 60,                abs % 60,
     });
 }
 
@@ -891,12 +891,7 @@ pub fn gitBlame(gpa: Allocator, io: Io, arena: Allocator, args: BlameArgs, cance
                 content = l[1..];
                 break;
             }
-            if (std.mem.startsWith(u8, l, "author ")) author = l["author ".len..]
-            else if (std.mem.startsWith(u8, l, "author-mail ")) mail = l["author-mail ".len..]
-            else if (std.mem.startsWith(u8, l, "author-time ")) time = l["author-time ".len..]
-            else if (std.mem.startsWith(u8, l, "author-tz ")) tz = l["author-tz ".len..]
-            else if (std.mem.startsWith(u8, l, "summary ")) summary = l["summary ".len..]
-            else if (std.mem.startsWith(u8, l, "filename ")) filename = l["filename ".len..];
+            if (std.mem.startsWith(u8, l, "author ")) author = l["author ".len..] else if (std.mem.startsWith(u8, l, "author-mail ")) mail = l["author-mail ".len..] else if (std.mem.startsWith(u8, l, "author-time ")) time = l["author-time ".len..] else if (std.mem.startsWith(u8, l, "author-tz ")) tz = l["author-tz ".len..] else if (std.mem.startsWith(u8, l, "summary ")) summary = l["summary ".len..] else if (std.mem.startsWith(u8, l, "filename ")) filename = l["filename ".len..];
         }
         const text = content orelse return malformed;
         if (author != null) {
@@ -1178,14 +1173,15 @@ pub const WorktreeEntry = struct { path: []const u8, head: ?[]const u8, branch: 
 
 pub fn gitWorktreeList(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeListArgs, cancel: ?proc.CancelCheck) !Outcome([]WorktreeEntry) {
     if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
-    const r = try runGit(gpa, io, args.root, &.{ "worktree", "list", "--porcelain" }, .read, default_timeout_s, cancel);
+    const r = try runGit(gpa, io, args.root, &.{ "worktree", "list", "--porcelain", "-z" }, .read, default_timeout_s, cancel);
     defer r.deinit(gpa);
     if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git worktree list failed: {s}", .{r.stderr}) };
 
     var out: std.ArrayList(WorktreeEntry) = .empty;
     var cur: WorktreeEntry = .{ .path = "", .head = null, .branch = null, .locked = false, .prunable = false };
     var have_entry = false;
-    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    // `-z`: every field ends in a NUL and a record in one more, so a path holding a newline stays one field.
+    var lines = std.mem.splitScalar(u8, r.stdout, 0);
     while (lines.next()) |line| {
         if (line.len == 0) {
             if (have_entry) {
@@ -2166,12 +2162,11 @@ const GitFetchRunner = struct {
         // The argv is fixed: no refspec, `--force`, `--prune` or `--recurse-submodules`; auto gc and
         // maintenance are off so no background process outlives the call's process group.
         const r = try runGitOpts(self.gpa, self.io, self.root, &.{
-            "-c",                       "gc.auto=0",
-            "-c",                       "maintenance.auto=false",
-            "fetch",                    "--no-recurse-submodules",
-            "--no-prune",               "--no-tags",
-            "--end-of-options",
-            self.remote,
+            "-c",               "gc.auto=0",
+            "-c",               "maintenance.auto=false",
+            "fetch",            "--no-recurse-submodules",
+            "--no-prune",       "--no-tags",
+            "--end-of-options", self.remote,
         }, .{
             .kind = .write,
             .timeout_s = self.timeout_s,
@@ -2230,6 +2225,12 @@ fn diffSnaps(arena: Allocator, before: RefSnap, after: RefSnap) ![]FetchUpdate {
 /// remote-tracking refs: `remote.<r>.mirror`, or a `remote.<r>.fetch` refspec whose destination is not
 /// under `refs/remotes/<r>/` (a local branch or a tag). Tags are not fetched at all (`--no-tags`).
 fn fetchConfigRefusal(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, remote: []const u8) !?Refused {
+    // A remote with no `remote.<r>.url` is a legacy `$GIT_DIR/remotes/<r>` or `branches/<r>` file, whose
+    // `Pull:` refspecs git honours and this check cannot read: refused.
+    const ukey = try arena.print("remote.{s}.url", .{remote});
+    const u = try runGit(gpa, io, root, &.{ "config", "--get", ukey }, .read, default_timeout_s, null);
+    defer u.deinit(gpa);
+    if (!u.ok()) return try refusedFmt(arena, "remote '{s}' has no remote.{s}.url in git config (a legacy remotes/ or branches/ file is not supported)", .{ remote, remote });
     const mkey = try arena.print("remote.{s}.mirror", .{remote});
     const m = try runGit(gpa, io, root, &.{ "config", "--type=bool", "--get", mkey }, .read, default_timeout_s, null);
     defer m.deinit(gpa);
@@ -2548,6 +2549,7 @@ fn realTarget(gpa: Allocator, io: Io, arena: Allocator, path: []const u8) !Outco
 pub fn gitWorktreeAdd(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeAddArgs) !Outcome(WorktreeAddResult) {
     if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
     if (!Io.Dir.path.isAbsolute(args.path)) return .{ .refused = refusedStatic("path must be absolute") };
+    for (args.path) |c| if (c < 0x20 or c == 0x7f) return .{ .refused = refusedStatic("path must not contain a control character") };
     if (try refuseBranchName(gpa, io, arena, args.root, "branch", args.branch)) |r| return .{ .refused = r };
     if (args.base != null and !args.new_branch) return .{ .refused = refusedStatic("base is only meaningful with new_branch") };
     if (args.base) |b| if (try refuseRev(arena, "base", b)) |r| return .{ .refused = r };
@@ -2822,11 +2824,10 @@ test "inProgressIn: a marker that cannot be examined is an error, never a marker
 
 test "tool_table: one entry per docs/server.md git row" {
     const names = [_][]const u8{
-        "git_status",      "git_log",           "git_blame",      "git_diff",       "git_show", "git_rev_parse",
-        "git_branch_list", "git_worktree_list", "git_merge_base", "git_add",  "git_unstage",
-        "git_rm",          "git_mv",            "git_commit",     "git_merge",
-        "git_merge_abort", "git_worktree_add", "git_worktree_remove", "git_branch_create", "git_branch_delete", "git_fetch",
-        "git_push",
+        "git_status",        "git_log",           "git_blame",      "git_diff",        "git_show",         "git_rev_parse",
+        "git_branch_list",   "git_worktree_list", "git_merge_base", "git_add",         "git_unstage",      "git_rm",
+        "git_mv",            "git_commit",        "git_merge",      "git_merge_abort", "git_worktree_add", "git_worktree_remove",
+        "git_branch_create", "git_branch_delete", "git_fetch",      "git_push",
     };
     try testing.expectEqual(names.len, tool_table.len);
     for (tool_table, names) |t, n| try testing.expectEqualStrings(n, t.name);
@@ -4012,6 +4013,55 @@ test "isCaseOnlyRename: only the same file under a name differing in case alone"
     try testing.expect(!isCaseOnlyRename("Readme.md", "README.md", false));
     try testing.expect(!isCaseOnlyRename("a.md", "a.md", true));
     try testing.expect(!isCaseOnlyRename("a.md", "b.md", true));
+}
+
+test "git_worktree_add: a control character in path is refused; the -z worktree list parses a newline path" {
+    if (ts.is_windows) return error.SkipZigTest; // a newline is not a legal Windows file name
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    var side = testing.tmpDir(.{});
+    defer side.cleanup();
+    var sbuf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const side_root = try arena.dupe(u8, sbuf[0..try side.dir.realPath(io, &sbuf)]);
+
+    const bad = try Io.Dir.path.join(arena, &.{ side_root, "a\nb" });
+    const r = try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = bad, .branch = "nl", .new_branch = true });
+    try testing.expect(r == .refused);
+    try testing.expect(std.mem.find(u8, r.refused.detail, "control character") != null);
+
+    // A worktree made behind the tool's back at such a path still lists, and can be removed.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", "-b", "nl2", bad });
+    const list = try gitWorktreeList(gpa, io, arena, .{ .root = repo.root }, null);
+    try testing.expectEqual(@as(usize, 2), list.ok.len);
+    try testing.expectEqualStrings(bad, list.ok[1].path);
+    try testing.expectEqualStrings("refs/heads/nl2", list.ok[1].branch.?);
+    const del = try gitBranchDelete(gpa, io, arena, .{ .root = repo.root, .name = "nl2" });
+    try testing.expect(del == .refused);
+    try testing.expect(std.mem.find(u8, del.refused.detail, "checked out") != null);
+    const rm = try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = bad });
+    try testing.expect(rm == .ok);
+}
+
+test "git_fetch: a remote defined only by a legacy remotes/ file is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.createDirPath(io, ".git/remotes");
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = ".git/remotes/legacy", .data = "URL: /nonexistent/x.git\nPull: refs/heads/*:refs/heads/*\n" });
+    const r = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"legacy"} });
+    try testing.expect(r == .refused);
+    // Whether or not this git lists the legacy file as a remote, the config check refuses it on its own.
+    const direct = (try fetchConfigRefusal(gpa, io, arena, repo.root, "legacy")).?;
+    try testing.expect(std.mem.find(u8, direct.detail, "no remote.legacy.url") != null);
 }
 
 test "git_status: paths filter and gitAdd/gitCommit round-trip smoke test" {
