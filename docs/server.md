@@ -541,8 +541,10 @@ wrong tree).
     it is compared against the launched program's own real path.
   - `scope.subagent_main_checkout_writes`: `allow` (the default) or `deny` (below, "Scope").
   - `zig.exe`, `zig.global_cache_dir`, `zig.lock`: what `zig_build` runs and under (below, "zig_build"). Each is
-    an absolute path with no `..` segment. `exe` replaces `zig` from PATH; `global_cache_dir` is exported as
-    `ZIG_GLOBAL_CACHE_DIR` and may not lie under `/tmp` or the host's temp directory; `lock` is the file one
+    an absolute path or a home-relative `~/...` (expanded from `HOME`, `USERPROFILE` on Windows, so a tracked file
+    is not tied to one user; refused when that is unset) with no `..` segment. `exe` replaces `zig` from PATH;
+    `global_cache_dir` is exported as `ZIG_GLOBAL_CACHE_DIR` and may not lie under `/tmp`, `/var/tmp` or the host's
+    temp directory, judged with symlinks resolved; `lock` is the file one
     build at a time is serialized on. A project that sets neither of the last two gets no lock and no cache override.
 - **Discovery walks up from the call's explicit path, never from cwd, and stops at the first work tree
   top level.** From `root` (or from an fs target's deepest existing ancestor), the server walks up to the
@@ -1082,7 +1084,7 @@ There is no other flag and no argv field.
 - **Refused before anything runs.** A step that is empty or starts with `-` (a step token that reached zig as a
   flag could override the cache directory, Enix `01M33S7R5`); an option `name` that is empty, starts with `-` or holds
   `=` (the value is its own field; an empty value is allowed); a NUL byte in either; a relative `root`; a `timeout_s`
-  outside 0 to the cap.
+  not above the cap and not positive (zero is refused).
 - **The program** is `zig` from PATH (a wrapper such as `~/.local/bin/zig` resolving `minimum_zig_version` works), or
   `.workbench.json` `zig.exe`. The result's `zig` records which: `{exe, source: path | config}`.
 - **The lock.** With `zig.lock` set the call takes an exclusive `Io.File` lock on that file (created, with its
@@ -1093,8 +1095,9 @@ There is no other flag and no argv field.
   other in both directions (tested, Linux). It is per open file description, so two calls in one server exclude each
   other too. The loop-level lock annotation is `none`: this file lock is the serializer, and it spans every server and
   shell, which the per-root loop lock cannot.
-- **The cache.** `zig.global_cache_dir` is exported as `ZIG_GLOBAL_CACHE_DIR`; a path under `/tmp` or one of the host's
-  temp directories (`TMPDIR`, `TEMP`, `TMP`) is refused, naming the key. No `zig` key: no lock and no cache override, and
+- **The cache.** `zig.global_cache_dir` is exported as `ZIG_GLOBAL_CACHE_DIR`; a path under `/tmp`, `/var/tmp` or one of
+  the host's temp directories (`TMPDIR`, `TEMP`, `TMP`) is refused, naming the key, and so is a symlink that leads
+  there. With no `zig.global_cache_dir`, an inherited `ZIG_GLOBAL_CACHE_DIR` under a temp directory is refused the same way. No `zig` key: no lock and no cache override, and
   the result says so (`lock: null`, `cache.global_source` `environment` or `default`).
 - **Result:** `{ok, exit_code, timed_out, cancelled, started, duration_ms, lock_wait_ms, lock, zig, cache: {global, local,
   global_source}, errors: [{file, line, col, message}], log_tail, truncated, lossy}`. `ok` is exit 0 with no timeout or
@@ -1105,7 +1108,7 @@ There is no other flag and no argv field.
   true when the tail, the error list or the capture cut something.
 - **Timeout and cancel** end the whole process group (`proc.runCaptured`) and are results, never errors.
 - **Scope:** subagent-callable. It writes only zig's own outputs, `zig-out` and the local cache under `root` and the
-  configured global cache; it publishes nothing and touches no ref. A subagent in its own worktree builds in its own tree.
+  configured global cache; it publishes nothing and touches no ref. Under `scope.subagent_main_checkout_writes: deny` a subagent's `zig_build` is argument-aware like `git_add`: a `root` in a main checkout (or a subdirectory of one) is denied, since the build writes that tree's `zig-out` and `.zig-cache` and would report a green build of main's sources; a subagent builds in its own worktree.
 - **Not `run_command`.** See "Rejected alternatives": steps and `-D` options only, the program fixed, the cache and lock
   taken from the project's file and not from the call.
 
@@ -1359,7 +1362,7 @@ The subagent column is ruled as written (01M2HQBJW question 2).
 
 - **Argument-aware, by project policy.** In a project whose `.workbench.json` sets
   `scope.subagent_main_checkout_writes: deny`, a subagent's `edt_*`, `git_add`, `git_unstage`, `git_rm`, `git_mv`, `git_merge`,
-  `git_merge_abort` or `git_commit` that can write a main checkout (its `.git` a directory, or a symlink to one) is denied: in a fan-out project a
+  `git_merge_abort`, `git_commit` or `zig_build` that can write a main checkout (its `.git` a directory, or a symlink to one) is denied: in a fan-out project a
   lane writing main is the false-green `enixdev.md`'s own argument-aware rule exists for. The default is
   `allow`, because a server registered for every project cannot assume worktree fan-out, and in a project
   without it a subagent editing the only checkout is the normal case. "Can write" is decided on where a

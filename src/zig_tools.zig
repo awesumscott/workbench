@@ -126,7 +126,7 @@ fn validate(arena: Allocator, args: ZigBuildArgs) Allocator.Error!?[]const u8 {
         if (std.mem.findScalar(u8, opt.name, '=') != null) return try arena.print("options[{d}].name: '{s}' holds '='; the value is its own field", .{ i, opt.name });
         if (hasNul(opt.name) or hasNul(opt.value)) return try arena.print("options[{d}]: name and value must not contain a NUL byte", .{i});
     }
-    if (!(args.timeout_s >= 0)) return "timeout_s: must not be negative";
+    if (!(args.timeout_s > 0)) return "timeout_s: must be positive";
     if (args.timeout_s > proc.max_timeout_s) return try arena.print("timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s});
     return null;
 }
@@ -179,13 +179,44 @@ fn isUnder(path: []const u8, dir: []const u8) bool {
     return path.len == d.len or isPathSep(path[d.len]);
 }
 
-/// Whether `path` is under `/tmp` or one of the host's temp directories (`TMPDIR`, `TEMP`, `TMP` of `env`).
-fn underTempDir(path: []const u8, env: *const std.process.Environ.Map) bool {
-    if (isUnder(path, "/tmp")) return true;
+/// `path` as the file system sees it: symlinks resolved as far as the path exists, the rest kept
+/// (`roots.resolveRoot`); the path itself when it cannot be resolved.
+fn realOr(io: Io, arena: Allocator, path: []const u8) []const u8 {
+    return roots.resolveRoot(io, arena, path) catch path;
+}
+
+/// Whether `path` is under `/tmp`, `/var/tmp` or one of the host's temp directories (`TMPDIR`, `TEMP`, `TMP` of
+/// `env`). Judged both as written and with symlinks resolved on each side, so a link into `/tmp` and a temp dir
+/// that is itself a link are both caught.
+fn underTempDir(io: Io, arena: Allocator, path: []const u8, env: *const std.process.Environ.Map) Allocator.Error!bool {
+    const candidates = [_][]const u8{ path, realOr(io, arena, path) };
+    var temps: std.ArrayList([]const u8) = .empty;
+    try temps.appendSlice(arena, &.{ "/tmp", "/var/tmp" });
     for ([_][]const u8{ "TMPDIR", "TEMP", "TMP" }) |name| {
-        if (env.get(name)) |dir| if (isUnder(path, dir)) return true;
+        if (env.get(name)) |dir| if (dir.len != 0) try temps.append(arena, dir);
+    }
+    for (temps.items) |t| {
+        const real_t = realOr(io, arena, t);
+        for (candidates) |c| if (isUnder(c, t) or isUnder(c, real_t)) return true;
     }
     return false;
+}
+
+fn homeOf(env: *const std.process.Environ.Map) ?[]const u8 {
+    const home = env.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return null;
+    return if (home.len != 0 and Io.Dir.path.isAbsolute(home)) home else null;
+}
+
+/// `path` with a leading `~/` replaced by the home directory; an absolute path as is. Null when the path is
+/// home-relative and the home directory is unset or not absolute. The result has no `..` segment (the config
+/// parser refused those) as long as home has none; a home that does is refused the same way.
+fn expandHome(arena: Allocator, env: *const std.process.Environ.Map, path: []const u8) Allocator.Error!?[]const u8 {
+    if (!config.isHomeRelative(path)) return path;
+    const home = homeOf(env) orelse return null;
+    const joined = try Io.Dir.path.join(arena, &.{ home, path[2..] });
+    var it = std.mem.splitAny(u8, joined, roots.path_seps);
+    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) return null;
+    return joined;
 }
 
 // ---- the lock -----------------------------------------------------------------------------------
@@ -289,7 +320,7 @@ fn zigBuild(gpa: Allocator, io: Io, arena: Allocator, args: ZigBuildArgs, cancel
     if (!isDirectory(io, args.root)) return refused(try arena.print("root '{s}' is not an existing directory", .{args.root}));
     const root_real = try roots.resolveRoot(io, arena, args.root);
 
-    const cfg: config.ZigConfig = switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
+    const cfg_raw: config.ZigConfig = switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
         .invalid => |p| {
             defer p.deinit(gpa);
             return refused(try arena.print("{f}", .{p}));
@@ -307,12 +338,25 @@ fn zigBuild(gpa: Allocator, io: Io, arena: Allocator, args: ZigBuildArgs, cancel
 
     const block = try platform.environBlock(gpa, io);
     defer if (block) |b| gpa.free(b.bytes);
-    var env = try buildEnvFrom(gpa, if (block) |b| wholeEntries(b) else null, cfg.global_cache_dir);
+    var env = try buildEnvFrom(gpa, if (block) |b| wholeEntries(b) else null, null);
     defer env.deinit();
 
+    // `~/` forms are expanded from the home directory, then judged like any absolute path.
+    var cfg = cfg_raw;
+    inline for (.{ "exe", "global_cache_dir", "lock" }) |key| {
+        if (@field(cfg, key)) |raw| {
+            @field(cfg, key) = (try expandHome(arena, &env, raw)) orelse
+                return refused(try arena.print("config .workbench.json (key 'zig.{s}'): '{s}' needs {s} set to an absolute path to expand '~/'", .{ key, raw, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME" }));
+        }
+    }
+
     if (cfg.global_cache_dir) |dir| {
-        if (underTempDir(dir, &env))
+        if (try underTempDir(io, arena, dir, &env))
             return refused(try arena.print("config .workbench.json (key 'zig.global_cache_dir'): '{s}' is under /tmp or the system temp directory; a build cache must not live there", .{dir}));
+        try env.put("ZIG_GLOBAL_CACHE_DIR", dir);
+    } else if (env.get("ZIG_GLOBAL_CACHE_DIR")) |dir| {
+        if (try underTempDir(io, arena, dir, &env))
+            return refused(try arena.print("the inherited ZIG_GLOBAL_CACHE_DIR '{s}' is under /tmp or the system temp directory; a build cache must not live there (set .workbench.json zig.global_cache_dir to override it)", .{dir}));
     }
 
     const exe = cfg.exe orelse "zig";
@@ -490,7 +534,8 @@ test "validate: option names that are empty, start with '-' or hold '=' are refu
 test "validate: root must be absolute; timeout_s is bounded" {
     try expectRefusal(.{ .root = "rel", .steps = ok_steps, .timeout_s = 5 }, "root: must be an absolute path to the directory holding build.zig, got 'rel'");
     const root = if (builtin.os.tag == .windows) "C:\\p" else "/p";
-    try expectRefusal(.{ .root = root, .steps = ok_steps, .timeout_s = -1 }, "timeout_s: must not be negative");
+    try expectRefusal(.{ .root = root, .steps = ok_steps, .timeout_s = -1 }, "timeout_s: must be positive");
+    try expectRefusal(.{ .root = root, .steps = ok_steps, .timeout_s = 0 }, "timeout_s: must be positive");
     try expectRefusal(.{ .root = root, .steps = ok_steps, .timeout_s = proc.max_timeout_s + 1 }, std.fmt.comptimePrint("timeout_s: exceeds the {d} s cap", .{proc.max_timeout_s}));
 }
 
@@ -502,16 +547,57 @@ test "buildArgv: exactly zig build, the steps, then -Dname=value per option" {
     for ([_][]const u8{ "zig", "build", "test", "check", "-Dtarget=x86_64-windows-gnu", "-Dv=a b" }, argv) |want, got| try testing.expectEqualStrings(want, got);
 }
 
-test "underTempDir: /tmp and the environment's temp dirs, component-wise" {
+test "underTempDir: /tmp, /var/tmp and the environment's temp dirs, component-wise" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     try env.put("TMPDIR", "/var/scratch/t/");
-    try testing.expect(underTempDir("/tmp", &env));
-    try testing.expect(underTempDir("/tmp/zig-cache", &env));
-    try testing.expect(underTempDir("/var/scratch/t/x/y", &env));
-    try testing.expect(!underTempDir("/tmpfoo/cache", &env));
-    try testing.expect(!underTempDir("/home/u/.cache/zig", &env));
-    try testing.expect(!underTempDir("/var/scratch/tt", &env));
+    try testing.expect(try underTempDir(io, arena, "/tmp", &env));
+    try testing.expect(try underTempDir(io, arena, "/tmp/zig-cache", &env));
+    try testing.expect(try underTempDir(io, arena, "/var/tmp/zig-cache", &env));
+    try testing.expect(try underTempDir(io, arena, "/var/scratch/t/x/y", &env));
+    try testing.expect(!try underTempDir(io, arena, "/tmpfoo/cache", &env));
+    try testing.expect(!try underTempDir(io, arena, "/home/u/.cache/zig", &env));
+    try testing.expect(!try underTempDir(io, arena, "/var/scratch/tt", &env));
+}
+
+test "underTempDir: a symlink into /tmp is judged by where it leads, existing or not beneath it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx = try Fixture.init(gpa, io);
+    defer fx.deinit(gpa);
+    const link = try fx.path(arena, "lnk");
+    try ts.symLinkAbsolute(io, "/tmp", link, .{});
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try testing.expect(try underTempDir(io, arena, try fx.path(arena, "lnk/not-yet-made"), &env));
+    try testing.expect(try underTempDir(io, arena, link, &env));
+    // Paired negative: a plain directory beside it is not.
+    try testing.expect(!try underTempDir(io, arena, try fx.path(arena, "plain"), &env));
+}
+
+test "expandHome: ~/ joins the home directory, an absolute path is kept, an unset or relative home is null" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try expandHome(arena, &env, "~/.cache/z"));
+    try testing.expectEqualStrings("/abs/x", (try expandHome(arena, &env, "/abs/x")).?);
+    if (builtin.os.tag == .windows) return;
+    try env.put("HOME", "relative");
+    try testing.expectEqual(@as(?[]const u8, null), try expandHome(arena, &env, "~/.cache/z"));
+    try env.put("HOME", "/home/u");
+    try testing.expectEqualStrings("/home/u/.cache/z", (try expandHome(arena, &env, "~/.cache/z")).?);
+    try env.put("HOME", "/home/../etc");
+    try testing.expectEqual(@as(?[]const u8, null), try expandHome(arena, &env, "~/.cache/z"));
 }
 
 test "parseZigErrors: file:line:col errors parse (a path holding a colon too); locationless errors, notes and bad numbers are skipped" {

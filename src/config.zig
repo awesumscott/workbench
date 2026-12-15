@@ -214,7 +214,7 @@ pub const ScopeConfig = struct {
 };
 
 /// `.workbench.json`'s `zig` object (`zig_build`, docs/server.md "zig_build"): every key is absent (null)
-/// or an absolute path with no `..` segment. Whether `global_cache_dir` names a temp directory is judged
+/// or an absolute path (or a `~/` home-relative one, kept as written) with no `..` segment. Whether `global_cache_dir` names a temp directory is judged
 /// by `zig_tools.zig`, which knows the host's temp directories; this parser knows only the shape.
 pub const ZigConfig = struct {
     /// The `zig` executable `zig_build` runs instead of `zig` from PATH.
@@ -628,8 +628,8 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
                     .string => |s| s,
                     else => return .{ .invalid = try problem(gpa, cfg_path, key, "must be a string (an absolute path)", .{}) },
                 };
-                if (!Io.Dir.path.isAbsolute(s) or hasDotDotSegment(s))
-                    return .{ .invalid = try problem(gpa, cfg_path, key, "must be an absolute path with no '..' segment", .{}) };
+                if (!(Io.Dir.path.isAbsolute(s) or isHomeRelative(s)) or hasDotDotSegment(s))
+                    return .{ .invalid = try problem(gpa, cfg_path, key, "must be an absolute path, or '~/' and a path under the home directory, with no '..' segment", .{}) };
                 @field(cfg.zig, leaf) = try gpa.dupe(u8, s);
             }
         }
@@ -637,6 +637,12 @@ pub fn loadProjectConfig(io: Io, gpa: Allocator, tree_top_abs: []const u8) !Conf
 
     ok = true;
     return .{ .ok = cfg };
+}
+
+/// `~/<rest>` (`~\<rest>` on Windows): a path under the home directory, which `zig_tools.zig` expands from
+/// `HOME` (`USERPROFILE` on Windows) so a tracked `.workbench.json` is not tied to one user's home.
+pub fn isHomeRelative(path: []const u8) bool {
+    return path.len > 2 and path[0] == '~' and std.mem.findScalar(u8, if (builtin.os.tag == .windows) "/\\" else "/", path[1]) != null;
 }
 
 fn hasDotDotSegment(path: []const u8) bool {
@@ -1604,12 +1610,14 @@ const refusal_cases = [_]struct { json: []const u8, key: ?[]const u8 }{
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":5}", .key = "zig" },
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"x\":1}}", .key = "zig.x" },
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":\"/usr/bin/zig\",\"lock\":\"rel/lock\"}}", .key = "zig.lock" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":\"~/bin/zig\",\"lock\":\"~\"}}", .key = "zig.lock" },
+    .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":\"~/bin/zig\",\"lock\":\"~/a/../b\"}}", .key = "zig.lock" },
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":\"/usr/bin/zig\",\"global_cache_dir\":\"/a/../b\"}}", .key = "zig.global_cache_dir" },
     .{ .json = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"zig\":{\"exe\":7}}", .key = "zig.exe" },
 };
 
 /// The paired positive: every fragment the refusal cases lean on, parsed to `.ok`.
-const refusal_positive = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"subagent_main_checkout_writes\":\"deny\"},\"scratch\":[\"zig-out\",\"zig-out/bin\"],\"exe\":[\"zig-out/a.exe\"],\"zig\":{\"exe\":\"/opt/zig/zig\",\"global_cache_dir\":\"/home/u/.cache/z\",\"lock\":\"/home/u/.cache/z/.build.lock\"}}";
+const refusal_positive = "{" ++ leak_edt ++ "," ++ leak_git ++ ",\"scope\":{\"subagent_main_checkout_writes\":\"deny\"},\"scratch\":[\"zig-out\",\"zig-out/bin\"],\"exe\":[\"zig-out/a.exe\"],\"zig\":{\"exe\":\"/opt/zig/zig\",\"global_cache_dir\":\"/home/u/.cache/z\",\"lock\":\"~/.cache/z/.build.lock\"}}";
 
 test "loadProjectConfig: EVERY refusal frees what was parsed before it -- each kind, leak-checked on its own allocator (01M2JST1S)" {
     const io = testing.io;
@@ -1658,7 +1666,7 @@ test "loadProjectConfig: EVERY refusal frees what was parsed before it -- each k
     try testing.expectEqual(ScopeWrites.deny, result.ok.scope.subagent_main_checkout_writes);
     try testing.expectEqualStrings("/opt/zig/zig", result.ok.zig.exe.?);
     try testing.expectEqualStrings("/home/u/.cache/z", result.ok.zig.global_cache_dir.?);
-    try testing.expectEqualStrings("/home/u/.cache/z/.build.lock", result.ok.zig.lock.?);
+    try testing.expectEqualStrings("~/.cache/z/.build.lock", result.ok.zig.lock.?);
 }
 
 fn loadProjectConfigAndFree(gpa: Allocator, io: Io, root: []const u8) !void {
