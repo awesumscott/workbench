@@ -599,6 +599,7 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 | `git_rm` | no | runs_to_completion | root | `bound_s=60` |
 | `git_mv` | no | runs_to_completion | root | `bound_s=60` |
 | `git_commit` | no | runs_to_completion | root | `bound_s=900` |
+| `git_fetch` | no | runs_to_completion | root | `bound_s=60` |
 | `git_push` | no | runs_to_completion | none | `bound_s=60` |
 | `exe_run` | no | cancelable | none | `timeout_s=900`, `stdout_max_bytes_default=1MiB`, `settle_s=5` |
 | `bin_inspect` | yes | cancelable | none | `timeout_s=900`, `max_bytes_default=8MiB`, `max_bytes=64MiB`, `addresses=256` |
@@ -731,8 +732,21 @@ Writes:
 | `git_rm` | `root`, `paths` (required, non-empty) | the staged entries after (each removed file a `D`) | a directory, a pathspec, `.`; an untracked path; a path whose real path leaves root; a path with work tree changes or staged changes (git's own refusal, which removes none of the call's paths); there is no `-f`, `--cached` or `-r` |
 | `git_mv` | `root`, `from`, `to` | the staged entries after (rename detection off: the old path a `D`, the new an `A`) | an untracked `from`; an existing `to` of any kind (git would move `from` into an existing directory); a `to` whose parent directory does not exist (never created) or ends in a separator; `from` equal to `to`; `.`, an absolute or `..` or `:` path; either path's real path outside root; there is no `-f` |
 | `git_commit` | `root`, `message`, `paths` (required, non-empty) | `{sha, branch, paths, lossy, leftover_lock, leftover_lock_error}` (the last two null unless the call's own `index.lock` could not be removed: the path to delete and why) | a staged set other than `paths` after staging them (the refusal lists the difference); an empty message; a trailer in `git.commit.refuse_trailers`; an existing `index.lock`; a landed commit whose change set is not `paths` (reported with its sha); a commit that outlives its bound (reported with HEAD before and after); a refusal or error after which the `index.lock` could not be removed names it |
+| `git_fetch` | `root`, `remotes` (optional; default `git.push.remotes`, else the current branch's upstream remote) | per remote `{remote, ok, class, attempts, updated, stderr_tail, lossy}`, `updated` being `[{ref, from, to}]` for each `refs/remotes/<remote>/*` ref the fetch moved (`from` null when created, `to` null when deleted); also carried in the refusal when any remote failed | no remotes named, configured or upstream; a remote absent from the repository's git config or spelled as an option |
 | `git_push` | `root`, `remotes` (optional; default `git.push.remotes`) | per remote `{remote, ok, class, attempts, from, to, stderr_tail, lossy}`, also carried in the refusal when any remote failed; a tail cut mid-character starts past the cut character | no remotes named or configured; a remote absent from the repository's git config or spelled as an option; a detached HEAD |
 
+- **`git_fetch` refreshes remote-tracking refs and nothing else.** The argv is fixed: `fetch
+  --no-recurse-submodules --no-prune --end-of-options <remote>`, with auto gc and maintenance off. No
+  refspec, no `--force`, no `pull`: a local branch and the work tree are never touched, so `git_status` and
+  `git_branch_list` `ahead`/`behind` become true. **`--prune` is off** by decision: a fetch only adds and
+  advances remote-tracking refs, and never deletes one; a ref for a branch deleted on the remote stays until
+  the caller prunes. It does write `FETCH_HEAD`, the remote-tracking refs and (git's default tag following)
+  tags, hence the root lock. Transport matches `git_push`: SSH batch mode appended to the command git would
+  run, `GIT_TERMINAL_PROMPT=0`, failures classified `network`/`auth`/`rejected`/`unknown` from git's own
+  stderr by the same classifier, and retried by the same loop under the remote's `git.push.retry`
+  (`attempts`, `retry_on`, `delay_s`); a timeout classifies `network`. `updated` is the before/after diff of
+  `refs/remotes/<remote>/` (so it needs no git newer than the one the tool already runs on, not
+  `fetch --porcelain`), and is reported for a failed remote too, since a partly landed fetch moved refs.
 - **`git_rm` and `git_mv` stage, they do not commit.** Commit with `git_commit` naming every path the
   change touches: a deletion by its path, a rename by both the old and the new path (the staged set is read
   with rename detection off, so naming only one side leaves the other staged and the commit is refused). A
@@ -1237,7 +1251,7 @@ names.
 | Family | Subagent | Orchestrator-only |
 |---|---|---|
 | edt | every tool | |
-| git | every read; `git_add`, `git_unstage`, `git_rm`, `git_mv`, `git_commit` | `git_push` |
+| git | every read; `git_add`, `git_unstage`, `git_rm`, `git_mv`, `git_commit`, `git_fetch` (it moves only remote-tracking refs and `FETCH_HEAD`, nothing a lane owns, and publishes nothing) | `git_push` |
 | process and host | `process_list`, `system_status`, `disk_usage` | `process_kill` |
 | wait | `wait` | |
 | Windows | `exe_run` | |

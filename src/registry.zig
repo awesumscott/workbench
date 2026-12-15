@@ -65,6 +65,7 @@ pub const scope_table = [_]ScopeEntry{
     .{ .name = "git_rm", .scope = .subagent },
     .{ .name = "git_mv", .scope = .subagent },
     .{ .name = "git_commit", .scope = .subagent },
+    .{ .name = "git_fetch", .scope = .subagent },
     .{ .name = "git_push", .scope = .orchestrator_only },
     .{ .name = "exe_run", .scope = .subagent },
     .{ .name = "bin_inspect", .scope = .subagent },
@@ -115,7 +116,7 @@ test "registry: every git_* tool from docs/server.md's git tables is registered"
         "git_status",    "git_log",         "git_diff",          "git_show",
         "git_rev_parse", "git_branch_list", "git_worktree_list", "git_merge_base",
         "git_add",       "git_unstage",     "git_rm",            "git_mv",
-        "git_commit",    "git_push",
+        "git_commit",    "git_fetch",         "git_push",
     }) |name| try testing.expect(hasToolNamed(name));
 }
 

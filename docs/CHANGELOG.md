@@ -2,6 +2,7 @@
 
 ## 2.1.0
 
+- **`git_fetch`** (trk `01M9BA0E7`): refreshes remote-tracking refs so `ahead`/`behind` are true; no prune, force, refspec or local-branch update; the `git_push` classifier and retry loop, now shared. Subagent-callable. Additive.
 - **`git_rm` and `git_mv`** (trk `01M9BA0E4`): delete or rename tracked files inside a root. Root-locked, `runs_to_completion`, subagent-callable and covered by `scope.subagent_main_checkout_writes` like `git_add`. Neither forces, recurses or creates directories; commit with `git_commit` naming a deletion's path or both sides of a rename (docs/server.md "git"). Additive.
 
 ## 2026-12-15

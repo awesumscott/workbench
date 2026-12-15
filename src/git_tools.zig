@@ -1774,9 +1774,36 @@ pub const PushRemoteReport = struct {
 /// each iteration frees the PREVIOUS attempt's stderr before overwriting `last_stderr`, and the
 /// final one is freed on return, once its tail has been copied into the report.
 pub fn runPushWithRetry(gpa: Allocator, arena: Allocator, io: Io, remote: []const u8, branch: []const u8, retry: config.RemoteRetry, runner: anytype) !PushRemoteReport {
+    const done = try runWithRetry(gpa, io, retry, runner);
+    defer gpa.free(done.stderr);
+    return .{
+        .remote = try arena.dupe(u8, remote),
+        .ok = done.class == .ok,
+        .class = done.class,
+        .attempts = done.attempts,
+        .from = try arena.print("refs/heads/{s}", .{branch}),
+        .to = try arena.print("refs/heads/{s}", .{branch}),
+        .stderr_tail = try arena.dupe(u8, stderrTail(done.stderr)),
+    };
+}
+
+/// What `runWithRetry` ended on. `stderr` is the last attempt's, gpa-owned by the caller.
+const RetryDone = struct { attempts: u32, class: PushClass, stderr: []const u8 };
+
+/// The last 2000 bytes of `stderr`. A tail cut mid-character starts past that character's orphaned
+/// continuation bytes, so the cut itself is never reported `lossy`.
+fn stderrTail(stderr: []const u8) []const u8 {
+    return if (stderr.len > 2000) mcp.utf8CutHead(stderr[stderr.len - 2000 ..]) else stderr;
+}
+
+/// The attempt/classify/retry loop shared by `git_push` and `git_fetch` (a remote's `retry_on`,
+/// `attempts` and `delay_s` come from the same `git.push.remotes` config for both): tries
+/// `runner.run(attempt_idx)` (1-based) until it succeeds, hits a class that never retries
+/// (`rejected`/`unknown`), or exhausts `retry.attempts`.
+fn runWithRetry(gpa: Allocator, io: Io, retry: config.RemoteRetry, runner: anytype) !RetryDone {
     var attempt: u32 = 0;
     var last_stderr: []const u8 = &.{};
-    defer gpa.free(last_stderr);
+    errdefer gpa.free(last_stderr);
     var last_class: PushClass = .unknown;
     // `config.zig` refuses out-of-range values; clamped again here so a `RemoteRetry` built any
     // other way can neither loop unboundedly nor overflow the float->int sleep conversion.
@@ -1796,18 +1823,7 @@ pub fn runPushWithRetry(gpa: Allocator, arena: Allocator, io: Io, remote: []cons
             Io.sleep(io, .fromMilliseconds(@intFromFloat(delay_s * 1000.0)), .awake) catch {};
         }
     }
-    // A tail cut mid-character starts past that character's orphaned continuation bytes, so the cut
-    // itself is never reported `lossy`.
-    const tail = if (last_stderr.len > 2000) mcp.utf8CutHead(last_stderr[last_stderr.len - 2000 ..]) else last_stderr;
-    return .{
-        .remote = try arena.dupe(u8, remote),
-        .ok = last_class == .ok,
-        .class = last_class,
-        .attempts = attempt,
-        .from = try arena.print("refs/heads/{s}", .{branch}),
-        .to = try arena.print("refs/heads/{s}", .{branch}),
-        .stderr_tail = try arena.dupe(u8, tail),
-    };
+    return .{ .attempts = attempt, .class = last_class, .stderr = last_stderr };
 }
 
 const GitPushRunner = struct {
@@ -1851,6 +1867,51 @@ const GitPushRunner = struct {
     }
 };
 
+/// The root's project config into `out` (caller deinits), or the refusal for an invalid one.
+/// `config.loadProjectConfigForRoot` (see `gitCommit`'s own comment on this seam): also records the
+/// config file(s) this call's own read touched against `root_real`.
+fn loadProjectConfig(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, out: *?config.ProjectConfig) !?Refused {
+    const root_real = try roots.resolveRoot(io, gpa, root);
+    defer gpa.free(root_real);
+    switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
+        .invalid => |p| {
+            defer p.deinit(gpa);
+            return try refusedFmt(arena, "{f}", .{p});
+        },
+        .ok => |c| out.* = c,
+    }
+    return null;
+}
+
+/// The refusal for `remotes` when it is empty, names a remote spelled as an option, or names one this
+/// repository does not configure. `git remote add` refuses a name like `--receive-pack=<cmd>`, but a
+/// hand-written `[remote "--receive-pack=<cmd>"]` config section is listed by `git remote` all the same,
+/// so being configured does not make a name safe to place in argv.
+fn checkRemotes(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, remotes: []const []const u8) !?Refused {
+    if (remotes.len == 0) return refusedStatic("no remotes named or configured");
+    for (remotes) |rm| if (try refuseRev(arena, "remote", rm)) |r| return r;
+
+    const configured_r = try runGit(gpa, io, root, &.{"remote"}, .read, default_timeout_s, null);
+    defer configured_r.deinit(gpa);
+    for (remotes) |wanted| {
+        var found = false;
+        var cit = std.mem.tokenizeScalar(u8, configured_r.stdout, '\n');
+        while (cit.next()) |name| if (std.mem.eql(u8, name, wanted)) {
+            found = true;
+        };
+        if (!found) return try refusedFmt(arena, "remote '{s}' is not configured in this repository", .{wanted});
+    }
+    return null;
+}
+
+/// The root's `core.sshCommand` (arena-owned), which SSH batch mode is appended to, or null.
+fn coreSshCommand(gpa: Allocator, io: Io, arena: Allocator, root: []const u8) !?[]const u8 {
+    const r = try runGit(gpa, io, root, &.{ "config", "--get", "core.sshCommand" }, .read, default_timeout_s, null);
+    defer r.deinit(gpa);
+    const v = std.mem.trim(u8, r.stdout, "\r\n");
+    return if (r.ok() and v.len != 0) try arena.dupe(u8, v) else null;
+}
+
 pub const PushArgs = struct { root: []const u8, remotes: []const []const u8 = &.{} };
 
 pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcome([]PushRemoteReport) {
@@ -1865,51 +1926,14 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
 
     var project_cfg: ?config.ProjectConfig = null;
     defer if (project_cfg) |c| c.deinit(gpa);
-    {
-        // `config.loadProjectConfigForRoot` (see `gitCommit`'s own comment on this seam above): also
-        // records the config file(s) this `git_push` call's own read touched against `root_real`.
-        const root_real = try roots.resolveRoot(io, gpa, args.root);
-        defer gpa.free(root_real);
-        switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
-            .invalid => |p| {
-                defer p.deinit(gpa);
-                return .{ .refused = try refusedFmt(arena, "{f}", .{p}) };
-            },
-            .ok => |c| project_cfg = c,
-        }
-    }
+    if (try loadProjectConfig(gpa, io, arena, args.root, &project_cfg)) |r| return .{ .refused = r };
 
     var remotes = args.remotes;
     if (remotes.len == 0) {
         if (project_cfg) |c| remotes = c.git.push.remotes;
     }
-    if (remotes.len == 0) return .{ .refused = refusedStatic("no remotes named or configured") };
-    // `git remote add` refuses a name like `--receive-pack=<cmd>`, but a hand-written
-    // `[remote "--receive-pack=<cmd>"]` config section is listed by `git remote` all the same, so
-    // being configured does not make a name safe to place in argv.
-    for (remotes) |rm| if (try refuseRev(arena, "remote", rm)) |r| return .{ .refused = r };
-
-    const core_ssh_command: ?[]const u8 = blk: {
-        const r = try runGit(gpa, io, args.root, &.{ "config", "--get", "core.sshCommand" }, .read, default_timeout_s, null);
-        defer r.deinit(gpa);
-        const v = std.mem.trim(u8, r.stdout, "\r\n");
-        break :blk if (r.ok() and v.len != 0) try arena.dupe(u8, v) else null;
-    };
-
-    const configured_r = try runGit(gpa, io, args.root, &.{"remote"}, .read, default_timeout_s, null);
-    defer configured_r.deinit(gpa);
-    var configured: std.ArrayList([]const u8) = .empty;
-    defer configured.deinit(gpa);
-    var cit = std.mem.tokenizeScalar(u8, configured_r.stdout, '\n');
-    while (cit.next()) |name| try configured.append(gpa, name);
-
-    for (remotes) |wanted| {
-        var found = false;
-        for (configured.items) |c| if (std.mem.eql(u8, c, wanted)) {
-            found = true;
-        };
-        if (!found) return .{ .refused = try refusedFmt(arena, "remote '{s}' is not configured in this repository", .{wanted}) };
-    }
+    if (try checkRemotes(gpa, io, arena, args.root, remotes)) |r| return .{ .refused = r };
+    const core_ssh_command = try coreSshCommand(gpa, io, arena, args.root);
 
     var reports = try arena.alloc(PushRemoteReport, remotes.len);
     var any_failed = false;
@@ -1928,6 +1952,158 @@ pub fn gitPush(gpa: Allocator, io: Io, arena: Allocator, args: PushArgs) !Outcom
     // The refusal CARRIES the per-remote reports (it previously pointed at reports it did not
     // include, so an `isError` push lost every remote's class, attempts and stderr).
     if (any_failed) return .{ .refused = try refusedFmt(arena, "one or more remotes failed to push; per-remote reports: {f}", .{std.json.fmt(reports, .{})}) };
+    return .{ .ok = reports };
+}
+
+// ── git_fetch ──────────────────────────────────────────────────────────────────────────────────────
+
+/// One remote-tracking ref `git_fetch` moved. `from` is null for a ref the fetch created and `to` null
+/// for one it deleted (never, while `--prune` is off, but the shape is the ref diff's).
+pub const FetchUpdate = struct { ref: []const u8, from: ?[]const u8, to: ?[]const u8 };
+
+pub const FetchRemoteReport = struct {
+    remote: []const u8,
+    ok: bool,
+    class: PushClass,
+    attempts: u32,
+    updated: []const FetchUpdate,
+    stderr_tail: []const u8,
+    /// A `stderr_tail`, or a ref name in `updated`, was not valid UTF-8 and has U+FFFD in place of each
+    /// invalid sequence.
+    lossy: bool = false,
+};
+
+const GitFetchRunner = struct {
+    gpa: Allocator,
+    io: Io,
+    root: []const u8,
+    remote: []const u8,
+    core_ssh_command: ?[]const u8,
+    timeout_s: f64 = default_timeout_s,
+
+    /// Same ownership as `GitPushRunner.run`: the caller frees `stderr`.
+    fn run(self: GitFetchRunner, attempt_idx: u32) !PushAttempt {
+        _ = attempt_idx;
+        // The argv is fixed: no refspec, `--force`, `--prune` or `--recurse-submodules`; auto gc and
+        // maintenance are off so no background process outlives the call's process group.
+        const r = try runGitOpts(self.gpa, self.io, self.root, &.{
+            "-c",                       "gc.auto=0",
+            "-c",                       "maintenance.auto=false",
+            "fetch",                    "--no-recurse-submodules",
+            "--no-prune",               "--end-of-options",
+            self.remote,
+        }, .{
+            .kind = .write,
+            .timeout_s = self.timeout_s,
+            .ssh_batch = .{ .core_ssh_command = self.core_ssh_command },
+        });
+        self.gpa.free(r.stdout);
+        const exit_code: i32 = switch (r.term) {
+            .exited => |c| c,
+            .signal => |sig| -@as(i32, @intCast(sig)),
+            .timed_out => {
+                defer self.gpa.free(r.stderr);
+                return .{
+                    .exit_code = -1,
+                    .timed_out = true,
+                    .stderr = try self.gpa.print("{s}workbench: git fetch did not finish within {d}s; its process group was killed\n", .{ r.stderr, self.timeout_s }),
+                };
+            },
+        };
+        return .{ .exit_code = exit_code, .stderr = r.stderr };
+    }
+};
+
+/// `refs/remotes/<remote>/*` as `<ref> <sha>` lines, an arena-owned list of pairs.
+const RefSnap = std.StringArrayHashMapUnmanaged([]const u8);
+
+fn snapshotRemoteRefs(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, remote: []const u8) !RefSnap {
+    const prefix = try arena.print("refs/remotes/{s}/", .{remote});
+    const r = try runGit(gpa, io, root, &.{ "for-each-ref", "--format=%(refname) %(objectname)", "--end-of-options", prefix }, .read, default_timeout_s, null);
+    defer r.deinit(gpa);
+    var snap: RefSnap = .empty;
+    if (!r.ok()) return snap;
+    var it = std.mem.splitScalar(u8, r.stdout, '\n');
+    while (it.next()) |line| {
+        const sp = std.mem.findScalarLast(u8, line, ' ') orelse continue;
+        try snap.put(arena, try arena.dupe(u8, line[0..sp]), try arena.dupe(u8, line[sp + 1 ..]));
+    }
+    return snap;
+}
+
+fn diffSnaps(arena: Allocator, before: RefSnap, after: RefSnap) ![]FetchUpdate {
+    var out: std.ArrayList(FetchUpdate) = .empty;
+    var it = after.iterator();
+    while (it.next()) |e| {
+        const old = before.get(e.key_ptr.*);
+        if (old != null and std.mem.eql(u8, old.?, e.value_ptr.*)) continue;
+        try out.append(arena, .{ .ref = e.key_ptr.*, .from = old, .to = e.value_ptr.* });
+    }
+    var bit = before.iterator();
+    while (bit.next()) |e| {
+        if (!after.contains(e.key_ptr.*)) try out.append(arena, .{ .ref = e.key_ptr.*, .from = e.value_ptr.*, .to = null });
+    }
+    return out.items;
+}
+
+pub const FetchArgs = struct { root: []const u8, remotes: []const []const u8 = &.{} };
+
+pub fn gitFetch(gpa: Allocator, io: Io, arena: Allocator, args: FetchArgs) !Outcome([]FetchRemoteReport) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+
+    var project_cfg: ?config.ProjectConfig = null;
+    defer if (project_cfg) |c| c.deinit(gpa);
+    if (try loadProjectConfig(gpa, io, arena, args.root, &project_cfg)) |r| return .{ .refused = r };
+
+    // Default: `git.push.remotes`, else the current branch's upstream remote.
+    var remotes = args.remotes;
+    var upstream: [1][]const u8 = undefined;
+    if (remotes.len == 0) {
+        if (project_cfg) |c| remotes = c.git.push.remotes;
+    }
+    if (remotes.len == 0) {
+        const b = try runGit(gpa, io, args.root, &.{ "symbolic-ref", "--short", "-q", "HEAD" }, .read, default_timeout_s, null);
+        defer b.deinit(gpa);
+        const branch = std.mem.trim(u8, b.stdout, " \t\r\n");
+        if (b.ok() and branch.len != 0) {
+            const key = try gpa.print("branch.{s}.remote", .{branch});
+            defer gpa.free(key);
+            const u = try runGit(gpa, io, args.root, &.{ "config", "--get", key }, .read, default_timeout_s, null);
+            defer u.deinit(gpa);
+            const name = std.mem.trim(u8, u.stdout, "\r\n");
+            // "." is a branch tracking a local branch: no remote to fetch.
+            if (u.ok() and name.len != 0 and !std.mem.eql(u8, name, ".")) {
+                upstream[0] = try arena.dupe(u8, name);
+                remotes = &upstream;
+            }
+        }
+    }
+    if (try checkRemotes(gpa, io, arena, args.root, remotes)) |r| return .{ .refused = r };
+    const core_ssh_command = try coreSshCommand(gpa, io, arena, args.root);
+
+    var reports = try arena.alloc(FetchRemoteReport, remotes.len);
+    var any_failed = false;
+    for (remotes, 0..) |remote, i| {
+        const retry: config.RemoteRetry = if (project_cfg) |c| (c.git.push.retryFor(remote) orelse .{}) else .{};
+        const before = try snapshotRemoteRefs(gpa, io, arena, args.root, remote);
+        const runner: GitFetchRunner = .{ .gpa = gpa, .io = io, .root = args.root, .remote = remote, .core_ssh_command = core_ssh_command };
+        const done = try runWithRetry(gpa, io, retry, runner);
+        defer gpa.free(done.stderr);
+        // Refs a failed attempt left moved are still reported: the diff is what is on disk.
+        const after = try snapshotRemoteRefs(gpa, io, arena, args.root, remote);
+        reports[i] = .{
+            .remote = try arena.dupe(u8, remote),
+            .ok = done.class == .ok,
+            .class = done.class,
+            .attempts = done.attempts,
+            .updated = try diffSnaps(arena, before, after),
+            .stderr_tail = try arena.dupe(u8, stderrTail(done.stderr)),
+        };
+        if (done.class != .ok) any_failed = true;
+    }
+
+    _ = try mcp.sanitizeUtf8(arena, &reports);
+    if (any_failed) return .{ .refused = try refusedFmt(arena, "one or more remotes failed to fetch; per-remote reports: {f}", .{std.json.fmt(reports, .{})}) };
     return .{ .ok = reports };
 }
 
@@ -1992,6 +2168,7 @@ pub const tool_table = [_]mcp.Tool(Ctx){
     gitDef(RmArgs, "git_rm", "Removes tracked files from the work tree and the index, by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked path or one with local or staged changes; no force.", write_ann, gitRm),
     gitDef(MvArgs, "git_mv", "Renames a tracked file or directory (`from`) to a new path (`to`) in the work tree and the index. Refuses an untracked `from`, an existing `to`, or a `to` whose parent directory does not exist.", write_ann, gitMv),
     gitDef(CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", write_ann, gitCommit),
+    gitDef(FetchArgs, "git_fetch", "Fetches each remote (default: `git.push.remotes`, else the current branch's upstream remote) to refresh its remote-tracking refs. Never updates a local branch or the work tree, never prunes, forces, takes a refspec or recurses into submodules. Classifies a failure (network/auth/rejected/unknown) and retries per the remote's configured policy.", write_ann, gitFetch),
     gitDef(PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", push_ann, gitPush),
 };
 
@@ -2095,7 +2272,8 @@ test "tool_table: one entry per docs/server.md git row" {
     const names = [_][]const u8{
         "git_status",      "git_log",           "git_diff",       "git_show", "git_rev_parse",
         "git_branch_list", "git_worktree_list", "git_merge_base", "git_add",  "git_unstage",
-        "git_rm",          "git_mv",            "git_commit",     "git_push",
+        "git_rm",          "git_mv",            "git_commit",     "git_fetch",
+        "git_push",
     };
     try testing.expectEqual(names.len, tool_table.len);
     for (tool_table, names) |t, n| try testing.expectEqualStrings(n, t.name);
@@ -2668,6 +2846,122 @@ test "git_push: end-to-end against a real bare 'remote' repo pushed to by file p
     const rp = try runGit(gpa, io, bare_path, &.{ "rev-parse", "main" }, .read, default_timeout_s, null);
     defer rp.deinit(gpa);
     try testing.expect(rp.ok());
+}
+
+test "git_fetch: a new remote commit moves the remote-tracking ref and git_status behind goes 0 to 1; local branch and work tree untouched" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    var bare = testing.tmpDir(.{});
+    defer bare.cleanup();
+    try ts.runGit(bare.dir, io, &.{ "git", "init", "-q", "--bare", "-b", "main" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const bare_path = try gpa.dupe(u8, buf[0..try bare.dir.realPath(io, &buf)]);
+    defer gpa.free(bare_path);
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "origin", bare_path });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "push", "-q", "-u", "origin", "main" });
+
+    const before_status = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
+    try testing.expectEqual(@as(u32, 0), before_status.ok.behind);
+    const head_before = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head_before);
+
+    // Another clone pushes a commit.
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    try ts.runGit(other.dir, io, &.{ "git", "clone", "-q", bare_path, "c" });
+    try ts.runGit(other.dir, io, &.{ "git", "-C", "c", "config", "user.email", "t@example.com" });
+    try ts.runGit(other.dir, io, &.{ "git", "-C", "c", "config", "user.name", "t" });
+    try other.dir.writeFile(io, .{ .sub_path = "c/new.txt", .data = "n\n" });
+    try ts.runGit(other.dir, io, &.{ "git", "-C", "c", "add", "new.txt" });
+    try ts.runGit(other.dir, io, &.{ "git", "-C", "c", "commit", "-q", "-m", "remote work" });
+    try ts.runGit(other.dir, io, &.{ "git", "-C", "c", "push", "-q", "origin", "main" });
+
+    // No `remotes`, no config: the branch's upstream remote.
+    const result = try gitFetch(gpa, io, arena, .{ .root = repo.root });
+    try testing.expect(result == .ok);
+    try testing.expectEqual(@as(usize, 1), result.ok.len);
+    const rep = result.ok[0];
+    try testing.expect(rep.ok);
+    try testing.expectEqual(PushClass.ok, rep.class);
+    try testing.expectEqual(@as(u32, 1), rep.attempts);
+    try testing.expectEqualStrings("origin", rep.remote);
+    try testing.expectEqual(@as(usize, 1), rep.updated.len);
+    try testing.expectEqualStrings("refs/remotes/origin/main", rep.updated[0].ref);
+    try testing.expectEqualStrings(head_before, rep.updated[0].from.?);
+    try testing.expect(rep.updated[0].to != null);
+
+    const after_status = try gitStatus(gpa, io, arena, .{ .root = repo.root }, null);
+    try testing.expectEqual(@as(u32, 1), after_status.ok.behind);
+    const head_after = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head_after);
+    try testing.expectEqualStrings(head_before, head_after);
+    try testing.expect(!platform.fileExists(io, try Io.Dir.path.join(arena, &.{ repo.root, "new.txt" })));
+
+    // Nothing new: an empty `updated`.
+    const again = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"origin"} });
+    try testing.expect(again == .ok);
+    try testing.expectEqual(@as(usize, 0), again.ok[0].updated.len);
+
+    // It never prunes: the remote's branch deleted, the tracking ref stays.
+    try ts.runGit(other.dir, io, &.{ "git", "-C", "c", "push", "-q", "origin", "main:gone" });
+    _ = try gitFetch(gpa, io, arena, .{ .root = repo.root });
+    try ts.runGit(other.dir, io, &.{ "git", "-C", "c", "push", "-q", "origin", ":gone" });
+    const kept = try gitFetch(gpa, io, arena, .{ .root = repo.root });
+    try testing.expect(kept == .ok);
+    const ref = try repo.gitOut(gpa, io, &.{ "rev-parse", "--verify", "-q", "refs/remotes/origin/gone" });
+    defer gpa.free(ref);
+}
+
+test "git_fetch: refuses a missing remote, a remote spelled as an option, and no remote at all" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const missing = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"nope"} });
+    try testing.expect(missing == .refused);
+    try testing.expect(std.mem.find(u8, missing.refused.detail, "not configured") != null);
+    const opt = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"--upload-pack=touch pwned"} });
+    try testing.expect(opt == .refused);
+    try testing.expect(std.mem.find(u8, opt.refused.detail, "must not start with '-'") != null);
+    const none = try gitFetch(gpa, io, arena, .{ .root = repo.root });
+    try testing.expect(none == .refused);
+    try testing.expect(std.mem.find(u8, none.refused.detail, "no remotes") != null);
+}
+
+test "git_fetch: an unreachable remote is classified network and retried per git.push.retry; a remote that is not a repository is unknown and not retried" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    // Port 1 on loopback: refused at once, nothing leaves the machine.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "down", "http://127.0.0.1:1/r.git" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = ".workbench.json", .data = "{\"git\":{\"push\":{\"remotes\":[\"down\"],\"retry\":{\"down\":{\"attempts\":3,\"retry_on\":[\"network\"],\"delay_s\":0}}}}}" });
+
+    const result = try gitFetch(gpa, io, arena, .{ .root = repo.root });
+    try testing.expect(result == .refused);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "\"class\":\"network\"") != null);
+    try testing.expect(std.mem.find(u8, result.refused.detail, "\"attempts\":3") != null);
+
+    const bare_path = try Io.Dir.path.join(arena, &.{ repo.root, "not-a-repo" });
+    try repo.tmp.dir.createDirPath(io, "not-a-repo");
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "remote", "add", "bad", bare_path });
+    const bad = try gitFetch(gpa, io, arena, .{ .root = repo.root, .remotes = &.{"bad"} });
+    try testing.expect(bad == .refused);
+    try testing.expect(std.mem.find(u8, bad.refused.detail, "\"attempts\":1") != null);
 }
 
 test "git_status: paths filter and gitAdd/gitCommit round-trip smoke test" {
