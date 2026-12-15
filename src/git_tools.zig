@@ -1471,27 +1471,7 @@ fn gitCommitBounded(gpa: Allocator, io: Io, arena: Allocator, args: CommitArgs, 
     if (try checkPathEntries(gpa, io, args.root, args.paths, true)) |bad|
         return .{ .refused = try refusedFmt(arena, "paths entry '{s}': {s}", .{ bad.path, bad.reason }) };
 
-    {
-        // `config.loadProjectConfigForRoot`, not a hand-rolled `findWorkTreeTop` + `loadProjectConfig`:
-        // it also records the config file(s) this read actually touched against `root_real`, so
-        // `server_info(root)` can report a `git_commit` call's own config read exactly as it already
-        // reports an `edt_*` call's (`config.zig`'s own doc comment on the seam).
-        const root_real = try roots.resolveRoot(io, gpa, args.root);
-        defer gpa.free(root_real);
-        switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
-            .invalid => |p| {
-                defer p.deinit(gpa);
-                return .{ .refused = try refusedFmt(arena, "{f}", .{p}) };
-            },
-            .ok => |c| {
-                defer c.deinit(gpa);
-                for (c.git.commit.refuse_trailers) |trailer| {
-                    if (messageHasTrailer(args.message, trailer))
-                        return .{ .refused = try refusedFmt(arena, "message carries a refused trailer: '{s}'", .{trailer}) };
-                }
-            },
-        }
-    }
+    if (try refuseTrailers(gpa, io, arena, args.root, args.message)) |r| return .{ .refused = r };
 
     // ── The private index, under the real index's lock ──
     // Staging, the assertion and the commit all run against a PRIVATE copy of the index
@@ -2254,6 +2234,321 @@ pub fn gitFetch(gpa: Allocator, io: Io, arena: Allocator, args: FetchArgs) !Outc
     return .{ .ok = reports };
 }
 
+// ── lane primitives: git_merge, git_merge_abort, git_worktree_add/remove, git_branch_create/delete ──
+// Ruling 01M9BAEHG. Plain git under workbench's safety rules; no lease, budget or quarantine policy.
+
+/// A refusal when the root is mid-operation (merge, rebase, ...), else null.
+fn refuseInProgress(gpa: Allocator, io: Io, arena: Allocator, root: []const u8) !?Refused {
+    const ip = try detectInProgress(gpa, io, root, null);
+    if (ip == .none) return null;
+    return try refusedFmt(arena, "a {s} is in progress in this work tree", .{@tagName(ip)});
+}
+
+/// The current branch's short name, or null on a detached HEAD.
+fn currentBranch(gpa: Allocator, io: Io, arena: Allocator, root: []const u8) !?[]const u8 {
+    const r = try runGit(gpa, io, root, &.{ "symbolic-ref", "--short", "-q", "HEAD" }, .read, default_timeout_s, null);
+    defer r.deinit(gpa);
+    const b = std.mem.trim(u8, r.stdout, " \t\r\n");
+    return if (r.ok() and b.len != 0) try arena.dupe(u8, b) else null;
+}
+
+/// A refusal naming the first tracked changes (staged, unstaged or unmerged) of the work tree at
+/// `dir`; with `untracked`, untracked files that are not ignored count too.
+fn dirtyRefusal(gpa: Allocator, io: Io, arena: Allocator, dir: []const u8, untracked: bool) !?Refused {
+    const r = try runGit(gpa, io, dir, &.{ "status", "--porcelain=v2", "--no-renames", "-z", if (untracked) "--untracked-files=normal" else "--untracked-files=no" }, .read, default_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return try refusedFmt(arena, "git status failed: {s}", .{r.stderr});
+    const st = try parseStatusZ(arena, r.stdout);
+    if (st.entries.len == 0) return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (st.entries[0..@min(st.entries.len, 5)]) |e| try names.append(arena, e.path);
+    return try refusedFmt(arena, "the work tree has {d} uncommitted {s} ({s}{s})", .{
+        st.entries.len,
+        if (untracked) "changes or untracked files" else "tracked changes",
+        try std.mem.join(arena, ", ", names.items),
+        if (st.entries.len > 5) ", ..." else "",
+    });
+}
+
+/// `<git dir>/<name>` for the root's work tree, absolute.
+fn gitPathIn(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, name: []const u8) !?[]const u8 {
+    const r = try runGit(gpa, io, root, &.{ "rev-parse", "--path-format=absolute", "--git-path", name }, .read, default_timeout_s, null);
+    defer r.deinit(gpa);
+    const p = std.mem.trim(u8, r.stdout, " \t\r\n");
+    return if (r.ok() and Io.Dir.path.isAbsolute(p)) try arena.dupe(u8, p) else null;
+}
+
+/// A refusal when `message` carries a trailer `git.commit.refuse_trailers` forbids, or the root's
+/// config is invalid (the seam `gitCommit` has always used).
+fn refuseTrailers(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, message: []const u8) !?Refused {
+    const root_real = try roots.resolveRoot(io, gpa, root);
+    defer gpa.free(root_real);
+    switch (try config.loadProjectConfigForRoot(io, gpa, root_real)) {
+        .invalid => |p| {
+            defer p.deinit(gpa);
+            return try refusedFmt(arena, "{f}", .{p});
+        },
+        .ok => |c| {
+            defer c.deinit(gpa);
+            for (c.git.commit.refuse_trailers) |trailer| {
+                if (messageHasTrailer(message, trailer))
+                    return try refusedFmt(arena, "message carries a refused trailer: '{s}'", .{trailer});
+            }
+        },
+    }
+    return null;
+}
+
+/// `name` as a branch name argument: never an option, and git's own ref-format rules.
+fn refuseBranchName(gpa: Allocator, io: Io, arena: Allocator, root: []const u8, label: []const u8, name: []const u8) !?Refused {
+    if (try refuseRev(arena, label, name)) |r| return r;
+    const r = try runGit(gpa, io, root, &.{ "check-ref-format", "--branch", name }, .read, default_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return try refusedFmt(arena, "{s} '{s}' is not a valid branch name", .{ label, name });
+    return null;
+}
+
+pub const MergeArgs = struct { root: []const u8, branch: []const u8, message: []const u8 };
+pub const HookRefused = struct { stderr_tail: []const u8 };
+/// `merged`: a merge commit landed (`sha`). `up_to_date`: `branch` was already merged, nothing happened.
+/// Neither, with `conflicts` non-empty: the merge is in progress, awaiting resolution. Neither, with
+/// `hook_refused`: the merge applied cleanly and is staged, but a hook declined the commit; the merge is
+/// still in progress (fix what the hook names and `git_commit`, or `git_merge_abort`).
+pub const MergeResult = struct {
+    merged: bool,
+    up_to_date: bool = false,
+    sha: ?[]const u8,
+    conflicts: []const []const u8,
+    hook_refused: ?HookRefused,
+    lossy: bool = false,
+};
+
+pub fn gitMerge(gpa: Allocator, io: Io, arena: Allocator, args: MergeArgs) !Outcome(MergeResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (args.message.len == 0) return .{ .refused = refusedStatic("message must not be empty") };
+    if (try refuseTrailers(gpa, io, arena, args.root, args.message)) |r| return .{ .refused = r };
+    if (try refuseRev(arena, "branch", args.branch)) |r| return .{ .refused = r };
+    if (try currentBranch(gpa, io, arena, args.root) == null) return .{ .refused = refusedStatic("refusing to merge into a detached HEAD") };
+    if (try refuseInProgress(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (try dirtyRefusal(gpa, io, arena, args.root, false)) |r| return .{ .refused = r };
+
+    const spec = try arena.print("{s}^{{commit}}", .{args.branch});
+    const resolved = try runGit(gpa, io, args.root, &.{ "rev-parse", "-q", "--verify", spec }, .read, default_timeout_s, null);
+    defer resolved.deinit(gpa);
+    if (!resolved.ok()) return .{ .refused = try refusedFmt(arena, "branch '{s}' does not resolve to a commit", .{args.branch}) };
+
+    const msg_path = (try gitPathIn(gpa, io, arena, args.root, "workbench-merge-msg")) orelse
+        return .{ .refused = refusedStatic("cannot locate this work tree's git directory") };
+    const cwd = Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = msg_path, .data = args.message });
+    defer cwd.deleteFile(io, msg_path) catch {};
+
+    const head_before = try revSha(gpa, io, arena, args.root, "HEAD");
+    // The argv is fixed: no `--no-verify` (the pre-merge-commit and commit-msg hooks run), `--squash`,
+    // `-s`/`-X` strategy or `--allow-unrelated-histories`; the message comes from a private file.
+    const r = try runGitOpts(gpa, io, args.root, &.{ "merge", "--no-ff", "--no-edit", "-F", msg_path, "--cleanup=whitespace", "--end-of-options", args.branch }, .{
+        .kind = .write,
+        .timeout_s = commit_timeout_s,
+    });
+    defer r.deinit(gpa);
+    const head_after = try revSha(gpa, io, arena, args.root, "HEAD");
+    if (r.timedOut()) return .{ .refused = try refusedFmt(
+        arena,
+        "git merge did not finish within {d}s and its process group was killed; HEAD was {s} and is now {s}; a merge may be in progress (git_status, then git_merge_abort)",
+        .{ commit_timeout_s, head_before orelse "(none)", head_after orelse "(none)" },
+    ) };
+
+    if (r.ok()) {
+        const moved = head_after != null and !(head_before != null and std.mem.eql(u8, head_before.?, head_after.?));
+        return .{ .ok = .{ .merged = moved, .up_to_date = !moved, .sha = if (moved) head_after else null, .conflicts = &.{}, .hook_refused = null } };
+    }
+
+    const unmerged = try runGit(gpa, io, args.root, &.{ "diff", "--name-only", "--diff-filter=U", "-z" }, .read, default_timeout_s, null);
+    defer unmerged.deinit(gpa);
+    if (unmerged.ok()) {
+        var list = try splitZOwned(gpa, unmerged.stdout);
+        defer freeOwnedStrings(gpa, &list);
+        if (list.items.len != 0) {
+            const conflicts = try arena.alloc([]const u8, list.items.len);
+            for (list.items, 0..) |p, i| conflicts[i] = try arena.dupe(u8, p);
+            return .{ .ok = .{ .merged = false, .sha = null, .conflicts = conflicts, .hook_refused = null } };
+        }
+    }
+    // No conflict yet MERGE_HEAD stands: git applied the merge, stopped before committing, and said
+    // so (a hook declined it).
+    if ((try inProgressOf(gpa, io, args.root)) == .merge) {
+        return .{ .ok = .{ .merged = false, .sha = null, .conflicts = &.{}, .hook_refused = .{ .stderr_tail = try arena.dupe(u8, stderrTail(r.stderr)) } } };
+    }
+    return .{ .refused = try refusedFmt(arena, "git merge failed: {s}", .{r.stderr}) };
+}
+
+fn inProgressOf(gpa: Allocator, io: Io, root: []const u8) !InProgress {
+    return detectInProgress(gpa, io, root, null);
+}
+
+pub const MergeAbortArgs = struct { root: []const u8 };
+pub const MergeAbortResult = struct { aborted: bool, head: ?[]const u8 };
+
+pub fn gitMergeAbort(gpa: Allocator, io: Io, arena: Allocator, args: MergeAbortArgs) !Outcome(MergeAbortResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if ((try inProgressOf(gpa, io, args.root)) != .merge) return .{ .refused = refusedStatic("no merge is in progress") };
+    const r = try runGit(gpa, io, args.root, &.{ "merge", "--abort" }, .write, default_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git merge --abort failed: {s}", .{r.stderr}) };
+    return .{ .ok = .{ .aborted = true, .head = try revSha(gpa, io, arena, args.root, "HEAD") } };
+}
+
+pub const BranchCreateArgs = struct { root: []const u8, name: []const u8, base: ?[]const u8 = null };
+pub const BranchCreateResult = struct { name: []const u8, sha: []const u8 };
+
+pub fn gitBranchCreate(gpa: Allocator, io: Io, arena: Allocator, args: BranchCreateArgs) !Outcome(BranchCreateResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (try refuseBranchName(gpa, io, arena, args.root, "name", args.name)) |r| return .{ .refused = r };
+    if (args.base) |b| if (try refuseRev(arena, "base", b)) |r| return .{ .refused = r };
+    // `--no-track`: a created branch never gets an upstream from `branch.autoSetupMerge`. No `-f`:
+    // an existing branch is git's refusal, never moved.
+    var git_args: std.ArrayList([]const u8) = .empty;
+    defer git_args.deinit(gpa);
+    try git_args.appendSlice(gpa, &.{ "branch", "--no-track", "--end-of-options", args.name });
+    if (args.base) |b| try git_args.append(gpa, b);
+    const r = try runGit(gpa, io, args.root, git_args.items, .write, default_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git branch failed: {s}", .{r.stderr}) };
+    const ref = try arena.print("refs/heads/{s}^{{commit}}", .{args.name});
+    const sha = try runGit(gpa, io, args.root, &.{ "rev-parse", "-q", "--verify", ref }, .read, default_timeout_s, null);
+    defer sha.deinit(gpa);
+    return .{ .ok = .{ .name = try arena.dupe(u8, args.name), .sha = try arena.dupe(u8, std.mem.trim(u8, sha.stdout, " \t\r\n")) } };
+}
+
+pub const BranchDeleteArgs = struct { root: []const u8, name: []const u8 };
+pub const BranchDeleteResult = struct { deleted: bool, name: []const u8, was: []const u8 };
+
+pub fn gitBranchDelete(gpa: Allocator, io: Io, arena: Allocator, args: BranchDeleteArgs) !Outcome(BranchDeleteResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (try refuseBranchName(gpa, io, arena, args.root, "name", args.name)) |r| return .{ .refused = r };
+    const ref = try arena.print("refs/heads/{s}", .{args.name});
+    const sha_spec = try arena.print("{s}^{{commit}}", .{ref});
+    const sha_r = try runGit(gpa, io, args.root, &.{ "rev-parse", "-q", "--verify", sha_spec }, .read, default_timeout_s, null);
+    defer sha_r.deinit(gpa);
+    if (!sha_r.ok()) return .{ .refused = try refusedFmt(arena, "branch '{s}' does not exist", .{args.name}) };
+    const was = try arena.dupe(u8, std.mem.trim(u8, sha_r.stdout, " \t\r\n"));
+
+    if (try currentBranch(gpa, io, arena, args.root)) |cur| if (std.mem.eql(u8, cur, args.name))
+        return .{ .refused = try refusedFmt(arena, "'{s}' is the current branch", .{args.name}) };
+    const wts = try gitWorktreeList(gpa, io, arena, .{ .root = args.root }, null);
+    switch (wts) {
+        .refused => |r| return .{ .refused = r },
+        .ok => |list| for (list) |w| if (w.branch) |b| if (std.mem.eql(u8, b, ref))
+            return .{ .refused = try refusedFmt(arena, "'{s}' is checked out in the worktree {s}", .{ args.name, w.path }) },
+    }
+    // `-d`, never `-D`: git refuses a branch not merged into its upstream or HEAD, and that refusal
+    // is the whole safety of this verb.
+    const r = try runGit(gpa, io, args.root, &.{ "branch", "-d", "--end-of-options", args.name }, .write, default_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git branch -d failed: {s}", .{r.stderr}) };
+    return .{ .ok = .{ .deleted = true, .name = try arena.dupe(u8, args.name), .was = was } };
+}
+
+pub const WorktreeAddArgs = struct { root: []const u8, path: []const u8, branch: []const u8, new_branch: bool = false, base: ?[]const u8 = null };
+pub const WorktreeAddResult = struct { path: []const u8, branch: []const u8, head: ?[]const u8 };
+
+/// The real path of `path`, resolved through its parent chain (the final component may not exist).
+fn realTarget(gpa: Allocator, io: Io, arena: Allocator, path: []const u8) !?[]const u8 {
+    const p = roots.resolveForContainment(io, gpa, path) catch return null;
+    defer gpa.free(p);
+    return try arena.dupe(u8, p);
+}
+
+pub fn gitWorktreeAdd(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeAddArgs) !Outcome(WorktreeAddResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (!Io.Dir.path.isAbsolute(args.path)) return .{ .refused = refusedStatic("path must be absolute") };
+    if (try refuseBranchName(gpa, io, arena, args.root, "branch", args.branch)) |r| return .{ .refused = r };
+    if (args.base != null and !args.new_branch) return .{ .refused = refusedStatic("base is only meaningful with new_branch") };
+    if (args.base) |b| if (try refuseRev(arena, "base", b)) |r| return .{ .refused = r };
+
+    const target = (try realTarget(gpa, io, arena, args.path)) orelse
+        return .{ .refused = refusedStatic("path must not contain a '..' segment") };
+    if (try platform.pathExists(io, target)) return .{ .refused = try refusedFmt(arena, "path '{s}' already exists", .{args.path}) };
+    if (Io.Dir.path.dirname(target)) |parent| {
+        const st = Io.Dir.cwd().statFile(io, parent, .{}) catch return .{ .refused = try refusedFmt(arena, "the parent directory of '{s}' does not exist (it is not created)", .{args.path}) };
+        if (st.kind != .directory) return .{ .refused = try refusedFmt(arena, "the parent of '{s}' is not a directory", .{args.path}) };
+    }
+    // Anywhere outside every existing worktree of this repository, the main one included: a worktree
+    // nested in another is swept up by that tree's `git status`, `clean` and builds. A scratch root
+    // lives inside a work tree, so it is covered by this rule and needs none of its own.
+    switch (try gitWorktreeList(gpa, io, arena, .{ .root = args.root }, null)) {
+        .refused => |r| return .{ .refused = r },
+        .ok => |list| for (list) |w| {
+            const wp = roots.resolveRoot(io, gpa, w.path) catch continue;
+            defer gpa.free(wp);
+            if (roots.isWithinOrEqual(wp, target))
+                return .{ .refused = try refusedFmt(arena, "path '{s}' is inside the worktree {s}", .{ args.path, w.path }) };
+        },
+    }
+
+    var git_args: std.ArrayList([]const u8) = .empty;
+    defer git_args.deinit(gpa);
+    try git_args.appendSlice(gpa, &.{ "worktree", "add" });
+    if (args.new_branch) try git_args.appendSlice(gpa, &.{ "-b", args.branch });
+    try git_args.appendSlice(gpa, &.{ "--end-of-options", target });
+    if (args.new_branch) {
+        if (args.base) |b| try git_args.append(gpa, b);
+    } else try git_args.append(gpa, args.branch);
+    const r = try runGitOpts(gpa, io, args.root, git_args.items, .{ .kind = .write, .timeout_s = commit_timeout_s });
+    defer r.deinit(gpa);
+    if (r.timedOut()) return .{ .refused = try refusedFmt(arena, "git worktree add did not finish within {d}s; check git_worktree_list for a half-made worktree", .{commit_timeout_s}) };
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git worktree add failed: {s}", .{r.stderr}) };
+    const head = try revSha(gpa, io, arena, target, "HEAD");
+    return .{ .ok = .{ .path = target, .branch = try arena.dupe(u8, args.branch), .head = head } };
+}
+
+pub const WorktreeRemoveArgs = struct { root: []const u8, path: []const u8 };
+pub const WorktreeRemoveResult = struct { removed: bool, path: []const u8 };
+
+pub fn gitWorktreeRemove(gpa: Allocator, io: Io, arena: Allocator, args: WorktreeRemoveArgs) !Outcome(WorktreeRemoveResult) {
+    if (try validateRoot(gpa, io, arena, args.root)) |r| return .{ .refused = r };
+    if (!Io.Dir.path.isAbsolute(args.path)) return .{ .refused = refusedStatic("path must be absolute") };
+    const target = (try realTarget(gpa, io, arena, args.path)) orelse
+        return .{ .refused = refusedStatic("path must not contain a '..' segment") };
+    const root_real = try roots.resolveRoot(io, gpa, args.root);
+    defer gpa.free(root_real);
+    if (std.mem.eql(u8, target, root_real)) return .{ .refused = refusedStatic("refusing to remove the worktree this call's root names") };
+
+    const list = switch (try gitWorktreeList(gpa, io, arena, .{ .root = args.root }, null)) {
+        .refused => |r| return .{ .refused = r },
+        .ok => |l| l,
+    };
+    var found: ?usize = null;
+    for (list, 0..) |w, i| {
+        const wp = roots.resolveRoot(io, gpa, w.path) catch continue;
+        defer gpa.free(wp);
+        if (std.mem.eql(u8, wp, target)) found = i;
+    }
+    const idx = found orelse return .{ .refused = try refusedFmt(arena, "'{s}' is not a worktree of this repository", .{args.path}) };
+    if (idx == 0) return .{ .refused = refusedStatic("refusing to remove the main worktree") };
+    const wt = list[idx];
+    if (wt.locked) return .{ .refused = refusedStatic("the worktree is locked") };
+
+    // Dirty: a tracked change, or an untracked file that is not ignored. Ignored files (build output,
+    // caches) are disposable by definition and do not count; git itself removes them with the tree.
+    if (!wt.prunable) {
+        if (try dirtyRefusal(gpa, io, arena, target, true)) |r| return .{ .refused = r };
+    }
+    // Unmerged work: commits of the worktree's HEAD that the root's current HEAD does not contain.
+    if (wt.head) |h| {
+        const cnt = try runGit(gpa, io, args.root, &.{ "rev-list", "--count", "--end-of-options", h, "^HEAD" }, .read, default_timeout_s, null);
+        defer cnt.deinit(gpa);
+        if (!cnt.ok()) return .{ .refused = try refusedFmt(arena, "cannot compare the worktree's commits with HEAD: {s}", .{cnt.stderr}) };
+        const n = std.fmt.parseInt(u32, std.mem.trim(u8, cnt.stdout, " \t\r\n"), 10) catch 0;
+        if (n != 0) return .{ .refused = try refusedFmt(arena, "the worktree has {d} commit(s) not reachable from this root's HEAD", .{n}) };
+    }
+
+    const r = try runGit(gpa, io, args.root, &.{ "worktree", "remove", "--end-of-options", wt.path }, .write, commit_timeout_s, null);
+    defer r.deinit(gpa);
+    if (!r.ok()) return .{ .refused = try refusedFmt(arena, "git worktree remove failed: {s}", .{r.stderr}) };
+    return .{ .ok = .{ .removed = true, .path = target } };
+}
+
 /// The `mcp.def` handler of one tool: runs `f` (`fn (gpa, io, arena, args) !Outcome(T)`) and renders its
 /// result. A refusal is `{detail, lossy}`; a failure that is not a refusal names `name` and the error.
 /// (A partial-failure `git_push` refusal carries its per-remote reports inside `detail`.)
@@ -2261,6 +2556,9 @@ pub fn gitFetch(gpa: Allocator, io: Io, arena: Allocator, args: FetchArgs) !Outc
 const read_ann: mcp.Annotations = .{ .read_only = true };
 /// A write under the per-root lock: runs to completion, so its function takes no cancellation.
 const write_ann: mcp.Annotations = .{ .destructive = false, .cancel = .runs_to_completion, .lock = .root };
+/// A write that deletes shared repository state (a worktree, a branch): under the per-root lock, and
+/// orchestrator-only (docs/server.md "Scope").
+const destructive_write_ann: mcp.Annotations = .{ .destructive = true, .cancel = .runs_to_completion, .lock = .root };
 const push_ann: mcp.Annotations = .{ .destructive = true, .cancel = .runs_to_completion };
 
 /// The `tools/call` handler for `f`. `annotations` is the same value the tool's `mcp.def` gets, so the
@@ -2316,6 +2614,12 @@ pub const tool_table = [_]mcp.Tool(Ctx){
     gitDef(RmArgs, "git_rm", "Removes tracked files from the work tree and the index, by explicit path (never a directory, `.`, or a pathspec). Refuses an untracked path or one with local or staged changes; no force.", write_ann, gitRm),
     gitDef(MvArgs, "git_mv", "Renames a tracked file or directory (`from`) to a new path (`to`) in the work tree and the index. Refuses an untracked `from`, an existing `to`, or a `to` whose parent directory does not exist.", write_ann, gitMv),
     gitDef(CommitArgs, "git_commit", "Stages `paths`, asserts the staged set equals `paths` exactly, then commits (message from a private file) with --cleanup=whitespace. No -m, --no-verify, or --amend. Refuses a stray staged file, an empty message, or a message carrying a configured refused trailer.", write_ann, gitCommit),
+    gitDef(MergeArgs, "git_merge", "Merges `branch` into the root's current branch with --no-ff and the given message (hooks run, no --no-verify/--squash/strategy). Refuses a dirty tracked tree, a merge already in progress, a detached HEAD. Conflicts are returned as a list, not an error; a declining hook is `hook_refused`.", write_ann, gitMerge),
+    gitDef(MergeAbortArgs, "git_merge_abort", "Aborts the merge in progress (`git merge --abort`); refuses when none is.", write_ann, gitMergeAbort),
+    gitDef(WorktreeAddArgs, "git_worktree_add", "Adds a linked worktree at the absolute `path` for `branch` (existing, or created from `base` with new_branch). Refuses an existing path, a path inside any worktree of the repository, or a missing parent directory.", write_ann, gitWorktreeAdd),
+    gitDef(WorktreeRemoveArgs, "git_worktree_remove", "Removes a linked worktree. Refuses the main worktree, a locked or dirty one (tracked changes or untracked non-ignored files), and one with commits not reachable from the root's HEAD. No force.", destructive_write_ann, gitWorktreeRemove),
+    gitDef(BranchCreateArgs, "git_branch_create", "Creates local branch `name` at `base` (default HEAD), without tracking. Refuses an existing name.", write_ann, gitBranchCreate),
+    gitDef(BranchDeleteArgs, "git_branch_delete", "Deletes a local branch with `git branch -d` only (merged into its upstream or HEAD). Refuses the current branch and one checked out in any worktree. Never force.", destructive_write_ann, gitBranchDelete),
     gitDef(FetchArgs, "git_fetch", "Fetches each remote (default: `git.push.remotes`, else the current branch's upstream remote) to refresh its remote-tracking refs. Never updates a local branch or the work tree, never prunes, forces, takes a refspec or recurses into submodules. Classifies a failure (network/auth/rejected/unknown) and retries per the remote's configured policy.", write_ann, gitFetch),
     gitDef(PushArgs, "git_push", "Pushes the current branch to the same-named branch on each remote (default: configured remotes), never with any force. Classifies a failure (rejected/network/auth/unknown) and retries only network/auth per the remote's configured policy.", push_ann, gitPush),
 };
@@ -2420,7 +2724,8 @@ test "tool_table: one entry per docs/server.md git row" {
     const names = [_][]const u8{
         "git_status",      "git_log",           "git_blame",      "git_diff",       "git_show", "git_rev_parse",
         "git_branch_list", "git_worktree_list", "git_merge_base", "git_add",  "git_unstage",
-        "git_rm",          "git_mv",            "git_commit",     "git_fetch",
+        "git_rm",          "git_mv",            "git_commit",     "git_merge",
+        "git_merge_abort", "git_worktree_add", "git_worktree_remove", "git_branch_create", "git_branch_delete", "git_fetch",
         "git_push",
     };
     try testing.expectEqual(names.len, tool_table.len);
@@ -3217,6 +3522,270 @@ test "git_log pickaxe: -S finds the commit that added a string and not one touch
     const opt = try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .pickaxe = .{ .string = "--output=x" } }, null);
     try testing.expectEqual(@as(usize, 0), opt.ok.len);
     try testing.expect((try gitLog(gpa, io, arena, .{ .root = repo.root, .max_count = 10, .pickaxe = .{ .string = "" } }, null)) == .refused);
+}
+
+/// A repo with `feat` (one commit adding feat.txt) branched off the base commit, and main one commit
+/// ahead (main.txt); HEAD on main.
+fn lanePair(repo: *TestRepo, io: Io) !void {
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "-c", "feat" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "feat.txt", .data = "feat\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "feat.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "feat work" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "main" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "main.txt", .data = "main\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "main.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "main work" });
+}
+
+test "git_merge: a clean merge lands a --no-ff merge commit with the message; refusals" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try lanePair(&repo, io);
+
+    for ([_][]const u8{ "--abort", "-s", "nope-branch" }) |bad|
+        try testing.expect((try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = bad, .message = "m" })) == .refused);
+    try testing.expect((try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "" })) == .refused);
+
+    // A dirty tracked file refuses; an untracked file does not.
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "main.txt", .data = "dirty\n" });
+    const dirty = try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "m" });
+    try testing.expect(dirty == .refused);
+    try testing.expect(std.mem.find(u8, dirty.refused.detail, "main.txt") != null);
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--", "main.txt" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "untracked.txt", .data = "u\n" });
+
+    const r = try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "merge feat into main\n\nbody" });
+    try testing.expect(r == .ok);
+    try testing.expect(r.ok.merged);
+    try testing.expectEqual(@as(usize, 0), r.ok.conflicts.len);
+    try testing.expect(r.ok.hook_refused == null);
+    const parents = try repo.gitOut(gpa, io, &.{ "rev-list", "--parents", "-n1", "HEAD" });
+    defer gpa.free(parents);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, parents, " ")); // the commit's two parents
+    const subject = try repo.gitOut(gpa, io, &.{ "log", "-1", "--format=%s" });
+    defer gpa.free(subject);
+    try testing.expectEqualStrings("merge feat into main", subject);
+    const head_now = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head_now);
+    try testing.expectEqualStrings(r.ok.sha.?, head_now);
+
+    // Merging again: already merged, nothing happens.
+    const again = try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "again" });
+    try testing.expect(again == .ok);
+    try testing.expect(again.ok.up_to_date and !again.ok.merged and again.ok.sha == null);
+
+    // A detached HEAD refuses.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "checkout", "-q", "--detach" });
+    try testing.expect((try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "m" })) == .refused);
+}
+
+test "git_merge: a conflict is a list, a second merge or a bad abort is refused, resolving and git_commit lands the merge; abort restores" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "base\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "c.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "c base" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "-c", "feat" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "feat\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "feat c" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "main" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "main\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-a", "-m", "main c" });
+    const head = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+
+    // No merge yet: abort refuses.
+    try testing.expect((try gitMergeAbort(gpa, io, arena, .{ .root = repo.root })) == .refused);
+
+    const r = try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "merge feat" });
+    try testing.expect(r == .ok);
+    try testing.expect(!r.ok.merged and r.ok.sha == null and r.ok.hook_refused == null);
+    try testing.expectEqual(@as(usize, 1), r.ok.conflicts.len);
+    try testing.expectEqualStrings("c.txt", r.ok.conflicts[0]);
+    // In progress: a second merge is refused.
+    const second = try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "merge feat" });
+    try testing.expect(second == .refused);
+    try testing.expect(std.mem.find(u8, second.refused.detail, "merge is in progress") != null);
+
+    // Abort restores the tree.
+    const ab = try gitMergeAbort(gpa, io, arena, .{ .root = repo.root });
+    try testing.expect(ab == .ok);
+    try testing.expectEqualStrings(head, ab.ok.head.?);
+    const clean = try repo.gitOut(gpa, io, &.{ "status", "--porcelain", "--untracked-files=no" });
+    defer gpa.free(clean);
+    try testing.expectEqual(@as(usize, 0), clean.len);
+
+    // Again, resolved by hand and committed with git_commit naming the staged set.
+    const again = try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "merge feat" });
+    try testing.expectEqual(@as(usize, 1), again.ok.conflicts.len);
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "resolved\n" });
+    const commit = try gitCommit(gpa, io, arena, .{ .root = repo.root, .message = "merge feat", .paths = &.{"c.txt"} });
+    try testing.expect(commit == .ok);
+    const parents = try repo.gitOut(gpa, io, &.{ "rev-list", "--parents", "-n1", "HEAD" });
+    defer gpa.free(parents);
+    var it = std.mem.tokenizeScalar(u8, parents, ' ');
+    var n: usize = 0;
+    while (it.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, 3), n); // the commit and its two parents
+    try testing.expect((try gitMergeAbort(gpa, io, arena, .{ .root = repo.root })) == .refused);
+}
+
+test "git_merge: a declining pre-merge-commit hook is hook_refused with its stderr, the merge stays in progress and aborts" {
+    if (ts.is_windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    try lanePair(&repo, io);
+    try repo.writeHook(io, "pre-merge-commit", "#!/bin/sh\necho hook says no >&2\nexit 1\n");
+
+    const r = try gitMerge(gpa, io, arena, .{ .root = repo.root, .branch = "feat", .message = "merge feat" });
+    try testing.expect(r == .ok);
+    try testing.expect(!r.ok.merged and r.ok.conflicts.len == 0);
+    try testing.expect(r.ok.hook_refused != null);
+    try testing.expect(std.mem.find(u8, r.ok.hook_refused.?.stderr_tail, "hook says no") != null);
+    const ab = try gitMergeAbort(gpa, io, arena, .{ .root = repo.root });
+    try testing.expect(ab == .ok);
+}
+
+test "git_branch_create and git_branch_delete: round trip; refuses existing, option-shaped, current, checked-out and unmerged" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    const head = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+
+    const c = try gitBranchCreate(gpa, io, arena, .{ .root = repo.root, .name = "lane-a" });
+    try testing.expect(c == .ok);
+    try testing.expectEqualStrings(head, c.ok.sha);
+    try testing.expect((try gitBranchCreate(gpa, io, arena, .{ .root = repo.root, .name = "lane-a" })) == .refused);
+    try testing.expect((try gitBranchCreate(gpa, io, arena, .{ .root = repo.root, .name = "--force" })) == .refused);
+    try testing.expect((try gitBranchCreate(gpa, io, arena, .{ .root = repo.root, .name = "bad..name" })) == .refused);
+    try testing.expect((try gitBranchCreate(gpa, io, arena, .{ .root = repo.root, .name = "x", .base = "--all" })) == .refused);
+    try testing.expect((try gitBranchCreate(gpa, io, arena, .{ .root = repo.root, .name = "y", .base = "nope" })) == .refused);
+
+    const d = try gitBranchDelete(gpa, io, arena, .{ .root = repo.root, .name = "lane-a" });
+    try testing.expect(d == .ok);
+    try testing.expectEqualStrings(head, d.ok.was);
+    try testing.expect((try gitBranchDelete(gpa, io, arena, .{ .root = repo.root, .name = "lane-a" })) == .refused); // gone
+    try testing.expect((try gitBranchDelete(gpa, io, arena, .{ .root = repo.root, .name = "main" })) == .refused); // current
+    try testing.expect((try gitBranchDelete(gpa, io, arena, .{ .root = repo.root, .name = "-D" })) == .refused);
+
+    // Unmerged: git -d refuses, and the branch survives.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "-c", "work" });
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = "w.txt", .data = "w\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", "w.txt" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "w" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "switch", "-q", "main" });
+    const um = try gitBranchDelete(gpa, io, arena, .{ .root = repo.root, .name = "work" });
+    try testing.expect(um == .refused);
+    try testing.expect(std.mem.find(u8, um.refused.detail, "not fully merged") != null);
+    const still = try repo.gitOut(gpa, io, &.{ "rev-parse", "--verify", "-q", "refs/heads/work" });
+    defer gpa.free(still);
+
+    // Checked out in another worktree: refused even though merged.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "branch", "merged-wt" });
+    const wt = try Io.Dir.path.join(arena, &.{ repo.root, ".git", "wt-merged" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "add", "-q", wt, "merged-wt" });
+    const co = try gitBranchDelete(gpa, io, arena, .{ .root = repo.root, .name = "merged-wt" });
+    try testing.expect(co == .refused);
+    try testing.expect(std.mem.find(u8, co.refused.detail, "checked out") != null);
+}
+
+test "git_worktree_add and git_worktree_remove: round trip; refuses existing and nested paths, main, dirty, locked and unmerged" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var repo = try TestRepo.init(gpa, io);
+    defer repo.deinit(gpa);
+    var side = testing.tmpDir(.{});
+    defer side.cleanup();
+    var sbuf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const side_root = try arena.dupe(u8, sbuf[0..try side.dir.realPath(io, &sbuf)]);
+
+    const wt = try Io.Dir.path.join(arena, &.{ side_root, "lane" });
+    // Refusals before anything is made.
+    try testing.expect((try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = "rel/lane", .branch = "lane", .new_branch = true })) == .refused);
+    try testing.expect((try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = wt, .branch = "--detach", .new_branch = true })) == .refused);
+    try testing.expect((try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = wt, .branch = "nope" })) == .refused); // no such branch
+    try testing.expect((try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = wt, .branch = "main", .base = "main" })) == .refused); // base needs new_branch
+    const inside = try Io.Dir.path.join(arena, &.{ repo.root, "sub-wt" });
+    const nested = try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = inside, .branch = "nested", .new_branch = true });
+    try testing.expect(nested == .refused);
+    try testing.expect(std.mem.find(u8, nested.refused.detail, "inside the worktree") != null);
+    const noparent = try Io.Dir.path.join(arena, &.{ side_root, "missing", "lane" });
+    try testing.expect((try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = noparent, .branch = "np", .new_branch = true })) == .refused);
+
+    const added = try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = wt, .branch = "lane", .new_branch = true, .base = "main" });
+    try testing.expect(added == .ok);
+    try testing.expectEqualStrings("lane", added.ok.branch);
+    try testing.expect(platform.fileExists(io, try Io.Dir.path.join(arena, &.{ wt, "README" })));
+    const head = try repo.gitOut(gpa, io, &.{ "rev-parse", "HEAD" });
+    defer gpa.free(head);
+    try testing.expectEqualStrings(head, added.ok.head.?);
+    var lane_dir = try side.dir.openDir(io, "lane", .{});
+    defer lane_dir.close(io);
+    // The path now exists; a worktree inside the new worktree is refused too.
+    try testing.expect((try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = wt, .branch = "lane2", .new_branch = true })) == .refused);
+    const in_wt = try Io.Dir.path.join(arena, &.{ wt, "deeper" });
+    try testing.expect((try gitWorktreeAdd(gpa, io, arena, .{ .root = repo.root, .path = in_wt, .branch = "lane3", .new_branch = true })) == .refused);
+
+    // Remove refusals: main worktree, the call's own root, a non-worktree, dirty, unmerged, locked.
+    try testing.expect((try gitWorktreeRemove(gpa, io, arena, .{ .root = wt, .path = repo.root })) == .refused); // main
+    try testing.expect((try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = repo.root })) == .refused);
+    try testing.expect((try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = side_root })) == .refused);
+    try testing.expect((try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = "relative" })) == .refused);
+
+    try side.dir.writeFile(io, .{ .sub_path = "lane/new.txt", .data = "untracked\n" });
+    const dirty = try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = wt });
+    try testing.expect(dirty == .refused);
+    try testing.expect(std.mem.find(u8, dirty.refused.detail, "new.txt") != null);
+    try side.dir.deleteFile(io, "lane/new.txt");
+
+    // An ignored file does not count as dirt.
+    try repo.tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*.o\n" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "add", ".gitignore" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "commit", "-q", "-m", "ignore" });
+    try ts.runGit(lane_dir, io, &.{ "git", "merge", "-q", "main" });
+    try side.dir.writeFile(io, .{ .sub_path = "lane/x.o", .data = "obj\n" });
+
+    // A commit in the worktree that the root's HEAD lacks is unmerged work.
+    try side.dir.writeFile(io, .{ .sub_path = "lane/work.txt", .data = "w\n" });
+    try ts.runGit(lane_dir, io, &.{ "git", "add", "work.txt" });
+    try ts.runGit(lane_dir, io, &.{ "git", "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "lane work" });
+    const unmerged = try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = wt });
+    try testing.expect(unmerged == .refused);
+    try testing.expect(std.mem.find(u8, unmerged.refused.detail, "not reachable") != null);
+    try testing.expect(platform.fileExists(io, try Io.Dir.path.join(arena, &.{ wt, "work.txt" })));
+
+    // Merge it into main; then a locked worktree is refused, and an unlocked clean one is removed.
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "merge", "-q", "--no-edit", "lane" });
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "lock", wt });
+    try testing.expect((try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = wt })) == .refused);
+    try ts.runGit(repo.tmp.dir, io, &.{ "git", "worktree", "unlock", wt });
+    const removed = try gitWorktreeRemove(gpa, io, arena, .{ .root = repo.root, .path = wt });
+    try testing.expect(removed == .ok);
+    try testing.expect(removed.ok.removed);
+    try testing.expect(!(try platform.pathExists(io, wt)));
 }
 
 test "git_status: paths filter and gitAdd/gitCommit round-trip smoke test" {

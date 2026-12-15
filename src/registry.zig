@@ -66,6 +66,12 @@ pub const scope_table = [_]ScopeEntry{
     .{ .name = "git_rm", .scope = .subagent },
     .{ .name = "git_mv", .scope = .subagent },
     .{ .name = "git_commit", .scope = .subagent },
+    .{ .name = "git_merge", .scope = .subagent },
+    .{ .name = "git_merge_abort", .scope = .subagent },
+    .{ .name = "git_worktree_add", .scope = .orchestrator_only },
+    .{ .name = "git_worktree_remove", .scope = .orchestrator_only },
+    .{ .name = "git_branch_create", .scope = .orchestrator_only },
+    .{ .name = "git_branch_delete", .scope = .orchestrator_only },
     .{ .name = "git_fetch", .scope = .subagent },
     .{ .name = "git_push", .scope = .orchestrator_only },
     .{ .name = "exe_run", .scope = .subagent },
@@ -117,7 +123,8 @@ test "registry: every git_* tool from docs/server.md's git tables is registered"
         "git_status",    "git_log",         "git_blame",         "git_diff",          "git_show",
         "git_rev_parse", "git_branch_list", "git_worktree_list", "git_merge_base",
         "git_add",       "git_unstage",     "git_rm",            "git_mv",
-        "git_commit",    "git_fetch",         "git_push",
+        "git_commit",    "git_merge",         "git_merge_abort",   "git_worktree_add",
+        "git_worktree_remove", "git_branch_create", "git_branch_delete", "git_fetch",         "git_push",
     }) |name| try testing.expect(hasToolNamed(name));
 }
 
@@ -173,9 +180,14 @@ test "registry: bin_inspect is registered" {
     try testing.expect(hasToolNamed("bin_inspect"));
 }
 
-test "registry: git_push is orchestrator-only while every other git_* tool (including git_commit) is subagent-callable" {
+test "registry: git_push and the repository-shaping git verbs are orchestrator-only while every other git_* tool (including git_commit and git_merge) is subagent-callable" {
+    const orchestrator = [_][]const u8{ "git_push", "git_worktree_add", "git_worktree_remove", "git_branch_create", "git_branch_delete" };
     for (scope_table) |e| {
-        if (std.mem.eql(u8, e.name, "git_push")) {
+        var is_orch = false;
+        for (orchestrator) |n| if (std.mem.eql(u8, e.name, n)) {
+            is_orch = true;
+        };
+        if (is_orch) {
             try testing.expectEqual(Scope.orchestrator_only, e.scope);
         } else if (std.mem.startsWith(u8, e.name, "git_")) {
             try testing.expectEqual(Scope.subagent, e.scope);

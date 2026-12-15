@@ -40,7 +40,7 @@ pub fn scopeOf(name: []const u8) ?Scope {
 /// wording rather than narrowing it to the root-locking tools on this file's own judgment.
 fn isArgumentAware(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "edt_")) return true;
-    const exact = [_][]const u8{ "git_add", "git_unstage", "git_rm", "git_mv", "git_commit" };
+    const exact = [_][]const u8{ "git_add", "git_unstage", "git_rm", "git_mv", "git_commit", "git_merge", "git_merge_abort" };
     for (exact) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
@@ -412,6 +412,8 @@ test "scope: a SUBDIRECTORY of a main checkout is denied as root, for edt_* and 
     try expectDeniedMain(decide(arena, io, "git_add", docs, test_agent, deny_opts));
     try expectDeniedMain(decide(arena, io, "git_rm", docs, test_agent, deny_opts));
     try expectDeniedMain(decide(arena, io, "git_mv", docs, test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "git_merge", docs, test_agent, deny_opts));
+    try expectDeniedMain(decide(arena, io, "git_merge_abort", docs, test_agent, deny_opts));
     // A root that does not exist yet under main still lands in main.
     const missing = try rootInputValue(arena, try arena.print("{s}/not/yet", .{root}));
     try expectDeniedMain(decide(arena, io, "edt_replace", missing, test_agent, deny_opts));
@@ -421,6 +423,9 @@ test "scope: a SUBDIRECTORY of a main checkout is denied as root, for edt_* and 
     try testing.expect(decide(arena, io, "git_add", wt_src, test_agent, deny_opts) == .allow);
     try testing.expect(decide(arena, io, "git_rm", wt_src, test_agent, deny_opts) == .allow);
     try testing.expect(decide(arena, io, "git_mv", wt_src, test_agent, deny_opts) == .allow);
+    try testing.expect(decide(arena, io, "git_merge", wt_src, test_agent, deny_opts) == .allow);
+    for ([_][]const u8{ "git_worktree_add", "git_worktree_remove", "git_branch_create", "git_branch_delete" }) |t|
+        try testing.expect(decide(arena, io, t, wt_src, test_agent, deny_opts) == .deny);
 }
 
 test "scope: an edt_* file or glob target that lands in a main checkout is denied even when root lies above it (root \"/\" included); targets that stay out are allowed (review A4)" {
