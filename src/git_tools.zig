@@ -891,7 +891,19 @@ pub fn gitBlame(gpa: Allocator, io: Io, arena: Allocator, args: BlameArgs, cance
                 content = l[1..];
                 break;
             }
-            if (std.mem.startsWith(u8, l, "author ")) author = l["author ".len..] else if (std.mem.startsWith(u8, l, "author-mail ")) mail = l["author-mail ".len..] else if (std.mem.startsWith(u8, l, "author-time ")) time = l["author-time ".len..] else if (std.mem.startsWith(u8, l, "author-tz ")) tz = l["author-tz ".len..] else if (std.mem.startsWith(u8, l, "summary ")) summary = l["summary ".len..] else if (std.mem.startsWith(u8, l, "filename ")) filename = l["filename ".len..];
+            if (std.mem.startsWith(u8, l, "author ")) {
+                author = l["author ".len..];
+            } else if (std.mem.startsWith(u8, l, "author-mail ")) {
+                mail = l["author-mail ".len..];
+            } else if (std.mem.startsWith(u8, l, "author-time ")) {
+                time = l["author-time ".len..];
+            } else if (std.mem.startsWith(u8, l, "author-tz ")) {
+                tz = l["author-tz ".len..];
+            } else if (std.mem.startsWith(u8, l, "summary ")) {
+                summary = l["summary ".len..];
+            } else if (std.mem.startsWith(u8, l, "filename ")) {
+                filename = l["filename ".len..];
+            }
         }
         const text = content orelse return malformed;
         if (author != null) {
