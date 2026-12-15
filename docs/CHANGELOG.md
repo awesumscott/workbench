@@ -2,6 +2,7 @@
 
 ## 2026-12-15
 
+- **edt regex matches follow sed's empty-match rule; the line-ending guard covers every result** (review round 2). An empty match right after a non-empty one is skipped (one shared walk for the count, the rewrite and the sites), so `[ \t]*$` is one match per line; an edit that leaves a lone CR is refused even when no LF remains; a refused `$` template previews faithfully and the CLI refusal footer no longer says only "did not match exactly".
 - **workbench 3.0.0**: the tool-surface gap arcs (trk `01M9B9ZRD`, `01M9B9C0E`), below. The major bump is the `edt` module's compile-breaking API (`keepOf` takes `to`; `KeepSide`/`Keep` gain `text`; `ConflictResolveOutcome` gains `ending_refused`; docs/server.md "Migrating to 3.0.0"), plus three contract changes to `edt regex`: `$` in a replacement is interpreted (`$&`, `$$`; any other `$` refused), `^`/`$` anchor per line, and replacement text follows the file's line ending.
 - **Lane primitives** (trk `01M9BAFFN`, ruling `01M9BAEHG`): `git_merge`, `git_merge_abort` (subagent-callable, main-checkout policy applies), `git_worktree_add`, `git_worktree_remove`, `git_branch_create`, `git_branch_delete` (orchestrator-only). No force, `--no-verify`, squash, strategy options or `-D`. Additive.
 - **`git_blame` and `git_log` `pickaxe`** (trk `01M9BA0EA`): a bounded (`blame_lines`) porcelain blame of a line range, and `-S`/`-G` history search in `git_log`. Read-only, cancelable. Additive.

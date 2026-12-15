@@ -19,6 +19,9 @@
 //! (a lone `\r` is an ordinary byte), so `^.*$` is one line on either kind of file; a class such as
 //! `[^\n]` still matches `\r`. Each of `^`/`$` is allowed only at the pattern's start/end.
 //!
+//! MATCHES do not overlap, and an empty match starting where the previous non-empty one ended is
+//! skipped (sed's rule), so `[ \t]*$` is one match per line; see `Walker`.
+//!
 //! A search is bounded by a step budget (`Budget`): a pattern that would run away on a large input
 //! fails with `TooComplex` instead of hanging the caller.
 //!
@@ -304,18 +307,44 @@ pub fn find(re: Regex, hay: []const u8, from: usize) Error!?Match {
     return findWithin(re, hay, from, &b);
 }
 
-/// Count NON-OVERLAPPING matches. A zero-width match advances by one so this always terminates --
-/// without that, a pattern like `a*` would spin forever at a non-'a' byte. The whole count shares
-/// one budget.
+/// The ONE walk over a text's matches, shared by `count`, edt's rewrite and its site list so their
+/// counts and positions can never differ. Matches are non-overlapping, left to right, and an EMPTY
+/// match starting exactly where the previous non-empty match ended is skipped (sed/awk semantics): so
+/// `[ \t]*$` is one match per line, not a match plus an empty one. Any other empty match counts, and
+/// after one the walk advances a byte, so it always terminates (`a*` on `b` would otherwise spin).
+pub const Walker = struct {
+    re: Regex,
+    hay: []const u8,
+    budget: *Budget,
+    pos: usize = 0,
+    /// End of the last non-empty match, or null.
+    last_end: ?usize = null,
+
+    pub fn next(w: *Walker) Error!?Match {
+        while (w.pos <= w.hay.len) {
+            const m = (try findWithin(w.re, w.hay, w.pos, w.budget)) orelse {
+                w.pos = w.hay.len + 1;
+                return null;
+            };
+            if (m.end == m.start) {
+                w.pos = m.start + 1;
+                if (w.last_end) |le| if (le == m.start) continue;
+                return m;
+            }
+            w.pos = m.end;
+            w.last_end = m.end;
+            return m;
+        }
+        return null;
+    }
+};
+
+/// Count matches along `Walker`'s rules. The whole count shares one budget.
 pub fn count(re: Regex, hay: []const u8) Error!usize {
     var b: Budget = .{};
+    var w: Walker = .{ .re = re, .hay = hay, .budget = &b };
     var n: usize = 0;
-    var i: usize = 0;
-    while (i <= hay.len) {
-        const m = (try findWithin(re, hay, i, &b)) orelse break;
-        n += 1;
-        i = if (m.end > m.start) m.end else m.start + 1;
-    }
+    while (try w.next()) |_| n += 1;
     return n;
 }
 
@@ -423,6 +452,19 @@ test "^$ matches each empty line, and ^.*$ is one line on LF and CRLF alike" {
     const m = (try find(re, "ab\r\ncd", 0)).?;
     try testing.expectEqual(@as(usize, 2), m.end);
     try testing.expectEqual(@as(usize, 3), try countOf("^.*$", "a\r\nb\r\nc"));
+}
+
+test "an empty match right after a non-empty one is skipped, so line-end patterns match once per line" {
+    // LF and CRLF alike: one match per line for the common trailing-blank idioms.
+    for ([_][]const u8{ "[ \\t]*$", "[^\\n]*$", "\\s*$" }) |pat| {
+        try testing.expectEqual(@as(usize, 2), try countOf(pat, "a  \nb \n"));
+        try testing.expectEqual(@as(usize, 2), try countOf(pat, "a  \r\nb \r\n"));
+    }
+    try testing.expectEqual(@as(usize, 2), try countOf("[^\\n]*$", "ab\r\ncd\r\n"));
+    // Not anchored: `x*` on `axb` is the empty match before a, `x`, and the empty one at the end
+    // (the empty match right after `x`, before b, is skipped) -- sed's `s/x*/-/g` gives `-a-b-`.
+    try testing.expectEqual(@as(usize, 3), try countOf("x*", "axb"));
+    try testing.expectEqual(@as(usize, 4), try countOf("x*", "bbb"));
 }
 
 test "count terminates on a zero-width-capable pattern" {

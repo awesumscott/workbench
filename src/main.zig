@@ -48,7 +48,7 @@ const ApplyVerdict = enum {
     applied,
     /// Every edit validated; `--dry-run` wrote nothing: stdout, exit 0.
     dry_run,
-    /// An edit did not match exactly (or a glob matched nothing); NOTHING was written: stderr, exit 1.
+    /// An edit was refused (count mismatch, bad pattern/replacement, line endings; or a glob matched nothing); NOTHING was written: stderr, exit 1.
     refused,
     /// Validation passed but a file's write failed partway: stderr, exit 3. The tree may be partly
     /// changed, which is why this is not exit 1 ("nothing was written").
@@ -102,7 +102,7 @@ fn renderApply(out: *Io.Writer, err_out: *Io.Writer, res: edit.ApplyResult) Io.W
             try w.print("edt: REFUSED -- cannot write '{s}' ({s}); NOTHING was written.\n", .{ sf.file, @errorName(sf.err) });
         } else if (res.write_failed) |wf| {
             try w.print("edt: REFUSED -- renaming over '{s}' failed ({s}); NOTHING was written.\n", .{ wf.file, @errorName(wf.err) });
-        } else try w.print("edt: REFUSED -- {d} edit(s) did not match exactly; NOTHING was written.\n", .{nfail}),
+        } else try w.print("edt: REFUSED -- {d} edit(s) were refused (a count that did not match, a bad pattern or `$` replacement, or a line-ending refusal: see the notes above); NOTHING was written.\n", .{nfail}),
         .dry_run => try w.writeAll("edt: DRY RUN -- all edits validated; nothing written.\n"),
         .applied => try w.print("edt: applied {d} edit(s) across {d} file(s).\n", .{ res.outcomes.len, res.files_written.len }),
         .write_failed => {
