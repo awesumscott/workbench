@@ -150,6 +150,16 @@ use, rather than as a bare error tag that would lose the numbers the message nee
   a shell-parsed path back in defeats the exercise, and it would become the default because it is one
   call shorter.
 
+## Line endings (01M9B9CWX)
+
+Replacement text is written byte for byte, so a `\n` in `to` used to land LF lines inside a CRLF file with
+no warning, and Windows is a shipped target. Invariant 1 decides it: an edit never writes a mixed ending.
+Each edit classifies the text it runs on as LF, CRLF, mixed or none (`edit.endingOf`, the one classifier).
+An LF or CRLF file gets `to`'s newlines translated to its ending, and the outcome `note` records it; a file
+with no newline takes `to` verbatim; a mixed file has no ending to follow, so an edit whose `to` contains a
+newline is refused; a `to` that mixes both endings is refused. Matching is out of scope and stays strict:
+`find` never matches across endings (a `\n` does not match `\r\n`), which surfaces as a count refusal.
+
 ## Scope amendment: per-hunk conflict resolution (2026-08-26)
 
 The original scope was "the edits a native single-site edit tool cannot express" — multi-file, regex,

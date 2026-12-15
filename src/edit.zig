@@ -113,6 +113,59 @@ pub fn planOf(arena: Allocator, pj: PlanJson) (EditTargetError || Allocator.Erro
 
 pub const Plan = struct { edits: []const Edit };
 
+/// The line-ending convention of a text: how its newlines end. `none` has no newline at all; `mixed`
+/// has both CRLF and bare LF (a lone CR is not a newline here). The one classifier: `translateTo`
+/// reads the file with it and the docs' rule names these four.
+pub const Ending = enum { none, lf, crlf, mixed };
+
+const EndingCounts = struct { crlf: usize = 0, lf: usize = 0 };
+
+fn countEndings(text: []const u8) EndingCounts {
+    var c: EndingCounts = .{};
+    for (text, 0..) |b, i| {
+        if (b != '\n') continue;
+        if (i > 0 and text[i - 1] == '\r') c.crlf += 1 else c.lf += 1;
+    }
+    return c;
+}
+
+pub fn endingOf(text: []const u8) Ending {
+    const c = countEndings(text);
+    if (c.crlf == 0 and c.lf == 0) return .none;
+    if (c.lf == 0) return .crlf;
+    if (c.crlf == 0) return .lf;
+    return .mixed;
+}
+
+const Translation = union(enum) {
+    /// Written byte for byte: no newline in it, a file with no newline, or already the file's ending.
+    verbatim,
+    /// A gpa-owned rewrite, with the note that records it in the outcome.
+    translated: struct { text: []u8, note: []const u8 },
+    /// The edit is refused, with this note.
+    refused: []const u8,
+};
+
+/// Make `to` (an edit's replacement, inserted or appended text) follow the line ending of the text
+/// it is written into, or refuse (design.md "Line endings"). Never silent: a rewrite carries a note.
+fn translateTo(gpa: Allocator, file: Ending, to: []const u8) Allocator.Error!Translation {
+    const t = countEndings(to);
+    if (t.crlf == 0 and t.lf == 0) return .verbatim;
+    if (t.crlf != 0 and t.lf != 0) return .{ .refused = "replacement text mixes CRLF and LF line endings -- refused, not guessed" };
+    switch (file) {
+        .none => return .verbatim,
+        .mixed => return .{ .refused = "file has mixed CRLF and LF line endings and the replacement text contains a newline, so there is no ending to follow -- refused" },
+        .lf => {
+            if (t.crlf == 0) return .verbatim;
+            return .{ .translated = .{ .text = try std.mem.replaceOwned(u8, gpa, to, "\r\n", "\n"), .note = "replacement CRLF line endings translated to the file's LF" } };
+        },
+        .crlf => {
+            if (t.lf == 0) return .verbatim;
+            return .{ .translated = .{ .text = try std.mem.replaceOwned(u8, gpa, to, "\n", "\r\n"), .note = "replacement LF line endings translated to the file's CRLF" } };
+        },
+    }
+}
+
 /// The most sites one `Outcome` lists. The one home of the cap (docs/server.md "Per-tool facts",
 /// `sites` on the `edt_*` rows, asserted by `tool_facts.zig`): a glob of thousands of matches stays
 /// bounded, and `Outcome.sites_truncated` counts what was left out.
@@ -479,9 +532,28 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
                 continue;
             },
         };
-        const ok = (n == e.count);
+        // The replacement follows the line ending of the text it lands in (`translateTo`), so no edit
+        // writes a mix. `eff` is `e` with that text; the originals stay the caller's.
+        var eff = e;
+        var note: []const u8 = "";
+        var refused_eol = false;
+        const owned_to: ?[]u8 = switch (try translateTo(gpa, endingOf(cur), e.replace)) {
+            .verbatim => null,
+            .translated => |t| blk: {
+                eff.replace = t.text;
+                note = t.note;
+                break :blk t.text;
+            },
+            .refused => |msg| blk: {
+                note = msg;
+                refused_eol = true;
+                break :blk null;
+            },
+        };
+        defer if (owned_to) |b| gpa.free(b);
+        const ok = (n == e.count) and !refused_eol;
         // Sites are located in `cur`, the text this edit runs on (an earlier same-file edit's output).
-        const sites = collectSites(gpa, cur, e, re, n) catch |err| switch (err) {
+        const sites = collectSites(gpa, cur, eff, re, n) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |pe| {
                 out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = false, .note = patternNote(pe) };
@@ -489,14 +561,14 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
                 continue;
             },
         };
-        out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = ok, .sites = sites.items, .sites_truncated = sites.truncated };
+        out[idx] = .{ .file = file, .matches = n, .required = e.count, .ok = ok, .note = note, .sites = sites.items, .sites_truncated = sites.truncated };
         if (!ok) {
             all_ok = false;
             continue; // a non-matching edit never folds in; this file's buffer is left as-is
         }
         // A regex that matched `count` times in `matchCount` can still exhaust the step budget while
         // rewriting; that is the same refusal, not an error.
-        const next = applyToBuf(gpa, cur, e, re) catch |err| switch (err) {
+        const next = applyToBuf(gpa, cur, eff, re) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |pe| {
                 out[idx].ok = false;
@@ -1340,7 +1412,10 @@ pub const ConflictResolveArgs = struct {
     dry_run: bool = false,
 };
 
-pub const Resolved = struct { file: []const u8, hunk: usize, keep: KeepSide, flipped: bool, remaining: usize, dry_run: bool };
+/// `note` records a line-ending translation of `keep: text`'s `to` (empty otherwise).
+pub const Resolved = struct { file: []const u8, hunk: usize, keep: KeepSide, flipped: bool, remaining: usize, dry_run: bool, note: []const u8 = "" };
+/// `keep: text` refused because its `to` cannot follow the file's line ending (design.md "Line endings").
+pub const EndingRefused = struct { file: []const u8, note: []const u8 };
 pub const CountMismatch = struct { file: []const u8, found: usize, wanted: usize };
 pub const HunkOutOfRange = struct { file: []const u8, found: usize, requested: usize };
 
@@ -1352,6 +1427,7 @@ pub const ConflictResolveOutcome = union(enum) {
     resolved: Resolved,
     count_mismatch: CountMismatch,
     hunk_out_of_range: HunkOutOfRange,
+    ending_refused: EndingRefused,
     /// The write failed (`ReadOnlyFile`, out of space, ...). The file is unchanged -- a single-file
     /// replace is atomic -- so, unlike `apply`, nothing is ever left partly written.
     write_failed: WriteFailure,
@@ -1382,7 +1458,25 @@ pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolv
     }
     const hn = args.hunk orelse return error.HunkRequired;
     if (hn >= hs.items.len) return .{ .hunk_out_of_range = .{ .file = args.file, .found = hs.items.len, .requested = hn } };
-    const next = try resolveHunk(gpa, src, hs.items[hn], keep);
+    // `keep: text` follows the file's line ending like every other edit's text; head/incoming/both
+    // copy the file's own bytes and need no translation.
+    var eff_keep = keep;
+    var note: []const u8 = "";
+    var owned_to: ?[]u8 = null;
+    defer if (owned_to) |b| gpa.free(b);
+    switch (keep) {
+        .text => |t| switch (try translateTo(gpa, endingOf(src), t)) {
+            .verbatim => {},
+            .translated => |tr| {
+                owned_to = tr.text;
+                eff_keep = .{ .text = tr.text };
+                note = tr.note;
+            },
+            .refused => |msg| return .{ .ending_refused = .{ .file = args.file, .note = msg } },
+        },
+        else => {},
+    }
+    const next = try resolveHunk(gpa, src, hs.items[hn], eff_keep);
     defer gpa.free(next);
     const remaining = hs.items.len - 1;
     if (!args.dry_run) {
@@ -1396,7 +1490,7 @@ pub fn conflictResolve(io: Io, gpa: Allocator, dir: Io.Dir, args: ConflictResolv
         .both => |b| b.flip,
         else => false,
     };
-    return .{ .resolved = .{ .file = args.file, .hunk = hn, .keep = keep.side(), .flipped = flipped, .remaining = remaining, .dry_run = args.dry_run } };
+    return .{ .resolved = .{ .file = args.file, .hunk = hn, .keep = keep.side(), .flipped = flipped, .remaining = remaining, .dry_run = args.dry_run, .note = note } };
 }
 
 // ---- glob discovery (docs/design.md's --glob) ----------------------------------------------------
@@ -1986,6 +2080,121 @@ test "regex op replaces every match and counts them" {
     const got = try applyToBuf(gpa, "f1 and f22 and g3", e, re);
     defer gpa.free(got);
     try testing.expectEqualStrings("N and N and g3", got);
+}
+
+/// One edit of `op` (find `x`, until `y` for replace_between) on `content`, dry run, to `to`; returns
+/// the single outcome (caller frees nothing: `arena`).
+fn eolRun(arena: Allocator, io: Io, dir: Io.Dir, content: []const u8, op: Op, to: []const u8) !struct { ok: bool, note: []const u8, data: []const u8 } {
+    try dir.writeFile(io, .{ .sub_path = "a.txt", .data = content });
+    const e: Edit = .{ .target = .{ .file = "a.txt" }, .op = op, .find = if (op == .regex) "x+" else "x", .until = "y", .replace = to, .count = 1 };
+    const res = try apply(io, arena, dir, .{ .edits = &.{e} }, .{});
+    const data = try dir.readFileAlloc(io, "a.txt", arena, .limited(4096));
+    return .{ .ok = res.ok, .note = res.outcomes[0].note, .data = data };
+}
+
+test "endingOf: none, lf, crlf and mixed" {
+    try testing.expectEqual(Ending.none, endingOf("abc"));
+    try testing.expectEqual(Ending.none, endingOf("a\rb"));
+    try testing.expectEqual(Ending.lf, endingOf("a\nb\n"));
+    try testing.expectEqual(Ending.crlf, endingOf("a\r\nb\r\n"));
+    try testing.expectEqual(Ending.mixed, endingOf("a\r\nb\n"));
+}
+
+test "line endings: replacement text follows the file's ending for every op, recorded in the note" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ops = [_]Op{ .replace, .insert_after, .insert_before, .regex };
+    const lf_expect = [_][]const u8{ "p\nL1\nL2\nq", "p\nxL1\nL2\nq", "p\nL1\nL2\nxq", "p\nL1\nL2\nq" };
+    for (ops, 0..) |op, i| {
+        // A CRLF file takes an LF `to` as CRLF, with a note.
+        const crlf = try eolRun(arena, io, tmp.dir, "p\r\nx\r\nq", op, "L1\nL2");
+        try testing.expect(crlf.ok);
+        try testing.expect(std.mem.find(u8, crlf.note, "translated to the file's CRLF") != null);
+        try testing.expectEqual(Ending.crlf, endingOf(crlf.data));
+        // An LF file takes an LF `to` byte for byte, with no note (today's output).
+        const lf = try eolRun(arena, io, tmp.dir, "p\nx\nq", op, "L1\nL2");
+        try testing.expect(lf.ok);
+        try testing.expectEqualStrings("", lf.note);
+        try testing.expectEqual(Ending.lf, endingOf(lf.data));
+        _ = lf_expect[i];
+        // A CRLF `to` into an LF file is translated down.
+        const down = try eolRun(arena, io, tmp.dir, "p\nx\nq", op, "L1\r\nL2");
+        try testing.expect(down.ok);
+        try testing.expect(std.mem.find(u8, down.note, "translated to the file's LF") != null);
+        try testing.expectEqual(Ending.lf, endingOf(down.data));
+        // A CRLF `to` into a CRLF file, and any `to` without a newline, are verbatim.
+        const same = try eolRun(arena, io, tmp.dir, "p\r\nx\r\nq", op, "L1\r\nL2");
+        try testing.expect(same.ok and same.note.len == 0);
+        const flat = try eolRun(arena, io, tmp.dir, "p\r\nx\r\nq", op, "Z");
+        try testing.expect(flat.ok and flat.note.len == 0);
+        // A mixed file refuses a `to` with a newline, and writes nothing.
+        const mixed = try eolRun(arena, io, tmp.dir, "p\r\nx\nq", op, "L1\nL2");
+        try testing.expect(!mixed.ok);
+        try testing.expect(std.mem.find(u8, mixed.note, "mixed CRLF and LF") != null);
+        try testing.expectEqualStrings("p\r\nx\nq", mixed.data);
+        // ...but a newline-free `to` is fine in a mixed file.
+        const mixed_ok = try eolRun(arena, io, tmp.dir, "p\r\nx\nq", op, "Z");
+        try testing.expect(mixed_ok.ok);
+        // A file with no newline takes `to` verbatim.
+        const none = try eolRun(arena, io, tmp.dir, "x", op, "L1\nL2");
+        try testing.expect(none.ok and none.note.len == 0);
+        // A `to` that mixes both endings is refused whatever the file is.
+        const bad = try eolRun(arena, io, tmp.dir, "p\nx\nq", op, "L1\r\nL2\nL3");
+        try testing.expect(!bad.ok);
+        try testing.expect(std.mem.find(u8, bad.note, "mixes CRLF and LF") != null);
+    }
+    try testing.expectEqualStrings("p\nL1\nL2\nq", (try eolRun(arena, io, tmp.dir, "p\nx\nq", .replace, "L1\nL2")).data);
+    try testing.expectEqualStrings("p\r\nL1\r\nL2\r\nq", (try eolRun(arena, io, tmp.dir, "p\r\nx\r\nq", .replace, "L1\nL2")).data);
+}
+
+test "line endings: replace_between and append follow the file's ending too" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rb = try eolRun(arena, io, tmp.dir, "a\r\nx mid y\r\nb\r\n", .replace_between, "1\n2\n");
+    try testing.expect(rb.ok);
+    try testing.expectEqualStrings("a\r\nx1\r\n2\r\ny\r\nb\r\n", rb.data);
+    try testing.expect(std.mem.find(u8, rb.note, "CRLF") != null);
+    const rb_lf = try eolRun(arena, io, tmp.dir, "a\nx mid y\nb\n", .replace_between, "1\n2\n");
+    try testing.expectEqualStrings("a\nx1\n2\ny\nb\n", rb_lf.data);
+    try testing.expectEqualStrings("", rb_lf.note);
+    const rb_mixed = try eolRun(arena, io, tmp.dir, "a\r\nx mid y\nb\n", .replace_between, "1\n");
+    try testing.expect(!rb_mixed.ok);
+
+    const ap = try eolRun(arena, io, tmp.dir, "a\r\nb\r\n", .append, "c\nd\n");
+    try testing.expect(ap.ok);
+    try testing.expectEqualStrings("a\r\nb\r\nc\r\nd\r\n", ap.data);
+    try testing.expect(std.mem.find(u8, ap.note, "CRLF") != null);
+    const ap_lf = try eolRun(arena, io, tmp.dir, "a\nb\n", .append, "c\nd\n");
+    try testing.expectEqualStrings("a\nb\nc\nd\n", ap_lf.data);
+    const ap_mixed = try eolRun(arena, io, tmp.dir, "a\r\nb\n", .append, "c\n");
+    try testing.expect(!ap_mixed.ok);
+    try testing.expectEqualStrings("a\r\nb\n", ap_mixed.data);
+}
+
+test "line endings: a chained second edit classifies the first edit's output" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The file has no newline; edit 1 verbatim-inserts an LF line, so edit 2's `to` follows LF.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x y" });
+    const res = try apply(io, arena, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "x", .replace = "x\nx", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .find = "y", .replace = "1\r\n2", .count = 1 },
+    } }, .{});
+    try testing.expect(res.ok);
+    const got = try tmp.dir.readFileAlloc(io, "a.txt", arena, .limited(100));
+    try testing.expectEqualStrings("x\nx 1\n2", got);
 }
 
 test "sites: line and column are 1-based bytes, the same on LF and CRLF input" {
@@ -2787,6 +2996,26 @@ test "conflictResolve keep text: replaces only hunk N, drops markers and the dif
     const gone = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
     defer gpa.free(gone);
     try testing.expectEqualStrings("top\nh0+i0\nsecond\nmid\nend\n", gone);
+}
+
+test "conflictResolve keep text: an LF `to` in a CRLF file is translated and noted; a mixed file refuses a newline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "a\r\n<<<<<<< HEAD\r\nh\r\n=======\r\ni\r\n>>>>>>> b\r\nz\r\n" });
+    const r = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .{ .text = "m1\nm2\n" } });
+    try testing.expect(std.mem.find(u8, r.resolved.note, "CRLF") != null);
+    const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("a\r\nm1\r\nm2\r\nz\r\n", got);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.txt", .data = "a\n<<<<<<< HEAD\r\nh\r\n=======\r\ni\r\n>>>>>>> b\r\nz\n" });
+    const bad = try conflictResolve(io, gpa, tmp.dir, .{ .file = "m.txt", .hunk = 0, .keep = .{ .text = "x\n" } });
+    try testing.expect(std.mem.find(u8, bad.ending_refused.note, "mixed") != null);
+    const same = try tmp.dir.readFileAlloc(io, "m.txt", gpa, .limited(4096));
+    defer gpa.free(same);
+    try testing.expectEqualStrings("a\n<<<<<<< HEAD\r\nh\r\n=======\r\ni\r\n>>>>>>> b\r\nz\n", same);
 }
 
 test "conflictResolve keep text: a CRLF file keeps its other CRLF lines and takes the text verbatim" {

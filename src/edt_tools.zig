@@ -397,6 +397,7 @@ fn edtConflictResolveHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, a
         .resolved => |r| jsonOk(arena, r),
         .count_mismatch => |cm| jsonErr(arena, cm),
         .hunk_out_of_range => |ho| jsonErr(arena, ho),
+        .ending_refused => |er| jsonErr(arena, er),
         .write_failed => |wf| jsonErr(arena, wf),
     };
 }

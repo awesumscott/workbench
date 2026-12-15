@@ -532,9 +532,11 @@ pub fn main(init: std.process.Init) !void {
                 if (wf.leftover_temp) |t| err_out.print("edt: could not remove temp file '{s}'; delete it.\n", .{t}) catch {};
                 die(err_out, 1, "edt: WRITE FAILED on '{s}' ({s}) -- the file is unchanged; nothing written.", .{ wf.file, @errorName(wf.err) });
             },
+            .ending_refused => |er| die(err_out, 1, "edt: REFUSED -- '{s}': {s}; nothing written.", .{ er.file, er.note }),
             .hunk_out_of_range => |ho| die(err_out, 1, "edt: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.", .{ ho.file, ho.found, ho.requested }),
             .resolved => |r| {
                 const flipped = if (r.flipped) " (flipped)" else "";
+                if (r.note.len != 0) try out.print("note: {s}\n", .{r.note});
                 if (r.dry_run)
                     try out.print("DRY RUN -- would resolve '{s}' hunk {d} keeping {s}{s}; {d} hunk(s) would remain.\n", .{ r.file, r.hunk, @tagName(r.keep), flipped, r.remaining })
                 else
