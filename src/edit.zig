@@ -1161,7 +1161,7 @@ fn hunksOf(gpa: Allocator, src: []const u8) (ConflictError || Allocator.Error)!s
 
 /// Which side of a conflict survives, as a flag or an MCP field spells it. `flip` is a separate
 /// argument on those surfaces, so `keepOf` is what joins the two into a `Keep`.
-pub const KeepSide = enum { head, incoming, both };
+pub const KeepSide = enum { head, incoming, both, text };
 
 /// Which side survives, typed: `flip` exists only under `both`, so "flip without both" cannot be
 /// represented past the parse boundary.
@@ -1170,12 +1170,16 @@ pub const Keep = union(enum) {
     incoming,
     /// `flip` puts the INCOMING side first.
     both: struct { flip: bool = false },
+    /// The caller's own content for the hunk: written verbatim in place of the markers and both
+    /// sides (and any diff3 base), so it carries its own final newline if the hunk had one.
+    text: []const u8,
 
     pub fn side(k: Keep) KeepSide {
         return switch (k) {
             .head => .head,
             .incoming => .incoming,
             .both => .both,
+            .text => .text,
         };
     }
 };
@@ -1184,19 +1188,27 @@ pub const KeepError = error{
     /// `--flip` was given without `--keep both`. Silently ignoring a flag that cannot apply is the
     /// anti-pattern this tool exists to avoid, so this is a hard refusal, never a no-op.
     FlipRequiresKeepBoth,
-    /// `--flip` was given with no `--keep` at all.
+    /// `--flip` or `--to` was given with no `--keep` at all.
     KeepRequired,
+    /// `to` was given with a `keep` other than `text` (the `ArgNotApplicable` refusal: an argument
+    /// that cannot apply is never silently dropped).
+    ArgNotApplicable,
+    /// `keep: text` without `to`.
+    TextRequired,
 };
 
-/// Join a parsed `keep` and `flip` into a typed `Keep` (null when no `keep` was given, so the
+/// Join a parsed `keep`, `flip` and `to` into a typed `Keep` (null when no `keep` was given, so the
 /// "required" check stays where `conflictResolve` documents it). Used by the CLI and the MCP tool,
-/// which both spell the pair as two arguments.
-pub fn keepOf(side: ?KeepSide, flip: bool) KeepError!?Keep {
-    const sd = side orelse return if (flip) error.KeepRequired else null;
+/// which both spell it as separate arguments. `to` is null when not given at all: an empty `to` is a
+/// real resolution (the hunk becomes nothing), distinct from none.
+pub fn keepOf(side: ?KeepSide, flip: bool, to: ?[]const u8) KeepError!?Keep {
+    const sd = side orelse return if (flip or to != null) error.KeepRequired else null;
+    if (sd != .text and to != null) return error.ArgNotApplicable;
     return switch (sd) {
         .head => if (flip) error.FlipRequiresKeepBoth else .head,
         .incoming => if (flip) error.FlipRequiresKeepBoth else .incoming,
         .both => .{ .both = .{ .flip = flip } },
+        .text => if (flip) error.FlipRequiresKeepBoth else if (to) |t| .{ .text = t } else error.TextRequired,
     };
 }
 
@@ -1210,6 +1222,7 @@ fn resolveHunk(gpa: Allocator, src: []const u8, h: Hunk, keep: Keep) Allocator.E
     switch (keep) {
         .head => try out.appendSlice(gpa, src[h.head_from..h.head_to]),
         .incoming => try out.appendSlice(gpa, src[h.inc_from..h.inc_to]),
+        .text => |t| try out.appendSlice(gpa, t),
         .both => |b| {
             // `flip` puts the INCOMING side first. It matters whenever the conflicting region is a
             // sequence whose order carries meaning -- a CHANGELOG where newest goes on top, an import
@@ -1844,20 +1857,30 @@ pub const verb_table = [_]VerbSpec{
             .{ .name = "mode", .kind = .conflict_mode, .required = true, .summary = "list | resolve." },
             .{ .name = "file", .kind = .string, .required = true, .summary = "File containing conflict markers." },
             .{ .name = "hunk", .kind = .usize, .required = false, .summary = "Required for resolve: which hunk (index from `list`) to resolve." },
-            .{ .name = "keep", .kind = .keep_enum, .required = false, .summary = "Required for resolve: head | incoming | both -- which side SURVIVES." },
+            .{ .name = "keep", .kind = .keep_enum, .required = false, .summary = "Required for resolve: head | incoming | both | text -- which side SURVIVES, or your own text." },
             .{ .name = "flip", .kind = .bool, .required = false, .summary = "Only with keep=both: put the incoming side first. An error with any other keep." },
+            .{ .name = "to", .kind = .string, .required = false, .summary = "Only with keep=text (required there): the hunk's replacement content, written verbatim. An error with any other keep." },
+            .{ .name = "to_file", .kind = .string, .required = false, .summary = "CLI only, only with keep=text, instead of to: a file whose bytes are the replacement, read by edt itself (the way to pass multi-line text on the CLI)." },
             .{ .name = "count", .kind = .usize, .required = false, .summary = "Assert the file still has exactly this many hunks before resolving." },
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing (resolve only)." },
         },
         .help =
         \\edt conflict list    --file <f>
         \\edt conflict resolve --file <f> --hunk N --keep head|incoming|both [--flip] [--count M]
+        \\edt conflict resolve --file <f> --hunk N --keep text (--to <s> | --to-file <path>) [--count M]
         \\
         \\Per-hunk merge-conflict resolution -- which git's CLI does not offer (--ours/--theirs are
         \\WHOLE-FILE). `list` prints each hunk's index, byte span and a preview of both sides. `resolve`
         \\rewrites exactly ONE hunk and leaves every other byte alone.
         \\
         \\  --keep   which side SURVIVES. `both` keeps them in file order (head first).
+        \\  --keep text   write YOUR content instead: --to <s> (single-line on the CLI) or --to-file <path>,
+        \\           whose bytes edt reads itself, so multi-line text never passes through a shell. The
+        \\           content replaces the whole hunk -- markers, both sides and any diff3 base -- verbatim:
+        \\           include the final newline if the hunk had one. Use it when the merge needs a
+        \\           combination of both sides, in one atomic step. `to`/`to_file` with any other keep, a
+        \\           `flip` with `text`, or `text` without one of them, is an ERROR. An empty `--to ""`
+        \\           resolves the hunk to nothing. Over MCP only `to` exists (inline content).
         \\  --flip   only with --keep both: put the INCOMING side first. Passing it otherwise is an ERROR,
         \\           never silently ignored. It matters when the region is an ordered sequence -- a
         \\           CHANGELOG, an import block, a registry.
@@ -2705,11 +2728,11 @@ test "conflictResolve: resolves the named hunk, refuses a count/hunk mismatch as
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = CONFLICT });
 
-    try testing.expectError(error.FlipRequiresKeepBoth, keepOf(.head, true));
-    try testing.expectError(error.FlipRequiresKeepBoth, keepOf(.incoming, true));
-    try testing.expectError(error.KeepRequired, keepOf(null, true));
-    try testing.expectEqual(@as(?Keep, null), try keepOf(null, false));
-    try testing.expectEqual(Keep{ .both = .{ .flip = true } }, (try keepOf(.both, true)).?);
+    try testing.expectError(error.FlipRequiresKeepBoth, keepOf(.head, true, null));
+    try testing.expectError(error.FlipRequiresKeepBoth, keepOf(.incoming, true, null));
+    try testing.expectError(error.KeepRequired, keepOf(null, true, null));
+    try testing.expectEqual(@as(?Keep, null), try keepOf(null, false, null));
+    try testing.expectEqual(Keep{ .both = .{ .flip = true } }, (try keepOf(.both, true, null)).?);
 
     const mismatch = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .head, .count = 2 });
     try testing.expect(mismatch == .count_mismatch);
@@ -2726,6 +2749,56 @@ test "conflictResolve: resolves the named hunk, refuses a count/hunk mismatch as
     const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(1024));
     defer gpa.free(got);
     try testing.expectEqualStrings("top\nyours\nmine\nbottom\n", got);
+}
+
+test "keepOf: `to` belongs to keep text alone, keep text needs it, an empty `to` is a real value" {
+    try testing.expectError(error.ArgNotApplicable, keepOf(.head, false, "x"));
+    try testing.expectError(error.ArgNotApplicable, keepOf(.both, false, "x"));
+    try testing.expectError(error.TextRequired, keepOf(.text, false, null));
+    try testing.expectError(error.FlipRequiresKeepBoth, keepOf(.text, true, "x"));
+    try testing.expectError(error.KeepRequired, keepOf(null, false, "x"));
+    try testing.expectEqualStrings("", (try keepOf(.text, false, "")).?.text);
+}
+
+test "conflictResolve keep text: replaces only hunk N, drops markers and the diff3 base, leaves the rest byte-identical" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const body = "top\n<<<<<<< HEAD\nh0\n||||||| base\nb0\n=======\ni0\n>>>>>>> b\nmid\n<<<<<<< HEAD\nh1\n=======\ni1\n>>>>>>> b\nend\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = body });
+    const dry = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .{ .text = "merged\n" }, .dry_run = true });
+    try testing.expect(dry.resolved.dry_run);
+    try testing.expectEqual(KeepSide.text, dry.resolved.keep);
+    const unchanged = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
+    defer gpa.free(unchanged);
+    try testing.expectEqualStrings(body, unchanged);
+
+    const r = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .{ .text = "h0+i0\nsecond\n" }, .count = 2 });
+    try testing.expectEqual(@as(usize, 1), r.resolved.remaining);
+    const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("top\nh0+i0\nsecond\nmid\n<<<<<<< HEAD\nh1\n=======\ni1\n>>>>>>> b\nend\n", got);
+
+    // An empty text resolves the hunk to nothing; a count mismatch is still data, and writes nothing.
+    const mm = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .{ .text = "" }, .count = 5 });
+    try testing.expectEqual(@as(usize, 1), mm.count_mismatch.found);
+    _ = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .{ .text = "" } });
+    const gone = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
+    defer gpa.free(gone);
+    try testing.expectEqualStrings("top\nh0+i0\nsecond\nmid\nend\n", gone);
+}
+
+test "conflictResolve keep text: a CRLF file keeps its other CRLF lines and takes the text verbatim" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "a\r\n<<<<<<< HEAD\r\nh\r\n=======\r\ni\r\n>>>>>>> b\r\nz\r\n" });
+    _ = try conflictResolve(io, gpa, tmp.dir, .{ .file = "c.txt", .hunk = 0, .keep = .{ .text = "m\r\n" } });
+    const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("a\r\nm\r\nz\r\n", got);
 }
 
 test "hunksOf: a diff3 base section is excluded from head, so keep:head writes no base lines" {

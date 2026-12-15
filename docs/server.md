@@ -327,6 +327,8 @@ Tool and CLI contracts that changed (no module API, but a client sees them):
 
 **Migrating, `edt` match sites (trk `01M9B9CWV`, additive).** `edit.Outcome` gains `sites: []const Site` and `sites_truncated: usize` (both defaulted, so existing literals compile), and every `edt_*` result and the CLI report carry them; nothing else changes shape. `ApplyResult.deinit` now also frees each outcome's sites, and the sites' preview strings are `gpa`-owned like the outcomes. A consumer that built `Outcome` values by hand and passes them to `deinit` must leave `sites` at its default or allocate it from the same `gpa`.
 
+**Migrating, `edit.keepOf` and `Keep.text` (trk `01M9B9CWW`).** `keepOf(side, flip)` is `keepOf(side, flip, to)` with `to: ?[]const u8` (`null` for none); `KeepSide` and `Keep` gain `text`, so a `switch` over either needs the new prong; `KeepError` gains `ArgNotApplicable` and `TextRequired`.
+
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
 immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
@@ -627,7 +629,7 @@ Limits of the loop itself, not of one tool, likewise parity-tested: `request_byt
 | `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
 | `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start, end, head_preview, incoming_preview, lossy}]}` |
-| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}`, or `{file, err}` on a failed write |
+| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both \| text`, `flip` (only with `both`), `to` (optional; required with `keep: text`, refused with any other keep: the hunk's replacement, written verbatim), `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}`, or `{file, err}` on a failed write |
 
 **The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
 a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
@@ -642,9 +644,11 @@ space or end of line, so a setext `=========` is content). A diff3/zdiff3 `|||||
 recognized and never written: `head_preview` and every `keep` exclude it. A preview collapses each run of whitespace (CR and LF
 included) to one space, so a CRLF file previews on one line. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
 exception is `conflict`, whose `mode` becomes the identity of two tools, list and resolve. The two
-surfaces differ in exactly two declared ways, both removals of a shell-era affordance: `apply`'s plan is a
-file path on the CLI and an inline object over MCP, and an edit's `count` defaults to 1 on the CLI and is
-required over MCP (conflict's `count` is an optional assertion on both). A test walks `verb_table` and
+surfaces differ in exactly three declared ways, all about a shell-era affordance: `apply`'s plan is a
+file path on the CLI and an inline object over MCP, an edit's `count` defaults to 1 on the CLI and is
+required over MCP (conflict's `count` is an optional assertion on both), and `conflict resolve --to-file <path>`
+(multi-line `keep: text` content, read by `edt` itself) exists only on the CLI, since `to` is inline over MCP.
+**`keep: text`** (01M9B9CWW) resolves one hunk to caller-written content in one atomic step: `to` replaces the whole hunk, markers, both sides and any diff3 base, verbatim (it carries its own final newline). The guards are the other keeps': `hunk`, optional `count`, `dry_run`, the same atomic single-file write. `to` with any other keep (`ArgNotApplicable`), `flip` with `text`, and `text` without `to` are refusals; an empty `to` resolves the hunk to nothing. The result's `keep` reads `text`. A test walks `verb_table` and
 asserts that every verb has a tool and that each tool's parameters equal its verb's in name, kind and
 requiredness, apart from `root` and those declared differences, which it holds as data, so a new verb or
 parameter cannot ship without its tool. Before calling the module, the server
@@ -1460,7 +1464,7 @@ option was steelmanned. Recorded: what died, what changed, what survived.
 - **A cancelled write completes or refuses; only waits and child processes are cut short.**
 - **No output is silently truncated.** Every bounded output reports `truncated`.
 - **The tool table is the single source** of schema, help text, annotations and scope; the hook asks the
-  binary. `edt`'s tools derive from `edt.verb_table`, differing only in the two declared ways.
+  binary. `edt`'s tools derive from `edt.verb_table`, differing only in the declared ways.
 - **`edt`'s strictness contract is unchanged by its MCP front end.**
 - **No force push, no pattern kill, and no destructive git verb is expressible. `exe_run` launches
   only a program on its allowlist** (RULED 01M2VMXA1N, 2026-09-20: inverted from a deny-list, which

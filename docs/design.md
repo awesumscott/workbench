@@ -183,6 +183,12 @@ edit you review what is in the file. `both` is a real resolution the drop-framin
 sequence (a CHANGELOG, an import block, a registry). Passing `--flip` without `--keep both` is an
 ERROR, never silently ignored: a flag that cannot apply must say so.
 
+**`--keep text`** (`--to <s>`, or `--to-file <path>` read by edt itself) covers the merge that is a
+combination of both sides: the caller's content replaces the whole hunk, markers and any diff3 base
+included, in one atomic step, where `both` plus a second edit was two non-atomic steps with nothing tying
+the second to the hunk. `--to` stays single-line per the transport ruling; `--to-file` is how multi-line
+text reaches edt without crossing a shell. `to` with another keep, or `text` without it, is an error.
+
 Unbalanced or nested markers are refused rather than guessed at, and `--count M` asserts the file still
 holds M conflicts, so a file that moved underneath you fails instead of resolving the wrong hunk.
 
