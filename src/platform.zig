@@ -769,13 +769,40 @@ fn childFds(gpa: Allocator, io: Io, tmp: *testing.TmpDir, opts: std.process.Spaw
     return tmp.dir.readFileAlloc(io, "fds", gpa, .limited(4096));
 }
 
+/// The fds above 2 this process holds WITHOUT `FD_CLOEXEC`, as "N\n" lines ascending: what every child
+/// inherits whatever the spawn does, such as the lock fd `flock(1)` keeps open across a locked
+/// `zig build test`. The expected child listing is 0-2 plus these, not 0-2 alone.
+fn inheritedFds(gpa: Allocator, io: Io) ![]u8 {
+    var fds: std.ArrayList(std.posix.fd_t) = .empty;
+    defer fds.deinit(gpa);
+    {
+        var dir = try Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const fd = std.fmt.parseInt(std.posix.fd_t, entry.name, 10) catch continue;
+            if (fd > 2) try fds.append(gpa, fd);
+        }
+    }
+    std.mem.sort(std.posix.fd_t, fds.items, {}, std.sort.asc(std.posix.fd_t));
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (fds.items) |fd| {
+        const flags = std.posix.system.fcntl(fd, std.posix.F.GETFD, @as(usize, 0));
+        // The iteration's own directory fd is closed by now (EBADF), and CLOEXEC ones never reach a child.
+        if (std.posix.errno(flags) != .SUCCESS or flags & std.posix.FD_CLOEXEC != 0) continue;
+        try out.print(gpa, "{d}\n", .{fd});
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 fn hasFd(listing: []const u8, fd: std.posix.fd_t) bool {
     var it = std.mem.tokenizeScalar(u8, listing, '\n');
     while (it.next()) |line| if ((std.fmt.parseInt(std.posix.fd_t, line, 10) catch continue) == fd) return true;
     return false;
 }
 
-test "spawn: an .ignore child sees exactly fds 0-2 (std's cached /dev/null is not inherited), and a deliberately passed fd" {
+test "spawn: an .ignore child sees exactly fds 0-2 plus what this process inherited (std's cached /dev/null is not), and a deliberately passed fd" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -789,9 +816,13 @@ test "spawn: an .ignore child sees exactly fds 0-2 (std's cached /dev/null is no
     gpa.free(ran.stdout);
     gpa.free(ran.stderr);
 
+    const inherited = try inheritedFds(gpa, io);
+    defer gpa.free(inherited);
+    const want = try std.mem.concat(gpa, u8, &.{ "0\n1\n2\n", inherited });
+    defer gpa.free(want);
     const bare = try childFds(gpa, io, &tmp, .{ .argv = &.{}, .stdin = .ignore, .stderr = .ignore });
     defer gpa.free(bare);
-    try testing.expectEqualStrings("0\n1\n2\n", bare);
+    try testing.expectEqualStrings(want, bare);
 
     // A deliberately passed fd arrives (so "exactly 0-2" is not just an empty listing).
     const extra = try tmp.dir.createFile(io, "extra", .{});
@@ -800,11 +831,11 @@ test "spawn: an .ignore child sees exactly fds 0-2 (std's cached /dev/null is no
     defer gpa.free(passed);
     try testing.expect(hasFd(passed, extra.handle));
     try testing.expect(hasFd(passed, 0) and hasFd(passed, 1) and hasFd(passed, 2));
-    // ... and nothing else: 0-2 plus that one.
+    // ... and nothing else: 0-2, what this process inherited, and that one.
     var n: usize = 0;
     var it = std.mem.tokenizeScalar(u8, passed, '\n');
     while (it.next()) |_| n += 1;
-    try testing.expectEqual(@as(usize, 4), n);
+    try testing.expectEqual(std.mem.count(u8, want, "\n") + 1, n);
 }
 
 test "spawn: control -- a parent fd whose CLOEXEC is cleared IS visible in the child, so the listing can see a leak" {

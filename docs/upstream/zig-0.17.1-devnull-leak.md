@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-Expected: the second child lists 0, 1, 2 and the `ls` directory fd. Observed: an additional `/dev/null` fd (3 or higher) opened read-write.
+Expected: the second child lists 0, 1, 2 and the `ls` directory fd. Observed: an additional `/dev/null` fd (3 or higher) opened read-write. Run it from a clean shell: a parent that itself holds an inheritable fd (`flock(1)` keeps its lock fd open for the command it runs) adds that fd to both listings, which is why this tree's own test (`platform.zig`, "spawn: an .ignore child sees exactly fds 0-2 plus what this process inherited") expects 0-2 plus the test process's own non-CLOEXEC fds.
 
 Fix: open with `.CLOEXEC = true`. The `dup2` onto 0-2 clears the flag on the copy, so the child still gets its null stdio, and only 0-2 survive `exec`. (The `.file` stdio path can serve as a workaround today: open `/dev/null` yourself with `O_CLOEXEC` and pass it.) On Windows `getNulDevice` opens the NUL device with `Attributes.INHERIT = true`; with `bInheritHandles = TRUE` (see #30727) the same handle reaches later children.
 
