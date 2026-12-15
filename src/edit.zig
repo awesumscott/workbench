@@ -166,6 +166,32 @@ fn translateTo(gpa: Allocator, file: Ending, to: []const u8) Allocator.Error!Tra
     }
 }
 
+/// A regex replacement's `$` syntax, the only interpreted text of any op: `$&` is the matched bytes,
+/// `$$` a literal `$`, anything else after a `$` (or a trailing `$`) is a refusal -- never a literal,
+/// so a habitual `$1` is an error rather than a silent "$1". Returns the refusal note, or null.
+fn templateError(to: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, to, i, '$')) |d| {
+        if (d + 1 >= to.len or (to[d + 1] != '&' and to[d + 1] != '$'))
+            return "regex replacement: `$` must be `$&` (the matched text) or `$$` (a literal $); capture groups ($1) are not supported -- refused";
+        i = d + 2;
+    }
+    return null;
+}
+
+/// Append regex replacement `to` (already validated by `templateError`) with `$&` expanded to
+/// `matched` and `$$` to `$`. The matched bytes are the file's own and are inserted verbatim: the
+/// line-ending translation (`translateTo`) applied to the literal text of `to` before this.
+fn appendExpanded(gpa: Allocator, out: *std.ArrayList(u8), to: []const u8, matched: []const u8) Allocator.Error!void {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, to, i, '$')) |d| {
+        try out.appendSlice(gpa, to[i..d]);
+        if (to[d + 1] == '&') try out.appendSlice(gpa, matched) else try out.append(gpa, '$');
+        i = d + 2;
+    }
+    try out.appendSlice(gpa, to[i..]);
+}
+
 /// The most sites one `Outcome` lists. The one home of the cap (docs/server.md "Per-tool facts",
 /// `sites` on the `edt_*` rows, asserted by `tool_facts.zig`): a glob of thousands of matches stays
 /// bounded, and `Outcome.sites_truncated` counts what was left out.
@@ -277,7 +303,10 @@ fn collectSites(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex, total: 
             var i: usize = 0;
             while (i <= src.len and list.items.len < max_sites) {
                 const m = (try rx.findWithin(re.?, src, i, &budget)) orelse break;
-                try pushSite(gpa, &list, &loc, m.start, src[m.start..m.end], e.replace, "");
+                var expanded: std.ArrayList(u8) = .empty;
+                defer expanded.deinit(gpa);
+                try appendExpanded(gpa, &expanded, e.replace, src[m.start..m.end]);
+                try pushSite(gpa, &list, &loc, m.start, src[m.start..m.end], expanded.items, "");
                 i = if (m.end > m.start) m.end else m.start + 1;
             }
         },
@@ -403,7 +432,7 @@ fn applyToBuf(gpa: Allocator, src: []const u8, e: Edit, re: ?rx.Regex) (rx.Error
         while (i <= src.len) {
             const m = (try rx.findWithin(re.?, src, i, &budget)) orelse break;
             try out.appendSlice(gpa, src[i..m.start]);
-            try out.appendSlice(gpa, e.replace);
+            try appendExpanded(gpa, &out, e.replace, src[m.start..m.end]);
             if (m.end > m.start) {
                 i = m.end;
             } else {
@@ -512,6 +541,7 @@ fn validate(io: Io, gpa: Allocator, dir: Io.Dir, plan: Plan, out: []Outcome) Val
         defer if (re) |*r| r.deinit(gpa);
         const refusal: ?[]const u8 = refuse: {
             if (e.op == .regex) {
+                if (templateError(e.replace)) |note| break :refuse note;
                 re = rx.compile(gpa, e.find) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => |pe| break :refuse patternNote(pe),
@@ -1870,12 +1900,12 @@ pub const verb_table = [_]VerbSpec{
     },
     .{
         .name = "regex",
-        .summary = "Replace matches of a restricted regex subset (no groups/alternation/{m,n}) in one file or a glob-matched set.",
+        .summary = "Replace matches of a restricted regex subset (no groups/alternation/{m,n}) in one file or a glob-matched set; `$&` in the replacement is the matched text.",
         .params = &.{
             .{ .name = "file", .kind = .string, .required = false, .summary = "Target file. Exactly one of file/glob is required." },
             .{ .name = "glob", .kind = .string, .required = false, .summary = "Discovers the file set instead of naming it. Exactly one of file/glob is required." },
             .{ .name = "find", .kind = .string, .required = true, .summary = "Regex pattern: literals, ., [...] classes, * + ?, ^ $, \\d \\D \\w \\W \\s \\S. Groups/alternation/{m,n} are REFUSED." },
-            .{ .name = "to", .kind = .string, .required = false, .summary = "Replacement text (default empty)." },
+            .{ .name = "to", .kind = .string, .required = false, .summary = "Replacement text (default empty). `$&` is the matched text, `$$` a literal $; any other `$` is REFUSED." },
             .{ .name = "count", .kind = .usize, .required = false, .summary = "Required number of matches (default 1); enforced per file under glob." },
             .{ .name = "dry_run", .kind = .bool, .required = false, .summary = "Validate without writing." },
         },
@@ -1890,7 +1920,14 @@ pub const verb_table = [_]VerbSpec{
         \\backreference -- groups buy ~5% of the need at most of an engine's complexity. A pattern using
         \\them is an ERROR, because a silently mis-parsed pattern is a confidently wrong edit.
         \\
+        \\REPLACEMENT: `$&` expands to the matched text (wrap, prefix or suffix every match), `$$` is a
+        \\literal `$`, and any other `$` -- `$1` from habit, a trailing `$` -- is REFUSED, never taken as a
+        \\literal. Only `regex` interprets `$`; replace, insert_*, replace_between and append write it
+        \\verbatim. Line endings: the replacement's own newlines follow the file's ending (see `edt help
+        \\apply`); the text `$&` expands to is the file's own bytes, inserted as they are.
+        \\
         \\  edt regex --file x.zig --find f[0-9]+ --to bar --count 2
+        \\  edt regex --file x.zig --find "old_[a-z]+" --to "wrap($&)" --count 3
         ++ "\n\n" ++ exit_legend,
     },
     .{
@@ -2195,6 +2232,63 @@ test "line endings: a chained second edit classifies the first edit's output" {
     try testing.expect(res.ok);
     const got = try tmp.dir.readFileAlloc(io, "a.txt", arena, .limited(100));
     try testing.expectEqualStrings("x\nx 1\n2", got);
+}
+
+test "regex replacement: $& at start, middle and end, over several matches" {
+    const gpa = testing.allocator;
+    const e: Edit = .{ .target = .{ .file = "x" }, .op = .regex, .find = "[0-9]+", .replace = "<$&>" };
+    var re = try rx.compile(gpa, e.find);
+    defer re.deinit(gpa);
+    const got = try applyToBuf(gpa, "12 a 34 b 5", e, re);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("<12> a <34> b <5>", got);
+    const e2: Edit = .{ .target = .{ .file = "x" }, .op = .regex, .find = "[a-z]+", .replace = "$&$&-$$" };
+    var re2 = try rx.compile(gpa, e2.find);
+    defer re2.deinit(gpa);
+    const got2 = try applyToBuf(gpa, "ab 1", e2, re2);
+    defer gpa.free(got2);
+    try testing.expectEqualStrings("abab-$ 1", got2);
+}
+
+test "regex replacement: $1 and a trailing $ are refused at validation; literal ops write $& verbatim" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo 1\n" });
+    var out: [1]Outcome = undefined;
+    for ([_][]const u8{ "$1", "x$", "$x", "$" }) |bad| {
+        try testing.expect(!try validOk(io, gpa, tmp.dir, .{ .edits = &.{.{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "foo", .replace = bad, .count = 1 }} }, &out));
+        try testing.expect(std.mem.find(u8, out[0].note, "`$`") != null);
+    }
+    const lit = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .find = "foo", .replace = "[$&]$1$", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .op = .insert_after, .find = " 1", .replace = "$&", .count = 1 },
+        .{ .target = .{ .file = "a.txt" }, .op = .append, .replace = "$$" },
+    } }, .{});
+    defer lit.deinit(gpa);
+    try testing.expect(lit.ok);
+    const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("[$&]$1$ 1$&\n$$", got);
+}
+
+test "regex replacement: $& sites preview the expansion, and the template's newlines follow a CRLF file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "k\r\nid 7\r\n" });
+    const res = try apply(io, gpa, tmp.dir, .{ .edits = &.{
+        .{ .target = .{ .file = "a.txt" }, .op = .regex, .find = "id [0-9]", .replace = "// $&\n$&", .count = 1 },
+    } }, .{});
+    defer res.deinit(gpa);
+    try testing.expect(res.ok);
+    try testing.expectEqualStrings("id 7", res.outcomes[0].sites[0].before);
+    try testing.expectEqualStrings("// id 7 id 7", res.outcomes[0].sites[0].after);
+    const got = try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(100));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("k\r\n// id 7\r\nid 7\r\n", got);
 }
 
 test "sites: line and column are 1-based bytes, the same on LF and CRLF input" {

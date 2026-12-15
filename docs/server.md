@@ -329,6 +329,8 @@ Tool and CLI contracts that changed (no module API, but a client sees them):
 
 **Migrating, `edit.keepOf` and `Keep.text` (trk `01M9B9CWW`).** `keepOf(side, flip)` is `keepOf(side, flip, to)` with `to: ?[]const u8` (`null` for none); `KeepSide` and `Keep` gain `text`, so a `switch` over either needs the new prong; `KeepError` gains `ArgNotApplicable` and `TextRequired`.
 
+**Migrating, `$` in a regex replacement (trk `01M9B9CWY`, a contract change).** A regex `to`/`replace` containing `$` used to be written literally; now `$&` expands to the match, `$$` is `$`, and any other `$` is refused. A plan with a literal `$` in a regex replacement must write `$$`. A `to` without `$`, and every other op, are unchanged.
+
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
 immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
@@ -637,7 +639,7 @@ CLI, and the tool calls `edt.apply`, `edt.simpleEdit`, `edt.conflictList` and `e
 directly. `edt_regex`'s dialect is the `rx` subset: literals, `.`, classes (ranges, `^`), `* + ?`, the
 anchors, and `\d \D \w \W \s \S \n \t` (also inside a class, where `[^\n]` means "not a newline"); a
 punctuation escape is that literal byte, and any other alphanumeric escape (`\b`, `\1`) is refused, as are
-groups, alternation, `{m,n}` and a reversed range (`[z-a]`). A search has a fixed step budget, so a
+groups, alternation, `{m,n}` and a reversed range (`[z-a]`). **The replacement of `edt_regex` (and `op: regex` in `edt_apply`) is the one text edt interprets** (01M9B9CWY): `$&` is the matched text, `$$` a literal `$`, and any other `$` (a `$1` from habit, a trailing `$`) is a per-edit refusal, never a literal; `replace`, `insert_*`, `replace_between` and `append` write `$` verbatim. The template's own newlines follow the file's line ending (above); the bytes `$&` expands to are the file's own and are inserted as they are. The `sites` previews show the expansion. A search has a fixed step budget, so a
 pathological pattern on a large file is a per-edit refusal ("too complex") rather than a hang. Conflict
 markers are whole tokens (`=======` is the entire line, `<<<<<<<`/`>>>>>>>`/`|||||||` are followed by a
 space or end of line, so a setext `=========` is content). A diff3/zdiff3 `|||||||` base section is

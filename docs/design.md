@@ -219,6 +219,13 @@ prevent. `count` then defuses the remaining regex footgun, since an over-broad p
 things when three were asserted fails the whole run and writes nothing. That is strictly safer than
 `sed -i`, which rewrites all nine silently.
 
+**A whole-match reference, still no groups** (01M9B9CWY). Without one, "wrap, prefix or suffix every match"
+was impossible (`insert_*` take literal anchors only). The replacement token `$&` expands to the matched
+bytes, which needs no engine change since the span is already known; `$$` is a literal `$`, and any other
+`$` is refused, so a habitual `$1` fails instead of writing a literal "$1" (Invariant 1). The group evidence
+above is unchanged: a group is still an engine feature, and a pattern with one is still refused. Only
+`regex` interprets `$`.
+
 ## `replace_between`: nesting-naive, nearest-following-end pairing
 
 Of the 50 corpus cases that looked like line manipulation: 0 used a literal line index, 3 were
