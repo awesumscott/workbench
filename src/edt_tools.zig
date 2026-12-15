@@ -366,6 +366,9 @@ pub const ConflictResolveArgs = struct {
     hunk: ?usize = null,
     keep: ?edt.KeepSide = null,
     flip: bool = false,
+    /// Only with `keep: text` (required there): the hunk's replacement, verbatim. The CLI's `to_file`
+    /// has no tool counterpart: content is inline over MCP.
+    to: ?[]const u8 = null,
     count: ?usize = null,
     dry_run: bool = false,
 };
@@ -378,7 +381,7 @@ fn edtConflictResolveHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, a
 
     // `flip` only means something under `keep: both`; the typed API makes that unrepresentable, so the
     // refusal is made here, where the two arguments are still separate.
-    const keep = edt.edit.keepOf(args.keep, args.flip) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
+    const keep = edt.edit.keepOf(args.keep, args.flip, args.to) catch |err| return errFmt(arena, "{s}", .{@errorName(err)});
 
     var dir = openRootDir(io, root_real) catch return mcp.Outcome.err("cannot open root directory");
     defer dir.close(io);
@@ -394,6 +397,7 @@ fn edtConflictResolveHandler(_: Ctx, gpa: Allocator, io: Io, arena: Allocator, a
         .resolved => |r| jsonOk(arena, r),
         .count_mismatch => |cm| jsonErr(arena, cm),
         .hunk_out_of_range => |ho| jsonErr(arena, ho),
+        .ending_refused => |er| jsonErr(arena, er),
         .write_failed => |wf| jsonErr(arena, wf),
     };
 }
@@ -452,8 +456,8 @@ const tool_parity = [_]ToolParity{
     .{ .verb = "regex", .tool = "edt_regex", .Args = SimpleArgs, .diff = .{ .make_required = &.{"count"} } },
     .{ .verb = "replace_between", .tool = "edt_replace_between", .Args = ReplaceBetweenArgs, .diff = .{ .make_required = &.{"count"} } },
     .{ .verb = "append", .tool = "edt_append", .Args = AppendArgs },
-    .{ .verb = "conflict", .tool = "edt_conflict_list", .Args = ConflictListArgs, .diff = .{ .omit = &.{ "mode", "hunk", "keep", "flip", "dry_run" } } },
-    .{ .verb = "conflict", .tool = "edt_conflict_resolve", .Args = ConflictResolveArgs, .diff = .{ .omit = &.{"mode"} } },
+    .{ .verb = "conflict", .tool = "edt_conflict_list", .Args = ConflictListArgs, .diff = .{ .omit = &.{ "mode", "hunk", "keep", "flip", "to", "to_file", "dry_run" } } },
+    .{ .verb = "conflict", .tool = "edt_conflict_resolve", .Args = ConflictResolveArgs, .diff = .{ .omit = &.{ "mode", "to_file" } } },
 };
 
 fn nameIn(list: []const []const u8, name: []const u8) bool {
@@ -815,7 +819,7 @@ test "edt_tools: the doc parity checker fails a table that drifts from the tools
         // An input the tool does not take (the original edt_append drift).
         .{ .from = "| `edt_append` | `root`, `file` or `glob`, `to`, `dry_run`", .to = "| `edt_append` | `root`, `file` or `glob`, `to`, `count` (required), `dry_run`" },
         // An input the tool takes, missing (the original edt_conflict_resolve drift).
-        .{ .from = "`flip`, `count` (optional assertion), `dry_run` |", .to = "`flip`, `count` (optional assertion) |" },
+        .{ .from = "`count` (optional assertion), `dry_run` |", .to = "`count` (optional assertion) |" },
         // Requiredness contradicting the tool.
         .{ .from = "| `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required)", .to = "| `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (optional)" },
         // A tool with no row.
@@ -1079,6 +1083,56 @@ test "01M2JST7B: a Latin-1 conflict preview and a Latin-1 glob-expanded file nam
     const utf8 = try std.json.parseFromSliceLeaky(std.json.Value, arena, runSimple(io, arena, root, null, "*.md", "old", null, "new", 1, true, .replace).text, .{});
     try testing.expectEqualStrings("caf\xc3\xa9.md", utf8.object.get("outcomes").?.array.items[0].object.get("file").?.string);
     try testing.expect(!utf8.object.get("lossy").?.bool);
+}
+
+test "edt_replace: a count-mismatch refusal carries the sites (line, col, previews)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "foo\n  foo\n" });
+    const out = runSimple(io, arena, root, "a.txt", null, "foo", null, "bar", 1, false, .replace);
+    try testing.expect(out.is_error);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.text, .{});
+    const o = v.object.get("outcomes").?.array.items[0].object;
+    try testing.expectEqual(@as(i64, 2), o.get("matches").?.integer);
+    const sites = o.get("sites").?.array.items;
+    try testing.expectEqual(@as(usize, 2), sites.len);
+    try testing.expectEqual(@as(i64, 2), sites[1].object.get("line").?.integer);
+    try testing.expectEqual(@as(i64, 3), sites[1].object.get("col").?.integer);
+    try testing.expectEqualStrings("foo", sites[1].object.get("before").?.string);
+    try testing.expectEqualStrings("bar", sites[1].object.get("after").?.string);
+    try testing.expectEqual(@as(i64, 0), o.get("sites_truncated").?.integer);
+}
+
+test "edt_conflict_resolve keep text: writes the given text, refuses `to` with another keep and text without `to`" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "a\n<<<<<<< HEAD\nh\n=======\ni\n>>>>>>> b\nz\n" });
+    const bad_to = edtConflictResolveHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt", .hunk = 0, .keep = .head, .to = "x" }, undefined);
+    try testing.expect(bad_to.is_error);
+    try testing.expect(std.mem.find(u8, bad_to.text, "ArgNotApplicable") != null);
+    const no_to = edtConflictResolveHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt", .hunk = 0, .keep = .text }, undefined);
+    try testing.expect(no_to.is_error);
+    const ok = edtConflictResolveHandler(.{}, gpa, io, arena, .{ .root = root, .file = "c.txt", .hunk = 0, .keep = .text, .to = "h+i\n" }, undefined);
+    try testing.expect(!ok.is_error);
+    const got = try tmp.dir.readFileAlloc(io, "c.txt", gpa, .limited(4096));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("a\nh+i\nz\n", got);
 }
 
 // ── the config-backed exclude seam (docs/server.md "Config": edt.exclude) ────────────────────────

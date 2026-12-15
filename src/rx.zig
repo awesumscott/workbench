@@ -12,6 +12,13 @@
 //! class too) plus `\<punctuation>` for a literal metacharacter. Any other alphanumeric escape
 //! (`\b`, `\1`, `\x`...) is refused, never read as the bare letter.
 //!
+//! ANCHORS ARE PER LINE, like sed's: `^` matches at offset 0 or right after a `\n` that is followed by a line (not at the end of a
+//! file that ends in a newline, which has no further line), `$` at the end of
+//! the input or right before a `\n` -- also before a `\r\n`, so a CRLF file behaves like an LF one and
+//! the `\r` is not consumed by the anchor. `.` never matches a `\n`, nor the `\r` of a `\r\n` line end
+//! (a lone `\r` is an ordinary byte), so `^.*$` is one line on either kind of file; a class such as
+//! `[^\n]` still matches `\r`. Each of `^`/`$` is allowed only at the pattern's start/end.
+//!
 //! A search is bounded by a step budget (`Budget`): a pattern that would run away on a large input
 //! fails with `TooComplex` instead of hanging the caller.
 //!
@@ -211,12 +218,26 @@ pub fn compile(gpa: std.mem.Allocator, pat: []const u8) (Error || error{OutOfMem
     return .{ .pieces = try pieces.toOwnedSlice(gpa), .anchored_start = astart, .anchored_end = aend };
 }
 
-fn pieceMatches(p: Piece, b: u8) bool {
+/// Does `p` match `hay[i]`? `.` stops at a line end: a `\n`, and the `\r` of a `\r\n`.
+fn pieceMatches(p: Piece, hay: []const u8, i: usize) bool {
+    const b = hay[i];
     return switch (p.kind) {
         .literal => p.ch == b,
-        .any => b != '\n',
+        .any => b != '\n' and !(b == '\r' and i + 1 < hay.len and hay[i + 1] == '\n'),
         .class => p.set[b],
     };
+}
+
+/// `^`: offset 0, or right after a `\n` that has a line after it. The end of a file that ends in a
+/// newline is not the start of a line (as in sed), so `^$` counts the empty lines, not a phantom one.
+fn atLineStart(hay: []const u8, i: usize) bool {
+    return i == 0 or (hay[i - 1] == '\n' and i < hay.len);
+}
+
+/// `$`: the end of the input, or right before a `\n` or a `\r\n` (the `\r` is not consumed).
+fn atLineEnd(hay: []const u8, i: usize) bool {
+    if (i == hay.len or hay[i] == '\n') return true;
+    return hay[i] == '\r' and i + 1 < hay.len and hay[i + 1] == '\n';
 }
 
 /// Backtracking match of `pieces[pi..]` against `hay[hi..]`. Returns the END offset of the match, or
@@ -225,24 +246,24 @@ fn pieceMatches(p: Piece, b: u8) bool {
 fn matchHere(re: Regex, pieces: []const Piece, pi: usize, hay: []const u8, hi: usize, budget: *Budget) Error!?usize {
     try budget.spend(1);
     if (pi == pieces.len) {
-        if (re.anchored_end and hi != hay.len) return null;
+        if (re.anchored_end and !atLineEnd(hay, hi)) return null;
         return hi;
     }
     const p = pieces[pi];
     switch (p.quant) {
         .one => {
-            if (hi < hay.len and pieceMatches(p, hay[hi])) return matchHere(re, pieces, pi + 1, hay, hi + 1, budget);
+            if (hi < hay.len and pieceMatches(p, hay, hi)) return matchHere(re, pieces, pi + 1, hay, hi + 1, budget);
             return null;
         },
         .question => {
-            if (hi < hay.len and pieceMatches(p, hay[hi])) {
+            if (hi < hay.len and pieceMatches(p, hay, hi)) {
                 if (try matchHere(re, pieces, pi + 1, hay, hi + 1, budget)) |e| return e;
             }
             return matchHere(re, pieces, pi + 1, hay, hi, budget);
         },
         .star, .plus => {
             var n: usize = 0;
-            while (hi + n < hay.len and pieceMatches(p, hay[hi + n])) n += 1;
+            while (hi + n < hay.len and pieceMatches(p, hay, hi + n)) n += 1;
             try budget.spend(n);
             const min: usize = if (p.quant == .plus) 1 else 0;
             while (n + 1 > min) : (n -= 1) {
@@ -257,14 +278,19 @@ fn matchHere(re: Regex, pieces: []const Piece, pi: usize, hay: []const u8, hi: u
 
 pub const Match = struct { start: usize, end: usize };
 
-/// First match at or after `from`, charging `budget`. Honors `^` by only trying offset 0 (or a line
-/// start is NOT supported -- `^` here means start-of-INPUT, and the caller feeds it whole-file text).
+/// First match at or after `from`, charging `budget`. A `^` pattern is tried only at line starts
+/// (offset 0, or right after a `\n`); each tried offset is charged, skipped ones are not worth a step.
 pub fn findWithin(re: Regex, hay: []const u8, from: usize, budget: *Budget) Error!?Match {
     var s = from;
-    while (s <= hay.len) : (s += 1) {
-        if (re.anchored_start and s != 0) return null;
+    while (s <= hay.len) {
+        if (re.anchored_start and !atLineStart(hay, s)) {
+            // Jump to the next line start (just past the next `\n`).
+            const nl = std.mem.findScalarPos(u8, hay, s, '\n') orelse return null;
+            s = nl + 1;
+            continue;
+        }
         if (try matchHere(re, re.pieces, 0, hay, s, budget)) |e| return .{ .start = s, .end = e };
-        if (re.anchored_start) return null;
+        s += 1;
     }
     return null;
 }
@@ -348,6 +374,48 @@ test "literals, dot, quantifiers, classes, anchors" {
         defer re.deinit(gpa);
         try testing.expectEqual(@as(usize, 1), try count(re, "xx a1z yy"));
     }
+}
+
+fn countOf(pat: []const u8, hay: []const u8) !usize {
+    var re = try compile(testing.allocator, pat);
+    defer re.deinit(testing.allocator);
+    return count(re, hay);
+}
+
+test "^ anchors at every line start: line 1, a middle line, the last line without a trailing newline" {
+    try testing.expectEqual(@as(usize, 3), try countOf("^x", "x1\nx2\nx3"));
+    try testing.expectEqual(@as(usize, 2), try countOf("^x", "x1\nyx\nx3\n"));
+    try testing.expectEqual(@as(usize, 0), try countOf("^x", "ax\nbx"));
+    var re = try compile(testing.allocator, "^x");
+    defer re.deinit(testing.allocator);
+    const m = (try find(re, "ax\nx", 0)).?;
+    try testing.expectEqual(@as(usize, 3), m.start);
+}
+
+test "$ anchors before \\n, before \\r\\n (not consuming the \\r) and at EOF" {
+    try testing.expectEqual(@as(usize, 3), try countOf("x$", "x\nx\nx"));
+    try testing.expectEqual(@as(usize, 2), try countOf("x$", "x\r\nx\r\ny"));
+    try testing.expectEqual(@as(usize, 0), try countOf("x$", "xy\nxz"));
+    var re = try compile(testing.allocator, "x$");
+    defer re.deinit(testing.allocator);
+    const m = (try find(re, "ax\r\nb", 0)).?;
+    try testing.expectEqual(@as(usize, 1), m.start);
+    try testing.expectEqual(@as(usize, 2), m.end); // the \r is not part of the match
+    // A lone \r (no \n after it) is not a line end.
+    try testing.expectEqual(@as(usize, 0), try countOf("x$", "x\ry"));
+}
+
+test "^$ matches each empty line, and ^.*$ is one line on LF and CRLF alike" {
+    try testing.expectEqual(@as(usize, 2), try countOf("^$", "a\n\nb\n\n"));
+    try testing.expectEqual(@as(usize, 1), try countOf("^$", ""));
+    // The end of a file ending in a newline is not a line: no phantom empty match there.
+    try testing.expectEqual(@as(usize, 0), try countOf("^", "a\n") - 1);
+    try testing.expectEqual(@as(usize, 3), try countOf("^.*$", "a\nbb\nccc"));
+    var re = try compile(testing.allocator, "^.*$");
+    defer re.deinit(testing.allocator);
+    const m = (try find(re, "ab\r\ncd", 0)).?;
+    try testing.expectEqual(@as(usize, 2), m.end);
+    try testing.expectEqual(@as(usize, 3), try countOf("^.*$", "a\r\nb\r\nc"));
 }
 
 test "count terminates on a zero-width-capable pattern" {

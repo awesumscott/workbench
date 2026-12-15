@@ -325,6 +325,14 @@ Tool and CLI contracts that changed (no module API, but a client sees them):
   - a flag a verb does not take is a usage error;
   - a plan is parsed strictly.
 
+**Migrating, `edt` match sites (trk `01M9B9CWV`, additive).** `edit.Outcome` gains `sites: []const Site` and `sites_truncated: usize` (both defaulted, so existing literals compile), and every `edt_*` result and the CLI report carry them; nothing else changes shape. `ApplyResult.deinit` now also frees each outcome's sites, and the sites' preview strings are `gpa`-owned like the outcomes. A consumer that built `Outcome` values by hand and passes them to `deinit` must leave `sites` at its default or allocate it from the same `gpa`.
+
+**Migrating, `edit.keepOf` and `Keep.text` (trk `01M9B9CWW`).** `keepOf(side, flip)` is `keepOf(side, flip, to)` with `to: ?[]const u8` (`null` for none); `KeepSide` and `Keep` gain `text`, so a `switch` over either needs the new prong; `KeepError` gains `ArgNotApplicable` and `TextRequired`.
+
+**Migrating, `$` in a regex replacement (trk `01M9B9CWY`, a contract change).** A regex `to`/`replace` containing `$` used to be written literally; now `$&` expands to the match, `$$` is `$`, and any other `$` is refused. A plan with a literal `$` in a regex replacement must write `$$`. A `to` without `$`, and every other op, are unchanged.
+
+**Migrating, `^` and `$` are per line in `edt` regexes (trk `01M9B9FP3`, a contract change).** They anchored the whole input; they now anchor each line (`^` after a `\n`, `$` before a `\n` or `\r\n`), as in sed. A pattern with `^`/`$` that matched once, at the file's start or end, may match on more lines: its `count` assertion then refuses the run, never a silent over-edit. `.` also no longer matches the `\r` of a `\r\n`. `wait`'s `file_line` regex is unaffected: it is applied to one line at a time.
+
 **Versioning and pinning.** `build.zig.zon` carries a semver `.version`; a breaking change to an exported
 module's public API bumps the major. A consumer pins by content, not by version: `.url` names an
 immutable commit (`git+https://<host>/<path>#<sha>`), `.hash` is Zig's package hash, `.lazy = true` so a
@@ -573,10 +581,10 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 
 | Tool | Read-only | Cancel | Lock | Limits |
 |---|---|---|---|---|
-| `edt_apply` | no | runs_to_completion | root | - |
-| `edt_replace` | no | runs_to_completion | root | - |
-| `edt_regex` | no | runs_to_completion | root | - |
-| `edt_replace_between` | no | runs_to_completion | root | - |
+| `edt_apply` | no | runs_to_completion | root | `sites=20` |
+| `edt_replace` | no | runs_to_completion | root | `sites=20` |
+| `edt_regex` | no | runs_to_completion | root | `sites=20` |
+| `edt_replace_between` | no | runs_to_completion | root | `sites=20` |
 | `edt_append` | no | runs_to_completion | root | - |
 | `edt_conflict_list` | yes | cancelable | none | - |
 | `edt_conflict_resolve` | no | runs_to_completion | root | - |
@@ -620,6 +628,7 @@ One row per registered tool, in the fixed form the parity test (`src/tool_facts.
 - `timeout_s`: the cap on the caller's required `timeout_s`; `grace_s` and `walk_s` carry the same cap, the measured survivable stdio call (01M2GTT47), raised only by measuring a longer one. `bound_s`: the fixed bound on one git invocation (`git_commit` runs hooks, so it is the same cap; the others are one read or one push attempt). These are implementation choices, not measured bounds; raise one the same way, by measuring a real need for more.
 - `depth`: `disk_usage`'s `depth` cap; `walk_depth`: directory levels the walk descends before refusing. `any_of_members`: members of a `wait` `any_of`. `addresses`: `addr2line` addresses per call. `argv_bytes`: the command line `process_list` reads per process. `line_bytes`: the part of a `file_line` line that is matched. `matches`: the most processes one `process_kill` `name` call may match. `build_s`: `server_install`'s build bound, `stderr_tail`: the build stderr kept on failure. `settle_s`: how long `exe_run` waits for a timed-out call's Windows descendants to settle.
 - `log_tail` (`zig_build`) is the end of the build's output a result carries, `errors` the most parsed error entries, `capture` what is kept of each of stdout and stderr (the last bytes) to parse and tail from.
+- `sites`: the most match sites one `edt_*` outcome lists (`edit.max_sites`); `sites_truncated` counts the rest.
 - `max_bytes` (`bin_inspect`) is the caller's cap on the `stdout` and `stderr` each, `max_bytes_default` its default; `stdout_max_bytes_default` is `exe_run`'s likewise.
 
 #### Server facts
@@ -636,33 +645,39 @@ Limits of the loop itself, not of one tool, likewise parity-tested: `request_byt
 
 | Tool | Inputs | Result |
 |---|---|---|
-| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes`, `empty_globs`, `files_written` (relative to root), `stage_failed`, `write_failed` (`{file, err, leftover_temp}` or null), `leftover_temps`, `lossy` (a glob-expanded file name) |
+| `edt_apply` | `root`, `edits` (the plan's edit objects inline, `count` required on each), `dry_run` | `edt`'s `ApplyResult`: `ok`, `dry_run`, per-edit `outcomes` (`{file, matches, required, ok, note, sites, sites_truncated}`; `sites` is one `{line, col, before, after, truncated}` per match, see below), `empty_globs`, `files_written` (relative to root), `stage_failed`, `write_failed` (`{file, err, leftover_temp}` or null), `leftover_temps`, `lossy` (a glob-expanded file name) |
 | `edt_replace`, `edt_regex` | `root`, `file` or `glob`, `find`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_replace_between` | `root`, `file` or `glob`, `find`, `until`, `to`, `count` (required), `dry_run` | as `edt_apply` |
 | `edt_append` | `root`, `file` or `glob`, `to`, `dry_run` (no `count`: an append has no anchor to count) | as `edt_apply` |
 | `edt_conflict_list` | `root`, `file`, `count` (optional assertion) | `{hunks: [{index, start, end, head_preview, incoming_preview, lossy}]}` |
-| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both`, `flip`, `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}`, or `{file, err}` on a failed write |
+| `edt_conflict_resolve` | `root`, `file`, `hunk`, `keep: head \| incoming \| both \| text`, `flip` (only with `both`), `to` (optional; required with `keep: text`, refused with any other keep: the hunk's replacement, written verbatim), `count` (optional assertion), `dry_run` | `{file, hunk, keep, flipped, remaining, dry_run}`, or `{file, err}` on a failed write |
 
 **The strictness contract is unchanged, and the tool is only its front end** (01M29TNCR): a count mismatch,
 a zero-match glob, `flip` without `keep: both`, unbalanced or nested markers are refusals exactly as on the
 CLI, and the tool calls `edt.apply`, `edt.simpleEdit`, `edt.conflictList` and `edt.conflictResolve`
 directly. `edt_regex`'s dialect is the `rx` subset: literals, `.`, classes (ranges, `^`), `* + ?`, the
-anchors, and `\d \D \w \W \s \S \n \t` (also inside a class, where `[^\n]` means "not a newline"); a
+line anchors (01M9B9FP3: `^` matches at the start of the file or right after a `\n` that has a line after it (a file's trailing newline does not start an empty line), `$` at the end of the file or right before a `\n` or `\r\n`, the `\r` not consumed, so a CRLF file behaves like an LF one; each only at the pattern's start/end; `.` stops at a `\n` and at the `\r` of a `\r\n`, a class like `[^\n]` does not; these are pattern anchors and unrelated to the `$&`/`$$` tokens of the replacement), and `\d \D \w \W \s \S \n \t` (also inside a class, where `[^\n]` means "not a newline"); a
 punctuation escape is that literal byte, and any other alphanumeric escape (`\b`, `\1`) is refused, as are
-groups, alternation, `{m,n}` and a reversed range (`[z-a]`). A search has a fixed step budget, so a
+groups, alternation, `{m,n}` and a reversed range (`[z-a]`). **The replacement of `edt_regex` (and `op: regex` in `edt_apply`) is the one text edt interprets** (01M9B9CWY): `$&` is the matched text, `$$` a literal `$`, and any other `$` (a `$1` from habit, a trailing `$`) is a per-edit refusal, never a literal; `replace`, `insert_*`, `replace_between` and `append` write `$` verbatim. The template's own newlines follow the file's line ending (above); the bytes `$&` expands to are the file's own and are inserted as they are. The `sites` previews show the expansion. A search has a fixed step budget, so a
 pathological pattern on a large file is a per-edit refusal ("too complex") rather than a hang. Conflict
 markers are whole tokens (`=======` is the entire line, `<<<<<<<`/`>>>>>>>`/`|||||||` are followed by a
 space or end of line, so a setext `=========` is content). A diff3/zdiff3 `|||||||` base section is
 recognized and never written: `head_preview` and every `keep` exclude it. A preview collapses each run of whitespace (CR and LF
 included) to one space, so a CRLF file previews on one line. One tool per `verb_table` entry, with its description taken from the verb's help text; the one
 exception is `conflict`, whose `mode` becomes the identity of two tools, list and resolve. The two
-surfaces differ in exactly two declared ways, both removals of a shell-era affordance: `apply`'s plan is a
-file path on the CLI and an inline object over MCP, and an edit's `count` defaults to 1 on the CLI and is
-required over MCP (conflict's `count` is an optional assertion on both). A test walks `verb_table` and
+surfaces differ in exactly three declared ways, all about a shell-era affordance: `apply`'s plan is a
+file path on the CLI and an inline object over MCP, an edit's `count` defaults to 1 on the CLI and is
+required over MCP (conflict's `count` is an optional assertion on both), and `conflict resolve --to-file <path>`
+(multi-line `keep: text` content, read by `edt` itself) exists only on the CLI, since `to` is inline over MCP.
+**`keep: text`** (01M9B9CWW) resolves one hunk to caller-written content in one atomic step: `to` replaces the whole hunk, markers, both sides and any diff3 base, verbatim (it carries its own final newline). The guards are the other keeps': `hunk`, optional `count`, `dry_run`, the same atomic single-file write. `to` with any other keep (`ArgNotApplicable`), `flip` with `text`, and `text` without `to` are refusals; an empty `to` resolves the hunk to nothing. The result's `keep` reads `text`. A test walks `verb_table` and
 asserts that every verb has a tool and that each tool's parameters equal its verb's in name, kind and
 requiredness, apart from `root` and those declared differences, which it holds as data, so a new verb or
 parameter cannot ship without its tool. Before calling the module, the server
 applies the root rule to every `file` and `glob` and loads `edt.exclude` into `ApplyOptions.extra_excludes`.
+
+**Every outcome says where its matches are** (01M9B9CWV), on a refusal and a `dry_run` as well as an apply, so a count mismatch needs no grep and a dry run shows the resulting text. `sites` has one entry per match (per region for `edt_replace_between`, where `before` is the interior between the anchors and the position is the start anchor; none for an append), in file order: 1-based `line` (a line ends at LF, so CRLF counts like LF) and 1-based byte `col`, `before` the matched text and `after` its replacement (an insert shows the anchor plus the inserted text), each whitespace-collapsed and cut near 72 bytes with a trailing `...` (`truncated: true` when either was cut). Positions are in the text the edit ran on, so a second edit on a file an earlier edit of the same plan changed reports against that edit's output, not the file on disk. At most `sites` (Per-tool facts) are listed; `sites_truncated` counts the matches left out. A preview that is not valid UTF-8 is sanitized and sets the result's `lossy`. The CLI prints each as `file:line:col  "before" -> "after"` under its outcome line.
+
+**An edit never writes a mixed line ending** (01M9B9CWX; docs/design.md "Line endings"). Each edit classifies the text it runs on (a chained edit sees the earlier edit's output) as LF, CRLF, mixed or none, and its replacement/inserted/appended text (`to`, for `replace`, `insert_*`, `regex`, `replace_between` and `append`; not `find`/`until`) follows it: an LF or CRLF file gets `to`'s newlines translated to its ending (the outcome `note` says so; a `to` already in that ending is written as is), a file with no newline takes `to` verbatim, and a mixed file refuses an edit whose `to` contains a newline (`ok: false`, a note naming the mix, nothing written). A `to` that itself mixes CRLF and LF is refused. A newline-free `to` is never touched. `edt_conflict_resolve` with `keep: text` follows the same rule against the whole file (a translation is `note` on the result; a refusal is `{file, note}` with `isError`). `find` and `until` are not translated: a `\n` still does not match `\r\n`, so an anchor spanning lines in a CRLF file is a count refusal, as before.
 
 **Writes are two-phase and atomic per file.** Phase 1 stages a temp file beside every target (a fixed
 `.edt-<hex>.tmp` name in the target's directory; created, written, mode copied). Any failure there -- a
@@ -1566,7 +1581,7 @@ option was steelmanned. Recorded: what died, what changed, what survived.
 - **A cancelled write completes or refuses; only waits and child processes are cut short.**
 - **No output is silently truncated.** Every bounded output reports `truncated`.
 - **The tool table is the single source** of schema, help text, annotations and scope; the hook asks the
-  binary. `edt`'s tools derive from `edt.verb_table`, differing only in the two declared ways.
+  binary. `edt`'s tools derive from `edt.verb_table`, differing only in the declared ways.
 - **`edt`'s strictness contract is unchanged by its MCP front end.**
 - **No force push, no pattern kill, and no destructive git verb is expressible. `exe_run` launches
   only a program on its allowlist** (RULED 01M2VMXA1N, 2026-09-20: inverted from a deny-list, which

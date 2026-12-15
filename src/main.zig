@@ -91,6 +91,11 @@ fn renderApply(out: *Io.Writer, err_out: *Io.Writer, res: edit.ApplyResult) Io.W
             try w.print("{s} {s}  matches={d} required={d}  ({s})\n", .{ mark, o.file, o.matches, o.required, o.note })
         else
             try w.print("{s} {s}  matches={d} required={d}\n", .{ mark, o.file, o.matches, o.required });
+        // Where each match is, and what it becomes: on a refusal, a dry run and an apply alike.
+        for (o.sites) |site| {
+            try w.print("       {s}:{d}:{d}  \"{s}\" -> \"{s}\"{s}\n", .{ o.file, site.line, site.col, site.before, site.after, if (site.truncated) "  (preview cut)" else "" });
+        }
+        if (o.sites_truncated != 0) try w.print("       ... and {d} more match(es) not listed\n", .{o.sites_truncated});
     }
     switch (verdict) {
         .refused => if (res.stage_failed) |sf| {
@@ -192,7 +197,7 @@ fn loadExtraExcludes(io: Io, gpa: std.mem.Allocator, err_out: *Io.Writer, call_r
 /// Every flag any verb takes, spelled as `edit.verb_table` spells the param (`--dry-run` is
 /// `dry_run`). The table is the one authority on which verb takes which: `parseFlags` accepts a flag
 /// only for a verb whose `params` list it, so a flag can never be parsed and then ignored.
-const Flag = enum { plan, dry_run, file, glob, find, until, to, count, hunk, keep, flip };
+const Flag = enum { plan, dry_run, file, glob, find, until, to, to_file, count, hunk, keep, flip };
 
 /// `--dry-run` and `--dry_run` both name `dry_run`.
 fn flagOf(name: []const u8) ?Flag {
@@ -215,6 +220,9 @@ const Flags = struct {
     find: ?[]const u8 = null,
     until: ?[]const u8 = null,
     to: []const u8 = "",
+    /// `--to` was given (an empty `--to ""` is a real value for `conflict resolve --keep text`).
+    to_given: bool = false,
+    to_file: ?[]const u8 = null,
     count: ?usize = null,
     hunk: ?usize = null,
     keep: ?edit.KeepSide = null,
@@ -232,6 +240,7 @@ fn isGiven(f: Flags, flag: Flag) bool {
         .find => f.find != null,
         .until => f.until != null,
         .to => true, // defaults to empty
+        .to_file => f.to_file != null,
         .count => f.count != null,
         .hunk => f.hunk != null,
         .keep => f.keep != null,
@@ -283,13 +292,17 @@ fn parseFlags(gpa: std.mem.Allocator, verb: edit.VerbSpec, args: []const []const
                         .glob => f.glob = v,
                         .find => f.find = v,
                         .until => f.until = v,
-                        .to => f.to = v,
+                        .to => {
+                            f.to = v;
+                            f.to_given = true;
+                        },
+                        .to_file => f.to_file = v,
                         .count => f.count = std.fmt.parseInt(usize, v, 10) catch
                             return usageMsg(gpa, "edt: --count must be a non-negative integer", .{}),
                         .hunk => f.hunk = std.fmt.parseInt(usize, v, 10) catch
                             return usageMsg(gpa, "edt: --hunk must be a non-negative integer", .{}),
                         .keep => f.keep = std.meta.stringToEnum(edit.KeepSide, v) orelse
-                            return usageMsg(gpa, "edt: --keep must be head, incoming or both", .{}),
+                            return usageMsg(gpa, "edt: --keep must be head, incoming, both or text", .{}),
                         .dry_run, .flip => unreachable,
                     }
                 },
@@ -308,6 +321,8 @@ fn parseFlags(gpa: std.mem.Allocator, verb: edit.VerbSpec, args: []const []const
                 .{ .name = "--hunk", .given = f.hunk != null },
                 .{ .name = "--keep", .given = f.keep != null },
                 .{ .name = "--flip", .given = f.flip },
+                .{ .name = "--to", .given = f.to_given },
+                .{ .name = "--to-file", .given = f.to_file != null },
                 .{ .name = "--dry-run", .given = f.dry_run },
             };
             for (resolve_only) |r| if (r.given)
@@ -317,11 +332,17 @@ fn parseFlags(gpa: std.mem.Allocator, verb: edit.VerbSpec, args: []const []const
         } else {
             // `flip` only means something under `--keep both`; the typed API makes the rest
             // unrepresentable, so the refusal is made here, where the two flags are still separate.
-            f.keep_typed = edit.keepOf(f.keep, f.flip) catch |err| switch (err) {
+            // `--to-file`'s bytes are read later (this parse is pure), so a placeholder stands in for
+            // them here: the shape checks need only whether the text was given.
+            if (f.to_given and f.to_file != null) return usageMsg(gpa, "edt conflict resolve: --to and --to-file are mutually exclusive", .{});
+            const to: ?[]const u8 = if (f.to_given) f.to else if (f.to_file != null) "" else null;
+            f.keep_typed = edit.keepOf(f.keep, f.flip, to) catch |err| switch (err) {
                 error.FlipRequiresKeepBoth => return usageMsg(gpa, "edt: --flip only applies to --keep both (it selects which side comes FIRST)", .{}),
+                error.ArgNotApplicable => return usageMsg(gpa, "edt conflict resolve: --to / --to-file only apply to --keep text", .{}),
+                error.TextRequired => return usageMsg(gpa, "edt conflict resolve: --keep text needs --to <s> or --to-file <path>", .{}),
                 error.KeepRequired => null,
             };
-            if (f.keep_typed == null) return usageMsg(gpa, "edt conflict resolve: --keep head|incoming|both is required", .{});
+            if (f.keep_typed == null) return usageMsg(gpa, "edt conflict resolve: --keep head|incoming|both|text is required", .{});
             if (f.hunk == null) return usageMsg(gpa, "edt conflict resolve: --hunk N is required (see `conflict list`)", .{});
         }
     }
@@ -484,10 +505,17 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
+        var keep = flags.keep_typed;
+        if (flags.to_file) |tf| {
+            // The replacement is the file's bytes, read here so multi-line content never crosses a shell.
+            const content = cwd.readFileAlloc(io, tf, gpa, .limited(16 << 20)) catch |err|
+                die(err_out, 2, "edt: cannot read --to-file '{s}': {s}", .{ tf, @errorName(err) });
+            keep = .{ .text = content };
+        }
         const res = edit.conflictResolve(io, gpa, cwd, .{
             .file = file,
             .hunk = flags.hunk,
-            .keep = flags.keep_typed,
+            .keep = keep,
             .count = flags.count,
             .dry_run = flags.dry_run,
         }) catch |err| switch (err) {
@@ -504,9 +532,11 @@ pub fn main(init: std.process.Init) !void {
                 if (wf.leftover_temp) |t| err_out.print("edt: could not remove temp file '{s}'; delete it.\n", .{t}) catch {};
                 die(err_out, 1, "edt: WRITE FAILED on '{s}' ({s}) -- the file is unchanged; nothing written.", .{ wf.file, @errorName(wf.err) });
             },
+            .ending_refused => |er| die(err_out, 1, "edt: REFUSED -- '{s}': {s}; nothing written.", .{ er.file, er.note }),
             .hunk_out_of_range => |ho| die(err_out, 1, "edt: REFUSED -- '{s}' has {d} hunk(s); --hunk {d} does not exist.", .{ ho.file, ho.found, ho.requested }),
             .resolved => |r| {
                 const flipped = if (r.flipped) " (flipped)" else "";
+                if (r.note.len != 0) try out.print("note: {s}\n", .{r.note});
                 if (r.dry_run)
                     try out.print("DRY RUN -- would resolve '{s}' hunk {d} keeping {s}{s}; {d} hunk(s) would remain.\n", .{ r.file, r.hunk, @tagName(r.keep), flipped, r.remaining })
                 else
@@ -599,10 +629,19 @@ test "parseFlags: required arguments and keepOf are checked before any config is
     try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0" }, "--keep");
     try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--keep", "both" }, "--hunk N is required");
     try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0", "--keep", "head", "--flip" }, "--flip only applies to --keep both");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0", "--keep", "head", "--to", "x" }, "only apply to --keep text");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0", "--keep", "text" }, "needs --to");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0", "--keep", "text", "--to", "x", "--to-file", "p" }, "mutually exclusive");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--hunk", "0", "--keep", "text", "--flip", "--to", "x" }, "--flip only applies");
+    try expectUsage(&.{ "conflict", "list", "--file", "f", "--to", "x" }, "only applies to `conflict resolve`");
+    try expectUsage(&.{ "replace", "--file", "f", "--find", "a", "--to-file", "p" }, "does not apply");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const ok = try parseFlags(arena_state.allocator(), edit.findVerb("conflict").?, &.{ "resolve", "--file", "f", "--hunk", "0", "--keep", "both", "--flip" });
     try testing.expect(ok.ok.keep_typed.?.both.flip);
+    // An empty `--to ""` is a real value for keep text, not "not given".
+    const empty = try parseFlags(arena_state.allocator(), edit.findVerb("conflict").?, &.{ "resolve", "--file", "f", "--hunk", "0", "--keep", "text", "--to", "" });
+    try testing.expectEqualStrings("", empty.ok.keep_typed.?.text);
 }
 
 test "parseFlags: a stray positional is refused for every verb but conflict" {
@@ -634,7 +673,7 @@ test "parseFlags: --keep goes through the enum, and conflict list takes only res
     try testing.expectEqual(edit.KeepSide.both, ok.ok.keep.?);
     try testing.expect(ok.ok.flip and ok.ok.dry_run);
     try testing.expectEqual(@as(?usize, 2), ok.ok.hunk);
-    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--keep", "bogus" }, "--keep must be head, incoming or both");
+    try expectUsage(&.{ "conflict", "resolve", "--file", "f", "--keep", "bogus" }, "--keep must be head, incoming, both or text");
     try expectUsage(&.{ "conflict", "--file", "f", "--hunk", "0" }, "--hunk only applies to `conflict resolve`");
     try expectUsage(&.{ "conflict", "list", "--file", "f", "--keep", "head" }, "--keep only applies to `conflict resolve`");
     try expectUsage(&.{ "conflict", "frobnicate", "--file", "f" }, "subcommand must be");
@@ -785,6 +824,22 @@ test "renderApply: verdicts pick the stream and the exit code (refused 1, failed
     const dry = try renderApply(&out.writer, &err_out.writer, .{ .ok = true, .dry_run = true, .outcomes = &good, .empty_globs = &.{}, .files_written = &.{} });
     try testing.expectEqual(ApplyVerdict.dry_run, dry);
     try testing.expectEqual(@as(u8, 0), dry.exitCode());
+}
+
+test "renderApply: every site prints file:line:col with both previews, and the omitted count" {
+    const gpa = testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err_out: Io.Writer.Allocating = .init(gpa);
+    defer err_out.deinit();
+    const sites = [_]edit.Site{.{ .line = 3, .col = 5, .before = "old", .after = "new" }};
+    const o = [_]edit.Outcome{.{ .file = "a.txt", .matches = 22, .required = 1, .ok = false, .sites = &sites, .sites_truncated = 21 }};
+    _ = try renderApply(&out.writer, &err_out.writer, .{ .ok = false, .dry_run = false, .outcomes = &o, .empty_globs = &.{}, .files_written = &.{} });
+    try testing.expect(std.mem.find(u8, err_out.written(), "a.txt:3:5  \"old\" -> \"new\"") != null);
+    try testing.expect(std.mem.find(u8, err_out.written(), "21 more") != null);
+    const dry = try renderApply(&out.writer, &err_out.writer, .{ .ok = true, .dry_run = true, .outcomes = &o, .empty_globs = &.{}, .files_written = &.{} });
+    try testing.expectEqual(ApplyVerdict.dry_run, dry);
+    try testing.expect(std.mem.find(u8, out.written(), "a.txt:3:5") != null);
 }
 
 // ---- `.workbench.json` `edt.exclude` discovery (the hard cutover, 01M2JMMNH/01M2HQBYF) ----------

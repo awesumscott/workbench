@@ -99,6 +99,8 @@ terminator-collision problem a heredoc already has.
 3. **No shell in the data path.** No verb ever takes multi-line text as an argument.
 4. **Report what changed, per hunk.** A silent success is indistinguishable from a no-op, which is the
    defect class this whole area keeps producing.
+   Every outcome lists each match's line, column and before/after preview (capped), refusals and
+   dry runs included.
 
 ## Code shape: a library module, and a thin CLI shell over it
 
@@ -148,6 +150,16 @@ use, rather than as a bare error tag that would lose the numbers the message nee
   a shell-parsed path back in defeats the exercise, and it would become the default because it is one
   call shorter.
 
+## Line endings (01M9B9CWX)
+
+Replacement text is written byte for byte, so a `\n` in `to` used to land LF lines inside a CRLF file with
+no warning, and Windows is a shipped target. Invariant 1 decides it: an edit never writes a mixed ending.
+Each edit classifies the text it runs on as LF, CRLF, mixed or none (`edit.endingOf`, the one classifier).
+An LF or CRLF file gets `to`'s newlines translated to its ending, and the outcome `note` records it; a file
+with no newline takes `to` verbatim; a mixed file has no ending to follow, so an edit whose `to` contains a
+newline is refused; a `to` that mixes both endings is refused. Matching is out of scope and stays strict:
+`find` never matches across endings (a `\n` does not match `\r\n`), which surfaces as a count refusal.
+
 ## Scope amendment: per-hunk conflict resolution (2026-08-26)
 
 The original scope was "the edits a native single-site edit tool cannot express" — multi-file, regex,
@@ -181,6 +193,12 @@ edit you review what is in the file. `both` is a real resolution the drop-framin
 sequence (a CHANGELOG, an import block, a registry). Passing `--flip` without `--keep both` is an
 ERROR, never silently ignored: a flag that cannot apply must say so.
 
+**`--keep text`** (`--to <s>`, or `--to-file <path>` read by edt itself) covers the merge that is a
+combination of both sides: the caller's content replaces the whole hunk, markers and any diff3 base
+included, in one atomic step, where `both` plus a second edit was two non-atomic steps with nothing tying
+the second to the hunk. `--to` stays single-line per the transport ruling; `--to-file` is how multi-line
+text reaches edt without crossing a shell. `to` with another keep, or `text` without it, is an error.
+
 Unbalanced or nested markers are refused rather than guessed at, and `--count M` asserts the file still
 holds M conflicts, so a file that moved underneath you fails instead of resolving the wrong hunk.
 
@@ -200,6 +218,21 @@ it as a literal paren would hand back a confidently wrong edit — the exact fai
 prevent. `count` then defuses the remaining regex footgun, since an over-broad pattern matching nine
 things when three were asserted fails the whole run and writes nothing. That is strictly safer than
 `sed -i`, which rewrites all nine silently.
+
+**Anchors are per line** (01M9B9FP3). `^` and `$` anchored the whole input while `.` already stopped at a
+newline, so "every line starting with X" was unexpressible and a migrated `sed` pattern (whose anchors are
+per line) meant the opposite of what edt did. `^` now matches at offset 0 or after a `\n` that has a line after it (no phantom empty line after a trailing newline, so `^$` counts real empty lines); `$` at the end
+or before a `\n` or `\r\n` without consuming the `\r`, and `.` stops before a CRLF's `\r`, so CRLF files
+behave like LF ones. The grammar is not widened: each is still only at the pattern's start/end. It was a
+safe failure (a count refusal) and is now a served need; a pattern whose count changes is refused by
+`count`, never over-edited.
+
+**A whole-match reference, still no groups** (01M9B9CWY). Without one, "wrap, prefix or suffix every match"
+was impossible (`insert_*` take literal anchors only). The replacement token `$&` expands to the matched
+bytes, which needs no engine change since the span is already known; `$$` is a literal `$`, and any other
+`$` is refused, so a habitual `$1` fails instead of writing a literal "$1" (Invariant 1). The group evidence
+above is unchanged: a group is still an engine feature, and a pattern with one is still refused. Only
+`regex` interprets `$`.
 
 ## `replace_between`: nesting-naive, nearest-following-end pairing
 
